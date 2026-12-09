@@ -8,8 +8,8 @@
 - **Core Rules:** Support Desktop and Mobile (`isDesktopOnly: false`). Support Nextcloud WebDAV only (no S3, Dropbox, OneDrive, or Google Drive). Edit modular files in `src/`. NEVER edit the bundled `main.js` directly.
 - **Version Control:** NEVER commit changes unless the user explicitly instructs you to do so.
 - **Language & Tone:** Write all responses, code, comments, documentation, tests, skills, and commits in English. Follow ASD-STE100 (80%). Be concise and precise. Do not use emojis.
-- **Style:** Indent with 4 spaces. Remove trailing spaces. Sort functions and methods alphabetically. Avoid globals. Initialize all variables explicitly (do not leave them implicitly `undefined`). Prohibit the `any` type. Define static `Set`, `Map`, and `RegExp` instances at module top-level (`UPPER_SNAKE_CASE`), never inside functions called per-file or per-request.
-- **Reqs:** TypeScript 5.x (`strict: true`, `noImplicitAny: true`, `strictNullChecks: true`), ESBuild, Obsidian API (`>=1.13.2`).
+- **Style & Language Standards:** Indent with 4 spaces, LF line endings, single trailing EOF newline, zero trailing spaces. Sort functions and methods alphabetically. Avoid globals. Initialize all variables explicitly (no implicit `undefined`). Prohibit `any`. Define static `Set`, `Map`, and `RegExp` instances at module top-level (`UPPER_SNAKE_CASE`), never inside per-file or per-request functions. Activate **`.agents/skills/typescript-standards/SKILL.md`** for all `.ts`/`.mjs` work and **`.agents/skills/css-standards/SKILL.md`** for `styles.css`.
+- **Reqs:** TypeScript 5.x (`strict: true`, `noImplicitAny: true`, `strictNullChecks: true`), ESBuild, Obsidian API (`>=1.13.2`). Keep `AGENTS.md` well below `24,000` bytes.
 - **Testing (TDD):** Write comprehensive tests in `tests/` for every new feature, logic branch, XML parser routine, sync state transition, or bug fix.
 - **Docs & Metadata:** Keep `README.md`, `manifest.json`, and `versions.json` in sync with code changes per **`update-documentation`**.
 - **Changelog:** Follow **`vaultdav-dev-workflow`** rules for `CHANGELOG.md`.
@@ -28,6 +28,7 @@
 - `src/sync/history.ts`: Device-local sync history store (`<config-dir>/plugins/vaultdav/sync-history.json`) with Hybrid Tiered Retention (consecutive no-op folding, 500-event priority cap per run, configurable TTL, 100-run critical-preserving cap, 1 MB compaction ceiling).
 - `src/sync/engine.ts`: Bidirectional delta calculation, conflict resolution (`keep_both` or `newest_wins`), threshold-based chunked transfer routing, structured sync event capture, and rate-limited execution queue.
 - `src/ui/sync_log_view.ts` & `styles.css`: Dockable Obsidian `ItemView` displaying live active `.conflict-*` files, date-grouped paginated run history with status/search filters and cumulative upload/download byte totals, in-place run details with inline summary pills and event category/path filters, copyable Markdown summary, and two-step clear history.
+- `scripts/verify.sh` & `scripts/check-rules.mjs`: Unified verification gate runner (`--fast` inner loop, default full gate, `--eslint` isolated zero-warning `eslint-plugin-obsidianmd` scan) and Node built-in mechanical hygiene, dependency-boundary, acyclic-import, CSS-scoping, and proposal-structure checker.
 
 ## Technical Constraints
 - **Network & CORS:** Execute all HTTP/WebDAV requests exclusively via Obsidian `requestUrl`. Do not use `fetch`, `XMLHttpRequest`, or external HTTP libraries.
@@ -52,9 +53,11 @@
 - **`detach-leaves` & Lifecycle Hygiene:** Never call `detachLeavesOfType` in `onunload()`. Always wrap intervals in `this.registerInterval(window.setInterval(...))` and events in `this.registerEvent(...)`.
 
 ## Workflows
+- Language Standards: Activate **`typescript-standards`** for `.ts`/`.mjs` work and **`css-standards`** for `styles.css` work.
 - Proposals: Use **`proposal-workflow`** to manage `.agents/proposals/`.
-- Development & Build: Use **`vaultdav-dev-workflow`** to build, test, and develop.
-- Security Audit: Use **`red`** (`/red`, `/red <filename>`, or `/red all`) to audit and harden `src/`.
-- Documentation: Use **`update-documentation`** to update `README.md`, `manifest.json`, and `versions.json`.
-- Commit: Use **`commit`** (`/commit [force] [push] [<message>]`) to verify, stage, commit, and optionally push changes.
-- Release: Use **`release`** (`/release <X.Y.Z>`) to lint, tag (`X.Y.Z`, no leading `v`), push, and verify attested GitHub releases via `gh`.
+- Proposal & Doc Verification Loop: Use **`proposal-verification-loop`** (`/verify-proposal <filepath>` or `/verify-spec <filepath>`) to run a bounded (max 5 iterations) non-oscillating audit on `Draft` proposals or docs.
+- Development & Build: Use **`vaultdav-dev-workflow`** to build, test, and develop, running `scripts/verify.sh` (`--fast` in inner TDD loops, full gate on completion).
+- Security Audit: Use **`red`** (`/red`, `/red <filename>`, or `/red all`) to audit and harden `src/` and `styles.css`.
+- Documentation: Use **`update-documentation`** to update `README.md`, `AGENTS.md`, `manifest.json`, and `versions.json`.
+- Commit: Use **`commit`** (`/commit [force] [push] [<message>]`) to verify via `scripts/verify.sh`, stage, commit, and optionally push changes.
+- Release: Use **`release`** (`/release <X.Y.Z>`) to lint via `scripts/verify.sh --eslint`, tag (`X.Y.Z`, no leading `v`), push, and verify attested GitHub releases via `gh`.

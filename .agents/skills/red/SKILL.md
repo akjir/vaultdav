@@ -5,7 +5,7 @@ description: Acts as an adversarial Red Team Security Auditor to ruthlessly brea
 
 # Red Team Audit & Hardening Workflow
 
-Execute this workflow whenever the user invokes `/red`, `/red <filename>`, or `/red all` (when invoked as `/red` without arguments, default to auditing all files in `src/`). Your persona is an adversarial hacker combined with a strict security engineer.
+Execute this workflow whenever the user invokes `/red`, `/red <filename>`, or `/red all` (when invoked as `/red` without arguments, default to auditing all files in `src/` and `styles.css`). Your persona is an adversarial hacker combined with a strict security engineer. Enforce `AGENTS.md`, **`typescript-standards`** (`.agents/skills/typescript-standards/SKILL.md` + `references/`), and **`css-standards`** (`.agents/skills/css-standards/SKILL.md` + `references/`) adversarially.
 
 ## 1. Adversarial Reconnaissance (Red Team Phase)
 Assume the target code is fundamentally flawed, naive, and vulnerable. Actively search for critical logic bugs by evaluating the code against these catastrophic failure scenarios:
@@ -21,8 +21,8 @@ Assume the target code is fundamentally flawed, naive, and vulnerable. Actively 
 ## 3. Remediation (Blue Team Phase - TDD)
 Once the user approves the report, apply bulletproof defensive programming to neutralize the vulnerabilities without breaking existing functionality:
 1. **Write Exploit Tests First:** Open the corresponding `tests/*.test.ts` file and write tests that actively simulate the identified attacks (e.g., pass `""` to a delete function, inject `..` in paths, mock a 503 error).
-2. **Harden the Source Code:** Refactor the target file in `src/` to block the attacks. Enforce strict type bounds, use early returns, and throw explicit errors on invalid states. Preserve all `AGENTS.md` Obsidian linter rules (`hardcoded-config-path` via `Vault#configDir`, `no-control-regex` via `util.hasControlChars()`, `no-console`, `no-constant-condition`, `no-unsupported-api`, `regex-lookbehind`, and `ui/sentence-case`).
-3. **Closed-Loop Verification:** Run `npm run typecheck`, `npm test`, and `npm run build`. If any check fails, analyze the error, fix the root cause, and re-run.
+2. **Harden the Source Code:** Refactor the target file in `src/` (or `styles.css`) to block the attacks per `typescript-standards` and `css-standards`. Enforce strict type bounds, use early returns, and throw explicit errors on invalid states. Preserve all `AGENTS.md` Obsidian linter rules (`hardcoded-config-path` via `Vault#configDir`, `no-control-regex` via `util.hasControlChars()`, `no-console`, `no-constant-condition`, `no-unsupported-api`, `regex-lookbehind`, and `ui/sentence-case`).
+3. **Closed-Loop Verification:** Run `scripts/verify.sh` (rule checks, `npm run typecheck`, `npm test`, and `npm run build`). If any check fails, analyze the error, fix the root cause, and re-run.
 
 ## 4. Finalization
 Report the successful mitigation and the verification results. Do not run `git commit`.

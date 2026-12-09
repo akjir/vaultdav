@@ -9,7 +9,7 @@ Keep documentation and metadata files strictly aligned with `src/`. Avoid redund
 
 ## 1. Trigger Matrix
 Check which files require updates based on the code change:
-- **Architecture, file names, or module responsibilities changed:** Update `AGENTS.md` (Architecture & Naming section).
+- **Architecture, file names, scripts, or module responsibilities changed:** Update `AGENTS.md` (Architecture & Naming section). Keep `AGENTS.md` well below `24,000` bytes.
 - **Settings (`src/settings.ts`), commands (`src/main.ts`), conflict strategies, or exclusions changed:** Update `README.md`.
 - **Minimum Obsidian API version or plugin metadata changed:** Update `manifest.json` and `versions.json`.
 
@@ -20,6 +20,7 @@ Check which files require updates based on the code change:
 
 ## 3. Verification
 1. Verify that every setting in `VaultDavSettings` (`src/types.ts`) and its exact Sentence case label and limits in `src/settings.ts` match `README.md`.
-2. Verify that every file in `src/` is accurately listed in `AGENTS.md`.
-3. Verify `manifest.json` and `versions.json` pass `tests/setup.test.ts` and `tests/obsidian_linter.test.ts`.
-4. Do not commit changes unless explicitly instructed.
+2. Verify that every file in `src/` and `scripts/` is accurately listed in `AGENTS.md` and `AGENTS.md` remains below `24,000` bytes.
+3. Run `/verify-proposal <filepath>` (`proposal-verification-loop`) on `Draft` proposals or normative documentation updates before finalizing.
+4. Run `scripts/verify.sh` to verify hygiene, `manifest.json`, `versions.json`, `tests/setup.test.ts`, and `tests/obsidian_linter.test.ts`.
+5. Do not commit changes unless explicitly instructed.

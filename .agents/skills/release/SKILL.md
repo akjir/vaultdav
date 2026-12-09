@@ -18,17 +18,13 @@ Execute this end-to-end workflow autonomously whenever the user invokes `/releas
 4. **Repository, Workflow, & Documentation Check:** Verify that required root files exist (`README.md`, `LICENSE`, `manifest.json`, `styles.css`, `versions.json`), `.github/workflows/release.yml` includes the zero-warning `eslint-plugin-obsidianmd` scan, `actions/attest-build-provenance`, and `gh release create` with `main.js`, `manifest.json`, and `styles.css`, `README.md` and `AGENTS.md` match `src/` (per `update-documentation`), and implemented proposals in `.agents/proposals/` have `- **Status:** Implemented`.
 
 ## 2. Pre-Release Verification Gate
-Run the full verification suite before modifying metadata:
-1. `npm run typecheck` (`tsc --noEmit`).
-2. `npm test` (`vitest run` — all unit, security, metadata, zero-dependency, and `tests/obsidian_linter.test.ts` checks must pass).
-3. `npm run build` (`node esbuild.config.mjs production`).
-4. **Obsidian ESLint Scanner Check (`eslint-plugin-obsidianmd`):**
-   Execute in isolated temporary directories (never modify `package.json`, `package-lock.json`, or repository `node_modules/` to keep zero external dependencies):
-   - Copy the repository (excluding `.git` and `node_modules/.cache`) to `$TMP_REPO`.
-   - Install `eslint@9`, `typescript@5.9`, `typescript-eslint`, and `eslint-plugin-obsidianmd@latest` in `$TMP_TOOLS`.
-   - Run ESLint with `obsidianmd.configs.recommended` and `languageOptions.parserOptions = { projectService: true, tsconfigRootDir: TMP_REPO }`, ignoring `node_modules/**`, `dist/**`, `build/**`, `main.js`, `esbuild.config.mjs`, `**/tests/**`, and `**/*.test.*` (keeping `src/**`, `vitest.config.ts`, `manifest.json`, `package.json`, and `LICENSE` in scope).
-   - Require `fatal === 0`, `errors === 0`, and `warnings === 0` (zero warnings allowed; abort immediately on any warning or error).
-   - Remove `$TMP_REPO` and `$TMP_TOOLS` on exit.
+Run the full verification suite before modifying metadata via `scripts/verify.sh --eslint`:
+1. `node scripts/check-rules.mjs` (hygiene, zero-dependency imports, acyclic runtime DAG, CSS scoping, `AGENTS.md` budget, and proposal metadata).
+2. `npm run typecheck` (`tsc --noEmit`).
+3. `npm test` (`vitest run` — all unit, security, metadata, zero-dependency, rule-checker, and `tests/obsidian_linter.test.ts` checks must pass).
+4. `npm run build` (`node esbuild.config.mjs production`).
+5. **Obsidian ESLint Scanner Check (`eslint-plugin-obsidianmd`):**
+   Executed automatically by `scripts/verify.sh --eslint` in isolated temporary directories (`$TMP_REPO`, `$TMP_TOOLS`), never modifying `package.json`, `package-lock.json`, or repository `node_modules/`. Scans `src`, `vitest.config.ts`, `manifest.json`, `package.json`, and `LICENSE` with `obsidianmd.configs.recommended` (`projectService: true`) and requires `fatal === 0`, `errors === 0`, and `warnings === 0`.
 If any check fails, abort the release immediately and report the exact failure.
 
 ## 3. Version Alignment
@@ -44,7 +40,7 @@ Set all version-bearing files to `"X.Y.Z"` (4-space indentation):
 3. **No Empty `[Unreleased]`:** Never insert or leave an empty `## [Unreleased]` heading in `CHANGELOG.md`.
 
 ## 5. Post-Bump Verification & Production Build
-1. Re-run `npm run typecheck`, `npm test`, `npm run build`, and the Section 2 `eslint-plugin-obsidianmd` scanner check to confirm all checks pass with the updated `manifest.json` and `package.json`.
+1. Re-run `scripts/verify.sh --eslint` to confirm rule checks, `npm run typecheck`, `npm test`, `npm run build`, and the isolated zero-warning `eslint-plugin-obsidianmd` scan all pass with the updated `manifest.json` and `package.json`.
 2. Verify `main.js`, `manifest.json`, `styles.css`, `versions.json`, `README.md`, and `LICENSE` exist and are non-empty.
 
 ## 6. Git Commit, Tag (`X.Y.Z`), & Push

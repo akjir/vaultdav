@@ -32,6 +32,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Run repository rule checks
+        run: node scripts/check-rules.mjs
+
       - name: Run TypeScript typecheck
         run: npm run typecheck
 
