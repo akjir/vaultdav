@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import type { RemoteItem } from "../src/types";
+import type { MultiStatusResult, RemoteItem } from "../src/types";
 import {
     buildPropfindBody,
     isRemoteDirectoryEmpty,
     parseMultiStatus,
+    parseMultiStatusWithSelf,
     parseSingleStat
 } from "../src/webdav/xml_parser";
 
@@ -639,6 +640,177 @@ describe("webdav xml_parser", () => {
         expect(() =>
             isRemoteDirectoryEmpty(fileSelfXml, "alice", "Vault", "Archive")
         ).toThrow("Invalid WebDAV XML response: queried path is not a directory");
+    });
+
+    it("extracts root and subdirectory self-entries via parseMultiStatusWithSelf while keeping parseMultiStatus identical", () => {
+        const rootXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Obsidian%20Vault/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getlastmodified>Wed, 14 Oct 2026 18:00:00 GMT</d:getlastmodified>
+                <d:getetag>W/"root-etag-v1"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Obsidian%20Vault/Notes/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getlastmodified>Wed, 14 Oct 2026 18:05:00 GMT</d:getlastmodified>
+                <d:getetag>"notes-etag-v1"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Obsidian%20Vault/Index.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getlastmodified>Wed, 14 Oct 2026 18:06:00 GMT</d:getlastmodified>
+                <d:getcontentlength>64</d:getcontentlength>
+                <d:getetag>"index-64"</d:getetag>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        const rootResult: MultiStatusResult = parseMultiStatusWithSelf(
+            rootXml,
+            "alice",
+            "Obsidian Vault",
+            ""
+        );
+        expect(rootResult.self).toEqual({
+            etag: "root-etag-v1",
+            href: "/remote.php/dav/files/alice/Obsidian%20Vault/",
+            isDirectory: true,
+            mtime: Date.parse("Wed, 14 Oct 2026 18:00:00 GMT"),
+            path: "",
+            size: 0
+        });
+        expect(rootResult.items).toEqual(
+            parseMultiStatus(rootXml, "alice", "Obsidian Vault", "")
+        );
+        expect(rootResult.items.map((item: RemoteItem) => item.path)).toEqual([
+            "Notes",
+            "Index.md"
+        ]);
+
+        const subDirXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getlastmodified>Wed, 14 Oct 2026 18:15:00 GMT</d:getlastmodified>
+                <d:getetag>"sub-self-first"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"sub-self-second"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/Idea.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getlastmodified>Wed, 14 Oct 2026 18:16:00 GMT</d:getlastmodified>
+                <d:getcontentlength>16</d:getcontentlength>
+                <d:getetag>"idea-16"</d:getetag>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        const subDirResult: MultiStatusResult = parseMultiStatusWithSelf(
+            subDirXml,
+            "alice",
+            "Vault",
+            "Notes"
+        );
+        expect(subDirResult.self).toEqual({
+            etag: "sub-self-first",
+            href: "/remote.php/dav/files/alice/Vault/Notes/",
+            isDirectory: true,
+            mtime: Date.parse("Wed, 14 Oct 2026 18:15:00 GMT"),
+            path: "Notes",
+            size: 0
+        });
+        expect(subDirResult.items).toEqual(
+            parseMultiStatus(subDirXml, "alice", "Vault", "Notes")
+        );
+        expect(subDirResult.items.map((item: RemoteItem) => item.path)).toEqual([
+            "Notes/Idea.md"
+        ]);
+
+        const missingSelfXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/OnlyChild.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getlastmodified>Wed, 14 Oct 2026 18:20:00 GMT</d:getlastmodified>
+                <d:getcontentlength>8</d:getcontentlength>
+                <d:getetag>"child-8"</d:getetag>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        const missingSelfResult: MultiStatusResult = parseMultiStatusWithSelf(
+            missingSelfXml,
+            "alice",
+            "Vault",
+            ""
+        );
+        expect(missingSelfResult.self).toBeNull();
+        expect(missingSelfResult.items.map((item: RemoteItem) => item.path)).toEqual([
+            "OnlyChild.md"
+        ]);
+
+        const nonDirSelfXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>4</d:getcontentlength>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        expect(() =>
+            parseMultiStatusWithSelf(nonDirSelfXml, "alice", "Vault", "")
+        ).toThrow("Invalid WebDAV XML response: queried path is not a directory");
+
+        const emptyXml: string = '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"/>';
+        expect(() =>
+            parseMultiStatusWithSelf(emptyXml, "alice", "Vault", "")
+        ).toThrow(
+            "Invalid WebDAV XML response: no in-scope responses for queried directory"
+        );
     });
 });
 

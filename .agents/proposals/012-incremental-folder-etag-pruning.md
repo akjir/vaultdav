@@ -1,6 +1,6 @@
 # Proposal 012: Incremental Folder ETag Pruning for Remote Discovery
 
-- **Status:** Draft
+- **Status:** Implemented
 - **Date:** 2026-12-09
 - **Scope:** `src/types.ts`, `src/webdav/xml_parser.ts`, `src/webdav/client.ts`, `src/sync/state.ts`, `src/sync/engine.ts`, `tests/xml_parser.test.ts`, `tests/client.test.ts`, `tests/state.test.ts`, `tests/engine.test.ts`
 

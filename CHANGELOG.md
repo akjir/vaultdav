@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- Skip listing unchanged remote folders during sync by reusing folder ETags, with automatic periodic full scans and safe fallback on partial errors or missing server ETags.
 - Retry transient 502 Bad Gateway responses with jittered backoff, honor server Retry-After headers, and send total file size metadata during chunked uploads for upfront quota and integrity checks.
 
 ### Fixed

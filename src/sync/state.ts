@@ -9,6 +9,8 @@ import {
     stripNullPadding
 } from "./storage";
 
+export const MAX_SYNCS_SINCE_FULL_WALK: number = 1000;
+
 const CURRENT_STATE_VERSION: number = 1;
 const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
 
@@ -80,6 +82,18 @@ function sanitizeRemoteTarget(value: unknown): string {
     }
 }
 
+function sanitizeSyncsSinceFullWalk(value: unknown): number | undefined {
+    if (
+        typeof value !== "number" ||
+        !Number.isFinite(value) ||
+        !Number.isSafeInteger(value) ||
+        value < 0
+    ) {
+        return undefined;
+    }
+    return Math.min(MAX_SYNCS_SINCE_FULL_WALK, value);
+}
+
 export class SyncStateStore {
     private readonly adapter: DataAdapter;
     private readonly configDir: string;
@@ -90,6 +104,7 @@ export class SyncStateStore {
     private remoteTarget: string = "";
     private savePromise: Promise<void> = Promise.resolve();
     private readonly stateFilePath: string;
+    private syncsSinceFullWalk: number | undefined = undefined;
 
     public constructor(
         adapter: DataAdapter,
@@ -113,6 +128,7 @@ export class SyncStateStore {
         this.records = createRecordMap();
         this.lowerKeyMap.clear();
         this.remoteTarget = "";
+        this.syncsSinceFullWalk = undefined;
         await this.save();
     }
 
@@ -168,6 +184,10 @@ export class SyncStateStore {
         return this.remoteTarget;
     }
 
+    public getSyncsSinceFullWalk(): number | undefined {
+        return this.syncsSinceFullWalk;
+    }
+
     public async load(): Promise<SyncStateData> {
         await this.savePromise;
         const exists: boolean = await this.adapter.exists(this.stateFilePath);
@@ -175,6 +195,7 @@ export class SyncStateStore {
             this.records = createRecordMap();
             this.lowerKeyMap.clear();
             this.remoteTarget = "";
+            this.syncsSinceFullWalk = undefined;
             return {
                 records: {},
                 version: CURRENT_STATE_VERSION
@@ -196,6 +217,7 @@ export class SyncStateStore {
                 this.records = createRecordMap();
                 this.lowerKeyMap.clear();
                 this.remoteTarget = "";
+                this.syncsSinceFullWalk = undefined;
                 return {
                     records: {},
                     version: CURRENT_STATE_VERSION
@@ -217,6 +239,7 @@ export class SyncStateStore {
             this.records = createRecordMap();
             this.lowerKeyMap.clear();
             this.remoteTarget = "";
+            this.syncsSinceFullWalk = undefined;
             return {
                 records: {},
                 version: CURRENT_STATE_VERSION
@@ -241,6 +264,8 @@ export class SyncStateStore {
                 const validatedTarget: string = sanitizeRemoteTarget(
                     parsedObj.remoteTarget
                 );
+                const validatedSyncsSinceFullWalk: number | undefined =
+                    sanitizeSyncsSinceFullWalk(parsedObj.syncsSinceFullWalk);
                 const validated: Record<string, SyncStateRecord> =
                     createRecordMap();
                 const lowerKeyMap: Map<string, string> = new Map<
@@ -297,12 +322,16 @@ export class SyncStateStore {
                 this.records = validated;
                 this.lowerKeyMap = lowerKeyMap;
                 this.remoteTarget = validatedTarget;
+                this.syncsSinceFullWalk = validatedSyncsSinceFullWalk;
                 const result: SyncStateData = {
                     records: cloneRecordMap(this.records),
                     version: CURRENT_STATE_VERSION
                 };
                 if (this.remoteTarget !== "") {
                     result.remoteTarget = this.remoteTarget;
+                }
+                if (this.syncsSinceFullWalk !== undefined) {
+                    result.syncsSinceFullWalk = this.syncsSinceFullWalk;
                 }
                 return result;
             }
@@ -313,6 +342,7 @@ export class SyncStateStore {
         this.records = createRecordMap();
         this.lowerKeyMap.clear();
         this.remoteTarget = "";
+        this.syncsSinceFullWalk = undefined;
         return {
             records: {},
             version: CURRENT_STATE_VERSION
@@ -339,6 +369,7 @@ export class SyncStateStore {
         this.records = createRecordMap();
         this.lowerKeyMap.clear();
         this.remoteTarget = sanitizeRemoteTarget(target);
+        this.syncsSinceFullWalk = undefined;
     }
 
     public save(): Promise<void> {
@@ -350,6 +381,9 @@ export class SyncStateStore {
             };
             if (this.remoteTarget !== "") {
                 payload.remoteTarget = this.remoteTarget;
+            }
+            if (this.syncsSinceFullWalk !== undefined) {
+                payload.syncsSinceFullWalk = this.syncsSinceFullWalk;
             }
             // Use unformatted JSON to save space and I/O time on mobile
             const serialized: string = JSON.stringify(payload);
@@ -365,6 +399,10 @@ export class SyncStateStore {
 
     public setRemoteTarget(target: string): void {
         this.remoteTarget = sanitizeRemoteTarget(target);
+    }
+
+    public setSyncsSinceFullWalk(count: number | undefined): void {
+        this.syncsSinceFullWalk = sanitizeSyncsSinceFullWalk(count);
     }
 
     public upsertRecord(record: SyncStateRecord): void {

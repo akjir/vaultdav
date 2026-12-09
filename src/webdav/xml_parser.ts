@@ -1,4 +1,4 @@
-import type { RemoteItem } from "../types";
+import type { MultiStatusResult, RemoteItem } from "../types";
 import { util } from "../utilities";
 
 export const MAX_XML_BODY_LENGTH: number = 10 * 1024 * 1024;
@@ -197,6 +197,20 @@ export function parseMultiStatus(
     remoteBaseDir: string,
     queriedDirPath: string = ""
 ): RemoteItem[] {
+    return parseMultiStatusWithSelf(
+        xmlText,
+        username,
+        remoteBaseDir,
+        queriedDirPath
+    ).items;
+}
+
+export function parseMultiStatusWithSelf(
+    xmlText: string,
+    username: string,
+    remoteBaseDir: string,
+    queriedDirPath: string = ""
+): MultiStatusResult {
     const doc: Document = parseXmlDocument(xmlText);
     const normalizedBase: string = util.normalizeVaultPath(remoteBaseDir);
     if (normalizedBase === "" && !util.isExplicitRootPath(remoteBaseDir)) {
@@ -210,6 +224,7 @@ export function parseMultiStatus(
     const responses: Element[] = findChildrenByLocalName(doc, "response");
     const seenPaths: Set<string> = new Set<string>();
     const items: RemoteItem[] = [];
+    let self: RemoteItem | null = null;
     let inScopeCount: number = 0;
 
     for (const responseEl of responses) {
@@ -230,6 +245,9 @@ export function parseMultiStatus(
                 throw new Error(
                     "Invalid WebDAV XML response: queried path is not a directory"
                 );
+            }
+            if (self === null) {
+                self = parsed;
             }
             inScopeCount += 1;
             continue;
@@ -254,7 +272,7 @@ export function parseMultiStatus(
         );
     }
 
-    return items;
+    return { items, self };
 }
 
 export function parseResponseElement(

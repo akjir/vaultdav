@@ -2344,5 +2344,519 @@ describe("WebDavClient", () => {
         expect(quotaCalls.map((call) => call.method)).toEqual(["MKCOL"]);
         expect(quotaCalls[0]?.headers["OC-Total-Length"]).toBe("10");
     });
+
+    it("prunes unchanged subtrees in walkRemote, normalizes synthesized descendants, and skips PROPFIND on unchanged empty directories", async () => {
+        const rootXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"root-etag-1"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/Notes/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getlastmodified>Wed, 14 Oct 2026 18:00:00 GMT</d:getlastmodified>
+                <d:getetag>"notes-etag-1"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/EmptyDir/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getlastmodified>Wed, 14 Oct 2026 18:00:00 GMT</d:getlastmodified>
+                <d:getetag>"empty-etag-1"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        const requestedUrls: string[] = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                requestedUrls.push(param.url);
+                if (param.url.endsWith("/SubVault/")) {
+                    return createMockResponse(207, rootXml);
+                }
+                return createMockResponse(500);
+            }
+        );
+
+        let fallbackCount: number = 0;
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 1);
+        const items: RemoteItem[] = await client.walkRemote({
+            canPruneDirectory: (dir: RemoteItem): RemoteItem[] | null => {
+                if (dir.path === "Notes" && dir.etag === "notes-etag-1") {
+                    return [
+                        {
+                            etag: 'W/"sub-dir-etag"',
+                            href: "",
+                            isDirectory: true,
+                            mtime: 1728928291789,
+                            path: "Notes/Sub",
+                            size: 999
+                        },
+                        {
+                            etag: '"file-etag-1"',
+                            href: "   \n/bad-control-href",
+                            isDirectory: false,
+                            mtime: 1728928292456,
+                            path: "Notes/Sub/A B.md",
+                            size: 42
+                        },
+                        {
+                            etag: '"kept-href-etag"',
+                            href: " /remote.php/dav/files/alice/Vault/SubVault/Notes/Keep.md ",
+                            isDirectory: false,
+                            mtime: Number.NaN,
+                            path: "Notes/Keep.md",
+                            size: -10
+                        }
+                    ];
+                }
+                if (dir.path === "EmptyDir" && dir.etag === "empty-etag-1") {
+                    return [];
+                }
+                return null;
+            },
+            onFullWalkFallback: (): void => {
+                fallbackCount += 1;
+            }
+        });
+
+        expect(fallbackCount).toBe(0);
+        expect(requestedUrls).toEqual([
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/"
+        ]);
+        expect(items.map((item: RemoteItem) => item.path)).toEqual([
+            "Notes",
+            "Notes/Sub",
+            "Notes/Sub/A B.md",
+            "Notes/Keep.md",
+            "EmptyDir"
+        ]);
+        expect(items[1]).toEqual({
+            etag: "sub-dir-etag",
+            href: "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/Notes/Sub/",
+            isDirectory: true,
+            mtime: 1728928291000,
+            path: "Notes/Sub",
+            size: 0
+        });
+        expect(items[2]).toEqual({
+            etag: "file-etag-1",
+            href: "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/Notes/Sub/A%20B.md",
+            isDirectory: false,
+            mtime: 1728928292000,
+            path: "Notes/Sub/A B.md",
+            size: 42
+        });
+        expect(items[3]).toEqual({
+            etag: "kept-href-etag",
+            href: "/remote.php/dav/files/alice/Vault/SubVault/Notes/Keep.md",
+            isDirectory: false,
+            mtime: 0,
+            path: "Notes/Keep.md",
+            size: 0
+        });
+    });
+
+    it("falls back to full walk when root PROPFIND self-entry has empty or missing ETag, and prunes nested unchanged subtrees inside changed parents", async () => {
+        const makeDirXml = (
+            selfHref: string | null,
+            selfEtag: string,
+            children: Array<{ etag?: string; href: string; isDir: boolean }>
+        ): string => {
+            const selfBlock: string =
+                selfHref === null
+                    ? ""
+                    : `<d:response>
+        <d:href>${selfHref}</d:href>
+        <d:propstat>
+            <d:prop>
+                ${selfEtag !== "" ? `<d:getetag>${selfEtag}</d:getetag>` : ""}
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>`;
+            const childBlocks: string = children
+                .map(
+                    (child) => `<d:response>
+        <d:href>${child.href}</d:href>
+        <d:propstat>
+            <d:prop>
+                ${child.etag !== undefined && child.etag !== "" ? `<d:getetag>${child.etag}</d:getetag>` : ""}
+                <d:resourcetype>${child.isDir ? "<d:collection/>" : ""}</d:resourcetype>
+                ${child.isDir ? "" : "<d:getcontentlength>10</d:getcontentlength>"}
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>`
+                )
+                .join("\n");
+            return `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">${selfBlock}${childBlocks}</d:multistatus>`;
+        };
+
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 1);
+
+        // 1. Root self-entry with empty ETag disables pruning and invokes onFullWalkFallback
+        for (const rootSelfCase of [
+            {
+                label: "empty root ETag",
+                rootXml: makeDirXml(
+                    "/remote.php/dav/files/alice/Vault/SubVault/",
+                    "",
+                    [
+                        {
+                            etag: '"notes-etag"',
+                            href: "/remote.php/dav/files/alice/Vault/SubVault/Notes/",
+                            isDir: true
+                        }
+                    ]
+                )
+            },
+            {
+                label: "missing root self-entry",
+                rootXml: makeDirXml(null, "", [
+                    {
+                        etag: '"notes-etag"',
+                        href: "/remote.php/dav/files/alice/Vault/SubVault/Notes/",
+                        isDir: true
+                    }
+                ])
+            }
+        ]) {
+            const notesXml: string = makeDirXml(
+                "/remote.php/dav/files/alice/Vault/SubVault/Notes/",
+                '"notes-etag"',
+                [
+                    {
+                        etag: '"a-etag"',
+                        href: "/remote.php/dav/files/alice/Vault/SubVault/Notes/A.md",
+                        isDir: false
+                    }
+                ]
+            );
+            const requestedUrls: string[] = [];
+            vi.spyOn(obsidian, "requestUrl").mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    requestedUrls.push(param.url);
+                    if (param.url.endsWith("/SubVault/")) {
+                        return createMockResponse(207, rootSelfCase.rootXml);
+                    }
+                    if (param.url.endsWith("/SubVault/Notes/")) {
+                        return createMockResponse(207, notesXml);
+                    }
+                    return createMockResponse(404);
+                }
+            );
+
+            let pruneCalls: number = 0;
+            let fallbackCalls: number = 0;
+            const walked: RemoteItem[] = await client.walkRemote({
+                canPruneDirectory: (): RemoteItem[] | null => {
+                    pruneCalls += 1;
+                    return [];
+                },
+                onFullWalkFallback: (): void => {
+                    fallbackCalls += 1;
+                }
+            });
+
+            expect(fallbackCalls, rootSelfCase.label).toBe(1);
+            expect(pruneCalls, rootSelfCase.label).toBe(0);
+            expect(walked.map((item: RemoteItem) => item.path), rootSelfCase.label).toEqual([
+                "Notes",
+                "Notes/A.md"
+            ]);
+            expect(requestedUrls, rootSelfCase.label).toEqual([
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/",
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/Notes/"
+            ]);
+        }
+
+        // 2. Changed parent descends (canPruneDirectory returns null or empty dir ETag), nested unchanged subdir is still pruned
+        const rootChangedXml: string = makeDirXml(
+            "/remote.php/dav/files/alice/Vault/SubVault/",
+            '"root-v2"',
+            [
+                {
+                    etag: '"parent-v2"',
+                    href: "/remote.php/dav/files/alice/Vault/SubVault/Parent/",
+                    isDir: true
+                },
+                {
+                    etag: "",
+                    href: "/remote.php/dav/files/alice/Vault/SubVault/NoEtagDir/",
+                    isDir: true
+                }
+            ]
+        );
+        const parentXml: string = makeDirXml(
+            "/remote.php/dav/files/alice/Vault/SubVault/Parent/",
+            '"parent-v2"',
+            [
+                {
+                    etag: '"child-unchanged"',
+                    href: "/remote.php/dav/files/alice/Vault/SubVault/Parent/Unchanged/",
+                    isDir: true
+                },
+                {
+                    etag: '"new-file"',
+                    href: "/remote.php/dav/files/alice/Vault/SubVault/Parent/New.md",
+                    isDir: false
+                }
+            ]
+        );
+        const noEtagDirXml: string = makeDirXml(
+            "/remote.php/dav/files/alice/Vault/SubVault/NoEtagDir/",
+            "",
+            [
+                {
+                    etag: '"leaf"',
+                    href: "/remote.php/dav/files/alice/Vault/SubVault/NoEtagDir/Leaf.md",
+                    isDir: false
+                }
+            ]
+        );
+
+        const nestedUrls: string[] = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                nestedUrls.push(param.url);
+                if (param.url.endsWith("/SubVault/")) {
+                    return createMockResponse(207, rootChangedXml);
+                }
+                if (param.url.endsWith("/SubVault/Parent/")) {
+                    return createMockResponse(207, parentXml);
+                }
+                if (param.url.endsWith("/SubVault/NoEtagDir/")) {
+                    return createMockResponse(207, noEtagDirXml);
+                }
+                return createMockResponse(500);
+            }
+        );
+
+        const nestedPruneArgs: string[] = [];
+        const nestedWalked: RemoteItem[] = await client.walkRemote({
+            canPruneDirectory: (dir: RemoteItem): RemoteItem[] | null => {
+                nestedPruneArgs.push(dir.path);
+                if (
+                    dir.path === "Parent/Unchanged" &&
+                    dir.etag === "child-unchanged"
+                ) {
+                    return [
+                        {
+                            etag: "cached-deep",
+                            href: "",
+                            isDirectory: false,
+                            mtime: 1728928000000,
+                            path: "Parent/Unchanged/Deep.md",
+                            size: 12
+                        }
+                    ];
+                }
+                return null;
+            }
+        });
+
+        expect(nestedPruneArgs).toEqual(["Parent", "Parent/Unchanged"]);
+        expect(nestedUrls).toEqual([
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/",
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/Parent/",
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/NoEtagDir/"
+        ]);
+        expect(nestedWalked.map((item: RemoteItem) => item.path)).toEqual([
+            "Parent",
+            "NoEtagDir",
+            "Parent/Unchanged",
+            "Parent/Unchanged/Deep.md",
+            "Parent/New.md",
+            "NoEtagDir/Leaf.md"
+        ]);
+    });
+
+    it("enforces exact-case prefix boundary, exclusions, custom configDir, MAX_WALK_DEPTH, and case-collision deduplication on pruned descendants", async () => {
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation((): void => undefined);
+        const rootXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"root-v1"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/Notes/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"notes-v1"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/custom-cfg/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"cfg-v1"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                if (param.url.endsWith("/SubVault/")) {
+                    return createMockResponse(207, rootXml);
+                }
+                return createMockResponse(500);
+            }
+        );
+
+        const deepSegments: string[] = ["Notes"];
+        for (let i: number = 0; i < util.MAX_WALK_DEPTH; i += 1) {
+            deepSegments.push(`d${i}`);
+        }
+        const tooDeepPath: string = deepSegments.join("/");
+
+        const client: WebDavClient = new WebDavClient(
+            DEFAULT_TEST_SETTINGS,
+            1,
+            "custom-cfg"
+        );
+        const items: RemoteItem[] = await client.walkRemote({
+            canPruneDirectory: (dir: RemoteItem): RemoteItem[] | null => {
+                if (dir.path !== "Notes") {
+                    return null;
+                }
+                return [
+                    {
+                        etag: "self",
+                        href: "",
+                        isDirectory: true,
+                        mtime: 1000,
+                        path: "Notes",
+                        size: 0
+                    },
+                    {
+                        etag: "sibling",
+                        href: "",
+                        isDirectory: false,
+                        mtime: 1000,
+                        path: "NotesArchive/doc.md",
+                        size: 10
+                    },
+                    {
+                        etag: "wrong-case",
+                        href: "",
+                        isDirectory: false,
+                        mtime: 1000,
+                        path: "notes/doc.md",
+                        size: 10
+                    },
+                    {
+                        etag: "traversal",
+                        href: "",
+                        isDirectory: false,
+                        mtime: 1000,
+                        path: "../escape.md",
+                        size: 10
+                    },
+                    {
+                        etag: "dot-excluded",
+                        href: "",
+                        isDirectory: false,
+                        mtime: 1000,
+                        path: "Notes/.secret.md",
+                        size: 10
+                    },
+                    {
+                        etag: "node-modules-excluded",
+                        href: "",
+                        isDirectory: false,
+                        mtime: 1000,
+                        path: "Notes/node_modules/pkg.js",
+                        size: 10
+                    },
+                    {
+                        etag: "cfg-excluded",
+                        href: "",
+                        isDirectory: false,
+                        mtime: 1000,
+                        path: "custom-cfg/app.json",
+                        size: 10
+                    },
+                    {
+                        etag: "too-deep",
+                        href: "",
+                        isDirectory: false,
+                        mtime: 1000,
+                        path: tooDeepPath,
+                        size: 10
+                    },
+                    {
+                        etag: "valid-first",
+                        href: "",
+                        isDirectory: false,
+                        mtime: 1000,
+                        path: "Notes/Doc.md",
+                        size: 10
+                    },
+                    {
+                        etag: "valid-dup-exact",
+                        href: "",
+                        isDirectory: false,
+                        mtime: 1000,
+                        path: "Notes/Doc.md",
+                        size: 20
+                    },
+                    {
+                        etag: "valid-dup-case",
+                        href: "",
+                        isDirectory: false,
+                        mtime: 1000,
+                        path: "Notes/doc.md",
+                        size: 30
+                    }
+                ];
+            }
+        });
+
+        expect(items.map((item: RemoteItem) => item.path)).toEqual([
+            "Notes",
+            "Notes/Doc.md"
+        ]);
+        expect(items[1]?.size).toBe(10);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(String(warnSpy.mock.calls[0]?.[0])).toContain("Notes/doc.md");
+    });
 });
 

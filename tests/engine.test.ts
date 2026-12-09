@@ -1,9 +1,20 @@
-import type { DataAdapter, ListedFiles, Stat, Vault } from "obsidian";
+import type {
+    DataAdapter,
+    ListedFiles,
+    RequestUrlParam,
+    RequestUrlResponse,
+    RequestUrlResponsePromise,
+    Stat,
+    Vault
+} from "obsidian";
+import * as obsidian from "obsidian";
 import { describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
 import {
+    FULL_WALK_CADENCE,
     SyncEngine,
     buildSyncPlan,
+    createDirectoryPruner,
     isLocalModified,
     isMetadataEqual,
     isRemoteModified
@@ -12,6 +23,7 @@ import { SyncStateStore } from "../src/sync/state";
 import type {
     LocalItem,
     RemoteItem,
+    RemoteWalkOptions,
     SyncAction,
     SyncLogEvent,
     SyncPlan,
@@ -20,7 +32,7 @@ import type {
     VaultDavSettings
 } from "../src/types";
 import { util } from "../src/utilities";
-import type { WebDavClient } from "../src/webdav/client";
+import { WebDavClient } from "../src/webdav/client";
 
 const TEST_CONFIG_DIR: string = ".obsidian";
 const TEST_STATE_PATH: string = util.getSyncStateFilePath(TEST_CONFIG_DIR);
@@ -3504,6 +3516,1211 @@ describe("SyncEngine delta calculation and execution", () => {
         const bulkRes: SyncResult = await engine.executePlan(bulkPlan, bulkLocal, []);
         expect(bulkRes.uploaded).toBe(30);
         expect(saveSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    });
+
+    it("builds an O(N*depth) createDirectoryPruner enforcing exact-case lookup, boundary isolation, empty dir pruning, and mixed-case rejection", () => {
+        const t0: number = 1728928000456;
+        const records: Record<string, SyncStateRecord> = {
+            EmptyDir: makeState("EmptyDir", t0, t0, 0, 'W/"empty-etag"', true),
+            NoEtagDir: makeState("NoEtagDir", t0, t0, 0, "", true),
+            Notes: makeState("Notes", t0, t0, 0, '"notes-etag"', true),
+            "Notes/Sub": makeState("Notes/Sub", t0, t0, 0, '"sub-etag"', true),
+            "Notes/Sub/A.md": makeState("Notes/Sub/A.md", t0, t0, 42, '"a-etag"', false),
+            NotesArchive: makeState("NotesArchive", t0, t0, 0, '"archive-etag"', true),
+            "NotesArchive/B.md": makeState(
+                "NotesArchive/B.md",
+                t0,
+                t0,
+                18,
+                '"b-etag"',
+                false
+            ),
+            "custom-cfg/app.json": makeState(
+                "custom-cfg/app.json",
+                t0,
+                t0,
+                10,
+                '"cfg-etag"',
+                false
+            )
+        };
+
+        const pruner = createDirectoryPruner(records, "custom-cfg");
+
+        // Exact-case matching directory returns only strict "/" descendants, never sibling prefix NotesArchive
+        const notesDescendants: RemoteItem[] | null = pruner(
+            makeRemote("Notes", t0, 0, "notes-etag", true)
+        );
+        expect(notesDescendants).toEqual([
+            {
+                etag: "sub-etag",
+                href: "",
+                isDirectory: true,
+                mtime: 1728928000000,
+                path: "Notes/Sub",
+                size: 0
+            },
+            {
+                etag: "a-etag",
+                href: "",
+                isDirectory: false,
+                mtime: 1728928000000,
+                path: "Notes/Sub/A.md",
+                size: 42
+            }
+        ]);
+
+        // Unchanged empty directory returns [] (prunable)
+        expect(pruner(makeRemote("EmptyDir", t0, 0, "empty-etag", true))).toEqual([]);
+
+        // Mismatched ETag, empty remote/state ETag, wrong case, non-directory, non-normalized path, or excluded path return null
+        expect(pruner(makeRemote("Notes", t0, 0, "different-etag", true))).toBeNull();
+        expect(pruner(makeRemote("Notes", t0, 0, "", true))).toBeNull();
+        expect(pruner(makeRemote("NoEtagDir", t0, 0, "some-etag", true))).toBeNull();
+        expect(pruner(makeRemote("notes", t0, 0, "notes-etag", true))).toBeNull();
+        expect(pruner(makeRemote("Notes", t0, 0, "notes-etag", false))).toBeNull();
+        expect(
+            pruner({
+                etag: "notes-etag",
+                href: "",
+                isDirectory: true,
+                mtime: t0,
+                path: "//Notes/",
+                size: 0
+            })
+        ).toBeNull();
+        expect(
+            pruner(makeRemote("custom-cfg", t0, 0, "cfg-etag", true))
+        ).toBeNull();
+
+        // Mixed-case prefix or record.path key mismatch disables pruning for the affected subtree and its ancestors
+        const mixedCasePruner = createDirectoryPruner({
+            Parent: makeState("Parent", t0, t0, 0, "p-etag", true),
+            "Parent/Mixed": makeState("Parent/Mixed", t0, t0, 0, "m-etag", true),
+            "Parent/mixed/Child.md": makeState(
+                "Parent/mixed/Child.md",
+                t0,
+                t0,
+                5,
+                "c-etag",
+                false
+            ),
+            Clean: makeState("Clean", t0, t0, 0, "clean-etag", true),
+            "Clean/Ok.md": makeState("Clean/Ok.md", t0, t0, 5, "ok-etag", false),
+            MismatchKey: makeState("MismatchKey", t0, t0, 0, "mk-etag", true),
+            "MismatchKey/File.md": {
+                ...makeState("mismatchkey/File.md", t0, t0, 5, "f-etag", false)
+            }
+        });
+        expect(
+            mixedCasePruner(makeRemote("Parent", t0, 0, "p-etag", true))
+        ).toBeNull();
+        expect(
+            mixedCasePruner(makeRemote("Parent/Mixed", t0, 0, "m-etag", true))
+        ).toBeNull();
+        expect(
+            mixedCasePruner(makeRemote("MismatchKey", t0, 0, "mk-etag", true))
+        ).toBeNull();
+        expect(
+            mixedCasePruner(makeRemote("Clean", t0, 0, "clean-etag", true))?.map(
+                (item: RemoteItem) => item.path
+            )
+        ).toEqual(["Clean/Ok.md"]);
+    });
+
+    it("activates pruning after clean full walk or v1 upgrade, propagates local changes under pruned subtrees, and refreshes tainted ETags", async () => {
+        const t0: number = 1728928000000;
+        const t1: number = 1728929000000;
+        const t2: number = 1728930000000;
+        const remoteTarget: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+
+        const textFiles: Map<string, string> = new Map<string, string>();
+        const localFiles: Map<string, { content: ArrayBuffer; mtime: number }> =
+            new Map<string, { content: ArrayBuffer; mtime: number }>([
+                [
+                    "Existing/Keep.md",
+                    { content: new TextEncoder().encode("keep").buffer, mtime: t0 }
+                ]
+            ]);
+        const localDirs: Set<string> = new Set<string>(["Existing"]);
+
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                textFiles.has(p) || localFiles.has(p) || localDirs.has(p),
+            list: async (dir: string): Promise<ListedFiles> => {
+                const prefix: string = dir === "" ? "" : `${dir}/`;
+                const files: string[] = [];
+                const folders: string[] = [];
+                for (const folder of localDirs) {
+                    if (
+                        folder.startsWith(prefix) &&
+                        !folder.slice(prefix.length).includes("/")
+                    ) {
+                        folders.push(folder);
+                    }
+                }
+                for (const file of localFiles.keys()) {
+                    if (
+                        file.startsWith(prefix) &&
+                        !file.slice(prefix.length).includes("/")
+                    ) {
+                        files.push(file);
+                    }
+                }
+                return { files, folders };
+            },
+            mkdir: async (p: string): Promise<void> => {
+                localDirs.add(p);
+            },
+            read: async (p: string): Promise<string> => textFiles.get(p) ?? "",
+            readBinary: async (p: string): Promise<ArrayBuffer> => {
+                const entry = localFiles.get(p);
+                if (entry === undefined) {
+                    throw new Error(`Missing local file: ${p}`);
+                }
+                return entry.content;
+            },
+            stat: async (p: string): Promise<Stat | null> => {
+                const file = localFiles.get(p);
+                if (file !== undefined) {
+                    return {
+                        ctime: file.mtime,
+                        mtime: file.mtime,
+                        size: file.content.byteLength,
+                        type: "file"
+                    };
+                }
+                if (localDirs.has(p)) {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                return null;
+            },
+            trashLocal: async (p: string): Promise<void> => {
+                localFiles.delete(p);
+                localDirs.delete(p);
+            },
+            write: async (p: string, data: string): Promise<void> => {
+                textFiles.set(p, data);
+            },
+            writeBinary: async (
+                p: string,
+                data: ArrayBuffer,
+                opts?: { mtime?: number }
+            ): Promise<void> => {
+                localFiles.set(p, { content: data, mtime: opts?.mtime ?? t0 });
+            }
+        };
+
+        const remoteTree: Map<string, RemoteItem> = new Map<string, RemoteItem>([
+            ["Existing", makeRemote("Existing", t0, 0, "etag-existing-v1", true)],
+            [
+                "Existing/Keep.md",
+                makeRemote("Existing/Keep.md", t0, 4, "etag-keep-v1", false)
+            ],
+            ["RemoteOnly", makeRemote("RemoteOnly", t0, 0, "etag-remote-dir-v1", true)],
+            [
+                "RemoteOnly/Doc.md",
+                makeRemote("RemoteOnly/Doc.md", t0, 3, "etag-doc-v1", false)
+            ]
+        ]);
+        const remoteContent: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>([
+            ["Existing/Keep.md", new TextEncoder().encode("keep").buffer],
+            ["RemoteOnly/Doc.md", new TextEncoder().encode("doc").buffer]
+        ]);
+
+        const walkCalls: Array<{
+            prunedDirs: string[];
+            usedOptions: boolean;
+        }> = [];
+        const mockClient: Partial<WebDavClient> = {
+            createDirectory: async (p: string): Promise<void> => {
+                remoteTree.set(p, makeRemote(p, t1, 0, `etag-dir-${p}`, true));
+            },
+            deleteItem: async (p: string): Promise<void> => {
+                remoteTree.delete(p);
+                remoteContent.delete(p);
+                const parent: string = util.getParentPath(p);
+                if (parent !== "" && remoteTree.has(parent)) {
+                    const prev = remoteTree.get(parent);
+                    if (prev !== undefined) {
+                        remoteTree.set(parent, {
+                            ...prev,
+                            etag: `${prev.etag}-del`
+                        });
+                    }
+                }
+            },
+            downloadFileWithMetadata: async (p: string) => {
+                const item = remoteTree.get(p);
+                return {
+                    content: remoteContent.get(p) ?? new ArrayBuffer(0),
+                    etag: item?.etag ?? "",
+                    mtime: item?.mtime ?? t0
+                };
+            },
+            ensureRemoteBaseDir: async (): Promise<void> => undefined,
+            getRemoteTarget: (): string => remoteTarget,
+            uploadFile: async (
+                p: string,
+                content: ArrayBuffer,
+                mtime: number
+            ): Promise<RemoteItem> => {
+                const uploaded: RemoteItem = makeRemote(
+                    p,
+                    mtime,
+                    content.byteLength,
+                    `etag-up-${mtime}`,
+                    false
+                );
+                remoteTree.set(p, uploaded);
+                remoteContent.set(p, content);
+                const parent: string = util.getParentPath(p);
+                if (parent !== "" && remoteTree.has(parent)) {
+                    const prev = remoteTree.get(parent);
+                    if (prev !== undefined) {
+                        remoteTree.set(parent, {
+                            ...prev,
+                            etag: `etag-dir-updated-${mtime}`
+                        });
+                    }
+                }
+                return uploaded;
+            },
+            walkRemote: async (
+                options?: RemoteWalkOptions
+            ): Promise<RemoteItem[]> => {
+                const prunedDirs: string[] = [];
+                const result: RemoteItem[] = [];
+                const prunedPrefixes: string[] = [];
+                for (const item of remoteTree.values()) {
+                    if (
+                        prunedPrefixes.some((prefix: string) =>
+                            item.path.startsWith(prefix)
+                        )
+                    ) {
+                        continue;
+                    }
+                    result.push(item);
+                    if (item.isDirectory && options?.canPruneDirectory !== undefined) {
+                        const cached = options.canPruneDirectory(item);
+                        if (cached !== null) {
+                            prunedDirs.push(item.path);
+                            prunedPrefixes.push(`${item.path}/`);
+                            result.push(...cached);
+                        }
+                    }
+                }
+                walkCalls.push({
+                    prunedDirs,
+                    usedOptions: options !== undefined
+                });
+                return result;
+            }
+        };
+
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const engine: SyncEngine = new SyncEngine(
+            { adapter: adapter as DataAdapter, configDir: TEST_CONFIG_DIR } as Vault,
+            mockClient as WebDavClient,
+            stateStore,
+            {
+                appPasswordSecret: "vaultdav-app-password",
+                chunkSizeMB: 10,
+                chunkingThresholdMB: 90,
+                conflictStrategy: "keep_both",
+                remoteBaseDir: "Vault",
+                syncInterval: 0,
+                syncLogRetentionDays: 30,
+                url: "https://cloud.example.com",
+                username: "alice"
+            }
+        );
+
+        // Sync 1: fresh state -> full walk, commits untainted ETags for both Existing (noop) and RemoteOnly (create_local_dir + download), sets counter to 0
+        const sync1: SyncResult = await engine.runSync();
+        expect(sync1.errors).toEqual([]);
+        expect(walkCalls[0]).toEqual({ prunedDirs: [], usedOptions: false });
+        expect(stateStore.getSyncsSinceFullWalk()).toBe(0);
+        expect(stateStore.getRecord("Existing")?.etag).toBe("etag-existing-v1");
+        expect(stateStore.getRecord("RemoteOnly")?.etag).toBe("etag-remote-dir-v1");
+
+        // Sync 2: unchanged remote -> prunes both Existing and RemoteOnly, counter increments to 1
+        const sync2: SyncResult = await engine.runSync();
+        expect(sync2.errors).toEqual([]);
+        expect(walkCalls[1]).toEqual({
+            prunedDirs: ["Existing", "RemoteOnly"],
+            usedOptions: true
+        });
+        expect(stateStore.getSyncsSinceFullWalk()).toBe(1);
+
+        // Sync 3: local edit, local addition, and local deletion inside pruned subtrees still sync and taint ancestor directory ETags to ""
+        localFiles.set("Existing/Keep.md", {
+            content: new TextEncoder().encode("keep-edited").buffer,
+            mtime: t1
+        });
+        localFiles.set("Existing/Added.md", {
+            content: new TextEncoder().encode("added").buffer,
+            mtime: t1
+        });
+        localFiles.delete("RemoteOnly/Doc.md");
+
+        const sync3: SyncResult = await engine.runSync();
+        expect(sync3.errors).toEqual([]);
+        expect(sync3.uploaded).toBe(2);
+        expect(sync3.deletedRemote).toBe(1);
+        expect(walkCalls[2]).toEqual({
+            prunedDirs: ["Existing", "RemoteOnly"],
+            usedOptions: true
+        });
+        expect(stateStore.getRecord("Existing")?.etag).toBe("");
+        expect(stateStore.getRecord("RemoteOnly")?.etag).toBe("");
+        expect(remoteTree.has("Existing/Added.md")).toBe(true);
+        expect(remoteTree.has("RemoteOnly/Doc.md")).toBe(false);
+
+        // Sync 4: tainted directories cannot be pruned so their refreshed remote ETags are discovered and committed
+        const sync4: SyncResult = await engine.runSync();
+        expect(sync4.errors).toEqual([]);
+        expect(walkCalls[3]).toEqual({ prunedDirs: [], usedOptions: true });
+        expect(stateStore.getRecord("Existing")?.etag).toBe(
+            `etag-dir-updated-${t1}`
+        );
+        expect(stateStore.getRecord("RemoteOnly")?.etag).toBe(
+            "etag-remote-dir-v1-del"
+        );
+
+        // Upgrade from legacy v1 state without syncsSinceFullWalk runs one clean full walk before pruning activates
+        const persistedWithoutCounter: Record<string, unknown> = JSON.parse(
+            textFiles.get(TEST_STATE_PATH) ?? "{}"
+        ) as Record<string, unknown>;
+        delete persistedWithoutCounter.syncsSinceFullWalk;
+        textFiles.set(TEST_STATE_PATH, JSON.stringify(persistedWithoutCounter));
+
+        const syncUpgrade: SyncResult = await engine.runSync();
+        expect(syncUpgrade.errors).toEqual([]);
+        expect(walkCalls[4]).toEqual({ prunedDirs: [], usedOptions: false });
+        expect(stateStore.getSyncsSinceFullWalk()).toBe(0);
+
+        const syncAfterUpgrade: SyncResult = await engine.runSync();
+        expect(syncAfterUpgrade.errors).toEqual([]);
+        expect(walkCalls[5]).toEqual({
+            prunedDirs: ["Existing", "RemoteOnly"],
+            usedOptions: true
+        });
+        expect(stateStore.getSyncsSinceFullWalk()).toBe(1);
+
+        // If server stops returning a directory ETag on a clean walk, stale cached ETag is cleared to ""
+        remoteTree.set("Existing", makeRemote("Existing", t2, 0, "", true));
+        const syncCleared: SyncResult = await engine.runSync();
+        expect(syncCleared.errors).toEqual([]);
+        expect(stateStore.getRecord("Existing")?.etag).toBe("");
+    });
+
+    it("taints directories on partial-sync errors, type conflicts, case mismatches, and concurrent GET edits; keeps full-walk counter unset on failed full walks", async () => {
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation((): void => undefined);
+        const errorSpy = vi.spyOn(log, "error").mockImplementation((): void => undefined);
+        try {
+            const t0: number = 1728928000000;
+            const t1: number = 1728929000000;
+            const remoteTarget: string =
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+            const textFiles: Map<string, string> = new Map<string, string>();
+            const localFiles: Map<string, { content: ArrayBuffer; mtime: number }> =
+                new Map<string, { content: ArrayBuffer; mtime: number }>([
+                    [
+                        "UploadFail/New.md",
+                        { content: new TextEncoder().encode("up").buffer, mtime: t1 }
+                    ],
+                    [
+                        "DelFail/GoneRemote.md",
+                        { content: new TextEncoder().encode("old").buffer, mtime: t0 }
+                    ],
+                    [
+                        "case-dir/Note.md",
+                        { content: new TextEncoder().encode("case").buffer, mtime: t0 }
+                    ],
+                    [
+                        "Healthy/Ok.md",
+                        { content: new TextEncoder().encode("ok").buffer, mtime: t0 }
+                    ]
+                ]);
+            const localDirs: Set<string> = new Set<string>([
+                "DownloadFail",
+                "UploadFail",
+                "DelFail",
+                "TypeDir",
+                "TypeDir/Conflict",
+                "case-dir",
+                "MidEdit",
+                "Healthy"
+            ]);
+
+            const adapter: Partial<DataAdapter> = {
+                exists: async (p: string): Promise<boolean> =>
+                    textFiles.has(p) || localFiles.has(p) || localDirs.has(p),
+                list: async (dir: string): Promise<ListedFiles> => {
+                    const prefix: string = dir === "" ? "" : `${dir}/`;
+                    const files: string[] = [];
+                    const folders: string[] = [];
+                    for (const folder of localDirs) {
+                        if (
+                            folder.startsWith(prefix) &&
+                            !folder.slice(prefix.length).includes("/")
+                        ) {
+                            folders.push(folder);
+                        }
+                    }
+                    for (const file of localFiles.keys()) {
+                        if (
+                            file.startsWith(prefix) &&
+                            !file.slice(prefix.length).includes("/")
+                        ) {
+                            files.push(file);
+                        }
+                    }
+                    return { files, folders };
+                },
+                mkdir: async (p: string): Promise<void> => {
+                    localDirs.add(p);
+                },
+                read: async (p: string): Promise<string> => textFiles.get(p) ?? "",
+                readBinary: async (p: string): Promise<ArrayBuffer> =>
+                    localFiles.get(p)?.content ?? new ArrayBuffer(0),
+                stat: async (p: string): Promise<Stat | null> => {
+                    const f = localFiles.get(p);
+                    if (f !== undefined) {
+                        return {
+                            ctime: f.mtime,
+                            mtime: f.mtime,
+                            size: f.content.byteLength,
+                            type: "file"
+                        };
+                    }
+                    if (localDirs.has(p)) {
+                        return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                    }
+                    return null;
+                },
+                trashLocal: async (p: string): Promise<void> => {
+                    if (p === "DelFail/GoneRemote.md") {
+                        throw new Error("EACCES: locked local file");
+                    }
+                    localFiles.delete(p);
+                    localDirs.delete(p);
+                },
+                write: async (p: string, data: string): Promise<void> => {
+                    textFiles.set(p, data);
+                },
+                writeBinary: async (
+                    p: string,
+                    data: ArrayBuffer,
+                    opts?: { mtime?: number }
+                ): Promise<void> => {
+                    localFiles.set(p, { content: data, mtime: opts?.mtime ?? t0 });
+                }
+            };
+
+            const stateStore: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            stateStore.setRemoteTarget(remoteTarget);
+            stateStore.upsertRecord(
+                makeState("DownloadFail", t0, t0, 0, "stale-dl-etag", true)
+            );
+            stateStore.upsertRecord(
+                makeState("UploadFail", t0, t0, 0, "stale-up-etag", true)
+            );
+            stateStore.upsertRecord(
+                makeState("DelFail", t0, t0, 0, "stale-del-etag", true)
+            );
+            stateStore.upsertRecord(
+                makeState("DelFail/GoneRemote.md", t0, t0, 3, "etag-gone", false)
+            );
+            stateStore.upsertRecord(
+                makeState("TypeDir", t0, t0, 0, "stale-type-etag", true)
+            );
+            stateStore.upsertRecord(
+                makeState("TypeDir/Conflict", t0, t0, 4, "etag-conflict-file", false)
+            );
+            await stateStore.save();
+
+            const remoteItems: RemoteItem[] = [
+                makeRemote("DownloadFail", t0, 0, "etag-dl-dir", true),
+                makeRemote("DownloadFail/Broken.md", t1, 5, "etag-broken", false),
+                makeRemote("UploadFail", t0, 0, "etag-up-dir", true),
+                makeRemote("DelFail", t0, 0, "etag-del-dir", true),
+                makeRemote("TypeDir", t0, 0, "etag-type-dir", true),
+                makeRemote("TypeDir/Conflict", t0, 4, "etag-conflict-file", false),
+                makeRemote("Case-Dir", t0, 0, "etag-case-dir", true),
+                makeRemote("Case-Dir/Note.md", t0, 4, "etag-case-note", false),
+                makeRemote("MidEdit", t0, 0, "etag-mid-dir", true),
+                makeRemote("MidEdit/Live.md", t0, 4, "etag-propfind-v1", false),
+                makeRemote("Healthy", t0, 0, "etag-healthy-dir", true),
+                makeRemote("Healthy/Ok.md", t0, 2, "etag-ok", false)
+            ];
+
+            const mockClient: Partial<WebDavClient> = {
+                downloadFileWithMetadata: async (p: string) => {
+                    if (p === "DownloadFail/Broken.md") {
+                        throw new Error("HTTP 500 download failed");
+                    }
+                    if (p === "MidEdit/Live.md") {
+                        return {
+                            content: new TextEncoder().encode("live-v2").buffer,
+                            etag: "etag-get-v2-changed",
+                            mtime: t1
+                        };
+                    }
+                    return {
+                        content: new ArrayBuffer(0),
+                        etag: "",
+                        mtime: t0
+                    };
+                },
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string => remoteTarget,
+                uploadFile: async (p: string): Promise<RemoteItem> => {
+                    if (p === "UploadFail/New.md") {
+                        throw new Error("HTTP 507 storage full");
+                    }
+                    return makeRemote(p, t1, 0, "etag-up", false);
+                },
+                walkRemote: async (): Promise<RemoteItem[]> => remoteItems
+            };
+
+            const engine: SyncEngine = new SyncEngine(
+                { adapter: adapter as DataAdapter, configDir: TEST_CONFIG_DIR } as Vault,
+                mockClient as WebDavClient,
+                stateStore,
+                {
+                    appPasswordSecret: "vaultdav-app-password",
+                    chunkSizeMB: 10,
+                    chunkingThresholdMB: 90,
+                    conflictStrategy: "keep_both",
+                    remoteBaseDir: "Vault",
+                    syncInterval: 0,
+                    syncLogRetentionDays: 30,
+                    url: "https://cloud.example.com",
+                    username: "alice"
+                }
+            );
+
+            const result: SyncResult = await engine.runSync();
+            expect(result.errors.length).toBe(3);
+
+            // Failed full walk must NOT set syncsSinceFullWalk = 0
+            expect(stateStore.getSyncsSinceFullWalk()).toBeUndefined();
+
+            // Errored, type-conflicted, case-mismatched, and mid-sync-edited directories must have empty ETag
+            expect(stateStore.getRecord("DownloadFail")?.etag).toBe("");
+            expect(stateStore.getRecord("UploadFail")?.etag).toBe("");
+            expect(stateStore.getRecord("DelFail")?.etag).toBe("");
+            expect(stateStore.getRecord("TypeDir")?.etag).toBe("");
+            expect(stateStore.getRecord("case-dir")?.etag).toBe("");
+            expect(stateStore.getRecord("MidEdit")?.etag).toBe("");
+
+            // Unrelated clean directory still commits its verified ETag
+            expect(stateStore.getRecord("Healthy")?.etag).toBe("etag-healthy-dir");
+        } finally {
+            warnSpy.mockRestore();
+            errorSpy.mockRestore();
+        }
+    });
+
+    it("enforces periodic full-walk cadence, root empty-ETag fallback counter reset, target-switch reset, and unmutated state on discovery failures", async () => {
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation((): void => undefined);
+        const errorSpy = vi.spyOn(log, "error").mockImplementation((): void => undefined);
+        try {
+            const t0: number = 1728928000000;
+            let activeTarget: string =
+                "https://cloud.example.com/remote.php/dav/files/alice/VaultA";
+            let failWalkRemote: boolean = false;
+            let failWalkLocal: boolean = false;
+            let triggerFallback: boolean = false;
+
+            const textFiles: Map<string, string> = new Map<string, string>();
+            const adapter: Partial<DataAdapter> = {
+                exists: async (p: string): Promise<boolean> => textFiles.has(p),
+                list: async (): Promise<ListedFiles> => {
+                    if (failWalkLocal) {
+                        throw new Error("EACCES: local walk failed");
+                    }
+                    return { files: [], folders: ["Notes"] };
+                },
+                mkdir: async (): Promise<void> => undefined,
+                read: async (p: string): Promise<string> => textFiles.get(p) ?? "",
+                stat: async (p: string): Promise<Stat | null> =>
+                    p === "Notes"
+                        ? { ctime: t0, mtime: t0, size: 0, type: "folder" }
+                        : null,
+                write: async (p: string, data: string): Promise<void> => {
+                    textFiles.set(p, data);
+                }
+            };
+
+            const walkUsedOptions: boolean[] = [];
+            const mockClient: Partial<WebDavClient> = {
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string => activeTarget,
+                walkRemote: async (
+                    options?: RemoteWalkOptions
+                ): Promise<RemoteItem[]> => {
+                    if (failWalkRemote) {
+                        throw new Error("WebDAV PROPFIND failed (503)");
+                    }
+                    walkUsedOptions.push(options !== undefined);
+                    if (triggerFallback && options?.onFullWalkFallback !== undefined) {
+                        options.onFullWalkFallback();
+                    }
+                    return [makeRemote("Notes", t0, 0, "etag-notes-1", true)];
+                }
+            };
+
+            const stateStore: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const engine: SyncEngine = new SyncEngine(
+                { adapter: adapter as DataAdapter, configDir: TEST_CONFIG_DIR } as Vault,
+                mockClient as WebDavClient,
+                stateStore,
+                {
+                    appPasswordSecret: "vaultdav-app-password",
+                    chunkSizeMB: 10,
+                    chunkingThresholdMB: 90,
+                    conflictStrategy: "keep_both",
+                    remoteBaseDir: "VaultA",
+                    syncInterval: 0,
+                    syncLogRetentionDays: 30,
+                    url: "https://cloud.example.com",
+                    username: "alice"
+                }
+            );
+
+            // Sync 1: initial full walk -> counter 0
+            await engine.runSync();
+            expect(walkUsedOptions[0]).toBe(false);
+            expect(stateStore.getSyncsSinceFullWalk()).toBe(0);
+
+            // Next FULL_WALK_CADENCE - 1 syncs use pruning -> counter 1..9
+            for (let step: number = 1; step < FULL_WALK_CADENCE; step += 1) {
+                await engine.runSync();
+                expect(
+                    walkUsedOptions[step],
+                    `sync ${step + 1} should attempt pruning`
+                ).toBe(true);
+                expect(
+                    stateStore.getSyncsSinceFullWalk(),
+                    `sync ${step + 1} counter`
+                ).toBe(step);
+            }
+
+            // Next sync (counter === FULL_WALK_CADENCE - 1) triggers full walk and resets counter to 0
+            await engine.runSync();
+            expect(walkUsedOptions[FULL_WALK_CADENCE]).toBe(false);
+            expect(stateStore.getSyncsSinceFullWalk()).toBe(0);
+
+            // Advance counter to 2, then simulate root empty-ETag fallback -> clean fallback resets counter to 0
+            await engine.runSync();
+            await engine.runSync();
+            expect(stateStore.getSyncsSinceFullWalk()).toBe(2);
+
+            triggerFallback = true;
+            await engine.runSync();
+            expect(stateStore.getSyncsSinceFullWalk()).toBe(0);
+
+            // Clean fallback when counter is already 0 avoids redundant stateStore.save()
+            const saveSpy = vi.spyOn(stateStore, "save");
+            await engine.runSync();
+            expect(stateStore.getSyncsSinceFullWalk()).toBe(0);
+            expect(saveSpy).toHaveBeenCalledTimes(0);
+            saveSpy.mockRestore();
+            triggerFallback = false;
+
+            // Advance counter to 1 so state has records and counter, then verify discovery failures leave stateStore unmutated
+            await engine.runSync();
+            expect(stateStore.getSyncsSinceFullWalk()).toBe(1);
+            const snapshotBeforeFailure: string =
+                textFiles.get(TEST_STATE_PATH) ?? "";
+
+            activeTarget =
+                "https://cloud.example.com/remote.php/dav/files/alice/VaultB";
+            failWalkRemote = true;
+            await expect(engine.runSync()).rejects.toThrow(/503/);
+            expect(textFiles.get(TEST_STATE_PATH)).toBe(snapshotBeforeFailure);
+            expect(stateStore.getRemoteTarget()).toBe(
+                "https://cloud.example.com/remote.php/dav/files/alice/VaultA"
+            );
+            expect(stateStore.getSyncsSinceFullWalk()).toBe(1);
+            failWalkRemote = false;
+
+            failWalkLocal = true;
+            await expect(engine.runSync()).rejects.toThrow(/EACCES/);
+            expect(textFiles.get(TEST_STATE_PATH)).toBe(snapshotBeforeFailure);
+            expect(stateStore.getRemoteTarget()).toBe(
+                "https://cloud.example.com/remote.php/dav/files/alice/VaultA"
+            );
+            expect(stateStore.getSyncsSinceFullWalk()).toBe(1);
+            failWalkLocal = false;
+
+            // Now allow target switch to VaultB -> disables pruning, resets state, runs full walk, persists VaultB with counter 0
+            const usedLenBeforeSwitch: number = walkUsedOptions.length;
+            const switchResult: SyncResult = await engine.runSync();
+            expect(switchResult.errors).toEqual([]);
+            expect(walkUsedOptions[usedLenBeforeSwitch]).toBe(false);
+            expect(stateStore.getRemoteTarget()).toBe(
+                "https://cloud.example.com/remote.php/dav/files/alice/VaultB"
+            );
+            expect(stateStore.getSyncsSinceFullWalk()).toBe(0);
+        } finally {
+            warnSpy.mockRestore();
+            errorSpy.mockRestore();
+        }
+    });
+
+    it("taints ancestor directories only for mutating conflict resolutions and integrates end-to-end with WebDavClient.walkRemote()", async () => {
+        const t0: number = 1728928000000;
+        const t1: number = 1728929000000;
+        const t2: number = 1728930000000;
+
+        // 1. Conflict resolution tainting: keep_both, newest_wins_local, and null taint; identical and newest_wins_remote do not taint
+        const textFiles: Map<string, string> = new Map<string, string>();
+        const localFiles: Map<string, { content: ArrayBuffer; mtime: number }> =
+            new Map<string, { content: ArrayBuffer; mtime: number }>([
+                [
+                    "KeepBoth/A.md",
+                    { content: new TextEncoder().encode("local-a").buffer, mtime: t1 }
+                ],
+                [
+                    "Identical/B.md",
+                    { content: new TextEncoder().encode("same-b").buffer, mtime: t1 }
+                ],
+                [
+                    "LocalWins/C.md",
+                    { content: new TextEncoder().encode("local-c").buffer, mtime: t2 }
+                ],
+                [
+                    "RemoteWins/D.md",
+                    { content: new TextEncoder().encode("local-d").buffer, mtime: t1 }
+                ]
+            ]);
+        const localDirs: Set<string> = new Set<string>([
+            "KeepBoth",
+            "Identical",
+            "LocalWins",
+            "RemoteWins",
+            "NullConflict"
+        ]);
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                textFiles.has(p) || localFiles.has(p) || localDirs.has(p),
+            mkdir: async (p: string): Promise<void> => {
+                localDirs.add(p);
+            },
+            read: async (p: string): Promise<string> => textFiles.get(p) ?? "",
+            readBinary: async (p: string): Promise<ArrayBuffer> =>
+                localFiles.get(p)?.content ?? new ArrayBuffer(0),
+            stat: async (p: string): Promise<Stat | null> => {
+                const file = localFiles.get(p);
+                if (file !== undefined) {
+                    return {
+                        ctime: file.mtime,
+                        mtime: file.mtime,
+                        size: file.content.byteLength,
+                        type: "file"
+                    };
+                }
+                if (localDirs.has(p)) {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                return null;
+            },
+            write: async (p: string, data: string): Promise<void> => {
+                textFiles.set(p, data);
+            },
+            writeBinary: async (
+                p: string,
+                data: ArrayBuffer,
+                opts?: { mtime?: number }
+            ): Promise<void> => {
+                localFiles.set(p, { content: data, mtime: opts?.mtime ?? t1 });
+            }
+        };
+
+        const mockClient: Partial<WebDavClient> = {
+            downloadFileWithMetadata: async (p: string) => {
+                if (p === "KeepBoth/A.md") {
+                    return {
+                        content: new TextEncoder().encode("remote-a").buffer,
+                        etag: "etag-a-r",
+                        mtime: t1
+                    };
+                }
+                if (p === "Identical/B.md") {
+                    return {
+                        content: new TextEncoder().encode("same-b").buffer,
+                        etag: "etag-b-r",
+                        mtime: t1
+                    };
+                }
+                return {
+                    content: new TextEncoder().encode("remote-d").buffer,
+                    etag: "etag-d-r",
+                    mtime: t2
+                };
+            },
+            uploadFile: async (
+                p: string,
+                content: ArrayBuffer,
+                mtime: number
+            ): Promise<RemoteItem> =>
+                makeRemote(p, mtime, content.byteLength, `etag-up-${p}`, false)
+        };
+
+        const keepBothStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        keepBothStore.upsertRecord(
+            makeState("KeepBoth", t0, t0, 0, "old-kb", true)
+        );
+        keepBothStore.upsertRecord(
+            makeState("Identical", t0, t0, 0, "", true)
+        );
+        keepBothStore.upsertRecord(
+            makeState("NullConflict", t0, t0, 0, "old-null", true)
+        );
+        const keepBothEngine: SyncEngine = new SyncEngine(
+            { adapter: adapter as DataAdapter, configDir: TEST_CONFIG_DIR } as Vault,
+            mockClient as WebDavClient,
+            keepBothStore,
+            {
+                appPasswordSecret: "vaultdav-app-password",
+                chunkSizeMB: 10,
+                chunkingThresholdMB: 90,
+                conflictStrategy: "keep_both",
+                remoteBaseDir: "Vault",
+                syncInterval: 0,
+                syncLogRetentionDays: 30,
+                url: "https://cloud.example.com",
+                username: "alice"
+            }
+        );
+
+        const kbLocal: LocalItem[] = [
+            makeLocal("KeepBoth", t0, 0, true),
+            makeLocal("KeepBoth/A.md", t1, 7, false),
+            makeLocal("Identical", t0, 0, true),
+            makeLocal("Identical/B.md", t1, 6, false),
+            makeLocal("NullConflict", t0, 0, true)
+        ];
+        const kbRemote: RemoteItem[] = [
+            makeRemote("KeepBoth", t0, 0, "etag-kb-dir", true),
+            makeRemote("KeepBoth/A.md", t1, 8, "etag-a-r", false),
+            makeRemote("Identical", t0, 0, "etag-ident-dir", true),
+            makeRemote("Identical/B.md", t1, 6, "etag-b-r", false),
+            makeRemote("NullConflict", t0, 0, "etag-null-dir", true)
+        ];
+        const kbPlan: SyncPlan = {
+            actions: [
+                { depth: 1, isDirectory: true, path: "KeepBoth", type: "noop" },
+                { depth: 2, isDirectory: false, path: "KeepBoth/A.md", type: "conflict" },
+                { depth: 1, isDirectory: true, path: "Identical", type: "noop" },
+                { depth: 2, isDirectory: false, path: "Identical/B.md", type: "conflict" },
+                { depth: 1, isDirectory: true, path: "NullConflict", type: "noop" },
+                { depth: 2, isDirectory: false, path: "NullConflict/Missing.md", type: "conflict" }
+            ],
+            timestamp: t2,
+            warnings: []
+        };
+        await keepBothEngine.executePlan(kbPlan, kbLocal, kbRemote);
+        expect(keepBothStore.getRecord("KeepBoth")?.etag).toBe("");
+        expect(keepBothStore.getRecord("Identical")?.etag).toBe("etag-ident-dir");
+        expect(keepBothStore.getRecord("NullConflict")?.etag).toBe("");
+
+        const newestWinsStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        newestWinsStore.upsertRecord(
+            makeState("LocalWins", t0, t0, 0, "old-lw", true)
+        );
+        newestWinsStore.upsertRecord(
+            makeState("RemoteWins", t0, t0, 0, "", true)
+        );
+        const newestWinsEngine: SyncEngine = new SyncEngine(
+            { adapter: adapter as DataAdapter, configDir: TEST_CONFIG_DIR } as Vault,
+            mockClient as WebDavClient,
+            newestWinsStore,
+            {
+                appPasswordSecret: "vaultdav-app-password",
+                chunkSizeMB: 10,
+                chunkingThresholdMB: 90,
+                conflictStrategy: "newest_wins",
+                remoteBaseDir: "Vault",
+                syncInterval: 0,
+                syncLogRetentionDays: 30,
+                url: "https://cloud.example.com",
+                username: "alice"
+            }
+        );
+        const nwLocal: LocalItem[] = [
+            makeLocal("LocalWins", t0, 0, true),
+            makeLocal("LocalWins/C.md", t2, 7, false),
+            makeLocal("RemoteWins", t0, 0, true),
+            makeLocal("RemoteWins/D.md", t1, 7, false)
+        ];
+        const nwRemote: RemoteItem[] = [
+            makeRemote("LocalWins", t0, 0, "etag-lw-dir", true),
+            makeRemote("LocalWins/C.md", t1, 7, "etag-c-r", false),
+            makeRemote("RemoteWins", t0, 0, "etag-rw-dir", true),
+            makeRemote("RemoteWins/D.md", t2, 8, "etag-d-r", false)
+        ];
+        const nwPlan: SyncPlan = {
+            actions: [
+                { depth: 1, isDirectory: true, path: "LocalWins", type: "noop" },
+                { depth: 2, isDirectory: false, path: "LocalWins/C.md", type: "conflict" },
+                { depth: 1, isDirectory: true, path: "RemoteWins", type: "noop" },
+                { depth: 2, isDirectory: false, path: "RemoteWins/D.md", type: "conflict" }
+            ],
+            timestamp: t2,
+            warnings: []
+        };
+        await newestWinsEngine.executePlan(nwPlan, nwLocal, nwRemote);
+        expect(newestWinsStore.getRecord("LocalWins")?.etag).toBe("");
+        expect(newestWinsStore.getRecord("RemoteWins")?.etag).toBe("etag-rw-dir");
+
+        // 2. End-to-end integration with real WebDavClient + XML parser + SyncStateStore
+        const makeResp = (
+            status: number,
+            text: string = "",
+            headers: Record<string, string> = {},
+            arrayBuffer: ArrayBuffer = new ArrayBuffer(0)
+        ): RequestUrlResponsePromise => {
+            const response: RequestUrlResponse = {
+                arrayBuffer,
+                headers,
+                json: {},
+                status,
+                text
+            };
+            return Object.assign(Promise.resolve(response), {
+                arrayBuffer: Promise.resolve(arrayBuffer),
+                json: Promise.resolve({}),
+                text: Promise.resolve(text)
+            });
+        };
+
+        const e2eTextFiles: Map<string, string> = new Map<string, string>();
+        const e2eLocalFiles: Map<string, { content: ArrayBuffer; mtime: number }> =
+            new Map<string, { content: ArrayBuffer; mtime: number }>([
+                [
+                    "Notes/Hello.md",
+                    {
+                        content: new TextEncoder().encode("hello").buffer,
+                        mtime: Date.parse("Wed, 14 Oct 2026 18:00:00 GMT")
+                    }
+                ]
+            ]);
+        const e2eLocalDirs: Set<string> = new Set<string>(["Notes"]);
+        const e2eAdapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                e2eTextFiles.has(p) || e2eLocalFiles.has(p) || e2eLocalDirs.has(p),
+            list: async (dir: string): Promise<ListedFiles> => {
+                if (dir === "") {
+                    return { files: [], folders: ["Notes"] };
+                }
+                if (dir === "Notes") {
+                    return { files: ["Notes/Hello.md"], folders: [] };
+                }
+                return { files: [], folders: [] };
+            },
+            mkdir: async (p: string): Promise<void> => {
+                e2eLocalDirs.add(p);
+            },
+            read: async (p: string): Promise<string> => e2eTextFiles.get(p) ?? "",
+            stat: async (p: string): Promise<Stat | null> => {
+                const file = e2eLocalFiles.get(p);
+                if (file !== undefined) {
+                    return {
+                        ctime: file.mtime,
+                        mtime: file.mtime,
+                        size: file.content.byteLength,
+                        type: "file"
+                    };
+                }
+                if (e2eLocalDirs.has(p)) {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                return null;
+            },
+            write: async (p: string, data: string): Promise<void> => {
+                e2eTextFiles.set(p, data);
+            }
+        };
+
+        let rootSelfEtag: string = '"root-e2e-v1"';
+        const depth1Propfinds: string[] = [];
+        const requestSpy = vi
+            .spyOn(obsidian, "requestUrl")
+            .mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    const depth: string = param.headers?.["Depth"] ?? "";
+                    if (param.method === "PROPFIND" && depth === "0") {
+                        return makeResp(
+                            207,
+                            `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/Vault/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+                        );
+                    }
+                    if (param.method === "PROPFIND" && depth === "1") {
+                        depth1Propfinds.push(param.url);
+                        if (param.url.endsWith("/Vault/")) {
+                            return makeResp(
+                                207,
+                                `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/</d:href>
+        <d:propstat>
+            <d:prop>
+                ${rootSelfEtag !== "" ? `<d:getetag>${rootSelfEtag}</d:getetag>` : ""}
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getlastmodified>Wed, 14 Oct 2026 18:00:00 GMT</d:getlastmodified>
+                <d:getetag>"notes-e2e-v1"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+                            );
+                        }
+                        if (param.url.endsWith("/Vault/Notes/")) {
+                            return makeResp(
+                                207,
+                                `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"notes-e2e-v1"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/Hello.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getlastmodified>Wed, 14 Oct 2026 18:00:00 GMT</d:getlastmodified>
+                <d:getcontentlength>5</d:getcontentlength>
+                <d:getetag>"hello-v1"</d:getetag>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+                            );
+                        }
+                    }
+                    return makeResp(500);
+                }
+            );
+
+        try {
+            const realClient: WebDavClient = new WebDavClient(
+                {
+                    appPassword: "app-password-123",
+                    chunkSizeMB: 10,
+                    chunkingThresholdMB: 90,
+                    remoteBaseDir: "Vault",
+                    url: "https://cloud.example.com",
+                    username: "alice"
+                },
+                0,
+                TEST_CONFIG_DIR
+            );
+            const e2eStore: SyncStateStore = new SyncStateStore(
+                e2eAdapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const e2eEngine: SyncEngine = new SyncEngine(
+                {
+                    adapter: e2eAdapter as DataAdapter,
+                    configDir: TEST_CONFIG_DIR
+                } as Vault,
+                realClient,
+                e2eStore,
+                {
+                    appPasswordSecret: "vaultdav-app-password",
+                    chunkSizeMB: 10,
+                    chunkingThresholdMB: 90,
+                    conflictStrategy: "keep_both",
+                    remoteBaseDir: "Vault",
+                    syncInterval: 0,
+                    syncLogRetentionDays: 30,
+                    url: "https://cloud.example.com",
+                    username: "alice"
+                }
+            );
+
+            // Sync 1: full walk issues root + Notes/ PROPFIND
+            const r1: SyncResult = await e2eEngine.runSync();
+            expect(r1.errors).toEqual([]);
+            expect(depth1Propfinds).toEqual([
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault/",
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault/Notes/"
+            ]);
+            expect(e2eStore.getSyncsSinceFullWalk()).toBe(0);
+            expect(e2eStore.getRecord("Notes")?.etag).toBe("notes-e2e-v1");
+
+            // Sync 2: pruned walk issues ONLY root PROPFIND and skips Notes/
+            depth1Propfinds.length = 0;
+            const r2: SyncResult = await e2eEngine.runSync();
+            expect(r2.errors).toEqual([]);
+            expect(r2.deletedLocal).toBe(0);
+            expect(r2.uploaded).toBe(0);
+            expect(depth1Propfinds).toEqual([
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault/"
+            ]);
+            expect(e2eStore.getSyncsSinceFullWalk()).toBe(1);
+
+            // Sync 3: server omits root ETag -> automatic full-walk fallback issues both PROPFINDs and resets counter to 0
+            depth1Propfinds.length = 0;
+            rootSelfEtag = "";
+            const r3: SyncResult = await e2eEngine.runSync();
+            expect(r3.errors).toEqual([]);
+            expect(depth1Propfinds).toEqual([
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault/",
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault/Notes/"
+            ]);
+            expect(e2eStore.getSyncsSinceFullWalk()).toBe(0);
+        } finally {
+            requestSpy.mockRestore();
+        }
     });
 });
 

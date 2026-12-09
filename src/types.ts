@@ -37,6 +37,11 @@ export interface LocalItem {
     size: number;
 }
 
+export interface MultiStatusResult {
+    items: RemoteItem[];
+    self: RemoteItem | null;
+}
+
 export interface ProgressReporter {
     reportProgress: (message: string) => void;
 }
@@ -48,6 +53,11 @@ export interface RemoteItem {
     mtime: number;
     path: string;
     size: number;
+}
+
+export interface RemoteWalkOptions {
+    canPruneDirectory?: (dir: RemoteItem) => RemoteItem[] | null;
+    onFullWalkFallback?: () => void;
 }
 
 export interface SyncAction {
@@ -154,6 +164,7 @@ export type SyncRunTrigger = "auto" | "manual";
 export interface SyncStateData {
     records: Record<string, SyncStateRecord>;
     remoteTarget?: string;
+    syncsSinceFullWalk?: number;
     version: number;
 }
 

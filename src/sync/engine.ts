@@ -6,11 +6,13 @@ import type {
     LocalItem,
     ProgressReporter,
     RemoteItem,
+    RemoteWalkOptions,
     SyncAction,
     SyncLogEvent,
     SyncPlan,
     SyncResult,
     SyncRunSummary,
+    SyncStateData,
     SyncStateRecord,
     VaultDavSettings
 } from "../types";
@@ -19,6 +21,7 @@ import type { WebDavClient } from "../webdav/client";
 import { createEmptyRunSummary } from "./history";
 import type { SyncStateStore } from "./state";
 
+export const FULL_WALK_CADENCE: number = 10;
 export const MAX_FILE_SIZE_BYTES: number = util.MAX_FILE_SIZE_BYTES;
 
 const BYTES_PER_MB: number = 1024 * 1024;
@@ -57,6 +60,20 @@ function addSafeNonNegativeInt(current: number, delta: number): number {
         return Number.MAX_SAFE_INTEGER;
     }
     return safeCurrent + safeDelta;
+}
+
+function addTaintedDirectoryChain(
+    taintedDirsLower: Set<string>,
+    targetPath: string,
+    includeSelf: boolean
+): void {
+    const normalizedTarget: string = util.normalizeVaultPath(targetPath);
+    if (normalizedTarget === "") {
+        return;
+    }
+    for (const level of util.getFolderLevels(normalizedTarget, includeSelf)) {
+        taintedDirsLower.add(level.toLowerCase());
+    }
 }
 
 export function buildSyncPlan(
@@ -498,6 +515,88 @@ function countNormalizedPathDepth(normalizedPath: string): number {
     return depth;
 }
 
+export function createDirectoryPruner(
+    records: Readonly<Record<string, SyncStateRecord>>,
+    configDir: string = ""
+): (dir: RemoteItem) => RemoteItem[] | null {
+    const dirRecordByExactPath: Map<string, SyncStateRecord> = new Map<
+        string,
+        SyncStateRecord
+    >();
+    const descendantsByDir: Map<string, SyncStateRecord[]> = new Map<
+        string,
+        SyncStateRecord[]
+    >();
+    const seenPathCasingByLower: Map<string, string> = new Map<string, string>();
+    const ancestorCaseMismatchLower: Set<string> = new Set<string>();
+
+    for (const [rawKey, record] of Object.entries(records)) {
+        indexStateRecordForPruner(
+            rawKey,
+            record,
+            configDir,
+            dirRecordByExactPath,
+            descendantsByDir,
+            seenPathCasingByLower,
+            ancestorCaseMismatchLower
+        );
+    }
+
+    return (dir: RemoteItem): RemoteItem[] | null => {
+        if (!dir.isDirectory) {
+            return null;
+        }
+        const normDir: string = util.normalizeVaultPath(dir.path);
+        if (
+            normDir === "" ||
+            normDir !== dir.path ||
+            util.isExcludedPath(normDir, configDir)
+        ) {
+            return null;
+        }
+        const remoteEtag: string = util.normalizeEtag(dir.etag);
+        if (remoteEtag === "") {
+            return null;
+        }
+        if (ancestorCaseMismatchLower.has(normDir.toLowerCase())) {
+            return null;
+        }
+        const stateRecord: SyncStateRecord | undefined =
+            dirRecordByExactPath.get(normDir);
+        if (
+            stateRecord === undefined ||
+            stateRecord.isDirectory !== true ||
+            stateRecord.path !== normDir
+        ) {
+            return null;
+        }
+        const stateEtag: string = util.normalizeEtag(stateRecord.etag);
+        if (stateEtag === "" || stateEtag !== remoteEtag) {
+            return null;
+        }
+        const descendants: ReadonlyArray<SyncStateRecord> =
+            descendantsByDir.get(normDir) ?? [];
+        const mapped: RemoteItem[] = [];
+        for (const rec of descendants) {
+            const safeSize: number =
+                !rec.isDirectory &&
+                Number.isSafeInteger(rec.size) &&
+                rec.size >= 0
+                    ? rec.size
+                    : 0;
+            mapped.push({
+                etag: util.normalizeEtag(rec.etag),
+                href: "",
+                isDirectory: rec.isDirectory,
+                mtime: util.toSecondPrecision(rec.remoteMtime),
+                path: rec.path,
+                size: safeSize
+            });
+        }
+        return mapped;
+    };
+}
+
 function getNormalizedParentPath(normalizedPath: string): string {
     if (normalizedPath === "") {
         return "";
@@ -520,6 +619,67 @@ function hasCaseInsensitivePath(
         }
     }
     return false;
+}
+
+function indexStateRecordForPruner(
+    rawKey: string,
+    record: SyncStateRecord,
+    configDir: string,
+    dirRecordByExactPath: Map<string, SyncStateRecord>,
+    descendantsByDir: Map<string, SyncStateRecord[]>,
+    seenPathCasingByLower: Map<string, string>,
+    ancestorCaseMismatchLower: Set<string>
+): void {
+    if (typeof record !== "object" || record === null) {
+        return;
+    }
+    const normPath: string = util.normalizeVaultPath(rawKey);
+    if (
+        normPath === "" ||
+        util.isExcludedPath(normPath, configDir) ||
+        countNormalizedPathDepth(normPath) > util.MAX_WALK_DEPTH
+    ) {
+        return;
+    }
+    const allLevels: string[] = util.getFolderLevels(normPath, true);
+    for (const level of allLevels) {
+        const lowerLevel: string = level.toLowerCase();
+        const existingCasing: string | undefined =
+            seenPathCasingByLower.get(lowerLevel);
+        if (existingCasing === undefined) {
+            seenPathCasingByLower.set(lowerLevel, level);
+        } else if (existingCasing !== level) {
+            markAncestorMismatchChain(ancestorCaseMismatchLower, level);
+        }
+    }
+    const hasRawRecordPath: boolean =
+        typeof record.path === "string" && record.path !== "";
+    const normRecordPath: string = hasRawRecordPath
+        ? util.normalizeVaultPath(record.path)
+        : "";
+    if (hasRawRecordPath && normRecordPath !== normPath) {
+        markAncestorMismatchChain(ancestorCaseMismatchLower, normPath);
+        if (normRecordPath !== "") {
+            markAncestorMismatchChain(ancestorCaseMismatchLower, normRecordPath);
+        }
+    }
+    const clonedRecord: SyncStateRecord = { ...record, path: normPath };
+    if (record.isDirectory === true && normRecordPath === normPath) {
+        dirRecordByExactPath.set(normPath, clonedRecord);
+    }
+    const ancestorLevels: string[] = util.getFolderLevels(normPath, false);
+    for (const ancestor of ancestorLevels) {
+        if (!normPath.startsWith(`${ancestor}/`)) {
+            continue;
+        }
+        const bucket: SyncStateRecord[] | undefined =
+            descendantsByDir.get(ancestor);
+        if (bucket !== undefined) {
+            bucket.push(clonedRecord);
+        } else {
+            descendantsByDir.set(ancestor, [clonedRecord]);
+        }
+    }
 }
 
 export function isLocalModified(local: LocalItem, state: SyncStateRecord): boolean {
@@ -556,6 +716,15 @@ export function isRemoteModified(remote: RemoteItem, state: SyncStateRecord): bo
         util.toSecondPrecision(remote.mtime) !==
         util.toSecondPrecision(state.remoteMtime)
     );
+}
+
+function markAncestorMismatchChain(
+    ancestorCaseMismatchLower: Set<string>,
+    path: string
+): void {
+    for (const level of util.getFolderLevels(path, true)) {
+        ancestorCaseMismatchLower.add(level.toLowerCase());
+    }
 }
 
 function normalizeRemoteTargetKey(target: string): string {
@@ -1392,6 +1561,8 @@ export class SyncEngine {
         };
 
         const protectedDeleteDirsLower: Set<string> = new Set<string>();
+        const taintedDirsLower: Set<string> = new Set<string>();
+        const deletedRemotePathsLower: Set<string> = new Set<string>();
         const protectAncestors = (targetPath: string): void => {
             for (const ancestor of util.getFolderLevels(targetPath, false)) {
                 protectedDeleteDirsLower.add(ancestor.toLowerCase());
@@ -1436,7 +1607,7 @@ export class SyncEngine {
                                 isRemoteModified(remote, existing)));
                     if (needsRefresh) {
                         this.stateStore.upsertRecord({
-                            etag: util.normalizeEtag(remote.etag),
+                            etag: isDir ? "" : util.normalizeEtag(remote.etag),
                             isDirectory: isDir,
                             lastSyncTime: now,
                             localMtime: util.toSecondPrecision(local.mtime),
@@ -1523,6 +1694,11 @@ export class SyncEngine {
                                 remoteDirCasingByLower
                             );
                             await this.client.createDirectory(remoteDirPath);
+                            addTaintedDirectoryChain(
+                                taintedDirsLower,
+                                normalizedDir,
+                                true
+                            );
                             summary.dirsCreatedRemote += 1;
                             events.push({
                                 isDirectory: true,
@@ -1540,6 +1716,11 @@ export class SyncEngine {
                             size: 0
                         });
                     } catch (err: unknown) {
+                        addTaintedDirectoryChain(
+                            taintedDirsLower,
+                            action.path,
+                            true
+                        );
                         const msg: string =
                             err instanceof Error ? err.message : String(err);
                         const safeMsg: string = redactSensitiveText(msg);
@@ -1596,6 +1777,12 @@ export class SyncEngine {
                             remoteDirCasingByLower
                         );
                         await this.client.deleteItem(remoteDeletePath, false);
+                        addTaintedDirectoryChain(
+                            taintedDirsLower,
+                            normalizedPath,
+                            false
+                        );
+                        deletedRemotePathsLower.add(normalizedPath.toLowerCase());
                         result.deletedRemote += 1;
                         summary.deletedRemote += 1;
                         events.push({
@@ -1609,6 +1796,11 @@ export class SyncEngine {
                     if (normalizedPath !== "") {
                         protectAncestors(normalizedPath);
                     }
+                    addTaintedDirectoryChain(
+                        taintedDirsLower,
+                        normalizedPath || action.path,
+                        false
+                    );
                     const msg: string =
                         err instanceof Error ? err.message : String(err);
                     const safeMsg: string = redactSensitiveText(msg);
@@ -1697,6 +1889,14 @@ export class SyncEngine {
                                 remoteDirCasingByLower
                             );
                             await this.client.deleteItem(remoteDeleteDir, true);
+                            addTaintedDirectoryChain(
+                                taintedDirsLower,
+                                normalizedDir,
+                                true
+                            );
+                            deletedRemotePathsLower.add(
+                                normalizedDir.toLowerCase()
+                            );
                             summary.deletedRemoteDirs += 1;
                             events.push({
                                 isDirectory: true,
@@ -1709,6 +1909,11 @@ export class SyncEngine {
                         if (normalizedDir !== "") {
                             protectAncestors(normalizedDir);
                         }
+                        addTaintedDirectoryChain(
+                            taintedDirsLower,
+                            normalizedDir || action.path,
+                            true
+                        );
                         const msg: string =
                             err instanceof Error ? err.message : String(err);
                         const safeMsg: string = redactSensitiveText(msg);
@@ -1763,6 +1968,11 @@ export class SyncEngine {
                             remoteMap,
                             remoteDirCasingByLower
                         );
+                        addTaintedDirectoryChain(
+                            taintedDirsLower,
+                            normalizedTransferPath,
+                            false
+                        );
                         result.uploaded += 1;
                         summary.uploaded += 1;
                         summary.bytesUploaded = addSafeNonNegativeInt(
@@ -1814,6 +2024,23 @@ export class SyncEngine {
                                 existingPathsLower
                             );
                         if (outcome !== null) {
+                            if (
+                                outcome.resolution === "keep_both" ||
+                                outcome.resolution === "newest_wins_local"
+                            ) {
+                                addTaintedDirectoryChain(
+                                    taintedDirsLower,
+                                    normalizedTransferPath,
+                                    false
+                                );
+                                if (outcome.conflictCopyPath !== undefined) {
+                                    addTaintedDirectoryChain(
+                                        taintedDirsLower,
+                                        outcome.conflictCopyPath,
+                                        false
+                                    );
+                                }
+                            }
                             result.conflictsResolved += 1;
                             summary.conflictsResolved += 1;
                             summary.bytesUploaded = addSafeNonNegativeInt(
@@ -1844,9 +2071,20 @@ export class SyncEngine {
                             }
                             events.push(conflictEvent);
                             await maybeCheckpointState();
+                        } else {
+                            addTaintedDirectoryChain(
+                                taintedDirsLower,
+                                normalizedTransferPath,
+                                false
+                            );
                         }
                     }
                 } catch (err: unknown) {
+                    addTaintedDirectoryChain(
+                        taintedDirsLower,
+                        util.normalizeVaultPath(action.path) || action.path,
+                        false
+                    );
                     const msg: string =
                         err instanceof Error ? err.message : String(err);
                     const safeMsg: string = redactSensitiveText(msg);
@@ -1866,6 +2104,14 @@ export class SyncEngine {
             await util.runConcurrent(transferTasks, TRANSFER_CONCURRENCY);
             await this.stateStore.save();
         }
+
+        await this.reconcileDirectoryEtags(
+            remoteItems,
+            localLowerMap,
+            deletedRemotePathsLower,
+            taintedDirsLower,
+            now
+        );
 
         return result;
     }
@@ -1946,18 +2192,145 @@ export class SyncEngine {
         return thresholdMB * BYTES_PER_MB;
     }
 
+    private async reconcileDirectoryEtags(
+        remoteItems: ReadonlyArray<RemoteItem>,
+        localLowerMap: ReadonlyMap<string, LocalItem>,
+        deletedRemotePathsLower: ReadonlySet<string>,
+        taintedDirsLower: Set<string>,
+        now: number
+    ): Promise<void> {
+        const survivingRemoteExactPaths: Set<string> = new Set<string>();
+        const remoteDirsByExactPath: Map<string, RemoteItem> = new Map<
+            string,
+            RemoteItem
+        >();
+        const seenRemoteDirsByLower: Map<string, string> = new Map<
+            string,
+            string
+        >();
+
+        for (const item of remoteItems) {
+            const normRemotePath: string = util.normalizeVaultPath(item.path);
+            if (
+                normRemotePath === "" ||
+                util.isExcludedPath(normRemotePath, this.configDir)
+            ) {
+                continue;
+            }
+            const lowerRemotePath: string = normRemotePath.toLowerCase();
+            if (deletedRemotePathsLower.has(lowerRemotePath)) {
+                continue;
+            }
+            survivingRemoteExactPaths.add(normRemotePath);
+            if (item.isDirectory) {
+                const existingRemoteDir: string | undefined =
+                    seenRemoteDirsByLower.get(lowerRemotePath);
+                if (
+                    existingRemoteDir !== undefined &&
+                    existingRemoteDir !== normRemotePath
+                ) {
+                    addTaintedDirectoryChain(
+                        taintedDirsLower,
+                        normRemotePath,
+                        true
+                    );
+                    addTaintedDirectoryChain(
+                        taintedDirsLower,
+                        existingRemoteDir,
+                        true
+                    );
+                } else {
+                    seenRemoteDirsByLower.set(lowerRemotePath, normRemotePath);
+                    remoteDirsByExactPath.set(normRemotePath, item);
+                }
+            }
+            const localMatch: LocalItem | undefined =
+                localLowerMap.get(lowerRemotePath);
+            const record: SyncStateRecord | undefined =
+                this.stateStore.getRecord(normRemotePath);
+            if (
+                record === undefined ||
+                record.path !== normRemotePath ||
+                record.isDirectory !== item.isDirectory ||
+                (!item.isDirectory && isRemoteModified(item, record)) ||
+                (localMatch !== undefined &&
+                    (localMatch.isDirectory !== item.isDirectory ||
+                        util.normalizeVaultPath(localMatch.path) !==
+                            normRemotePath))
+            ) {
+                addTaintedDirectoryChain(
+                    taintedDirsLower,
+                    normRemotePath,
+                    item.isDirectory
+                );
+            }
+        }
+
+        const currentRecords: Record<string, SyncStateRecord> =
+            this.stateStore.getAll();
+        for (const record of Object.values(currentRecords)) {
+            if (!survivingRemoteExactPaths.has(record.path)) {
+                addTaintedDirectoryChain(
+                    taintedDirsLower,
+                    record.path,
+                    record.isDirectory
+                );
+            }
+        }
+
+        let reconciledDirty: boolean = false;
+        for (const record of Object.values(currentRecords)) {
+            if (
+                record.isDirectory &&
+                taintedDirsLower.has(record.path.toLowerCase()) &&
+                record.etag !== ""
+            ) {
+                this.stateStore.upsertRecord({
+                    ...record,
+                    etag: ""
+                });
+                reconciledDirty = true;
+            }
+        }
+        for (const [exactDirPath, remoteDir] of remoteDirsByExactPath.entries()) {
+            if (taintedDirsLower.has(exactDirPath.toLowerCase())) {
+                continue;
+            }
+            const existing: SyncStateRecord | undefined =
+                this.stateStore.getRecord(exactDirPath);
+            if (
+                existing === undefined ||
+                !existing.isDirectory ||
+                existing.path !== exactDirPath
+            ) {
+                continue;
+            }
+            const normalizedRemoteEtag: string = util.normalizeEtag(
+                remoteDir.etag
+            );
+            const remoteMtime: number = util.toSecondPrecision(remoteDir.mtime);
+            if (
+                existing.etag !== normalizedRemoteEtag ||
+                existing.remoteMtime !== remoteMtime
+            ) {
+                this.stateStore.upsertRecord({
+                    ...existing,
+                    etag: normalizedRemoteEtag,
+                    lastSyncTime: now,
+                    remoteMtime
+                });
+                reconciledDirty = true;
+            }
+        }
+        if (reconciledDirty) {
+            await this.stateStore.save();
+        }
+    }
+
     public async runSync(): Promise<SyncResult> {
         await this.client.ensureRemoteBaseDir();
         const walkWarnings: SyncLogEvent[] = [];
-        const [stateData, remoteItems, localItems]: [
-            { records: Record<string, SyncStateRecord>; remoteTarget?: string },
-            RemoteItem[],
-            LocalItem[]
-        ] = await Promise.all([
-            this.stateStore.load(),
-            this.client.walkRemote(),
-            this.walkLocal(walkWarnings)
-        ]);
+        const stateData: SyncStateData = await this.stateStore.load();
 
         const currentTarget: string =
             typeof this.client.getRemoteTarget === "function"
@@ -1967,6 +2340,37 @@ export class SyncEngine {
             typeof stateData.remoteTarget === "string"
                 ? stateData.remoteTarget
                 : "";
+        const hasMatchingTarget: boolean =
+            currentTarget !== "" &&
+            previousTarget !== "" &&
+            normalizeRemoteTargetKey(previousTarget) ===
+                normalizeRemoteTargetKey(currentTarget);
+        const shouldAttemptPruning: boolean =
+            hasMatchingTarget &&
+            stateData.syncsSinceFullWalk !== undefined &&
+            stateData.syncsSinceFullWalk < FULL_WALK_CADENCE - 1;
+
+        let fellBackToFullWalk: boolean = false;
+        const walkOptions: RemoteWalkOptions | undefined = shouldAttemptPruning
+            ? {
+                  canPruneDirectory: createDirectoryPruner(
+                      stateData.records,
+                      this.configDir
+                  ),
+                  onFullWalkFallback: (): void => {
+                      fellBackToFullWalk = true;
+                  }
+              }
+            : undefined;
+
+        const [remoteItems, localItems]: [RemoteItem[], LocalItem[]] =
+            await Promise.all([
+                walkOptions !== undefined
+                    ? this.client.walkRemote(walkOptions)
+                    : this.client.walkRemote(),
+                this.walkLocal(walkWarnings)
+            ]);
+
         let effectiveRecords: Record<string, SyncStateRecord> = stateData.records;
         let shouldPersistTarget: boolean = false;
 
@@ -2005,7 +2409,30 @@ export class SyncEngine {
             remoteItems,
             walkWarnings
         );
-        if (shouldPersistTarget) {
+
+        let shouldSaveFinalState: boolean = shouldPersistTarget;
+        if (currentTarget !== "") {
+            const performedFullWalk: boolean =
+                !shouldAttemptPruning || fellBackToFullWalk;
+            const previousCount: number | undefined =
+                this.stateStore.getSyncsSinceFullWalk();
+            if (performedFullWalk) {
+                if (result.errors.length === 0) {
+                    this.stateStore.setSyncsSinceFullWalk(0);
+                }
+            } else {
+                this.stateStore.setSyncsSinceFullWalk(
+                    Math.min(
+                        FULL_WALK_CADENCE - 1,
+                        (stateData.syncsSinceFullWalk ?? 0) + 1
+                    )
+                );
+            }
+            if (this.stateStore.getSyncsSinceFullWalk() !== previousCount) {
+                shouldSaveFinalState = true;
+            }
+        }
+        if (shouldSaveFinalState) {
             await this.stateStore.save();
         }
         return result;

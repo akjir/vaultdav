@@ -2,7 +2,9 @@ import { type RequestUrlParam, type RequestUrlResponse, requestUrl } from "obsid
 import { log } from "../log";
 import type {
     DownloadedFile,
+    MultiStatusResult,
     RemoteItem,
+    RemoteWalkOptions,
     WebDavClientConfig,
     WebDavRequestOptions
 } from "../types";
@@ -10,7 +12,7 @@ import { util } from "../utilities";
 import {
     buildPropfindBody,
     isRemoteDirectoryEmpty,
-    parseMultiStatus,
+    parseMultiStatusWithSelf,
     parseSingleStat
 } from "./xml_parser";
 
@@ -700,7 +702,87 @@ export class WebDavClient {
         return this.baseUrl;
     }
 
+    private ingestPrunedDescendants(
+        parentDirPath: string,
+        cachedDescendants: ReadonlyArray<RemoteItem>,
+        discovered: RemoteItem[],
+        seenLowerPaths: Map<string, string>,
+        visitedLowerDirs: Set<string>
+    ): void {
+        const requiredPrefix: string = `${parentDirPath}/`;
+        for (const descendant of cachedDescendants) {
+            if (
+                typeof descendant !== "object" ||
+                descendant === null ||
+                typeof descendant.path !== "string"
+            ) {
+                continue;
+            }
+            const normDescPath: string = util.normalizeVaultPath(
+                descendant.path
+            );
+            if (
+                normDescPath === "" ||
+                !normDescPath.startsWith(requiredPrefix) ||
+                util.isExcludedPath(normDescPath, this.configDir) ||
+                util.getPathDepth(normDescPath) > util.MAX_WALK_DEPTH
+            ) {
+                continue;
+            }
+            const descLower: string = normDescPath.toLowerCase();
+            const existingPath: string | undefined =
+                seenLowerPaths.get(descLower);
+            if (existingPath !== undefined) {
+                if (existingPath !== normDescPath) {
+                    log.warn(
+                        `Skipping case-colliding remote path: ${normDescPath} (collides with ${existingPath})`
+                    );
+                }
+                continue;
+            }
+            seenLowerPaths.set(descLower, normDescPath);
+            const isDescDir: boolean = Boolean(descendant.isDirectory);
+            if (isDescDir) {
+                visitedLowerDirs.add(descLower);
+            }
+            const rawHref: string =
+                typeof descendant.href === "string" ? descendant.href : "";
+            const trimmedHref: string = rawHref.trim();
+            const safeHref: string =
+                trimmedHref !== "" && !util.hasControlChars(rawHref)
+                    ? trimmedHref
+                    : this.buildResourceUrl(normDescPath, isDescDir);
+            const safeEtag: string =
+                typeof descendant.etag === "string"
+                    ? util.normalizeEtag(descendant.etag)
+                    : "";
+            const safeSize: number =
+                !isDescDir &&
+                typeof descendant.size === "number" &&
+                Number.isSafeInteger(descendant.size) &&
+                descendant.size >= 0
+                    ? descendant.size
+                    : 0;
+            discovered.push({
+                etag: safeEtag,
+                href: safeHref,
+                isDirectory: isDescDir,
+                mtime: util.toSecondPrecision(descendant.mtime),
+                path: normDescPath,
+                size: safeSize
+            });
+        }
+    }
+
     public async listDirectory(dirPath: string): Promise<RemoteItem[]> {
+        const result: MultiStatusResult =
+            await this.listDirectoryWithSelf(dirPath);
+        return result.items;
+    }
+
+    private async listDirectoryWithSelf(
+        dirPath: string
+    ): Promise<MultiStatusResult> {
         const normalizedDir: string = this.resolveScopedPath(
             dirPath,
             true,
@@ -725,7 +807,7 @@ export class WebDavClient {
             );
         }
 
-        return parseMultiStatus(
+        return parseMultiStatusWithSelf(
             response.text,
             this.settings.username,
             this.settings.remoteBaseDir,
@@ -771,6 +853,64 @@ export class WebDavClient {
             return null;
         }
         return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(deltaMs)));
+    }
+
+    private processWalkDirectoryChildren(
+        children: ReadonlyArray<RemoteItem>,
+        discovered: RemoteItem[],
+        seenLowerPaths: Map<string, string>,
+        visitedLowerDirs: Set<string>,
+        nextQueue: string[],
+        activePruneFn: ((dir: RemoteItem) => RemoteItem[] | null) | undefined
+    ): void {
+        for (const item of children) {
+            const depth: number = util.getPathDepth(item.path);
+            if (
+                item.path === "" ||
+                util.isExcludedPath(item.path, this.configDir) ||
+                depth > util.MAX_WALK_DEPTH
+            ) {
+                continue;
+            }
+            const lowerPath: string = item.path.toLowerCase();
+            const existingPath: string | undefined = seenLowerPaths.get(lowerPath);
+            if (existingPath !== undefined) {
+                if (existingPath !== item.path) {
+                    log.warn(
+                        `Skipping case-colliding remote path: ${item.path} (collides with ${existingPath})`
+                    );
+                }
+                continue;
+            }
+            seenLowerPaths.set(lowerPath, item.path);
+            discovered.push(item);
+            if (
+                !item.isDirectory ||
+                visitedLowerDirs.has(lowerPath) ||
+                depth >= util.MAX_WALK_DEPTH
+            ) {
+                continue;
+            }
+            visitedLowerDirs.add(lowerPath);
+            if (
+                activePruneFn !== undefined &&
+                util.normalizeEtag(item.etag) !== ""
+            ) {
+                const cachedDescendants: RemoteItem[] | null =
+                    activePruneFn(item);
+                if (cachedDescendants !== null) {
+                    this.ingestPrunedDescendants(
+                        item.path,
+                        cachedDescendants,
+                        discovered,
+                        seenLowerPaths,
+                        visitedLowerDirs
+                    );
+                    continue;
+                }
+            }
+            nextQueue.push(item.path);
+        }
     }
 
     public async requestWithRetry(
@@ -1162,58 +1302,51 @@ export class WebDavClient {
         };
     }
 
-    public async walkRemote(): Promise<RemoteItem[]> {
+    public async walkRemote(options?: RemoteWalkOptions): Promise<RemoteItem[]> {
         const discovered: RemoteItem[] = [];
         const seenLowerPaths: Map<string, string> = new Map<string, string>();
         const visitedLowerDirs: Set<string> = new Set<string>([""]);
+        let activePruneFn:
+            | ((dir: RemoteItem) => RemoteItem[] | null)
+            | undefined = options?.canPruneDirectory;
         let currentQueue: string[] = [""];
+        let isRootBatch: boolean = true;
 
         while (currentQueue.length > 0) {
             const batch: string[] = currentQueue;
             currentQueue = [];
 
-            const tasks: Array<() => Promise<RemoteItem[]>> = batch.map(
-                (dirPath: string) => async (): Promise<RemoteItem[]> => {
-                    return await this.listDirectory(dirPath);
+            let batchResults: RemoteItem[][] = [];
+            if (isRootBatch && activePruneFn !== undefined) {
+                const rootResult: MultiStatusResult =
+                    await this.listDirectoryWithSelf("");
+                if (
+                    rootResult.self === null ||
+                    util.normalizeEtag(rootResult.self.etag) === ""
+                ) {
+                    activePruneFn = undefined;
+                    options?.onFullWalkFallback?.();
                 }
-            );
-
-            const batchResults: RemoteItem[][] = await util.runConcurrent(
-                tasks,
-                WALK_CONCURRENCY
-            );
+                batchResults = [rootResult.items];
+            } else {
+                const tasks: Array<() => Promise<RemoteItem[]>> = batch.map(
+                    (dirPath: string) => async (): Promise<RemoteItem[]> => {
+                        return await this.listDirectory(dirPath);
+                    }
+                );
+                batchResults = await util.runConcurrent(tasks, WALK_CONCURRENCY);
+            }
+            isRootBatch = false;
 
             for (const children of batchResults) {
-                for (const item of children) {
-                    const depth: number = util.getPathDepth(item.path);
-                    if (
-                        item.path === "" ||
-                        util.isExcludedPath(item.path, this.configDir) ||
-                        depth > util.MAX_WALK_DEPTH
-                    ) {
-                        continue;
-                    }
-                    const lowerPath: string = item.path.toLowerCase();
-                    const existingPath: string | undefined = seenLowerPaths.get(lowerPath);
-                    if (existingPath !== undefined) {
-                        if (existingPath !== item.path) {
-                            log.warn(
-                                `Skipping case-colliding remote path: ${item.path} (collides with ${existingPath})`
-                            );
-                        }
-                        continue;
-                    }
-                    seenLowerPaths.set(lowerPath, item.path);
-                    discovered.push(item);
-                    if (
-                        item.isDirectory &&
-                        !visitedLowerDirs.has(lowerPath) &&
-                        depth < util.MAX_WALK_DEPTH
-                    ) {
-                        visitedLowerDirs.add(lowerPath);
-                        currentQueue.push(item.path);
-                    }
-                }
+                this.processWalkDirectoryChildren(
+                    children,
+                    discovered,
+                    seenLowerPaths,
+                    visitedLowerDirs,
+                    currentQueue,
+                    activePruneFn
+                );
             }
         }
 

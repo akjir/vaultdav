@@ -1,6 +1,6 @@
 import type { DataAdapter } from "obsidian";
 import { describe, expect, it, vi } from "vitest";
-import { SyncStateStore } from "../src/sync/state";
+import { MAX_SYNCS_SINCE_FULL_WALK, SyncStateStore } from "../src/sync/state";
 import type { SyncStateData, SyncStateRecord } from "../src/types";
 import { util } from "../src/utilities";
 
@@ -826,9 +826,157 @@ describe("SyncStateStore", () => {
             SYNC_STATE_FILE_PATH,
             TEST_CONFIG_DIR
         );
+        store.setSyncsSinceFullWalk(4);
         const loaded: SyncStateData = await store.load();
         expect(readCalled).toBe(false);
         expect(loaded.records).toEqual({});
         expect(store.getRemoteTarget()).toBe("");
+        expect(store.getSyncsSinceFullWalk()).toBeUndefined();
+    });
+
+    it("persists, reloads, clamps, and resets syncsSinceFullWalk while omitting undefined values from JSON", async () => {
+        const { adapter, files } = createMockAdapter();
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+
+        expect(store.getSyncsSinceFullWalk()).toBeUndefined();
+        await store.save();
+        const initialJson: Record<string, unknown> = JSON.parse(
+            files.get(SYNC_STATE_FILE_PATH) ?? "{}"
+        ) as Record<string, unknown>;
+        expect(initialJson.version).toBe(1);
+        expect(Object.hasOwn(initialJson, "syncsSinceFullWalk")).toBe(false);
+
+        store.setSyncsSinceFullWalk(0);
+        expect(store.getSyncsSinceFullWalk()).toBe(0);
+        await store.save();
+
+        const reloadedZero: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const zeroData: SyncStateData = await reloadedZero.load();
+        expect(zeroData.version).toBe(1);
+        expect(zeroData.syncsSinceFullWalk).toBe(0);
+        expect(reloadedZero.getSyncsSinceFullWalk()).toBe(0);
+
+        store.setSyncsSinceFullWalk(MAX_SYNCS_SINCE_FULL_WALK + 500);
+        expect(store.getSyncsSinceFullWalk()).toBe(MAX_SYNCS_SINCE_FULL_WALK);
+        await store.save();
+
+        const reloadedClamped: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const clampedData: SyncStateData = await reloadedClamped.load();
+        expect(clampedData.syncsSinceFullWalk).toBe(MAX_SYNCS_SINCE_FULL_WALK);
+        expect(reloadedClamped.getSyncsSinceFullWalk()).toBe(
+            MAX_SYNCS_SINCE_FULL_WALK
+        );
+
+        for (const invalidCount of [
+            -1,
+            -100,
+            1.5,
+            Number.NaN,
+            Number.POSITIVE_INFINITY,
+            Number.NEGATIVE_INFINITY,
+            Number.MAX_SAFE_INTEGER + 10,
+            undefined
+        ]) {
+            store.setSyncsSinceFullWalk(5);
+            store.setSyncsSinceFullWalk(invalidCount);
+            expect(
+                store.getSyncsSinceFullWalk(),
+                `invalid setter value ${String(invalidCount)} must reset to undefined`
+            ).toBeUndefined();
+        }
+
+        for (const rawInvalid of [
+            -1,
+            2.25,
+            "3",
+            null,
+            true,
+            {},
+            [],
+            Number.MAX_SAFE_INTEGER + 10
+        ]) {
+            store.setSyncsSinceFullWalk(4);
+            files.set(
+                SYNC_STATE_FILE_PATH,
+                JSON.stringify({
+                    records: {},
+                    syncsSinceFullWalk: rawInvalid,
+                    version: 1
+                })
+            );
+            const invalidLoaded: SyncStateData = await store.load();
+            expect(
+                invalidLoaded.syncsSinceFullWalk,
+                `invalid JSON syncsSinceFullWalk ${JSON.stringify(rawInvalid)} must load as undefined`
+            ).toBeUndefined();
+            expect(store.getSyncsSinceFullWalk()).toBeUndefined();
+            expect(
+                Object.hasOwn(invalidLoaded, "syncsSinceFullWalk"),
+                `invalid JSON syncsSinceFullWalk ${JSON.stringify(rawInvalid)} must be omitted from loaded object`
+            ).toBe(false);
+        }
+
+        // Valid oversized integer in persisted JSON clamps to MAX_SYNCS_SINCE_FULL_WALK
+        files.set(
+            SYNC_STATE_FILE_PATH,
+            JSON.stringify({
+                records: {},
+                syncsSinceFullWalk: MAX_SYNCS_SINCE_FULL_WALK + 999,
+                version: 1
+            })
+        );
+        const clampedLoaded: SyncStateData = await store.load();
+        expect(clampedLoaded.syncsSinceFullWalk).toBe(MAX_SYNCS_SINCE_FULL_WALK);
+        expect(store.getSyncsSinceFullWalk()).toBe(MAX_SYNCS_SINCE_FULL_WALK);
+
+        // clear() and resetForRemoteTarget() reset syncsSinceFullWalk to undefined
+        await store.clear();
+        expect(store.getSyncsSinceFullWalk()).toBeUndefined();
+        const clearedJson: Record<string, unknown> = JSON.parse(
+            files.get(SYNC_STATE_FILE_PATH) ?? "{}"
+        ) as Record<string, unknown>;
+        expect(Object.hasOwn(clearedJson, "syncsSinceFullWalk")).toBe(false);
+
+        store.setSyncsSinceFullWalk(7);
+        store.resetForRemoteTarget(
+            "https://cloud.example.com/remote.php/dav/files/alice/VaultNew"
+        );
+        expect(store.getSyncsSinceFullWalk()).toBeUndefined();
+
+        // Missing, corrupted, malformed, and oversized files reset syncsSinceFullWalk to undefined
+        store.setSyncsSinceFullWalk(6);
+        files.set(SYNC_STATE_FILE_PATH, "{ corrupted");
+        await store.load();
+        expect(store.getSyncsSinceFullWalk()).toBeUndefined();
+
+        store.setSyncsSinceFullWalk(6);
+        files.set(
+            SYNC_STATE_FILE_PATH,
+            JSON.stringify({ records: null, syncsSinceFullWalk: 3, version: 1 })
+        );
+        await store.load();
+        expect(store.getSyncsSinceFullWalk()).toBeUndefined();
+
+        store.setSyncsSinceFullWalk(6);
+        files.delete(SYNC_STATE_FILE_PATH);
+        await store.load();
+        expect(store.getSyncsSinceFullWalk()).toBeUndefined();
+
+        store.setSyncsSinceFullWalk(6);
+        files.set(SYNC_STATE_FILE_PATH, "x".repeat(50 * 1024 * 1024 + 1));
+        await store.load();
+        expect(store.getSyncsSinceFullWalk()).toBeUndefined();
     });
 });
