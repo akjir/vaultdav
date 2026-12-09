@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.4.0] - 2026-12-09
 
 ### Changed
 - Skip listing unchanged remote folders during sync by reusing folder ETags, with automatic periodic full scans and safe fallback on partial errors or missing server ETags.
