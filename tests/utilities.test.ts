@@ -987,7 +987,9 @@ describe("utilities and logging", () => {
         expect(util.formatByteSize(Number.NaN)).toBe("0 B");
         expect(util.formatByteSize(512)).toBe("512 B");
         expect(util.formatByteSize(1536)).toBe("1.5 KB");
+        expect(util.formatByteSize(1024 * 1024 - 1)).toBe("1.0 MB");
         expect(util.formatByteSize(2 * 1024 * 1024)).toBe("2.0 MB");
+        expect(util.formatByteSize(1024 * 1024 * 1024 - 1)).toBe("1.00 GB");
         expect(util.formatByteSize(1.5 * 1024 * 1024 * 1024)).toBe("1.50 GB");
     });
 

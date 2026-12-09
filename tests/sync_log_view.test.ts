@@ -78,6 +78,9 @@ describe("SyncLogView and formatting helpers", () => {
         expect(formatDuration(Number.NaN)).toBe("0 ms");
         expect(formatDuration(450)).toBe("450 ms");
         expect(formatDuration(1450)).toBe("1.4 s");
+        expect(formatDuration(59_949)).toBe("59.9 s");
+        expect(formatDuration(59_950)).toBe("1m 0s");
+        expect(formatDuration(119_500)).toBe("2m 0s");
         expect(formatDuration(125_000)).toBe("2m 5s");
 
         expect(formatTimestamp(0)).toBe("Unknown time");
@@ -1553,5 +1556,100 @@ describe("SyncLogView and formatting helpers", () => {
         await Promise.resolve();
         await Promise.resolve();
         expect(view.contentEl.childElementCount).toBe(0);
+    });
+
+    it("neutralizes backslash Markdown link bypasses, distinguishes omitted critical events, guards pre-load refresh(), and updates toolbar in-place via refreshSyncStatus()", async () => {
+        // 1. Backslash preceding ]( or ][ must not create a live Markdown link
+        const backslashRun: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    kind: "error",
+                    message: "Click [here\\](obsidian://evil) and [ref\\][id]"
+                }
+            ],
+            id: "run-backslash",
+            omittedEvents: 10,
+            status: "partial",
+            summary: { ...createEmptyRunSummary(), errors: 11 }
+        });
+        const markdown: string = formatRunSummaryMarkdown(
+            backslashRun,
+            [],
+            ".obsidian"
+        );
+        expect(markdown).toContain("[here\\\\\\](obsidian://evil)");
+        expect(markdown).toContain("[ref\\\\\\][id]");
+        expect(markdown).toContain("Note: 10 additional event(s) omitted.");
+        expect(markdown).not.toContain("routine event(s)");
+
+        // 2. Pre-load refresh() during onOpen() must not render empty state; refreshSyncStatus() preserves search input DOM
+        let resolveLoad!: (runs: SyncRunRecord[]) => void;
+        let isHistoryLoaded: boolean = false;
+        const pendingLoad: Promise<SyncRunRecord[]> = new Promise<SyncRunRecord[]>(
+            (resolve: (runs: SyncRunRecord[]) => void) => {
+                resolveLoad = resolve;
+            }
+        );
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getAbstractFileByPath: (): TFile | null => null,
+                getFiles: (): TFile[] => []
+            },
+            workspace: {
+                openLinkText: vi.fn().mockResolvedValue(undefined)
+            }
+        } as unknown as App;
+        let syncingFlag: boolean = false;
+        const mockPlugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] =>
+                isHistoryLoaded ? [backslashRun] : [],
+            get isSyncing(): boolean {
+                return syncingFlag;
+            },
+            loadSyncHistory: vi.fn(() => pendingLoad),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(
+                mockApp
+            ) as unknown as import("obsidian").WorkspaceLeaf,
+            mockPlugin
+        );
+        const openPromise: Promise<void> = view.onOpen();
+        // Calling refresh() before loadSyncHistory resolves must be a no-op
+        view.refresh();
+        expect(view.contentEl.childElementCount).toBe(0);
+
+        isHistoryLoaded = true;
+        resolveLoad([backslashRun]);
+        await openPromise;
+
+        // Omitted critical events notice must not claim errors remain complete
+        expect(view.contentEl.textContent).toContain(
+            "10 event(s) omitted to stay within per-run storage limits. Summary totals remain complete."
+        );
+        expect(view.contentEl.textContent).not.toContain(
+            "Conflicts, errors, and totals remain complete."
+        );
+
+        // refreshSyncStatus() updates only the toolbar without replacing the search input element
+        const runSearchBefore: HTMLInputElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-run-search-input"
+        );
+        expect(runSearchBefore).not.toBeNull();
+        syncingFlag = true;
+        view.refreshSyncStatus();
+        const runSearchAfter: HTMLInputElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-run-search-input"
+        );
+        expect(runSearchAfter).toBe(runSearchBefore);
+        const syncButton: HTMLButtonElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-toolbar button.mod-cta"
+        );
+        expect(syncButton?.textContent).toBe("Syncing...");
+        expect(syncButton?.disabled).toBe(true);
     });
 });

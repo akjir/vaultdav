@@ -35,7 +35,7 @@ export const MAX_SYNC_LOG_RETENTION_DAYS: number = 365;
 export const MIN_SYNC_LOG_RETENTION_DAYS: number = 1;
 
 const BARE_URL_USERINFO_REGEX: RegExp = /^[^/?#\\]+@/;
-const HTTP_URL_USERINFO_REGEX: RegExp = /^(https?:\/\/)[^/\s?#]+@/i;
+const HTTP_URL_USERINFO_REGEX: RegExp = /^(https?:\/\/)[^/\s?#\\]+@/i;
 const QUERY_OR_HASH_REGEX: RegExp = /[?#]/;
 const SECRET_ID_REGEX: RegExp = /^[a-z0-9-]+$/;
 const URL_USERINFO_REGEX: RegExp = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#\\]+@/i;
@@ -599,6 +599,7 @@ export class VaultDavSettingTab extends PluginSettingTab {
     }
 
     public hide(): void {
+        super.hide();
         this.draftRemoteBaseDir = null;
         this.draftUrl = null;
         this.draftUsername = null;

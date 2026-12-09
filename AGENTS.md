@@ -23,6 +23,7 @@
 - `src/utilities.ts`: `util.*` helper functions (server URL normalization/validation, path normalization via Obsidian `normalizePath`, conflict copy path generation/parsing, byte-size formatting, Base64 encoding, concurrency queue).
 - `src/webdav/client.ts`: WebDAV protocol client (`PROPFIND`, `GET`, `PUT`, `MKCOL`, `MOVE`, `DELETE`, Nextcloud OC-Chunked uploads, parallel `Range` downloads).
 - `src/webdav/xml_parser.ts`: Native `DOMParser` routines for WebDAV `207 Multi-Status` XML responses (`d:href`, `d:getlastmodified`, `d:getcontentlength`, `d:getetag`, `d:resourcetype`).
+- `src/sync/storage.ts`: Shared plugin persistence helpers (config-scoped path validation, parent directory creation, timestamp clamping, and null-byte padding cleanup).
 - `src/sync/state.ts`: Local metadata index persistence (`localMtime`, `remoteMtime`, `etag`, `size`, `lastSyncTime`) to track deletions (tombstones) and modifications.
 - `src/sync/history.ts`: Device-local sync history store (`<config-dir>/plugins/vaultdav/sync-history.json`) with Hybrid Tiered Retention (consecutive no-op folding, 500-event priority cap per run, configurable TTL, 100-run critical-preserving cap, 1 MB compaction ceiling).
 - `src/sync/engine.ts`: Bidirectional delta calculation, conflict resolution (`keep_both` or `newest_wins`), threshold-based chunked transfer routing, structured sync event capture, and rate-limited execution queue.

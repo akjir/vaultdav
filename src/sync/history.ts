@@ -11,6 +11,13 @@ import type {
     SyncRunTrigger
 } from "../types";
 import { util } from "../utilities";
+import {
+    ensureStoreParentDirectory,
+    MAX_SAFE_TIMESTAMP_MS,
+    resolvePluginStoreFilePath,
+    sanitizePositiveTimestamp,
+    stripNullPadding
+} from "./storage";
 
 export const CURRENT_HISTORY_VERSION: number = 1;
 export const DEFAULT_HISTORY_RETENTION_DAYS: number = 30;
@@ -36,18 +43,8 @@ const EVENT_PRIORITY_MAP: ReadonlyMap<SyncEventKind, number> = new Map<
     ["upload", 4],
     ["warning", 2]
 ]);
-const FORBIDDEN_HISTORY_SEGMENTS_LOWER: ReadonlySet<string> = new Set<string>([
-    ".ds_store",
-    ".git",
-    ".svn",
-    ".trash",
-    "desktop.ini",
-    "node_modules",
-    "thumbs.db"
-]);
 const MAX_EVENT_PRIORITY: number = 5;
 const MAX_RAW_EVENT_MESSAGE_LENGTH: number = 16_384;
-const MAX_SAFE_TIMESTAMP_MS: number = 8_640_000_000_000_000;
 const MS_PER_DAY: number = 86_400_000;
 const TEXT_ENCODER: TextEncoder = new TextEncoder();
 const HISTORY_ENVELOPE_BYTES: number = TEXT_ENCODER.encode(
@@ -511,67 +508,6 @@ function redactTruncatedUrlAuthority(text: string): string {
     return `${text.slice(0, authorityStart)}[REDACTED]`;
 }
 
-function resolveHistoryFilePath(
-    historyFilePath: string,
-    rawConfigDir: string
-): string {
-    const normalized: string = util.normalizeVaultPath(historyFilePath);
-    if (normalized === "") {
-        throw new Error(`Invalid sync history file path: ${historyFilePath}`);
-    }
-    const lower: string = normalized.toLowerCase();
-    const expectedSuffix: string = `/${util.SYNC_HISTORY_RELATIVE_PATH}`;
-
-    if (rawConfigDir !== "") {
-        const normalizedConfigDir: string = util.normalizeVaultPath(rawConfigDir);
-        if (normalizedConfigDir === "") {
-            throw new Error(
-                `Invalid sync history file path: ${historyFilePath}`
-            );
-        }
-        const configSegments: string[] = normalizedConfigDir
-            .toLowerCase()
-            .split("/");
-        for (const segment of configSegments) {
-            if (FORBIDDEN_HISTORY_SEGMENTS_LOWER.has(segment)) {
-                throw new Error(
-                    `Invalid sync history file path: ${historyFilePath}`
-                );
-            }
-        }
-        const expectedPathLower: string = util
-            .getSyncHistoryFilePath(normalizedConfigDir)
-            .toLowerCase();
-        if (
-            lower !== expectedPathLower ||
-            !util.isExcludedPath(normalized, normalizedConfigDir)
-        ) {
-            throw new Error(
-                `Invalid sync history file path: ${historyFilePath}`
-            );
-        }
-        return normalized;
-    }
-
-    if (!lower.endsWith(expectedSuffix)) {
-        throw new Error(`Invalid sync history file path: ${historyFilePath}`);
-    }
-    const prefixLower: string = lower.slice(
-        0,
-        lower.length - expectedSuffix.length
-    );
-    if (
-        prefixLower === "" ||
-        !prefixLower.startsWith(".") ||
-        prefixLower.includes("/") ||
-        FORBIDDEN_HISTORY_SEGMENTS_LOWER.has(prefixLower) ||
-        !util.isExcludedPath(normalized, "")
-    ) {
-        throw new Error(`Invalid sync history file path: ${historyFilePath}`);
-    }
-    return normalized;
-}
-
 function sanitizeEventMessage(raw: unknown): string | undefined {
     if (typeof raw !== "string") {
         return undefined;
@@ -651,18 +587,6 @@ function sanitizeNonNegativeInt(value: unknown, fallback: number = 0): number {
         value > Number.MAX_SAFE_INTEGER
     ) {
         return fallback;
-    }
-    return Math.floor(value);
-}
-
-function sanitizePositiveTimestamp(value: unknown): number {
-    if (
-        typeof value !== "number" ||
-        !Number.isFinite(value) ||
-        value <= 0 ||
-        value > MAX_SAFE_TIMESTAMP_MS
-    ) {
-        return 0;
     }
     return Math.floor(value);
 }
@@ -897,21 +821,6 @@ function sortEventsByPriority(
     return drainPriorityBuckets(buckets, events.length);
 }
 
-function stripNullPadding(raw: string): string {
-    let start: number = 0;
-    let end: number = raw.length;
-    while (start < end && raw.charCodeAt(start) === 0) {
-        start += 1;
-    }
-    while (end > start && raw.charCodeAt(end - 1) === 0) {
-        end -= 1;
-    }
-    if (start === 0 && end === raw.length) {
-        return raw;
-    }
-    return raw.slice(start, end);
-}
-
 export class SyncHistoryStore {
     private readonly adapter: DataAdapter;
     private ensureParentDirPromise: Promise<void> | null = null;
@@ -927,9 +836,12 @@ export class SyncHistoryStore {
         configDir: string = ""
     ) {
         this.adapter = adapter;
-        this.historyFilePath = resolveHistoryFilePath(
+        this.historyFilePath = resolvePluginStoreFilePath(
             historyFilePath,
-            configDir
+            configDir,
+            util.SYNC_HISTORY_RELATIVE_PATH,
+            util.getSyncHistoryFilePath,
+            "sync history"
         );
     }
 
@@ -959,16 +871,7 @@ export class SyncHistoryStore {
             return;
         }
         const task = async (): Promise<void> => {
-            const levels: string[] = util.getFolderLevels(
-                this.historyFilePath,
-                false
-            );
-            for (const folder of levels) {
-                const exists: boolean = await this.adapter.exists(folder);
-                if (!exists) {
-                    await this.adapter.mkdir(folder);
-                }
-            }
+            await ensureStoreParentDirectory(this.adapter, this.historyFilePath);
             this.isParentDirEnsured = true;
         };
         const promise: Promise<void> = task();

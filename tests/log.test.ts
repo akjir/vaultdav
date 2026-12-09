@@ -233,4 +233,43 @@ describe("log", () => {
         );
         expect(loggedObj.self).toBe("[Circular]");
     });
+
+    it("redacts credentials inside URL, Headers, Map, and Set arguments", () => {
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+        const secretUrl: URL = new URL(
+            "https://alice:top-secret@cloud.example.com/remote.php/dav"
+        );
+        const safeUrl: URL = new URL("https://cloud.example.com/remote.php/dav");
+        const headers: Headers = new Headers({
+            Authorization: "Basic YWxpY2U6c2VjcmV0",
+            "X-Trace": "https://bob:hdr-pw@cloud.example.com/dav"
+        });
+        const mapArg: Map<string, string> = new Map<string, string>([
+            ["appPassword", "map-secret-pw"],
+            ["endpoint", "https://carol:map-pw@cloud.example.com/dav"]
+        ]);
+        const setArg: Set<string> = new Set<string>([
+            "Basic c2V0OnNlY3JldA==",
+            "https://dave:set-pw@cloud.example.com/dav"
+        ]);
+
+        log.error("Container redaction", secretUrl, safeUrl, headers, mapArg, setArg);
+
+        const args: unknown[] = errorSpy.mock.calls[0] ?? [];
+        expect(args[1]).toBe("https://[REDACTED]@cloud.example.com/remote.php/dav");
+        expect(args[2]).toBe(safeUrl);
+        expect(args[3]).toEqual({
+            authorization: "[REDACTED]",
+            "x-trace": "https://[REDACTED]@cloud.example.com/dav"
+        });
+        const loggedMap: Map<unknown, unknown> = args[4] as Map<unknown, unknown>;
+        expect(loggedMap.get("appPassword")).toBe("[REDACTED]");
+        expect(loggedMap.get("endpoint")).toBe(
+            "https://[REDACTED]@cloud.example.com/dav"
+        );
+        const loggedSet: Set<unknown> = args[5] as Set<unknown>;
+        expect(loggedSet.has("Basic [REDACTED]")).toBe(true);
+        expect(loggedSet.has("https://[REDACTED]@cloud.example.com/dav")).toBe(true);
+    });
 });

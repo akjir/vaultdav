@@ -2,6 +2,7 @@ import type { DataWriteOptions, ListedFiles, Stat, Vault } from "obsidian";
 import { formatTransferProgress, log, redactSensitiveText } from "../log";
 import type {
     ConflictOutcome,
+    DownloadedFile,
     LocalItem,
     ProgressReporter,
     RemoteItem,
@@ -25,6 +26,7 @@ const DEFAULT_CHUNKING_THRESHOLD_MB: number = 90;
 const MAX_CHUNKED_FILE_SIZE_BYTES: number = 1024 * 1024 * 1024;
 const MAX_CHUNKING_THRESHOLD_MB: number = 512;
 const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: number = 5 * 1024 * 1024;
+const STATE_CHECKPOINT_INTERVAL: number = 25;
 const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
 const TRANSFER_CONCURRENCY: number = 4;
 const WALK_STAT_CONCURRENCY: number = 5;
@@ -192,6 +194,39 @@ export function buildSyncPlan(
     );
 
     const keptFolders: Set<string> = new Set<string>();
+    const typeConflictPaths: Set<string> = new Set<string>();
+    const typeConflictLower: Set<string> = new Set<string>();
+    for (const candidatePath of allPathsSet) {
+        const localItem: LocalItem | undefined = localMap.get(candidatePath);
+        const remoteItem: RemoteItem | undefined = remoteMap.get(candidatePath);
+        if (
+            (localItem !== undefined &&
+                remoteItem !== undefined &&
+                localItem.isDirectory !== remoteItem.isDirectory) ||
+            (localItem !== undefined &&
+                !localItem.isDirectory &&
+                directoryPaths.has(candidatePath)) ||
+            (remoteItem !== undefined &&
+                !remoteItem.isDirectory &&
+                directoryPaths.has(candidatePath))
+        ) {
+            typeConflictPaths.add(candidatePath);
+            typeConflictLower.add(candidatePath.toLowerCase());
+        }
+    }
+    const hasTypeConflictAncestor = (candidatePath: string): boolean => {
+        if (typeConflictLower.size === 0) {
+            return false;
+        }
+        let parent: string = getNormalizedParentPath(candidatePath);
+        while (parent !== "") {
+            if (typeConflictLower.has(parent.toLowerCase())) {
+                return true;
+            }
+            parent = getNormalizedParentPath(parent);
+        }
+        return false;
+    };
     const actions: SyncAction[] = [];
 
     const markParentKept = (path: string): void => {
@@ -209,13 +244,24 @@ export function buildSyncPlan(
         const state: SyncStateRecord | undefined = stateMap.get(path);
         const depth: number = depthByPath.get(path) ?? countNormalizedPathDepth(path);
 
-        if (
-            (local !== undefined &&
-                remote !== undefined &&
-                local.isDirectory !== remote.isDirectory) ||
-            (local !== undefined && !local.isDirectory && directoryPaths.has(path)) ||
-            (remote !== undefined && !remote.isDirectory && directoryPaths.has(path))
-        ) {
+        if (hasTypeConflictAncestor(path)) {
+            markParentKept(path);
+            actions.push({
+                depth,
+                isDirectory:
+                    directoryPaths.has(path) ||
+                    Boolean(local?.isDirectory) ||
+                    Boolean(remote?.isDirectory) ||
+                    (local === undefined &&
+                        remote === undefined &&
+                        Boolean(state?.isDirectory)),
+                path,
+                type: "noop"
+            });
+            continue;
+        }
+
+        if (typeConflictPaths.has(path)) {
             const msg: string = `Skipping path with file/directory type conflict: ${path}`;
             log.warn(msg);
             warnings.push({
@@ -277,7 +323,7 @@ export function buildSyncPlan(
                 markParentKept(path);
                 actions.push({ depth, isDirectory: true, path, type: "noop" });
             } else if (local !== undefined && remote === undefined) {
-                if (state === undefined) {
+                if (state === undefined || !state.isDirectory) {
                     markParentKept(path);
                     actions.push({
                         depth,
@@ -294,7 +340,7 @@ export function buildSyncPlan(
                     });
                 }
             } else if (local === undefined && remote !== undefined) {
-                if (state === undefined) {
+                if (state === undefined || !state.isDirectory) {
                     markParentKept(path);
                     actions.push({
                         depth,
@@ -345,8 +391,6 @@ export function buildSyncPlan(
                     actions.push({ depth, isDirectory: false, path, type: "upload" });
                 } else if (!localMod && remoteMod) {
                     actions.push({ depth, isDirectory: false, path, type: "download" });
-                } else if (isMetadataEqual(local, remote)) {
-                    actions.push({ depth, isDirectory: false, path, type: "noop" });
                 } else {
                     const conflictCopyPath: string = util.getConflictPath(
                         path,
@@ -515,7 +559,20 @@ export function isRemoteModified(remote: RemoteItem, state: SyncStateRecord): bo
 }
 
 function normalizeRemoteTargetKey(target: string): string {
-    return target.trim().replace(TRAILING_SLASHES_REGEX, "").toLowerCase();
+    const trimmed: string = target.trim().replace(TRAILING_SLASHES_REGEX, "");
+    if (trimmed === "") {
+        return "";
+    }
+    try {
+        const parsed: URL = new URL(trimmed);
+        const cleanPath: string = parsed.pathname.replace(
+            TRAILING_SLASHES_REGEX,
+            ""
+        );
+        return `${parsed.origin.toLowerCase()}${cleanPath}`;
+    } catch {
+        return trimmed;
+    }
 }
 
 function resolveCanonicalPath(
@@ -793,7 +850,7 @@ export class SyncEngine {
         fileIndex: number,
         totalFiles: number,
         remoteEtag?: string
-    ): Promise<ArrayBuffer> {
+    ): Promise<DownloadedFile> {
         if (
             Number.isFinite(remoteSize) &&
             remoteSize > MAX_CHUNKED_FILE_SIZE_BYTES
@@ -831,7 +888,11 @@ export class SyncEngine {
                     `Download refused on oversized file (${chunkedBuffer.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${progressLabelPath}`
                 );
             }
-            return chunkedBuffer;
+            return {
+                content: chunkedBuffer,
+                etag: util.normalizeEtag(remoteEtag),
+                mtime: 0
+            };
         }
         if (this.progressReporter !== null) {
             this.progressReporter.reportProgress(
@@ -843,14 +904,20 @@ export class SyncEngine {
                 )
             );
         }
-        const downloadedBuffer: ArrayBuffer =
-            await this.client.downloadFile(remoteDownloadPath);
-        if (downloadedBuffer.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
+        const downloaded: DownloadedFile =
+            typeof this.client.downloadFileWithMetadata === "function"
+                ? await this.client.downloadFileWithMetadata(remoteDownloadPath)
+                : {
+                      content: await this.client.downloadFile(remoteDownloadPath),
+                      etag: "",
+                      mtime: 0
+                  };
+        if (downloaded.content.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
             throw new Error(
-                `Download refused on oversized file (${downloadedBuffer.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${progressLabelPath}`
+                `Download refused on oversized file (${downloaded.content.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${progressLabelPath}`
             );
         }
-        return downloadedBuffer;
+        return downloaded;
     }
 
     public async executeConflict(
@@ -942,7 +1009,7 @@ export class SyncEngine {
         const remoteDownloadPath: string =
             util.normalizeVaultPath(remote.path) || normalizedPath;
 
-        const [localBuffer, remoteBuffer]: [ArrayBuffer, ArrayBuffer] =
+        const [localBuffer, downloadedRemote]: [ArrayBuffer, DownloadedFile] =
             await Promise.all([
                 this.vault.adapter.readBinary(localReadPath),
                 this.downloadContent(
@@ -954,6 +1021,15 @@ export class SyncEngine {
                     remote.etag
                 )
             ]);
+        const remoteBuffer: ArrayBuffer = downloadedRemote.content;
+        const effectiveRemoteEtag: string =
+            downloadedRemote.etag !== ""
+                ? downloadedRemote.etag
+                : util.normalizeEtag(remote.etag);
+        const effectiveRemoteMtime: number =
+            downloadedRemote.mtime > 0
+                ? downloadedRemote.mtime
+                : util.toSecondPrecision(remote.mtime);
 
         if (
             localBuffer.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES ||
@@ -969,12 +1045,12 @@ export class SyncEngine {
             util.areArrayBuffersEqual(localBuffer, remoteBuffer)
         ) {
             this.stateStore.upsertRecord({
-                etag: util.normalizeEtag(remote.etag),
+                etag: effectiveRemoteEtag,
                 isDirectory: false,
                 lastSyncTime: now,
                 localMtime: util.toSecondPrecision(local.mtime),
                 path: normalizedPath,
-                remoteMtime: util.toSecondPrecision(remote.mtime),
+                remoteMtime: effectiveRemoteMtime,
                 size: remoteBuffer.byteLength
             });
             return {
@@ -1067,9 +1143,8 @@ export class SyncEngine {
             size: localBuffer.byteLength
         });
 
-        const safeRemoteMtime: number = util.toSecondPrecision(remote.mtime);
         const mainWriteOptions: DataWriteOptions | undefined =
-            buildWriteOptions(safeRemoteMtime);
+            buildWriteOptions(effectiveRemoteMtime);
         await this.vault.adapter.writeBinary(
             localReadPath,
             remoteBuffer,
@@ -1079,15 +1154,15 @@ export class SyncEngine {
         const resolvedMainMtime: number =
             mainStat !== null && Number.isFinite(mainStat.mtime) && mainStat.mtime > 0
                 ? util.toSecondPrecision(mainStat.mtime)
-                : safeRemoteMtime;
+                : effectiveRemoteMtime;
 
         this.stateStore.upsertRecord({
-            etag: util.normalizeEtag(remote.etag),
+            etag: effectiveRemoteEtag,
             isDirectory: false,
             lastSyncTime: now,
             localMtime: resolvedMainMtime,
             path: normalizedPath,
-            remoteMtime: safeRemoteMtime,
+            remoteMtime: effectiveRemoteMtime,
             size: remoteBuffer.byteLength
         });
         return {
@@ -1122,7 +1197,7 @@ export class SyncEngine {
                 : normalizedPath;
         const remoteSize: number =
             remote !== undefined && Number.isFinite(remote.size) ? remote.size : 0;
-        const content: ArrayBuffer = await this.downloadContent(
+        const downloaded: DownloadedFile = await this.downloadContent(
             remoteDownloadPath,
             normalizedPath,
             remoteSize,
@@ -1130,6 +1205,7 @@ export class SyncEngine {
             totalFiles,
             remote?.etag
         );
+        const content: ArrayBuffer = downloaded.content;
         const localWritePath: string = resolveLocalWritePath(
             normalizedPath,
             localMap,
@@ -1141,7 +1217,14 @@ export class SyncEngine {
             await this.createLocalDirectory(parentDir, parentFsDir);
         }
 
-        const targetMtime: number = util.toSecondPrecision(remote?.mtime ?? now);
+        const targetMtime: number =
+            downloaded.mtime > 0
+                ? downloaded.mtime
+                : util.toSecondPrecision(remote?.mtime ?? now);
+        const effectiveEtag: string =
+            downloaded.etag !== ""
+                ? downloaded.etag
+                : util.normalizeEtag(remote?.etag);
         const writeOptions: DataWriteOptions | undefined =
             buildWriteOptions(targetMtime);
         await this.vault.adapter.writeBinary(
@@ -1158,7 +1241,7 @@ export class SyncEngine {
                 : targetMtime;
 
         this.stateStore.upsertRecord({
-            etag: util.normalizeEtag(remote?.etag),
+            etag: effectiveEtag,
             isDirectory: false,
             lastSyncTime: now,
             localMtime: resolvedLocalMtime,
@@ -1652,6 +1735,18 @@ export class SyncEngine {
                 a.type === "conflict"
         );
         const totalFiles: number = transfers.length;
+        let completedTransfers: number = 0;
+        let savedAtCompletedCount: number = 0;
+        const maybeCheckpointState = async (): Promise<void> => {
+            completedTransfers += 1;
+            if (
+                completedTransfers - savedAtCompletedCount >=
+                STATE_CHECKPOINT_INTERVAL
+            ) {
+                savedAtCompletedCount = completedTransfers;
+                await this.stateStore.save();
+            }
+        };
         const transferTasks: Array<() => Promise<void>> = transfers.map(
             (action: SyncAction, index: number) => async (): Promise<void> => {
                 const fileIndex: number = index + 1;
@@ -1680,6 +1775,7 @@ export class SyncEngine {
                             path: normalizedTransferPath,
                             size: uploadedSize
                         });
+                        await maybeCheckpointState();
                     } else if (action.type === "download") {
                         const downloadedSize: number = await this.executeDownload(
                             action.path,
@@ -1702,6 +1798,7 @@ export class SyncEngine {
                             path: normalizedTransferPath,
                             size: downloadedSize
                         });
+                        await maybeCheckpointState();
                     } else if (action.type === "conflict") {
                         const outcome: ConflictOutcome | null =
                             await this.executeConflict(
@@ -1746,6 +1843,7 @@ export class SyncEngine {
                                     outcome.conflictCopyPath;
                             }
                             events.push(conflictEvent);
+                            await maybeCheckpointState();
                         }
                     }
                 } catch (err: unknown) {
@@ -1799,8 +1897,18 @@ export class SyncEngine {
             );
         }
         const localReadPath: string = resolveLocalFsPath(normalizedPath, local);
+        const preReadStat: Stat | null =
+            typeof this.vault.adapter.stat === "function"
+                ? await this.vault.adapter.stat(localReadPath)
+                : null;
         const content: ArrayBuffer = await this.vault.adapter.readBinary(localReadPath);
-        const localMtime: number = util.toSecondPrecision(local?.mtime ?? now);
+        const rawLocalMtime: number =
+            preReadStat !== null &&
+            Number.isFinite(preReadStat.mtime) &&
+            preReadStat.mtime > 0
+                ? preReadStat.mtime
+                : (local?.mtime ?? now);
+        const localMtime: number = util.toSecondPrecision(rawLocalMtime);
         const remoteUploadPath: string = resolveRemotePathCasing(
             normalizedPath,
             remoteMap,
@@ -1977,6 +2085,16 @@ export class SyncEngine {
             const candidates: WalkStatCandidate[] = [];
             for (const listed of batchLists) {
                 for (const folderRaw of listed.folders) {
+                    if (folderRaw.trim() !== folderRaw) {
+                        const msg: string = `Skipping local folder with leading or trailing whitespace: ${folderRaw}`;
+                        log.warn(msg);
+                        warnings?.push({
+                            isDirectory: true,
+                            kind: "warning",
+                            message: msg
+                        });
+                        continue;
+                    }
                     const folderPath: string = util.normalizeVaultPath(folderRaw);
                     const depth: number = countNormalizedPathDepth(folderPath);
                     if (
@@ -2013,6 +2131,16 @@ export class SyncEngine {
                 }
 
                 for (const fileRaw of listed.files) {
+                    if (fileRaw.trim() !== fileRaw) {
+                        const msg: string = `Skipping local file with leading or trailing whitespace: ${fileRaw}`;
+                        log.warn(msg);
+                        warnings?.push({
+                            isDirectory: false,
+                            kind: "warning",
+                            message: msg
+                        });
+                        continue;
+                    }
                     const filePath: string = util.normalizeVaultPath(fileRaw);
                     const depth: number = countNormalizedPathDepth(filePath);
                     if (

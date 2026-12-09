@@ -197,6 +197,12 @@ function sanitizeLogValue(
     if (arg instanceof Date || arg instanceof RegExp) {
         return { changed: false, value: arg };
     }
+    if (arg instanceof URL) {
+        const redactedHref: string = redactSensitiveText(arg.href);
+        return redactedHref !== arg.href
+            ? { changed: true, value: redactedHref }
+            : { changed: false, value: arg };
+    }
     if (seen.has(arg)) {
         return { changed: true, value: "[Circular]" };
     }
@@ -206,6 +212,69 @@ function sanitizeLogValue(
 
     seen.add(arg);
     try {
+        if (typeof Headers !== "undefined" && arg instanceof Headers) {
+            let changed: boolean = false;
+            const sanitizedHeaders: Record<string, string> = {};
+            arg.forEach((val: string, key: string): void => {
+                const lowerKey: string = key.toLowerCase();
+                if (SENSITIVE_LOG_KEYS_LOWER.has(lowerKey)) {
+                    changed = true;
+                    sanitizedHeaders[lowerKey] = "[REDACTED]";
+                } else {
+                    const redactedVal: string = redactSensitiveText(val);
+                    if (redactedVal !== val) {
+                        changed = true;
+                    }
+                    sanitizedHeaders[lowerKey] = redactedVal;
+                }
+            });
+            return { changed, value: changed ? sanitizedHeaders : arg };
+        }
+
+        if (arg instanceof Map) {
+            let changed: boolean = false;
+            const sanitizedMap: Map<unknown, unknown> = new Map<
+                unknown,
+                unknown
+            >();
+            for (const [key, val] of arg.entries()) {
+                const sanitizedKey: { changed: boolean; value: unknown } =
+                    sanitizeLogValue(key, seen, depth + 1);
+                if (sanitizedKey.changed) {
+                    changed = true;
+                }
+                if (
+                    typeof key === "string" &&
+                    SENSITIVE_LOG_KEYS_LOWER.has(key.toLowerCase())
+                ) {
+                    changed = true;
+                    sanitizedMap.set(sanitizedKey.value, "[REDACTED]");
+                } else {
+                    const sanitizedVal: { changed: boolean; value: unknown } =
+                        sanitizeLogValue(val, seen, depth + 1);
+                    if (sanitizedVal.changed) {
+                        changed = true;
+                    }
+                    sanitizedMap.set(sanitizedKey.value, sanitizedVal.value);
+                }
+            }
+            return { changed, value: changed ? sanitizedMap : arg };
+        }
+
+        if (arg instanceof Set) {
+            let changed: boolean = false;
+            const sanitizedSet: Set<unknown> = new Set<unknown>();
+            for (const item of arg.values()) {
+                const sanitizedItem: { changed: boolean; value: unknown } =
+                    sanitizeLogValue(item, seen, depth + 1);
+                if (sanitizedItem.changed) {
+                    changed = true;
+                }
+                sanitizedSet.add(sanitizedItem.value);
+            }
+            return { changed, value: changed ? sanitizedSet : arg };
+        }
+
         if (arg instanceof Error) {
             const redactedMessage: string = redactSensitiveText(arg.message);
             const redactedStack: string | undefined =

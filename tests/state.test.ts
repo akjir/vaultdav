@@ -802,4 +802,33 @@ describe("SyncStateStore", () => {
         expect(tamperedData.remoteTarget).toBeUndefined();
         expect(reloaded.getRemoteTarget()).toBe("");
     });
+
+    it("rejects oversized sync state files via adapter.stat() before calling adapter.read()", async () => {
+        let readCalled: boolean = false;
+        const adapter: DataAdapter = {
+            exists: async (): Promise<boolean> => true,
+            mkdir: async (): Promise<void> => undefined,
+            read: async (): Promise<string> => {
+                readCalled = true;
+                return "{}";
+            },
+            stat: async (): Promise<{ ctime: number; mtime: number; size: number; type: "file" }> => ({
+                ctime: 1000,
+                mtime: 1000,
+                size: 50 * 1024 * 1024 + 1,
+                type: "file"
+            }),
+            write: async (): Promise<void> => undefined
+        } as unknown as DataAdapter;
+
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const loaded: SyncStateData = await store.load();
+        expect(readCalled).toBe(false);
+        expect(loaded.records).toEqual({});
+        expect(store.getRemoteTarget()).toBe("");
+    });
 });

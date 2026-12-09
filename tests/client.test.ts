@@ -1721,5 +1721,99 @@ describe("WebDavClient", () => {
             util.encodeBasicAuth("alice", DEFAULT_TEST_SETTINGS.appPassword)
         );
     });
+
+    it("extracts ETag and Last-Modified in downloadFileWithMetadata(), enforces default request timeouts, and cleans up staging dir on PUT timeout even when path contains 'WebDAV MOVE'", async () => {
+        const client: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                chunkSizeMB: 0.000002
+            },
+            0,
+            ".obsidian"
+        );
+
+        // 1. downloadFileWithMetadata extracts normalized ETag and second-precision Last-Modified
+        const bodyBytes: ArrayBuffer = new TextEncoder().encode("fresh-body").buffer;
+        vi.spyOn(obsidian, "requestUrl").mockImplementationOnce(
+            (): RequestUrlResponsePromise =>
+                createMockResponse(
+                    200,
+                    "",
+                    {
+                        ETag: 'W/"etag-fresh"',
+                        "Last-Modified": "Mon, 14 Oct 2026 19:51:31 GMT"
+                    },
+                    bodyBytes
+                )
+        );
+        const metaResult = await client.downloadFileWithMetadata("Notes/Fresh.md");
+        expect(new TextDecoder().decode(metaResult.content)).toBe("fresh-body");
+        expect(metaResult.etag).toBe("etag-fresh");
+        expect(metaResult.mtime).toBe(Date.UTC(2026, 9, 14, 19, 51, 31));
+
+        // 2. PUT chunk timeout on a path containing "WebDAV MOVE" still cleans up transfer staging directory
+        let deletedStagingUrl: string = "";
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                if (param.method === "MKCOL") {
+                    return createMockResponse(201);
+                }
+                if (param.method === "PUT") {
+                    const rejected: Promise<RequestUrlResponse> = Promise.reject(
+                        new Error(
+                            "WebDAV PUT Notes/WebDAV MOVE.bin timed out after 60000ms"
+                        )
+                    );
+                    const noopRej = Promise.reject(new Error("timeout"));
+                    void noopRej.catch(() => undefined);
+                    return Object.assign(rejected, {
+                        arrayBuffer: noopRej as Promise<ArrayBuffer>,
+                        json: noopRej,
+                        text: noopRej as Promise<string>
+                    });
+                }
+                if (param.method === "DELETE") {
+                    deletedStagingUrl = param.url;
+                    return createMockResponse(204);
+                }
+                return createMockResponse(204);
+            }
+        );
+        await expect(
+            client.uploadFileChunked(
+                "Notes/WebDAV MOVE.bin",
+                new Uint8Array([1, 2, 3, 4]).buffer,
+                1728928291000
+            )
+        ).rejects.toThrow(/timed out after/);
+        expect(deletedStagingUrl).toContain("/remote.php/dav/uploads/alice/");
+
+        // 3. Standard PROPFIND without explicit timeoutMs still times out via default request timeout
+        vi.useFakeTimers();
+        try {
+            vi.spyOn(obsidian, "requestUrl").mockImplementation(
+                (): RequestUrlResponsePromise => {
+                    const pending: Promise<RequestUrlResponse> = new Promise<RequestUrlResponse>(
+                        () => undefined
+                    );
+                    return Object.assign(pending, {
+                        arrayBuffer: new Promise<ArrayBuffer>(() => undefined),
+                        json: new Promise<unknown>(() => undefined),
+                        text: new Promise<string>(() => undefined)
+                    });
+                }
+            );
+            const statPromise = client.statRemote("Notes/Hanging.md", false);
+            const rejectionAssertion = expect(statPromise).rejects.toThrow(
+                /timed out after 30000ms/
+            );
+            await vi.advanceTimersByTimeAsync(150_000);
+            await rejectionAssertion;
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 });
 

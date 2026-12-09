@@ -107,12 +107,13 @@ const MARKDOWN_INLINE_ESCAPES: ReadonlyMap<string, string> = new Map<
 >([
     ["<", "&lt;"],
     [">", "&gt;"],
+    ["\\", "\\\\"],
     ["[[", "\\[\\["],
     ["](", "\\]("],
     ["][", "\\]["],
     ["]]", "\\]\\]"]
 ]);
-const MARKDOWN_INLINE_TOKEN_REGEX: RegExp = /\[\[|\]\]|\]\(|\]\[|[<>]/g;
+const MARKDOWN_INLINE_TOKEN_REGEX: RegExp = /\\|\[\[|\]\]|\]\(|\]\[|[<>]/g;
 const MAX_SAFE_TIMESTAMP_MS: number = 8_640_000_000_000_000;
 const RUN_FILTER_CHIPS: ReadonlyArray<RunFilterChipSpec> = Object.freeze([
     { id: "all", label: "All" },
@@ -395,11 +396,12 @@ export function formatDuration(durationMs: number): string {
         return `${safeMs} ms`;
     }
     const totalSeconds: number = safeMs / 1000;
-    if (totalSeconds < 60) {
+    if (totalSeconds < 59.95) {
         return `${totalSeconds.toFixed(1)} s`;
     }
-    const minutes: number = Math.floor(totalSeconds / 60);
-    const seconds: number = Math.round(totalSeconds % 60);
+    const roundedSeconds: number = Math.round(totalSeconds);
+    const minutes: number = Math.floor(roundedSeconds / 60);
+    const seconds: number = roundedSeconds % 60;
     return `${minutes}m ${seconds}s`;
 }
 
@@ -508,9 +510,11 @@ export function formatRunSummaryMarkdown(
             truncatedEvents
         );
         if (totalOmittedEvents > 0) {
+            const omittedCritical: boolean =
+                truncatedEvents > 0 || hasOmittedCriticalEvents(run);
             lines.push(
                 "",
-                truncatedEvents > 0
+                omittedCritical
                     ? `Note: ${totalOmittedEvents} additional event(s) omitted.`
                     : `Note: ${totalOmittedEvents} additional routine event(s) omitted.`
             );
@@ -702,6 +706,17 @@ function getRunStatusMeta(run: SyncRunRecord): {
         return { badgeCls: "vaultdav-log-badge-muted", label: "No changes" };
     }
     return { badgeCls: "vaultdav-log-badge-success", label: "Synced" };
+}
+
+function hasOmittedCriticalEvents(run: SyncRunRecord): boolean {
+    const displayedCritical: number =
+        countFilterMatches(run.events, "conflicts") +
+        countFilterMatches(run.events, "issues");
+    const summaryCritical: number = addSafeBytes(
+        addSafeBytes(run.summary.conflictsResolved, run.summary.errors),
+        run.summary.warnings
+    );
+    return displayedCritical < summaryCritical;
 }
 
 function isVaultFileHandle(
@@ -928,6 +943,7 @@ export class SyncLogView extends ItemView {
     private detailsSectionEl: HTMLElement | null = null;
     private eventSearchQuery: string = "";
     private filteredRunsCache: SyncRunRecord[] = [];
+    private hasLoadedInitialHistory: boolean = false;
     private historyCountEl: HTMLElement | null = null;
     private isClearingHistory: boolean = false;
     private isViewOpen: boolean = false;
@@ -1033,19 +1049,10 @@ export class SyncLogView extends ItemView {
         if (!this.isViewOpen || this.lifecycleVersion !== clearVersion) {
             return;
         }
-        this.isClearingHistory = false;
-        this.confirmingClear = false;
-        this.selectedRunId = null;
-        this.lastLatestRunId = null;
-        this.activeRunFilter = "all";
-        this.runSearchQuery = "";
-        this.activeEventFilter = "all";
-        this.eventSearchQuery = "";
-        this.visibleConflictLimit = CONFLICT_PAGE_SIZE;
-        this.visibleEventLimit = EVENT_PAGE_SIZE;
-        this.visibleRunLimit = RUN_PAGE_SIZE;
+        if (this.isClearingHistory) {
+            this.resetForHistoryClear();
+        }
         log.notify("Sync history cleared.");
-        this.render();
     }
 
     private async handleCopySummary(
@@ -1156,6 +1163,7 @@ export class SyncLogView extends ItemView {
 
     public async onClose(): Promise<void> {
         this.isViewOpen = false;
+        this.hasLoadedInitialHistory = false;
         this.lifecycleVersion += 1;
         this.confirmingClear = false;
         this.isClearingHistory = false;
@@ -1169,6 +1177,7 @@ export class SyncLogView extends ItemView {
 
     public async onOpen(): Promise<void> {
         this.isViewOpen = true;
+        this.hasLoadedInitialHistory = false;
         this.lifecycleVersion += 1;
         const openVersion: number = this.lifecycleVersion;
         this.contentEl.classList.add("vaultdav-log");
@@ -1180,14 +1189,22 @@ export class SyncLogView extends ItemView {
         if (!this.isViewOpen || this.lifecycleVersion !== openVersion) {
             return;
         }
+        this.hasLoadedInitialHistory = true;
         this.render();
     }
 
     public refresh(): void {
-        if (!this.isViewOpen) {
+        if (!this.isViewOpen || !this.hasLoadedInitialHistory) {
             return;
         }
         this.render();
+    }
+
+    public refreshSyncStatus(): void {
+        if (!this.isViewOpen || !this.hasLoadedInitialHistory) {
+            return;
+        }
+        this.renderToolbar();
     }
 
     private render(): void {
@@ -1697,9 +1714,14 @@ export class SyncLogView extends ItemView {
                 }
             }
             if (!selectedRun.detailsPruned && selectedRun.omittedEvents > 0) {
+                const omissionText: string = hasOmittedCriticalEvents(
+                    selectedRun
+                )
+                    ? `${selectedRun.omittedEvents} event(s) omitted to stay within per-run storage limits. Summary totals remain complete.`
+                    : `${selectedRun.omittedEvents} routine event(s) omitted to stay within per-run storage limits. Conflicts, errors, and totals remain complete.`;
                 eventsList.createDiv({
                     cls: "vaultdav-log-notice-box",
-                    text: `${selectedRun.omittedEvents} routine event(s) omitted to stay within per-run storage limits. Conflicts, errors, and totals remain complete.`
+                    text: omissionText
                 });
             }
         };
@@ -2016,6 +2038,23 @@ export class SyncLogView extends ItemView {
                     this.renderToolbar();
                 });
             }
+        }
+    }
+
+    public resetForHistoryClear(): void {
+        this.isClearingHistory = false;
+        this.confirmingClear = false;
+        this.selectedRunId = null;
+        this.lastLatestRunId = null;
+        this.activeRunFilter = "all";
+        this.runSearchQuery = "";
+        this.activeEventFilter = "all";
+        this.eventSearchQuery = "";
+        this.visibleConflictLimit = CONFLICT_PAGE_SIZE;
+        this.visibleEventLimit = EVENT_PAGE_SIZE;
+        this.visibleRunLimit = RUN_PAGE_SIZE;
+        if (this.isViewOpen && this.hasLoadedInitialHistory) {
+            this.render();
         }
     }
 

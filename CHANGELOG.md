@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Prevent unintended deletions under file-versus-folder type conflicts, when replacing a deleted file with a new empty folder, and when changing only the letter case of the remote base directory.
+- Resolve concurrent edits occurring within the same second with equal file size without silently diverging, and record actual server response metadata during downloads and pre-read local timestamps during uploads.
+- Enforce request timeouts across all WebDAV operations, checkpoint local sync state during large transfer batches, and clean up failed chunked uploads reliably regardless of file names.
+- Skip local files and folders with leading or trailing whitespace with a warning instead of failing with missing-file errors.
+- Harden server URL validation, Markdown summary exports, log credential redaction, and oversized state file protection.
+- Improve sync log view duration and byte-size formatting, omitted-event notices, live toolbar updates, multi-pane history clearing, and plugin unload lifecycle handling.
+
 ## [1.3.0] - 2026-11-24
 
 ### Added

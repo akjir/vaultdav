@@ -57,7 +57,7 @@ On desktop, the status bar displays live transfer progress and stays clickable w
 - Supports Desktop, Android, and iOS on Obsidian 1.13.2 or newer with zero runtime dependencies.
 - Apple iOS blocks self-signed TLS certificates in Obsidian. Use a valid CA-signed HTTPS certificate (for example, Let's Encrypt) when syncing from iOS.
 - Communicates only with the configured Nextcloud server (`https://` by default, or `http://` when explicitly specified). Sends no telemetry or third-party requests.
-- Stores the app password per device in Obsidian SecretStorage, never in plaintext in `<config-dir>/plugins/vaultdav/data.json`. Legacy plaintext passwords migrate automatically on load.
+- Stores the app password per device in Obsidian SecretStorage, never in plaintext in `<config-dir>/plugins/vaultdav/data.json`.
 
 ## Development
 

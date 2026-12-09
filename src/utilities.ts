@@ -356,11 +356,13 @@ export function formatByteSize(bytes: number): string {
     if (bytes < kb) {
         return `${Math.floor(bytes)} B`;
     }
-    if (bytes < mb) {
-        return `${(bytes / kb).toFixed(1)} KB`;
+    const kbValue: number = bytes / kb;
+    if (bytes < mb && Number(kbValue.toFixed(1)) < 1024) {
+        return `${kbValue.toFixed(1)} KB`;
     }
-    if (bytes < gb) {
-        return `${(bytes / mb).toFixed(1)} MB`;
+    const mbValue: number = bytes / mb;
+    if (bytes < gb && Number(mbValue.toFixed(1)) < 1024) {
+        return `${mbValue.toFixed(1)} MB`;
     }
     return `${(bytes / gb).toFixed(2)} GB`;
 }

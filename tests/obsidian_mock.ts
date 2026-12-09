@@ -94,6 +94,88 @@ export class BaseComponent {
     }
 }
 
+export class Component {
+    public children: Component[] = [];
+    public cleanups: Array<() => unknown> = [];
+    public loaded: boolean = false;
+
+    public addChild<T extends Component>(component: T): T {
+        if (!this.children.includes(component)) {
+            this.children.push(component);
+        }
+        if (this.loaded) {
+            component.load();
+        }
+        return component;
+    }
+
+    public load(): void {
+        if (this.loaded) {
+            return;
+        }
+        this.loaded = true;
+        this.onload();
+        for (const child of [...this.children]) {
+            child.load();
+        }
+    }
+
+    public onload(): void {
+        // Mock implementation.
+    }
+
+    public onunload(): void {
+        // Mock implementation.
+    }
+
+    public register(cb: () => unknown): void {
+        this.cleanups.push(cb);
+    }
+
+    public registerDomEvent(
+        el: HTMLElement,
+        type: string,
+        callback: (evt: Event) => unknown
+    ): void {
+        el.addEventListener(type, callback);
+        this.register((): void => {
+            el.removeEventListener(type, callback);
+        });
+    }
+
+    public registerInterval(id: number): number {
+        this.register((): void => {
+            window.clearInterval(id);
+        });
+        return id;
+    }
+
+    public removeChild<T extends Component>(component: T): T {
+        const index: number = this.children.indexOf(component);
+        if (index !== -1) {
+            this.children.splice(index, 1);
+        }
+        component.unload();
+        return component;
+    }
+
+    public unload(): void {
+        if (!this.loaded) {
+            return;
+        }
+        this.loaded = false;
+        while (this.children.length > 0) {
+            const child: Component | undefined = this.children.pop();
+            child?.unload();
+        }
+        while (this.cleanups.length > 0) {
+            const cleanup: (() => unknown) | undefined = this.cleanups.pop();
+            cleanup?.();
+        }
+        this.onunload();
+    }
+}
+
 export class WorkspaceLeaf {
     public app: unknown;
     public view: unknown = null;
@@ -158,11 +240,12 @@ export class Notice {
     }
 }
 
-export class Plugin {
+export class Plugin extends Component {
     public app: unknown;
     public manifest: unknown;
 
     public constructor(app: unknown, manifest: unknown) {
+        super();
         this.app = app;
         this.manifest = manifest;
     }
@@ -193,18 +276,6 @@ export class Plugin {
 
     public async loadData(): Promise<unknown> {
         return {};
-    }
-
-    public registerDomEvent(
-        el: HTMLElement,
-        type: string,
-        callback: (evt: Event) => unknown
-    ): void {
-        el.addEventListener(type, callback);
-    }
-
-    public registerInterval(id: number): number {
-        return id;
     }
 
     public registerView(

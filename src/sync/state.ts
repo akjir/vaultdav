@@ -1,19 +1,15 @@
-import type { DataAdapter } from "obsidian";
+import type { DataAdapter, Stat } from "obsidian";
 import { log } from "../log";
 import type { SyncStateData, SyncStateRecord } from "../types";
 import { MAX_FILE_SIZE_BYTES, util } from "../utilities";
+import {
+    ensureStoreParentDirectory,
+    resolvePluginStoreFilePath,
+    sanitizePositiveTimestamp,
+    stripNullPadding
+} from "./storage";
 
 const CURRENT_STATE_VERSION: number = 1;
-const FORBIDDEN_STATE_SEGMENTS_LOWER: ReadonlySet<string> = new Set<string>([
-    ".ds_store",
-    ".git",
-    ".svn",
-    ".trash",
-    "desktop.ini",
-    "node_modules",
-    "thumbs.db"
-]);
-const MAX_SAFE_TIMESTAMP_MS: number = 8_640_000_000_000_000;
 const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
 
 function cloneRecord(record: SyncStateRecord): SyncStateRecord {
@@ -40,75 +36,6 @@ function cloneRecordMap(
 
 function createRecordMap(): Record<string, SyncStateRecord> {
     return Object.create(null) as Record<string, SyncStateRecord>;
-}
-
-function resolveStateFilePath(
-    stateFilePath: string,
-    rawConfigDir: string
-): string {
-    const normalized: string = util.normalizeVaultPath(stateFilePath);
-    if (normalized === "") {
-        throw new Error(`Invalid sync state file path: ${stateFilePath}`);
-    }
-    const lower: string = normalized.toLowerCase();
-    const expectedSuffix: string = `/${util.SYNC_STATE_RELATIVE_PATH}`;
-
-    if (rawConfigDir !== "") {
-        const normalizedConfigDir: string = util.normalizeVaultPath(rawConfigDir);
-        if (normalizedConfigDir === "") {
-            throw new Error(`Invalid sync state file path: ${stateFilePath}`);
-        }
-        const configSegments: string[] = normalizedConfigDir
-            .toLowerCase()
-            .split("/");
-        for (const segment of configSegments) {
-            if (FORBIDDEN_STATE_SEGMENTS_LOWER.has(segment)) {
-                throw new Error(
-                    `Invalid sync state file path: ${stateFilePath}`
-                );
-            }
-        }
-        const expectedPathLower: string = util
-            .getSyncStateFilePath(normalizedConfigDir)
-            .toLowerCase();
-        if (
-            lower !== expectedPathLower ||
-            !util.isExcludedPath(normalized, normalizedConfigDir)
-        ) {
-            throw new Error(`Invalid sync state file path: ${stateFilePath}`);
-        }
-        return normalized;
-    }
-
-    if (!lower.endsWith(expectedSuffix)) {
-        throw new Error(`Invalid sync state file path: ${stateFilePath}`);
-    }
-    const prefixLower: string = lower.slice(
-        0,
-        lower.length - expectedSuffix.length
-    );
-    if (
-        prefixLower === "" ||
-        !prefixLower.startsWith(".") ||
-        prefixLower.includes("/") ||
-        FORBIDDEN_STATE_SEGMENTS_LOWER.has(prefixLower) ||
-        !util.isExcludedPath(normalized, "")
-    ) {
-        throw new Error(`Invalid sync state file path: ${stateFilePath}`);
-    }
-    return normalized;
-}
-
-function sanitizePositiveTimestamp(value: unknown): number {
-    if (
-        typeof value !== "number" ||
-        !Number.isFinite(value) ||
-        value <= 0 ||
-        value > MAX_SAFE_TIMESTAMP_MS
-    ) {
-        return 0;
-    }
-    return Math.floor(value);
 }
 
 function sanitizeRecordSize(value: unknown): number {
@@ -153,21 +80,6 @@ function sanitizeRemoteTarget(value: unknown): string {
     }
 }
 
-function stripNullPadding(raw: string): string {
-    let start: number = 0;
-    let end: number = raw.length;
-    while (start < end && raw.charCodeAt(start) === 0) {
-        start += 1;
-    }
-    while (end > start && raw.charCodeAt(end - 1) === 0) {
-        end -= 1;
-    }
-    if (start === 0 && end === raw.length) {
-        return raw;
-    }
-    return raw.slice(start, end);
-}
-
 export class SyncStateStore {
     private readonly adapter: DataAdapter;
     private readonly configDir: string;
@@ -185,7 +97,13 @@ export class SyncStateStore {
         configDir: string = ""
     ) {
         this.adapter = adapter;
-        this.stateFilePath = resolveStateFilePath(stateFilePath, configDir);
+        this.stateFilePath = resolvePluginStoreFilePath(
+            stateFilePath,
+            configDir,
+            util.SYNC_STATE_RELATIVE_PATH,
+            util.getSyncStateFilePath,
+            "sync state"
+        );
         this.configDir =
             configDir !== "" ? util.normalizeVaultPath(configDir) : "";
         this.records = createRecordMap();
@@ -207,16 +125,7 @@ export class SyncStateStore {
             return;
         }
         const task = async (): Promise<void> => {
-            const levels: string[] = util.getFolderLevels(
-                this.stateFilePath,
-                false
-            );
-            for (const folder of levels) {
-                const exists: boolean = await this.adapter.exists(folder);
-                if (!exists) {
-                    await this.adapter.mkdir(folder);
-                }
-            }
+            await ensureStoreParentDirectory(this.adapter, this.stateFilePath);
             this.isParentDirEnsured = true;
         };
         const promise: Promise<void> = task();
@@ -270,6 +179,28 @@ export class SyncStateStore {
                 records: {},
                 version: CURRENT_STATE_VERSION
             };
+        }
+
+        if (typeof this.adapter.stat === "function") {
+            const fileStat: Stat | null = await this.adapter.stat(
+                this.stateFilePath
+            );
+            if (
+                fileStat !== null &&
+                Number.isFinite(fileStat.size) &&
+                fileStat.size > MAX_FILE_SIZE_BYTES
+            ) {
+                log.warn(
+                    "Sync state file exceeds maximum allowed size; resetting state."
+                );
+                this.records = createRecordMap();
+                this.lowerKeyMap.clear();
+                this.remoteTarget = "";
+                return {
+                    records: {},
+                    version: CURRENT_STATE_VERSION
+                };
+            }
         }
 
         const raw: string = await this.adapter

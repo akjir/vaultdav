@@ -25,6 +25,7 @@ import {
     VaultDavSettingTab
 } from "../src/settings";
 import {
+    PluginSettingTab as MockPluginSettingTab,
     SecretStorage as MockSecretStorage,
     Setting as MockSetting,
     SettingGroup as MockSettingGroup
@@ -676,6 +677,20 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(sanitizeServerUrl("//example.com")).toBe("");
         expect(sanitizeServerUrl("/remote.php/dav")).toBe("");
         expect(sanitizeServerUrl("alice:secret@example.com")).toBe("");
+        expect(sanitizeServerUrl("https://cloud.example.com\\@evil.com")).toBe("");
+        expect(
+            resolveWebDavUrlPreview(
+                "https://cloud.example.com\\@evil.com",
+                "stefan",
+                "Vault",
+                "Vault",
+                ".obsidian"
+            )
+        ).toEqual({
+            isError: true,
+            isReady: false,
+            text: "Enter a valid server URL (http:// or https://)."
+        });
         expect(hasEmbeddedUrlCredentials("alice:secret@example.com")).toBe(true);
         expect(hasEmbeddedUrlCredentials("http://alice:secret@192.168.1.50")).toBe(
             true
@@ -873,7 +888,10 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             urlSetting.textComponent.inputEl.dispatchEvent(new Event("blur"));
             expect(urlSetting.textComponent.inputEl.value).toBe("example.org");
         }
+        const superHideSpy = vi.spyOn(MockPluginSettingTab.prototype, "hide");
         tab.hide();
+        expect(superHideSpy).toHaveBeenCalledTimes(1);
+        superHideSpy.mockRestore();
         await tab.setControlValue("url", "example.org");
         expect(plugin.settings.url).toBe("https://example.org");
     });

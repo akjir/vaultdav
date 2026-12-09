@@ -13,6 +13,7 @@ import type { SyncResult, VaultDavSettings } from "../src/types";
 import { SYNC_LOG_VIEW_TYPE, SyncLogView } from "../src/ui/sync_log_view";
 import { WebDavClient } from "../src/webdav/client";
 import {
+    Component as MockComponent,
     SecretStorage as MockSecretStorage,
     WorkspaceLeaf as MockWorkspaceLeaf
 } from "./obsidian_mock";
@@ -312,7 +313,10 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
                 return command;
             });
         const settingTabSpy = vi.spyOn(plugin, "addSettingTab");
-        const registerIntervalSpy = vi.spyOn(plugin, "registerInterval");
+        const registerIntervalSpy = vi.spyOn(
+            MockComponent.prototype,
+            "registerInterval"
+        );
         const clearIntervalSpy = vi.spyOn(window, "clearInterval");
         const triggerSyncSpy = vi
             .spyOn(plugin, "triggerSync")
@@ -402,7 +406,10 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         const saveDataSpy = vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
         const setIntervalSpy = vi.spyOn(window, "setInterval");
         const clearIntervalSpy = vi.spyOn(window, "clearInterval");
-        const registerIntervalSpy = vi.spyOn(plugin, "registerInterval");
+        const registerIntervalSpy = vi.spyOn(
+            MockComponent.prototype,
+            "registerInterval"
+        );
 
         plugin.settings = createConfiguredSettings({ syncInterval: 0 });
         await plugin.saveSettings();
@@ -436,6 +443,16 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
 
         await plugin.saveSettings();
         expect(clearIntervalSpy).toHaveBeenCalledTimes(2);
+
+        // Changing syncInterval repeatedly must not accumulate stale child components or cleanups
+        for (let i: number = 1; i <= 10; i += 1) {
+            plugin.settings.syncInterval = i;
+            await plugin.saveSettings();
+        }
+        expect((plugin as unknown as MockComponent).children.length).toBe(1);
+        plugin.settings.syncInterval = 0;
+        await plugin.saveSettings();
+        expect((plugin as unknown as MockComponent).children.length).toBe(0);
     });
 
     it("handles unconfigured state, missing secret, unsupported API, fallback remoteBaseDir, success, failure, and thrown errors in testConnection()", async () => {
@@ -964,5 +981,109 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         await plugin.loadSettings();
         expect(plugin.settings.url).toBe("");
         expect(saveDataSpy).toHaveBeenCalledTimes(3);
+    });
+
+    it("guards triggerSync() against plugin unload, refreshes toolbar-only on sync start, and preserves live status progress on clearSyncHistory() across multiple views", async () => {
+        const { app, plugin, secretStorage } = createTestPlugin("MyVault");
+        const statusBarEl: HTMLElement = document.createElement("div");
+        statusBarEl.setText = (val: string): void => {
+            statusBarEl.textContent = val;
+        };
+        vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+        const notifySpy = vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+
+        const leafA: MockWorkspaceLeaf = new MockWorkspaceLeaf(app);
+        const leafB: MockWorkspaceLeaf = new MockWorkspaceLeaf(app);
+        Object.assign(app, {
+            workspace: {
+                getLeavesOfType: (): MockWorkspaceLeaf[] => [leafA, leafB]
+            }
+        });
+        const viewA: SyncLogView = new SyncLogView(
+            leafA as unknown as import("obsidian").WorkspaceLeaf,
+            plugin
+        );
+        const viewB: SyncLogView = new SyncLogView(
+            leafB as unknown as import("obsidian").WorkspaceLeaf,
+            plugin
+        );
+        leafA.view = viewA;
+        leafB.view = viewB;
+
+        const refreshStatusASpy = vi
+            .spyOn(viewA, "refreshSyncStatus")
+            .mockImplementation((): void => undefined);
+        const refreshASpy = vi
+            .spyOn(viewA, "refresh")
+            .mockImplementation((): void => undefined);
+        const resetASpy = vi
+            .spyOn(viewA, "resetForHistoryClear")
+            .mockImplementation((): void => undefined);
+        const resetBSpy = vi
+            .spyOn(viewB, "resetForHistoryClear")
+            .mockImplementation((): void => undefined);
+
+        await plugin.onload();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-password-123");
+        plugin.settings = createConfiguredSettings();
+
+        // 1. clearSyncHistory() preserves active status progress while isSyncing is true and resets all views once
+        plugin.isSyncing = true;
+        plugin.reportProgress("Uploading video.mp4 (2/5 · file 1/1)");
+        await plugin.clearSyncHistory();
+        expect(statusBarEl.textContent).toBe("Uploading video.mp4 (2/5 · file 1/1)");
+        expect(resetASpy).toHaveBeenCalledTimes(1);
+        expect(resetBSpy).toHaveBeenCalledTimes(1);
+        plugin.isSyncing = false;
+
+        // 2. triggerSync() calls toolbar-only refreshSyncStatus() on start and full refresh() on finish
+        let resolveSync!: (res: SyncResult) => void;
+        const okResult: SyncResult = {
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: 1700000010000,
+            uploaded: 0
+        };
+        vi.spyOn(SyncEngine.prototype, "runSync").mockImplementationOnce(
+            (): Promise<SyncResult> =>
+                new Promise<SyncResult>((resolve) => {
+                    resolveSync = resolve;
+                })
+        );
+        const syncPromise: Promise<SyncResult | null> = plugin.triggerSync("manual");
+        expect(refreshStatusASpy).toHaveBeenCalledTimes(1);
+        expect(refreshASpy).toHaveBeenCalledTimes(0);
+        resolveSync(okResult);
+        await syncPromise;
+        expect(refreshASpy).toHaveBeenCalledTimes(1);
+
+        // 3. Unloading mid-sync suppresses post-unload history write, notices, and refreshes
+        const recordRunSpy = vi.spyOn(SyncHistoryStore.prototype, "recordRun");
+        recordRunSpy.mockClear();
+        notifySpy.mockClear();
+        refreshASpy.mockClear();
+        vi.spyOn(SyncEngine.prototype, "runSync").mockImplementationOnce(
+            (): Promise<SyncResult> =>
+                new Promise<SyncResult>((resolve) => {
+                    resolveSync = resolve;
+                })
+        );
+        const midUnloadSync: Promise<SyncResult | null> = plugin.triggerSync("manual");
+        plugin.onunload();
+        resolveSync(okResult);
+        expect(await midUnloadSync).toBeNull();
+        expect(recordRunSpy).not.toHaveBeenCalled();
+        expect(refreshASpy).not.toHaveBeenCalled();
+
+        // 4. triggerSync() after onunload() returns null immediately without running
+        const runSyncSpy = vi.spyOn(SyncEngine.prototype, "runSync");
+        runSyncSpy.mockClear();
+        expect(await plugin.triggerSync("manual")).toBeNull();
+        expect(runSyncSpy).not.toHaveBeenCalled();
     });
 });

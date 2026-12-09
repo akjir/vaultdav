@@ -1,6 +1,7 @@
 import { type RequestUrlParam, type RequestUrlResponse, requestUrl } from "obsidian";
 import { log } from "../log";
 import type {
+    DownloadedFile,
     RemoteItem,
     WebDavClientConfig,
     WebDavRequestOptions
@@ -25,6 +26,7 @@ const CONTENT_RANGE_REGEX: RegExp = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
 const DEFAULT_CHUNK_SIZE_MB: number = 10;
 const DEFAULT_CHUNKING_THRESHOLD_MB: number = 90;
 const DEFAULT_MAX_RETRIES: number = 3;
+const DEFAULT_REQUEST_TIMEOUT_MS: number = 30000;
 const DEFAULT_RETRY_BASE_MS: number = 500;
 const FILES_DAV_MARKER: string = "/remote.php/dav/files/";
 const MAX_CHUNK_SIZE_MB: number = 512;
@@ -37,6 +39,7 @@ const RETRYABLE_STATUS_CODES: ReadonlySet<number> = new Set<number>([
     503,
     504
 ]);
+const TRANSFER_TIMEOUT_MS: number = 60000;
 const UPLOADS_DAV_MARKER: string = "/remote.php/dav/uploads/";
 const WALK_CONCURRENCY: number = 4;
 const XML_CONTENT_TYPE: string = "application/xml; charset=utf-8";
@@ -234,27 +237,9 @@ export class WebDavClient {
     }
 
     public async downloadFile(path: string): Promise<ArrayBuffer> {
-        const normalizedPath: string = this.resolveScopedPath(path, false, "GET");
-        const response: RequestUrlResponse = await this.requestWithRetry(
-            {
-                method: "GET",
-                path: normalizedPath
-            },
-            false
-        );
-        if (response.status === 200) {
-            const byteLength: number = response.arrayBuffer.byteLength;
-            if (byteLength > MAX_FILE_SIZE_BYTES) {
-                log.warn(
-                    `Skipping download for oversized file (${byteLength} bytes exceeds ${MAX_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
-                );
-                throw new Error(
-                    `WebDAV GET refused on oversized file (${byteLength} bytes exceeds ${MAX_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
-                );
-            }
-            return response.arrayBuffer;
-        }
-        throw this.formatStatusError("GET", normalizedPath, response.status);
+        const downloaded: DownloadedFile =
+            await this.downloadFileWithMetadata(path);
+        return downloaded.content;
     }
 
     public async downloadFileChunked(
@@ -313,7 +298,8 @@ export class WebDavClient {
                             Range: `bytes=${start}-${end}`
                         },
                         method: "GET",
-                        path: normalizedPath
+                        path: normalizedPath,
+                        timeoutMs: TRANSFER_TIMEOUT_MS
                     },
                     false
                 );
@@ -429,6 +415,48 @@ export class WebDavClient {
             await util.runConcurrent(remainingTasks, CHUNK_DOWNLOAD_CONCURRENCY);
         }
         return state.assembled !== null ? state.assembled.buffer : new ArrayBuffer(0);
+    }
+
+    public async downloadFileWithMetadata(
+        path: string
+    ): Promise<DownloadedFile> {
+        const normalizedPath: string = this.resolveScopedPath(path, false, "GET");
+        const response: RequestUrlResponse = await this.requestWithRetry(
+            {
+                method: "GET",
+                path: normalizedPath,
+                timeoutMs: TRANSFER_TIMEOUT_MS
+            },
+            false
+        );
+        if (response.status === 200) {
+            const byteLength: number = response.arrayBuffer.byteLength;
+            if (byteLength > MAX_FILE_SIZE_BYTES) {
+                log.warn(
+                    `Skipping download for oversized file (${byteLength} bytes exceeds ${MAX_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
+                );
+                throw new Error(
+                    `WebDAV GET refused on oversized file (${byteLength} bytes exceeds ${MAX_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
+                );
+            }
+            const etag: string = this.extractHeaderEtag(response.headers);
+            const rawLastModified: string = this.extractHeaderValue(
+                response.headers,
+                "last-modified"
+            );
+            const parsedMtime: number =
+                rawLastModified !== "" ? Date.parse(rawLastModified) : 0;
+            const mtime: number =
+                Number.isFinite(parsedMtime) && parsedMtime > 0
+                    ? util.toSecondPrecision(parsedMtime)
+                    : 0;
+            return {
+                content: response.arrayBuffer,
+                etag,
+                mtime
+            };
+        }
+        throw this.formatStatusError("GET", normalizedPath, response.status);
     }
 
     public async ensureRemoteBaseDir(): Promise<void> {
@@ -691,13 +719,20 @@ export class WebDavClient {
             url
         };
 
+        const effectiveTimeoutMs: number =
+            options.timeoutMs !== undefined &&
+            Number.isFinite(options.timeoutMs) &&
+            options.timeoutMs > 0
+                ? options.timeoutMs
+                : DEFAULT_REQUEST_TIMEOUT_MS;
+
         for (let attempt: number = 0; attempt <= DEFAULT_MAX_RETRIES; attempt += 1) {
             try {
                 const response: RequestUrlResponse = await this.executeRequest(
                     param,
                     options.method,
                     options.path,
-                    options.timeoutMs
+                    effectiveTimeoutMs
                 );
                 if (
                     RETRYABLE_STATUS_CODES.has(response.status) &&
@@ -827,7 +862,8 @@ export class WebDavClient {
                     "X-OC-Mtime": String(mtimeSeconds)
                 },
                 method: "PUT",
-                path: normalizedPath
+                path: normalizedPath,
+                timeoutMs: TRANSFER_TIMEOUT_MS
             },
             false
         );
@@ -917,6 +953,7 @@ export class WebDavClient {
         const totalChunks: number =
             totalBytes === 0 ? 1 : Math.ceil(totalBytes / chunkSizeBytes);
         const destinationUrl: string = this.buildResourceUrl(normalizedPath, false);
+        let inMovePhase: boolean = false;
         let moveResp: RequestUrlResponse | null = null;
 
         try {
@@ -959,6 +996,7 @@ export class WebDavClient {
             }
 
             const assembleUrl: string = `${transferDirUrl}/.file`;
+            inMovePhase = true;
             moveResp = await this.requestWithRetry(
                 {
                     headers: {
@@ -987,9 +1025,9 @@ export class WebDavClient {
             }
         } catch (err: unknown) {
             const isMoveTimeout: boolean =
-                (moveResp === null &&
+                (inMovePhase &&
+                    moveResp === null &&
                     err instanceof Error &&
-                    err.message.includes("WebDAV MOVE") &&
                     err.message.includes("timed out after")) ||
                 moveResp?.status === 504;
             if (!isMoveTimeout) {

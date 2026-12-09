@@ -1,4 +1,5 @@
 import {
+    Component,
     Plugin,
     type SecretStorage,
     type WorkspaceLeaf
@@ -57,6 +58,7 @@ function createFallbackSummary(result: SyncResult): SyncRunSummary {
 
 export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private activeSyncInterval: number = 0;
+    private autoSyncComponent: Component | null = null;
     private historyStore: SyncHistoryStore | null = null;
     public isSyncing: boolean = false;
     private isUnloaded: boolean = false;
@@ -67,11 +69,26 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private statusBarItem: HTMLElement | null = null;
     private syncIntervalId: number | null = null;
 
+    private clearAutoSyncTimer(): void {
+        if (this.autoSyncComponent !== null) {
+            const existing: Component = this.autoSyncComponent;
+            this.autoSyncComponent = null;
+            this.syncIntervalId = null;
+            this.removeChild(existing);
+        } else if (this.syncIntervalId !== null) {
+            window.clearInterval(this.syncIntervalId);
+            this.syncIntervalId = null;
+        }
+        this.activeSyncInterval = 0;
+    }
+
     public async clearSyncHistory(): Promise<void> {
         const store: SyncHistoryStore = this.getHistoryStore();
         await store.clear();
-        this.reportProgress("");
-        this.refreshSyncLogViews();
+        if (!this.isSyncing) {
+            this.reportProgress("");
+        }
+        this.resetSyncLogViewsAfterClear();
     }
 
     public configureAutoSync(): void {
@@ -92,17 +109,18 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         ) {
             return;
         }
-        if (this.syncIntervalId !== null) {
-            window.clearInterval(this.syncIntervalId);
-            this.syncIntervalId = null;
-        }
+        this.clearAutoSyncTimer();
         this.activeSyncInterval = targetMinutes;
         if (targetMinutes > 0) {
             const intervalMs: number = targetMinutes * 60 * 1000;
+            const child: Component = new Component();
+            child.load();
+            this.addChild(child);
             const id: number = window.setInterval(() => {
                 void this.triggerSync("auto");
             }, intervalMs);
-            this.syncIntervalId = this.registerInterval(id);
+            this.autoSyncComponent = child;
+            this.syncIntervalId = child.registerInterval(id);
         }
     }
 
@@ -425,11 +443,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
 
     public onunload(): void {
         this.isUnloaded = true;
-        if (this.syncIntervalId !== null) {
-            window.clearInterval(this.syncIntervalId);
-            this.syncIntervalId = null;
-        }
-        this.activeSyncInterval = 0;
+        this.clearAutoSyncTimer();
         this.reportProgress("");
         this.statusBarItem = null;
     }
@@ -503,7 +517,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         }
     }
 
-    public refreshSyncLogViews(): void {
+    public refreshSyncLogViews(toolbarOnly: boolean = false): void {
         if (
             this.app.workspace === undefined ||
             typeof this.app.workspace.getLeavesOfType !== "function"
@@ -514,7 +528,11 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.app.workspace.getLeavesOfType(SYNC_LOG_VIEW_TYPE);
         for (const leaf of leaves) {
             if (leaf.view instanceof SyncLogView) {
-                leaf.view.refresh();
+                if (toolbarOnly) {
+                    leaf.view.refreshSyncStatus();
+                } else {
+                    leaf.view.refresh();
+                }
             }
         }
     }
@@ -531,6 +549,22 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.statusBarItem.setText(safeText);
         } else {
             this.statusBarItem.textContent = safeText;
+        }
+    }
+
+    private resetSyncLogViewsAfterClear(): void {
+        if (
+            this.app.workspace === undefined ||
+            typeof this.app.workspace.getLeavesOfType !== "function"
+        ) {
+            return;
+        }
+        const leaves: WorkspaceLeaf[] =
+            this.app.workspace.getLeavesOfType(SYNC_LOG_VIEW_TYPE);
+        for (const leaf of leaves) {
+            if (leaf.view instanceof SyncLogView) {
+                leaf.view.resetForHistoryClear();
+            }
         }
     }
 
@@ -648,6 +682,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     public async triggerSync(
         trigger: SyncRunTrigger = "manual"
     ): Promise<SyncResult | null> {
+        if (this.isUnloaded) {
+            return null;
+        }
         if (this.isSyncing) {
             log.notify("Synchronization is already in progress.");
             return null;
@@ -678,7 +715,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         const startedAt: number = Date.now();
         let hasErrorStatus: boolean = false;
         this.isSyncing = true;
-        this.refreshSyncLogViews();
+        this.refreshSyncLogViews(true);
         try {
             const resolvedSettings: VaultDavSettings = this.getResolvedSettings();
             const clientConfig: WebDavClientConfig =
@@ -706,6 +743,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
 
             log.notify("Starting synchronization...");
             const result: SyncResult = await engine.runSync();
+            if (this.isUnloaded) {
+                return null;
+            }
             const finishedAt: number = Date.now();
             const runSummary: SyncRunSummary = createFallbackSummary(result);
             const runRecord: SyncRunRecord = {
@@ -722,6 +762,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 trigger
             };
             await this.recordSyncRunSafely(runRecord);
+            if (this.isUnloaded) {
+                return null;
+            }
 
             if (result.errors.length > 0) {
                 hasErrorStatus = true;
@@ -740,6 +783,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             }
             return result;
         } catch (err: unknown) {
+            if (this.isUnloaded) {
+                return null;
+            }
             const finishedAt: number = Date.now();
             const msg: string = err instanceof Error ? err.message : String(err);
             const failedSummary: SyncRunSummary = createEmptyRunSummary();
@@ -763,17 +809,22 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 trigger
             };
             await this.recordSyncRunSafely(failedRun);
+            if (this.isUnloaded) {
+                return null;
+            }
             hasErrorStatus = true;
             this.setStatusBarError("VaultDAV: sync failed");
             log.error("Synchronization failed:", err);
             log.notify(`Sync failed: ${msg}`);
             return null;
         } finally {
-            if (!hasErrorStatus) {
+            if (!hasErrorStatus && !this.isUnloaded) {
                 this.reportProgress("");
             }
             this.isSyncing = false;
-            this.refreshSyncLogViews();
+            if (!this.isUnloaded) {
+                this.refreshSyncLogViews(false);
+            }
         }
     }
 }

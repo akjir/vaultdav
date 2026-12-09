@@ -22,6 +22,12 @@ export interface ConflictOutcome {
     size: number;
 }
 
+export interface DownloadedFile {
+    content: ArrayBuffer;
+    etag: string;
+    mtime: number;
+}
+
 export interface LocalItem {
     ctime: number;
     fsPath?: string;
