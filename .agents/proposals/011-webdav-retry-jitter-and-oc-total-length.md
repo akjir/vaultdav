@@ -1,6 +1,6 @@
 # Proposal 011: WebDAV Retry Jitter, Retry-After, 502 Handling, and OC-Total-Length
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-12-09
 - **Scope:** `src/webdav/client.ts`, `tests/client.test.ts`
 

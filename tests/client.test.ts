@@ -5,6 +5,7 @@ import type {
 } from "obsidian";
 import * as obsidian from "obsidian";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { log } from "../src/log";
 import type { RemoteItem, WebDavClientConfig } from "../src/types";
 import { util } from "../src/utilities";
 import { WebDavClient } from "../src/webdav/client";
@@ -1814,6 +1815,534 @@ describe("WebDavClient", () => {
         } finally {
             vi.useRealTimers();
         }
+    });
+
+    it("retries transient 502 Bad Gateway up to max retries, formats 502 errors, throws in statRemote and walkRemote on persistent 502, and retries 502 on chunked MOVE", async () => {
+        vi.spyOn(util, "delay").mockResolvedValue(undefined);
+        const client: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                chunkSizeMB: 4 / (1024 * 1024)
+            },
+            0
+        );
+
+        expect(
+            client.formatStatusError("GET", "Notes/Gateway.md", 502).message
+        ).toBe("WebDAV GET Notes/Gateway.md failed (502 Bad Gateway)");
+
+        // 1. Transient 502 succeeds on the 4th attempt (DEFAULT_MAX_RETRIES = 3)
+        let transientAttempts: number = 0;
+        const payload: ArrayBuffer = new Uint8Array([4, 5, 6]).buffer;
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (): RequestUrlResponsePromise => {
+                transientAttempts += 1;
+                if (transientAttempts <= 3) {
+                    return createMockResponse(502, "Bad Gateway");
+                }
+                return createMockResponse(200, "", {}, payload);
+            }
+        );
+        const downloaded: ArrayBuffer = await client.downloadFile("Notes/Gateway.md");
+        expect(transientAttempts).toBe(4);
+        expect(new Uint8Array(downloaded)).toEqual(new Uint8Array([4, 5, 6]));
+
+        // 2. Exhausted 502 formats status error and throws in downloadFile, statRemote, and walkRemote (never null)
+        let downloadAttempts: number = 0;
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (): RequestUrlResponsePromise => {
+                downloadAttempts += 1;
+                return createMockResponse(502, "Bad Gateway");
+            }
+        );
+        await expect(client.downloadFile("Notes/Down.md")).rejects.toThrow(
+            "WebDAV GET Notes/Down.md failed (502 Bad Gateway)"
+        );
+        expect(downloadAttempts).toBe(4);
+
+        let statAttempts: number = 0;
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (): RequestUrlResponsePromise => {
+                statAttempts += 1;
+                return createMockResponse(502, "Bad Gateway");
+            }
+        );
+        await expect(client.statRemote("Notes/Down.md", false)).rejects.toThrow(
+            "WebDAV PROPFIND Notes/Down.md failed (502 Bad Gateway)"
+        );
+        expect(statAttempts).toBe(4);
+
+        let walkAttempts: number = 0;
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (): RequestUrlResponsePromise => {
+                walkAttempts += 1;
+                return createMockResponse(502, "Bad Gateway");
+            }
+        );
+        await expect(client.walkRemote()).rejects.toThrow(
+            "WebDAV PROPFIND / failed (502 Bad Gateway)"
+        );
+        expect(walkAttempts).toBe(4);
+
+        // 3. Transient 502 on chunked MOVE /.file still retries (retryOnTimeout: false stays scoped to timeouts and 504)
+        let moveAttempts: number = 0;
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                if (param.method === "MKCOL" || param.method === "PUT") {
+                    return createMockResponse(201);
+                }
+                if (param.method === "MOVE") {
+                    moveAttempts += 1;
+                    if (moveAttempts === 1) {
+                        return createMockResponse(502, "Bad Gateway");
+                    }
+                    return createMockResponse(201, "", { ETag: '"move-502-ok"' });
+                }
+                return createMockResponse(500);
+            }
+        );
+        const uploaded: RemoteItem = await client.uploadFileChunked(
+            "Notes/RetryMove502.bin",
+            new Uint8Array([1, 2, 3, 4]).buffer,
+            1728928291000
+        );
+        expect(moveAttempts).toBe(2);
+        expect(uploaded.etag).toBe("move-502-ok");
+
+        // 4. Persistent 502 on chunked MOVE retries 4 times and cleans up staging dir via DELETE
+        const persistentMoveMethods: string[] = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const method: string = param.method ?? "GET";
+                persistentMoveMethods.push(method);
+                if (method === "MKCOL" || method === "PUT") {
+                    return createMockResponse(201);
+                }
+                if (method === "MOVE") {
+                    return createMockResponse(502, "Bad Gateway");
+                }
+                return createMockResponse(204);
+            }
+        );
+        await expect(
+            client.uploadFileChunked(
+                "Notes/PersistentMove502.bin",
+                new Uint8Array([1, 2, 3, 4]).buffer,
+                1728928291000
+            )
+        ).rejects.toThrow(
+            "WebDAV MOVE Notes/PersistentMove502.bin failed (502 Bad Gateway)"
+        );
+        expect(persistentMoveMethods).toEqual([
+            "MKCOL",
+            "PUT",
+            "MOVE",
+            "MOVE",
+            "MOVE",
+            "MOVE",
+            "DELETE"
+        ]);
+    });
+
+    it("parses Retry-After integer seconds and RFC 9110 HTTP-dates with clamping and rejects invalid or control-character headers", () => {
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 0);
+        const fixedNowMs: number = Date.UTC(2026, 11, 9, 12, 0, 0);
+
+        // Case-insensitive header names and integer seconds
+        expect(client.parseRetryAfterMs({ "Retry-After": "0" }, fixedNowMs)).toBe(0);
+        expect(client.parseRetryAfterMs({ "retry-after": "12" }, fixedNowMs)).toBe(12000);
+        expect(client.parseRetryAfterMs({ "RETRY-AFTER": " 12 " }, fixedNowMs)).toBe(12000);
+        expect(client.parseRetryAfterMs({ "Retry-After": "120" }, fixedNowMs)).toBe(60000);
+        expect(
+            client.parseRetryAfterMs({ "Retry-After": "9".repeat(128) }, fixedNowMs)
+        ).toBe(60000);
+
+        // RFC 9110 HTTP-date formats: IMF-fixdate, RFC 850, and asctime() normalized to GMT
+        expect(
+            client.parseRetryAfterMs(
+                { "Retry-After": "Wed, 09 Dec 2026 12:00:15 GMT" },
+                fixedNowMs
+            )
+        ).toBe(15000);
+        expect(
+            client.parseRetryAfterMs(
+                { "Retry-After": "Wed, 09 Dec 2026 12:00:10 UTC" },
+                fixedNowMs
+            )
+        ).toBe(10000);
+        expect(
+            client.parseRetryAfterMs(
+                { "Retry-After": "wed, 09 dec 2026 12:00:15 gmt" },
+                fixedNowMs
+            )
+        ).toBe(15000);
+        expect(
+            client.parseRetryAfterMs(
+                { "Retry-After": "Wednesday, 09-Dec-26 12:00:20 GMT" },
+                fixedNowMs
+            )
+        ).toBe(20000);
+        expect(
+            client.parseRetryAfterMs(
+                { "Retry-After": "Wednesday, 09-Dec-2026 12:00:20 GMT" },
+                fixedNowMs
+            )
+        ).toBe(20000);
+        expect(
+            client.parseRetryAfterMs(
+                { "Retry-After": "Wed Dec  9 12:00:25 2026" },
+                fixedNowMs
+            )
+        ).toBe(25000);
+        expect(
+            client.parseRetryAfterMs(
+                { "Retry-After": "Wed Dec 09 12:00:05 2026" },
+                fixedNowMs
+            )
+        ).toBe(5000);
+
+        // Past HTTP-dates clamp to 0; distant future HTTP-dates clamp to 60000
+        expect(
+            client.parseRetryAfterMs(
+                { "Retry-After": "Wed, 09 Dec 2026 11:59:50 GMT" },
+                fixedNowMs
+            )
+        ).toBe(0);
+        expect(
+            client.parseRetryAfterMs(
+                { "Retry-After": "Wed, 09 Dec 2026 12:05:00 GMT" },
+                fixedNowMs
+            )
+        ).toBe(60000);
+
+        // Non-finite nowMs falls back to Date.now()
+        vi.spyOn(Date, "now").mockReturnValue(fixedNowMs);
+        expect(
+            client.parseRetryAfterMs(
+                { "Retry-After": "Wed, 09 Dec 2026 12:00:15 GMT" },
+                Number.NaN
+            )
+        ).toBe(15000);
+        expect(
+            client.parseRetryAfterMs(
+                { "Retry-After": "Wed, 09 Dec 2026 12:00:15 GMT" },
+                Number.POSITIVE_INFINITY
+            )
+        ).toBe(15000);
+        expect(
+            client.parseRetryAfterMs(
+                { "Retry-After": "Wed, 09 Dec 2026 12:00:15 GMT" },
+                Number.NEGATIVE_INFINITY
+            )
+        ).toBe(15000);
+
+        // Missing, empty, negative, fractional, control-char, oversized, and unparseable values return null
+        expect(client.parseRetryAfterMs(undefined, fixedNowMs)).toBeNull();
+        expect(client.parseRetryAfterMs(null, fixedNowMs)).toBeNull();
+        expect(client.parseRetryAfterMs({}, fixedNowMs)).toBeNull();
+        expect(
+            client.parseRetryAfterMs({ "Content-Type": "text/plain" }, fixedNowMs)
+        ).toBeNull();
+
+        const invalidValues: ReadonlyArray<string> = [
+            "",
+            "   ",
+            "-5",
+            "12.5",
+            "2030.1",
+            "5\0",
+            "5\r\nX-Injected: 1",
+            "1\x1f2",
+            "1\x7f",
+            "1".repeat(129),
+            "not-a-date",
+            "Tue, 99 Xyz 2026 99:99:99 GMT",
+            "Sun, 06 Nov 1994 08:49:37 EST"
+        ];
+        for (const badValue of invalidValues) {
+            expect(
+                client.parseRetryAfterMs({ "Retry-After": badValue }, fixedNowMs),
+                `expected null for Retry-After=${JSON.stringify(badValue)}`
+            ).toBeNull();
+        }
+    });
+
+    it("computes bounded multiplicative jitter, honors Retry-After in requestWithRetry, and applies jitter to both HTTP and request-error retries", async () => {
+        const fixedNowMs: number = Date.UTC(2026, 11, 9, 12, 0, 0);
+        vi.spyOn(Date, "now").mockReturnValue(fixedNowMs);
+
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 500);
+        const randomSpy = vi.spyOn(Math, "random");
+
+        // 1. Bounded multiplicative jitter in [0.75, 1.25) with integer millisecond rounding
+        randomSpy.mockReturnValue(0);
+        expect(client.computeRetryDelayMs(0, undefined, fixedNowMs)).toBe(375);
+        expect(client.computeRetryDelayMs(1, undefined, fixedNowMs)).toBe(750);
+        expect(client.computeRetryDelayMs(-2, undefined, fixedNowMs)).toBe(375);
+        expect(client.computeRetryDelayMs(Number.NaN, undefined, fixedNowMs)).toBe(375);
+        expect(
+            client.computeRetryDelayMs(Number.POSITIVE_INFINITY, undefined, fixedNowMs)
+        ).toBe(375);
+
+        randomSpy.mockReturnValue(0.5);
+        expect(client.computeRetryDelayMs(0, undefined, fixedNowMs)).toBe(500);
+        expect(client.computeRetryDelayMs(1, undefined, fixedNowMs)).toBe(1000);
+
+        randomSpy.mockReturnValue(0.999);
+        const highJitter: number = client.computeRetryDelayMs(0, undefined, fixedNowMs);
+        expect(Number.isInteger(highJitter)).toBe(true);
+        expect(highJitter).toBe(625);
+
+        const oddBaseClient: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 501);
+        randomSpy.mockReturnValue(0.1);
+        const roundedDelay: number = oddBaseClient.computeRetryDelayMs(
+            0,
+            undefined,
+            fixedNowMs
+        );
+        expect(Number.isInteger(roundedDelay)).toBe(true);
+        expect(roundedDelay).toBe(401);
+
+        // 2. Extreme attempt and retryBaseMs values clamp at MAX_RETRY_AFTER_MS (60000)
+        randomSpy.mockReturnValue(0.5);
+        expect(client.computeRetryDelayMs(10000, undefined, fixedNowMs)).toBe(60000);
+        const extremeBaseClient: WebDavClient = new WebDavClient(
+            DEFAULT_TEST_SETTINGS,
+            1e308
+        );
+        expect(extremeBaseClient.computeRetryDelayMs(1, undefined, fixedNowMs)).toBe(
+            60000
+        );
+
+        // 3. retryBaseMs = 0 stays 0ms without Retry-After, but still honors explicit Retry-After
+        const zeroBaseClient: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 0);
+        expect(zeroBaseClient.computeRetryDelayMs(2, undefined, fixedNowMs)).toBe(0);
+        expect(
+            zeroBaseClient.computeRetryDelayMs(2, { "Retry-After": "4" }, fixedNowMs)
+        ).toBe(4000);
+        expect(
+            zeroBaseClient.computeRetryDelayMs(2, { "Retry-After": "120" }, fixedNowMs)
+        ).toBe(60000);
+
+        // 4. Retry-After acts as a floor against jittered backoff and clamps at 60000
+        randomSpy.mockReturnValue(0.5);
+        expect(
+            client.computeRetryDelayMs(1, { "Retry-After": "0" }, fixedNowMs)
+        ).toBe(1000);
+        expect(
+            client.computeRetryDelayMs(1, { "Retry-After": "5" }, fixedNowMs)
+        ).toBe(5000);
+        expect(
+            client.computeRetryDelayMs(1, { "Retry-After": "300" }, fixedNowMs)
+        ).toBe(60000);
+
+        // 5. requestWithRetry honors integer and HTTP-date Retry-After on 429/503 and clamps oversized delays
+        const delaySpy = vi.spyOn(util, "delay").mockResolvedValue(undefined);
+        const debugSpy = vi.spyOn(log, "debug").mockImplementation(() => undefined);
+        const rawDateHeader: string = "Wed, 09 Dec 2026 12:00:09 GMT";
+
+        let retryAfterCalls: number = 0;
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (): RequestUrlResponsePromise => {
+                retryAfterCalls += 1;
+                if (retryAfterCalls === 1) {
+                    return createMockResponse(429, "Too Many Requests", {
+                        "Retry-After": "7"
+                    });
+                }
+                if (retryAfterCalls === 2) {
+                    return createMockResponse(503, "Service Unavailable", {
+                        "retry-after": rawDateHeader
+                    });
+                }
+                if (retryAfterCalls === 3) {
+                    return createMockResponse(429, "Too Many Requests", {
+                        "Retry-After": "300"
+                    });
+                }
+                return createMockResponse(200, "", {}, new Uint8Array([9]).buffer);
+            }
+        );
+
+        randomSpy.mockReturnValue(0);
+        const retryAfterDownloaded: ArrayBuffer = await client.downloadFile(
+            "Notes/RateLimited.md"
+        );
+        expect(retryAfterDownloaded.byteLength).toBe(1);
+        expect(delaySpy.mock.calls.map((call) => call[0])).toEqual([
+            7000,
+            9000,
+            60000
+        ]);
+        expect(debugSpy).toHaveBeenCalledTimes(3);
+        for (const debugCall of debugSpy.mock.calls) {
+            expect(String(debugCall[0])).not.toContain(rawDateHeader);
+        }
+
+        // 6. requestWithRetry applies jittered delays on HTTP status retries without Retry-After
+        delaySpy.mockClear();
+        let statusCalls: number = 0;
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (): RequestUrlResponsePromise => {
+                statusCalls += 1;
+                if (statusCalls <= 2) {
+                    return createMockResponse(503, "Service Unavailable");
+                }
+                return createMockResponse(200, "", {}, new Uint8Array([1]).buffer);
+            }
+        );
+        randomSpy.mockReturnValue(0);
+        await client.downloadFile("Notes/JitterStatus.md");
+        expect(delaySpy.mock.calls.map((call) => call[0])).toEqual([375, 750]);
+
+        // 7. requestWithRetry applies jittered delays on caught request-error retries
+        delaySpy.mockClear();
+        let errorCalls: number = 0;
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (): RequestUrlResponsePromise => {
+                errorCalls += 1;
+                if (errorCalls <= 2) {
+                    const rejected: Promise<RequestUrlResponse> = Promise.reject(
+                        new Error("net::ERR_CONNECTION_RESET")
+                    );
+                    const noopRej: Promise<never> = Promise.reject(new Error("net"));
+                    void noopRej.catch(() => undefined);
+                    return Object.assign(rejected, {
+                        arrayBuffer: noopRej as Promise<ArrayBuffer>,
+                        json: noopRej,
+                        text: noopRej as Promise<string>
+                    });
+                }
+                return createMockResponse(200, "", {}, new Uint8Array([2]).buffer);
+            }
+        );
+        randomSpy.mockReturnValue(0);
+        await client.downloadFile("Notes/JitterError.md");
+        expect(delaySpy.mock.calls.map((call) => call[0])).toEqual([375, 750]);
+    });
+
+    it("sends OC-Total-Length on MKCOL, chunk PUTs, and assembly MOVE (including zero-byte files) and aborts immediately on 507 MKCOL", async () => {
+        const client: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                chunkSizeMB: 4 / (1024 * 1024)
+            },
+            0
+        );
+
+        // 1. Multi-chunk payload sends OC-Total-Length on MKCOL, every PUT, and MOVE
+        const multiChunkCalls: Array<{
+            headers: Record<string, string>;
+            method: string;
+        }> = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const method: string = param.method ?? "GET";
+                multiChunkCalls.push({ headers: param.headers ?? {}, method });
+                if (method === "MKCOL" || method === "PUT") {
+                    return createMockResponse(201);
+                }
+                if (method === "MOVE") {
+                    return createMockResponse(201, "", { ETag: '"total-len-10"' });
+                }
+                return createMockResponse(500);
+            }
+        );
+
+        const payload: ArrayBuffer = new Uint8Array([
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+        ]).buffer;
+        const multiItem: RemoteItem = await client.uploadFileChunked(
+            "Notes/ChunkedWithLength.bin",
+            payload,
+            1728928291000
+        );
+        expect(multiItem.size).toBe(10);
+        expect(multiChunkCalls.map((call) => call.method)).toEqual([
+            "MKCOL",
+            "PUT",
+            "PUT",
+            "PUT",
+            "MOVE"
+        ]);
+        for (const call of multiChunkCalls) {
+            expect(
+                call.headers["OC-Total-Length"],
+                `expected OC-Total-Length=10 on ${call.method}`
+            ).toBe("10");
+        }
+
+        // 2. Zero-byte payload sends OC-Total-Length: "0" on MKCOL, PUT, and MOVE
+        const zeroByteCalls: Array<{
+            headers: Record<string, string>;
+            method: string;
+        }> = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const method: string = param.method ?? "GET";
+                zeroByteCalls.push({ headers: param.headers ?? {}, method });
+                if (method === "MKCOL" || method === "PUT") {
+                    return createMockResponse(201);
+                }
+                if (method === "MOVE") {
+                    return createMockResponse(201, "", { ETag: '"zero-byte-etag"' });
+                }
+                return createMockResponse(500);
+            }
+        );
+
+        const zeroItem: RemoteItem = await client.uploadFileChunked(
+            "Notes/ZeroByte.bin",
+            new ArrayBuffer(0),
+            1728928291000
+        );
+        expect(zeroItem.size).toBe(0);
+        expect(zeroByteCalls.map((call) => call.method)).toEqual([
+            "MKCOL",
+            "PUT",
+            "MOVE"
+        ]);
+        for (const call of zeroByteCalls) {
+            expect(
+                call.headers["OC-Total-Length"],
+                `expected OC-Total-Length=0 on ${call.method}`
+            ).toBe("0");
+        }
+
+        // 3. 507 Insufficient Storage on MKCOL aborts immediately without PUT, MOVE, or DELETE
+        const quotaCalls: Array<{
+            headers: Record<string, string>;
+            method: string;
+        }> = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const method: string = param.method ?? "GET";
+                quotaCalls.push({ headers: param.headers ?? {}, method });
+                return createMockResponse(507, "Insufficient Storage");
+            }
+        );
+
+        await expect(
+            client.uploadFileChunked(
+                "Notes/QuotaExceeded.bin",
+                payload,
+                1728928291000
+            )
+        ).rejects.toThrow(
+            "WebDAV MKCOL Notes/QuotaExceeded.bin failed (507 Insufficient Storage)"
+        );
+        expect(quotaCalls.map((call) => call.method)).toEqual(["MKCOL"]);
+        expect(quotaCalls[0]?.headers["OC-Total-Length"]).toBe("10");
     });
 });
 

@@ -14,6 +14,13 @@ import {
     parseSingleStat
 } from "./xml_parser";
 
+interface SanitizedClientSettings {
+    chunkSizeMB: number;
+    chunkingThresholdMB: number;
+    remoteBaseDir: string;
+    username: string;
+}
+
 export const MAX_CHUNKED_FILE_SIZE_BYTES: number = 1024 * 1024 * 1024;
 export const MAX_FILE_SIZE_BYTES: number = util.MAX_FILE_SIZE_BYTES;
 
@@ -31,11 +38,19 @@ const DEFAULT_RETRY_BASE_MS: number = 500;
 const FILES_DAV_MARKER: string = "/remote.php/dav/files/";
 const MAX_CHUNK_SIZE_MB: number = 512;
 const MAX_CHUNKING_THRESHOLD_MB: number = 512;
+const MAX_RETRY_AFTER_HEADER_LENGTH: number = 128;
+const MAX_RETRY_AFTER_MS: number = 60000;
 const OCTET_STREAM_CONTENT_TYPE: string = "application/octet-stream";
+const RETRY_AFTER_HTTP_DATE_REGEX: RegExp =
+    /^(?:[A-Za-z]{3,9}, +\d{1,2}[- ][A-Za-z]{3}[- ]\d{2,4} +\d{2}:\d{2}:\d{2} +(?:GMT|UTC)|[A-Za-z]{3} +[A-Za-z]{3} +\d{1,2} +\d{2}:\d{2}:\d{2} +\d{4})$/i;
+const RETRY_AFTER_SECONDS_REGEX: RegExp = /^\d+$/;
+const RETRY_JITTER_MIN: number = 0.75;
+const RETRY_JITTER_SPAN: number = 0.5;
 const RETRYABLE_STATUS_CODES: ReadonlySet<number> = new Set<number>([
     423,
     425,
     429,
+    502,
     503,
     504
 ]);
@@ -43,13 +58,6 @@ const TRANSFER_TIMEOUT_MS: number = 60000;
 const UPLOADS_DAV_MARKER: string = "/remote.php/dav/uploads/";
 const WALK_CONCURRENCY: number = 4;
 const XML_CONTENT_TYPE: string = "application/xml; charset=utf-8";
-
-interface SanitizedClientSettings {
-    chunkSizeMB: number;
-    chunkingThresholdMB: number;
-    remoteBaseDir: string;
-    username: string;
-}
 
 export class WebDavClient {
     private readonly authHeader: string;
@@ -163,6 +171,32 @@ export class WebDavClient {
                 cleanupErr
             );
         }
+    }
+
+    public computeRetryDelayMs(
+        attempt: number,
+        headers?: Record<string, string> | null,
+        nowMs: number = Date.now()
+    ): number {
+        const safeAttempt: number =
+            Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 0;
+        const rawBaseDelay: number =
+            this.retryBaseMs > 0
+                ? this.retryBaseMs * Math.pow(2, safeAttempt)
+                : 0;
+        let jitteredDelay: number = 0;
+        if (rawBaseDelay > 0) {
+            const multiplier: number =
+                RETRY_JITTER_MIN + Math.random() * RETRY_JITTER_SPAN;
+            const rawJittered: number = rawBaseDelay * multiplier;
+            jitteredDelay = Number.isFinite(rawJittered)
+                ? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(rawJittered)))
+                : MAX_RETRY_AFTER_MS;
+        }
+        const retryAfterMs: number | null = this.parseRetryAfterMs(headers, nowMs);
+        return retryAfterMs !== null
+            ? Math.min(MAX_RETRY_AFTER_MS, Math.max(jitteredDelay, retryAfterMs))
+            : jitteredDelay;
     }
 
     public async createDirectory(path: string): Promise<void> {
@@ -576,7 +610,7 @@ export class WebDavClient {
         }
         for (const [key, value] of Object.entries(headers)) {
             if (key.toLowerCase() === lowerName) {
-                return value.trim();
+                return typeof value === "string" ? value.trim() : "";
             }
         }
         return "";
@@ -605,6 +639,11 @@ export class WebDavClient {
         if (status === 429) {
             return new Error(
                 `WebDAV ${method} ${displayPath} failed (429 Too Many Requests)`
+            );
+        }
+        if (status === 502) {
+            return new Error(
+                `WebDAV ${method} ${displayPath} failed (502 Bad Gateway)`
             );
         }
         if (status === 503) {
@@ -694,6 +733,46 @@ export class WebDavClient {
         );
     }
 
+    public parseRetryAfterMs(
+        headers: Record<string, string> | null | undefined,
+        nowMs: number = Date.now()
+    ): number | null {
+        const raw: string = this.extractHeaderValue(headers, "retry-after");
+        if (
+            raw === "" ||
+            raw.length > MAX_RETRY_AFTER_HEADER_LENGTH ||
+            util.hasControlChars(raw)
+        ) {
+            return null;
+        }
+        if (RETRY_AFTER_SECONDS_REGEX.test(raw)) {
+            const seconds: number = Number(raw);
+            const delayMs: number = seconds * 1000;
+            if (!Number.isFinite(seconds) || !Number.isFinite(delayMs)) {
+                return MAX_RETRY_AFTER_MS;
+            }
+            return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(delayMs)));
+        }
+        if (!RETRY_AFTER_HTTP_DATE_REGEX.test(raw)) {
+            return null;
+        }
+        const upper: string = raw.toUpperCase();
+        const dateInput: string =
+            upper.endsWith(" GMT") || upper.endsWith(" UTC")
+                ? raw
+                : `${raw} GMT`;
+        const parsedDateMs: number = Date.parse(dateInput);
+        if (!Number.isFinite(parsedDateMs)) {
+            return null;
+        }
+        const safeNowMs: number = Number.isFinite(nowMs) ? nowMs : Date.now();
+        const deltaMs: number = parsedDateMs - safeNowMs;
+        if (!Number.isFinite(deltaMs)) {
+            return null;
+        }
+        return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(deltaMs)));
+    }
+
     public async requestWithRetry(
         options: WebDavRequestOptions,
         isDirectory: boolean,
@@ -739,7 +818,10 @@ export class WebDavClient {
                     !(response.status === 504 && options.retryOnTimeout === false) &&
                     attempt < DEFAULT_MAX_RETRIES
                 ) {
-                    const waitMs: number = this.retryBaseMs * Math.pow(2, attempt);
+                    const waitMs: number = this.computeRetryDelayMs(
+                        attempt,
+                        response.headers
+                    );
                     log.debug(
                         `Retrying ${options.method} ${options.path} after HTTP ${response.status} (${waitMs}ms)`
                     );
@@ -758,7 +840,7 @@ export class WebDavClient {
                     !isMockError &&
                     (!isTimeoutError || options.retryOnTimeout !== false);
                 if (allowRetry && attempt < DEFAULT_MAX_RETRIES) {
-                    const waitMs: number = this.retryBaseMs * Math.pow(2, attempt);
+                    const waitMs: number = this.computeRetryDelayMs(attempt);
                     log.debug(
                         `Retrying ${options.method} ${options.path} after request error (${waitMs}ms)`
                     );
@@ -920,9 +1002,10 @@ export class WebDavClient {
         onProgress?: (completedChunks: number, totalChunks: number) => void
     ): Promise<RemoteItem> {
         const normalizedPath: string = this.resolveScopedPath(path, false, "PUT");
-        if (content.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
+        const totalBytes: number = content.byteLength;
+        if (totalBytes > MAX_CHUNKED_FILE_SIZE_BYTES) {
             throw new Error(
-                `WebDAV PUT refused on oversized chunked file (${content.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
+                `WebDAV PUT refused on oversized chunked file (${totalBytes} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
             );
         }
 
@@ -931,12 +1014,17 @@ export class WebDavClient {
                 ? util.toSecondPrecision(localMtime)
                 : util.toSecondPrecision(Date.now());
         const mtimeSeconds: number = Math.floor(safeMtime / 1000);
+        const totalLengthHeader: string = String(totalBytes);
+        const totalLengthHeaders: Record<string, string> = {
+            "OC-Total-Length": totalLengthHeader
+        };
 
         const transferId: string = this.generateTransferId();
         const transferDirUrl: string = `${this.uploadsRootUrl}/${transferId}`;
 
         const mkcolResp: RequestUrlResponse = await this.requestWithRetry(
             {
+                headers: totalLengthHeaders,
                 method: "MKCOL",
                 path: normalizedPath,
                 timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS
@@ -949,7 +1037,6 @@ export class WebDavClient {
         }
 
         const chunkSizeBytes: number = this.getChunkSizeBytes();
-        const totalBytes: number = content.byteLength;
         const totalChunks: number =
             totalBytes === 0 ? 1 : Math.ceil(totalBytes / chunkSizeBytes);
         const destinationUrl: string = this.buildResourceUrl(normalizedPath, false);
@@ -974,6 +1061,7 @@ export class WebDavClient {
                     {
                         body: chunkBuffer,
                         contentType: OCTET_STREAM_CONTENT_TYPE,
+                        headers: totalLengthHeaders,
                         method: "PUT",
                         path: normalizedPath,
                         timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS
@@ -1001,6 +1089,7 @@ export class WebDavClient {
                 {
                     headers: {
                         Destination: destinationUrl,
+                        "OC-Total-Length": totalLengthHeader,
                         Overwrite: "T",
                         "X-OC-Mtime": String(mtimeSeconds)
                     },

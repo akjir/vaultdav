@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- Retry transient 502 Bad Gateway responses with jittered backoff, honor server Retry-After headers, and send total file size metadata during chunked uploads for upfront quota and integrity checks.
+
 ### Fixed
 - Prevent unintended deletions under file-versus-folder type conflicts, when replacing a deleted file with a new empty folder, and when changing only the letter case of the remote base directory.
 - Resolve concurrent edits occurring within the same second with equal file size without silently diverging, and record actual server response metadata during downloads and pre-read local timestamps during uploads.
