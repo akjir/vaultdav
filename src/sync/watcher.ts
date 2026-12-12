@@ -1,9 +1,14 @@
 import { log } from "../log";
-import type { QueuedVaultEvent, WatcherEventType } from "../types";
+import type {
+    CompiledIgnoreRule,
+    QueuedVaultEvent,
+    WatcherEventType
+} from "../types";
 import { util } from "../utilities";
 
 export interface VaultWatcherOptions {
     configDir: string;
+    customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>;
     debounceSeconds: number;
     isSyncing: () => boolean;
     onFlush: (events: QueuedVaultEvent[]) => void | Promise<void>;
@@ -21,6 +26,7 @@ const MIN_REALTIME_DEBOUNCE_SECONDS: number = 1;
 export class VaultWatcher {
     private active: boolean = true;
     private readonly configDir: string;
+    private customIgnoreMatchers: ReadonlyArray<CompiledIgnoreRule>;
     private debounceSeconds: number;
     private readonly ignoredLocalMutationExpiryByLower: Map<string, number> =
         new Map<string, number>();
@@ -41,6 +47,10 @@ export class VaultWatcher {
             options.configDir !== ""
                 ? util.normalizeVaultPath(options.configDir)
                 : "";
+        this.customIgnoreMatchers =
+            options.customIgnoreMatchers !== undefined
+                ? [...options.customIgnoreMatchers]
+                : [];
         this.debounceSeconds = clampDebounceSeconds(options.debounceSeconds);
         this.isSyncingFn = options.isSyncing;
         this.onFlush = options.onFlush;
@@ -189,6 +199,33 @@ export class VaultWatcher {
                 const exhaustive: never = existing.type;
                 return exhaustive;
             }
+        }
+    }
+
+    private applyRebuildRenameToDelete(
+        oldPath: string,
+        isDirectory: boolean,
+        timestamp: number
+    ): void {
+        const oldKey: string = oldPath.toLowerCase();
+        const existing: QueuedVaultEvent | undefined =
+            this.pendingEvents.get(oldKey);
+        if (existing === undefined) {
+            this.setPendingEvent(oldKey, {
+                isDirectory,
+                path: oldPath,
+                timestamp,
+                type: "delete"
+            });
+            return;
+        }
+        if (existing.type === "create") {
+            this.setPendingEvent(oldKey, {
+                isDirectory: existing.isDirectory,
+                path: existing.path,
+                timestamp: Math.max(existing.timestamp, timestamp),
+                type: "modify"
+            });
         }
     }
 
@@ -389,10 +426,18 @@ export class VaultWatcher {
                     : "";
             const newExcluded: boolean =
                 normalizedNew === "" ||
-                util.isExcludedPath(normalizedNew, this.configDir);
+                util.isExcludedPath(
+                    normalizedNew,
+                    this.configDir,
+                    this.customIgnoreMatchers
+                );
             const oldExcluded: boolean =
                 normalizedOld === "" ||
-                util.isExcludedPath(normalizedOld, this.configDir);
+                util.isExcludedPath(
+                    normalizedOld,
+                    this.configDir,
+                    this.customIgnoreMatchers
+                );
 
             if (oldExcluded && newExcluded) {
                 return;
@@ -445,7 +490,11 @@ export class VaultWatcher {
         const normalizedPath: string = util.normalizeVaultPath(path);
         if (
             normalizedPath === "" ||
-            util.isExcludedPath(normalizedPath, this.configDir)
+            util.isExcludedPath(
+                normalizedPath,
+                this.configDir,
+                this.customIgnoreMatchers
+            )
         ) {
             return;
         }
@@ -577,6 +626,57 @@ export class VaultWatcher {
         }
     }
 
+    private rebuildPendingEventForNewMatchers(event: QueuedVaultEvent): void {
+        if (event.type === "rename" && event.oldPath !== undefined) {
+            const oldExcluded: boolean = util.isExcludedPath(
+                event.oldPath,
+                this.configDir,
+                this.customIgnoreMatchers
+            );
+            const newExcluded: boolean = util.isExcludedPath(
+                event.path,
+                this.configDir,
+                this.customIgnoreMatchers
+            );
+            if (oldExcluded && newExcluded) {
+                return;
+            }
+            if (oldExcluded) {
+                this.applyCreate(event.path, event.isDirectory, event.timestamp);
+                return;
+            }
+            if (newExcluded) {
+                this.applyRebuildRenameToDelete(
+                    event.oldPath,
+                    event.isDirectory,
+                    event.timestamp
+                );
+                return;
+            }
+            this.setPendingEvent(event.path.toLowerCase(), event);
+            return;
+        }
+        if (
+            util.isExcludedPath(
+                event.path,
+                this.configDir,
+                this.customIgnoreMatchers
+            )
+        ) {
+            return;
+        }
+        if (event.type === "create") {
+            this.applyCreate(event.path, event.isDirectory, event.timestamp);
+        } else if (event.type === "modify") {
+            this.applyModify(event.path, event.timestamp);
+        } else {
+            const key: string = event.path.toLowerCase();
+            if (!this.pendingEvents.has(key)) {
+                this.setPendingEvent(key, event);
+            }
+        }
+    }
+
     private scheduleFlush(): void {
         this.cancelTimer();
         if (!this.active) {
@@ -585,6 +685,23 @@ export class VaultWatcher {
         this.timerId = window.setTimeout((): void => {
             this.flush();
         }, this.debounceSeconds * 1000);
+    }
+
+    public setCustomIgnoreMatchers(
+        matchers: ReadonlyArray<CompiledIgnoreRule>
+    ): void {
+        this.customIgnoreMatchers = [...matchers];
+        if (!this.active || this.overflowed) {
+            return;
+        }
+        const snapshot: QueuedVaultEvent[] = Array.from(
+            this.pendingEvents.values()
+        );
+        this.pendingEvents.clear();
+        for (const event of snapshot) {
+            this.rebuildPendingEventForNewMatchers(event);
+        }
+        this.updateTimerAfterMutation();
     }
 
     public setDebounceSeconds(seconds: number): void {
@@ -616,7 +733,11 @@ export class VaultWatcher {
         const normalized: string = util.normalizeVaultPath(path);
         if (
             normalized === "" ||
-            util.isExcludedPath(normalized, this.configDir)
+            util.isExcludedPath(
+                normalized,
+                this.configDir,
+                this.customIgnoreMatchers
+            )
         ) {
             return;
         }

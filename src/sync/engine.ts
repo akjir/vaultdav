@@ -1,6 +1,7 @@
 import type { DataWriteOptions, ListedFiles, Stat, Vault } from "obsidian";
 import { formatTransferProgress, log, redactSensitiveText } from "../log";
 import {
+    type CompiledIgnoreRule,
     type ConflictOutcome,
     type DownloadedFile,
     isSyncCancelledError,
@@ -32,6 +33,7 @@ interface MovedDirPrefix {
 
 interface TargetedSyncContext {
     batchPaths: Set<string>;
+    customMatchers: ReadonlyArray<CompiledIgnoreRule>;
     ensuredRemoteDirPromisesLower: Map<string, Promise<void>>;
     fallbackDeleteDirs: Set<string>;
     movedDirPrefixes: MovedDirPrefix[];
@@ -67,6 +69,7 @@ const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: number = 5 * 1024 * 1024;
 const STATE_CHECKPOINT_INTERVAL: number = 25;
 const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
 const TRANSFER_CONCURRENCY: number = 4;
+const UTF8_ENCODER: TextEncoder = new TextEncoder();
 const WALK_STAT_CONCURRENCY: number = 5;
 
 function addGraphEdge(
@@ -173,7 +176,8 @@ export function buildSyncPlan(
     remoteItems: ReadonlyArray<RemoteItem>,
     stateRecords: Readonly<Record<string, SyncStateRecord>>,
     timestamp: number = Date.now(),
-    configDir: string = ""
+    configDir: string = "",
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
 ): SyncPlan {
     const safeTimestamp: number =
         Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0;
@@ -189,7 +193,7 @@ export function buildSyncPlan(
 
     for (const item of localItems) {
         const norm: string = util.normalizeVaultPath(item.path);
-        if (util.isExcludedPath(norm, configDir)) {
+        if (util.isExcludedPath(norm, configDir, customMatchers)) {
             continue;
         }
         const lowerNorm: string = norm.toLowerCase();
@@ -224,7 +228,7 @@ export function buildSyncPlan(
 
     for (const item of remoteItems) {
         const norm: string = util.normalizeVaultPath(item.path);
-        if (util.isExcludedPath(norm, configDir)) {
+        if (util.isExcludedPath(norm, configDir, customMatchers)) {
             continue;
         }
         const lowerNorm: string = norm.toLowerCase();
@@ -271,7 +275,7 @@ export function buildSyncPlan(
 
     for (const [rawKey, record] of Object.entries(stateRecords)) {
         const norm: string = util.normalizeVaultPath(rawKey);
-        if (util.isExcludedPath(norm, configDir)) {
+        if (util.isExcludedPath(norm, configDir, customMatchers)) {
             continue;
         }
         const canonical: string = resolveCanonicalPath(norm, canonicalPathByLower);
@@ -609,7 +613,8 @@ function countNormalizedPathDepth(normalizedPath: string): number {
 
 export function createDirectoryPruner(
     records: Readonly<Record<string, SyncStateRecord>>,
-    configDir: string = ""
+    configDir: string = "",
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
 ): (dir: RemoteItem) => RemoteItem[] | null {
     const dirRecordByExactPath: Map<string, SyncStateRecord> = new Map<
         string,
@@ -630,7 +635,8 @@ export function createDirectoryPruner(
             dirRecordByExactPath,
             descendantsByDir,
             seenPathCasingByLower,
-            ancestorCaseMismatchLower
+            ancestorCaseMismatchLower,
+            customMatchers
         );
     }
 
@@ -642,7 +648,7 @@ export function createDirectoryPruner(
         if (
             normDir === "" ||
             normDir !== dir.path ||
-            util.isExcludedPath(normDir, configDir)
+            util.isExcludedPath(normDir, configDir, customMatchers)
         ) {
             return null;
         }
@@ -739,7 +745,8 @@ function indexStateRecordForPruner(
     dirRecordByExactPath: Map<string, SyncStateRecord>,
     descendantsByDir: Map<string, SyncStateRecord[]>,
     seenPathCasingByLower: Map<string, string>,
-    ancestorCaseMismatchLower: Set<string>
+    ancestorCaseMismatchLower: Set<string>,
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
 ): void {
     if (typeof record !== "object" || record === null) {
         return;
@@ -747,7 +754,7 @@ function indexStateRecordForPruner(
     const normPath: string = util.normalizeVaultPath(rawKey);
     if (
         normPath === "" ||
-        util.isExcludedPath(normPath, configDir) ||
+        util.isExcludedPath(normPath, configDir, customMatchers) ||
         countNormalizedPathDepth(normPath) > util.MAX_WALK_DEPTH
     ) {
         return;
@@ -1207,11 +1214,15 @@ export class SyncEngine {
     public async createLocalDirectory(
         path: string,
         fsPath?: string,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): Promise<void> {
         util.throwIfAborted(signal);
         const normalizedPath: string = util.normalizeVaultPath(path);
-        if (normalizedPath === "" || util.isExcludedPath(normalizedPath, this.configDir)) {
+        if (
+            normalizedPath === "" ||
+            util.isExcludedPath(normalizedPath, this.configDir, customMatchers)
+        ) {
             throw new Error(`Local mkdir refused on invalid or excluded path: ${path}`);
         }
         let levels: string[] = util.getFolderLevels(normalizedPath, true);
@@ -1254,11 +1265,15 @@ export class SyncEngine {
         path: string,
         isDirectory: boolean,
         fsPath?: string,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): Promise<void> {
         util.throwIfAborted(signal);
         const normalizedPath: string = util.normalizeVaultPath(path);
-        if (normalizedPath === "" || util.isExcludedPath(normalizedPath, this.configDir)) {
+        if (
+            normalizedPath === "" ||
+            util.isExcludedPath(normalizedPath, this.configDir, customMatchers)
+        ) {
             throw new Error(`Local delete refused on invalid or excluded path: ${path}`);
         }
         const safeFsPath: string = resolveLocalFsPath(
@@ -1479,10 +1494,14 @@ export class SyncEngine {
         remoteDirCasingByLower?: ReadonlyMap<string, string>,
         localDirFsPathByLower?: ReadonlyMap<string, string>,
         existingLowerPaths?: Set<string>,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): Promise<ConflictOutcome | null> {
         const normalizedPath: string = util.normalizeVaultPath(action.path);
-        if (normalizedPath === "" || util.isExcludedPath(normalizedPath, this.configDir)) {
+        if (
+            normalizedPath === "" ||
+            util.isExcludedPath(normalizedPath, this.configDir, customMatchers)
+        ) {
             throw new Error(
                 `Conflict resolution refused on invalid or excluded path: ${action.path}`
             );
@@ -1511,7 +1530,8 @@ export class SyncEngine {
                     totalFiles,
                     remoteMap,
                     remoteDirCasingByLower,
-                    signal
+                    signal,
+                    customMatchers
                 );
                 return {
                     bytesDownloaded: 0,
@@ -1528,7 +1548,8 @@ export class SyncEngine {
                     totalFiles,
                     localMap,
                     localDirFsPathByLower,
-                    signal
+                    signal,
+                    customMatchers
                 );
                 return {
                     bytesDownloaded: downloadedSize,
@@ -1674,7 +1695,12 @@ export class SyncEngine {
             const parentFsDir: string = getNormalizedParentPath(
                 localConflictWritePath
             );
-            await this.createLocalDirectory(parentDir, parentFsDir, signal);
+            await this.createLocalDirectory(
+                parentDir,
+                parentFsDir,
+                signal,
+                customMatchers
+            );
             util.throwIfAborted(signal);
         }
 
@@ -1760,10 +1786,14 @@ export class SyncEngine {
         totalFiles: number = 1,
         localMap?: ReadonlyMap<string, LocalItem>,
         localDirFsPathByLower?: ReadonlyMap<string, string>,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): Promise<number> {
         const normalizedPath: string = util.normalizeVaultPath(path);
-        if (normalizedPath === "" || util.isExcludedPath(normalizedPath, this.configDir)) {
+        if (
+            normalizedPath === "" ||
+            util.isExcludedPath(normalizedPath, this.configDir, customMatchers)
+        ) {
             throw new Error(`Download refused on invalid or excluded path: ${path}`);
         }
         const remote: RemoteItem | undefined = remoteMap.get(normalizedPath);
@@ -1796,7 +1826,12 @@ export class SyncEngine {
         const parentDir: string = getNormalizedParentPath(normalizedPath);
         if (parentDir !== "") {
             const parentFsDir: string = getNormalizedParentPath(localWritePath);
-            await this.createLocalDirectory(parentDir, parentFsDir, signal);
+            await this.createLocalDirectory(
+                parentDir,
+                parentFsDir,
+                signal,
+                customMatchers
+            );
             util.throwIfAborted(signal);
         }
 
@@ -1841,7 +1876,8 @@ export class SyncEngine {
         localItems: ReadonlyArray<LocalItem>,
         remoteItems: ReadonlyArray<RemoteItem>,
         initialWarnings: ReadonlyArray<SyncLogEvent> = [],
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): Promise<SyncResult> {
         const now: number =
             Number.isFinite(plan.timestamp) && plan.timestamp > 0
@@ -1991,10 +2027,18 @@ export class SyncEngine {
         };
 
         let cancelled: boolean = false;
-        let stateDirty: boolean = false;
+        let stateDirty: boolean =
+            this.stateStore.pruneExcludedRecords(customMatchers) > 0;
         for (const action of plan.actions) {
             const normActionPath: string = util.normalizeVaultPath(action.path);
-            if (normActionPath === "" || util.isExcludedPath(normActionPath, this.configDir)) {
+            if (
+                normActionPath === "" ||
+                util.isExcludedPath(
+                    normActionPath,
+                    this.configDir,
+                    customMatchers
+                )
+            ) {
                 continue;
             }
             if (
@@ -2088,7 +2132,11 @@ export class SyncEngine {
                         );
                         if (
                             normalizedDir === "" ||
-                            util.isExcludedPath(normalizedDir, this.configDir)
+                            util.isExcludedPath(
+                                normalizedDir,
+                                this.configDir,
+                                customMatchers
+                            )
                         ) {
                             throw new Error(
                                 `Directory creation refused on invalid or excluded path: ${action.path}`
@@ -2103,7 +2151,8 @@ export class SyncEngine {
                             await this.createLocalDirectory(
                                 normalizedDir,
                                 localDirWritePath,
-                                signal
+                                signal,
+                                customMatchers
                             );
                             const lowerDir: string = normalizedDir.toLowerCase();
                             if (!localDirFsPathByLower.has(lowerDir)) {
@@ -2206,7 +2255,11 @@ export class SyncEngine {
                     util.throwIfAborted(signal);
                     if (
                         normalizedPath === "" ||
-                        util.isExcludedPath(normalizedPath, this.configDir)
+                        util.isExcludedPath(
+                            normalizedPath,
+                            this.configDir,
+                            customMatchers
+                        )
                     ) {
                         throw new Error(
                             `File deletion refused on invalid or excluded path: ${action.path}`
@@ -2217,7 +2270,8 @@ export class SyncEngine {
                             normalizedPath,
                             false,
                             localMap.get(normalizedPath)?.fsPath,
-                            signal
+                            signal,
+                            customMatchers
                         );
                         result.deletedLocal += 1;
                         summary.deletedLocal += 1;
@@ -2350,7 +2404,11 @@ export class SyncEngine {
                         util.throwIfAborted(signal);
                         if (
                             normalizedDir === "" ||
-                            util.isExcludedPath(normalizedDir, this.configDir)
+                            util.isExcludedPath(
+                                normalizedDir,
+                                this.configDir,
+                                customMatchers
+                            )
                         ) {
                             throw new Error(
                                 `Directory deletion refused on invalid or excluded path: ${action.path}`
@@ -2370,7 +2428,8 @@ export class SyncEngine {
                                 normalizedDir,
                                 true,
                                 localMap.get(normalizedDir)?.fsPath,
-                                signal
+                                signal,
+                                customMatchers
                             );
                             summary.deletedLocalDirs += 1;
                             events.push({
@@ -2491,7 +2550,8 @@ export class SyncEngine {
                             totalFiles,
                             remoteMap,
                             remoteDirCasingByLower,
-                            signal
+                            signal,
+                            customMatchers
                         );
                         addTaintedDirectoryChain(
                             taintedDirsLower,
@@ -2520,7 +2580,8 @@ export class SyncEngine {
                             totalFiles,
                             localMap,
                             localDirFsPathByLower,
-                            signal
+                            signal,
+                            customMatchers
                         );
                         result.downloaded += 1;
                         summary.downloaded += 1;
@@ -2548,7 +2609,8 @@ export class SyncEngine {
                                 remoteDirCasingByLower,
                                 localDirFsPathByLower,
                                 existingPathsLower,
-                                signal
+                                signal,
+                                customMatchers
                             );
                         if (outcome !== null) {
                             if (
@@ -2695,7 +2757,8 @@ export class SyncEngine {
             localLowerMap,
             deletedRemotePathsLower,
             taintedDirsLower,
-            now
+            now,
+            customMatchers
         );
 
         return result;
@@ -2759,7 +2822,8 @@ export class SyncEngine {
             ctx.remoteDirCasingByLower,
             undefined,
             existingPathsLower,
-            ctx.signal
+            ctx.signal,
+            ctx.customMatchers
         );
         if (outcome === null) {
             addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, false);
@@ -2825,6 +2889,15 @@ export class SyncEngine {
         ctx: TargetedSyncContext
     ): Promise<void> {
         util.throwIfAborted(ctx.signal);
+        if (
+            util.isExcludedPath(
+                normalizedPath,
+                this.configDir,
+                ctx.customMatchers
+            )
+        ) {
+            return;
+        }
         const localStat: Stat | null =
             await this.vault.adapter.stat(normalizedPath);
         util.throwIfAborted(ctx.signal);
@@ -2973,7 +3046,8 @@ export class SyncEngine {
             ctx.totalFiles,
             remoteMap,
             ctx.remoteDirCasingByLower,
-            ctx.signal
+            ctx.signal,
+            ctx.customMatchers
         );
         ctx.result.uploaded += 1;
         ctx.result.summary.uploaded += 1;
@@ -2997,6 +3071,15 @@ export class SyncEngine {
         ctx: TargetedSyncContext
     ): Promise<void> {
         util.throwIfAborted(ctx.signal);
+        if (
+            util.isExcludedPath(
+                normalizedPath,
+                this.configDir,
+                ctx.customMatchers
+            )
+        ) {
+            return;
+        }
         const existsLocally: boolean =
             await this.vault.adapter.exists(normalizedPath);
         util.throwIfAborted(ctx.signal);
@@ -3102,7 +3185,8 @@ export class SyncEngine {
             ctx.totalFiles,
             localMap,
             undefined,
-            ctx.signal
+            ctx.signal,
+            ctx.customMatchers
         );
         ctx.result.downloaded += 1;
         ctx.result.summary.downloaded += 1;
@@ -3371,10 +3455,14 @@ export class SyncEngine {
         totalFiles: number = 1,
         remoteMap?: ReadonlyMap<string, RemoteItem>,
         remoteDirCasingByLower?: ReadonlyMap<string, string>,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): Promise<number> {
         const normalizedPath: string = util.normalizeVaultPath(path);
-        if (normalizedPath === "" || util.isExcludedPath(normalizedPath, this.configDir)) {
+        if (
+            normalizedPath === "" ||
+            util.isExcludedPath(normalizedPath, this.configDir, customMatchers)
+        ) {
             throw new Error(`Upload refused on invalid or excluded path: ${path}`);
         }
         const local: LocalItem | undefined = localMap.get(normalizedPath);
@@ -3430,6 +3518,128 @@ export class SyncEngine {
             size: content.byteLength
         });
         return content.byteLength;
+    }
+
+    private filterTargetedEvents(
+        events: ReadonlyArray<QueuedVaultEvent>,
+        customMatchers: ReadonlyArray<CompiledIgnoreRule>
+    ): {
+        batchPaths: Set<string>;
+        phase1DirEvents: QueuedVaultEvent[];
+        phase2FileEvents: QueuedVaultEvent[];
+        phase3FileDeletes: QueuedVaultEvent[];
+        phase4DirDeletes: string[];
+    } {
+        const batchPaths: Set<string> = new Set<string>();
+        const phase1DirEvents: QueuedVaultEvent[] = [];
+        const phase2FileEvents: QueuedVaultEvent[] = [];
+        const phase3FileDeletes: QueuedVaultEvent[] = [];
+        const phase4DirDeletes: string[] = [];
+
+        const routeEvent = (normalizedEvent: QueuedVaultEvent): void => {
+            batchPaths.add(normalizedEvent.path);
+            if (normalizedEvent.oldPath !== undefined) {
+                batchPaths.add(normalizedEvent.oldPath);
+            }
+            if (normalizedEvent.isDirectory) {
+                if (
+                    normalizedEvent.type === "create" ||
+                    normalizedEvent.type === "rename"
+                ) {
+                    phase1DirEvents.push(normalizedEvent);
+                } else if (normalizedEvent.type === "delete") {
+                    phase4DirDeletes.push(normalizedEvent.path);
+                }
+            } else if (normalizedEvent.type === "delete") {
+                phase3FileDeletes.push(normalizedEvent);
+            } else {
+                phase2FileEvents.push(normalizedEvent);
+            }
+        };
+
+        for (const rawEvent of events) {
+            const normalizedPath: string = util.normalizeVaultPath(
+                rawEvent.path
+            );
+            if (normalizedPath === "") {
+                continue;
+            }
+            if (rawEvent.type === "rename") {
+                const candidateOld: string =
+                    typeof rawEvent.oldPath === "string"
+                        ? util.normalizeVaultPath(rawEvent.oldPath)
+                        : "";
+                if (candidateOld === "") {
+                    continue;
+                }
+                const oldExcluded: boolean = util.isExcludedPath(
+                    candidateOld,
+                    this.configDir,
+                    customMatchers
+                );
+                const newExcluded: boolean = util.isExcludedPath(
+                    normalizedPath,
+                    this.configDir,
+                    customMatchers
+                );
+                if (oldExcluded && newExcluded) {
+                    continue;
+                }
+                if (oldExcluded) {
+                    routeEvent({
+                        isDirectory: rawEvent.isDirectory,
+                        path: normalizedPath,
+                        timestamp: rawEvent.timestamp,
+                        type: "create"
+                    });
+                    continue;
+                }
+                if (newExcluded) {
+                    routeEvent({
+                        isDirectory: rawEvent.isDirectory,
+                        path: candidateOld,
+                        timestamp: rawEvent.timestamp,
+                        type: "delete"
+                    });
+                    continue;
+                }
+                const renameEvent: QueuedVaultEvent = {
+                    isDirectory: rawEvent.isDirectory,
+                    oldPath: candidateOld,
+                    path: normalizedPath,
+                    timestamp: rawEvent.timestamp,
+                    type: "rename"
+                };
+                if (rawEvent.hasLocalModification === true) {
+                    renameEvent.hasLocalModification = true;
+                }
+                routeEvent(renameEvent);
+                continue;
+            }
+            if (
+                util.isExcludedPath(
+                    normalizedPath,
+                    this.configDir,
+                    customMatchers
+                )
+            ) {
+                continue;
+            }
+            routeEvent({
+                isDirectory: rawEvent.isDirectory,
+                path: normalizedPath,
+                timestamp: rawEvent.timestamp,
+                type: rawEvent.type
+            });
+        }
+
+        return {
+            batchPaths,
+            phase1DirEvents,
+            phase2FileEvents,
+            phase3FileDeletes,
+            phase4DirDeletes
+        };
     }
 
     private flushTaintedDirectoryEtags(
@@ -3494,6 +3704,89 @@ export class SyncEngine {
         return false;
     }
 
+    public async loadCustomIgnoreMatchers(
+        warnings?: SyncLogEvent[],
+        signal?: AbortSignal
+    ): Promise<ReadonlyArray<CompiledIgnoreRule>> {
+        util.throwIfAborted(signal);
+        let ignoreFileContent: string = "";
+        if (typeof this.vault.adapter.exists === "function") {
+            const exists: boolean = await this.vault.adapter.exists(
+                util.VAULTDAV_IGNORE_FILE_PATH
+            );
+            util.throwIfAborted(signal);
+            if (exists) {
+                if (typeof this.vault.adapter.stat === "function") {
+                    const ignoreStat: Stat | null =
+                        await this.vault.adapter.stat(
+                            util.VAULTDAV_IGNORE_FILE_PATH
+                        );
+                    util.throwIfAborted(signal);
+                    if (ignoreStat !== null && ignoreStat.type === "folder") {
+                        throw new Error(
+                            `Cannot read ${util.VAULTDAV_IGNORE_FILE_PATH}: path is a directory.`
+                        );
+                    }
+                    if (
+                        ignoreStat !== null &&
+                        Number.isFinite(ignoreStat.size) &&
+                        ignoreStat.size > util.MAX_IGNORE_FILE_BYTES
+                    ) {
+                        throw new Error(
+                            `${util.VAULTDAV_IGNORE_FILE_PATH} exceeds maximum allowed size of ${util.MAX_IGNORE_FILE_BYTES} bytes.`
+                        );
+                    }
+                }
+                try {
+                    ignoreFileContent = await this.vault.adapter.read(
+                        util.VAULTDAV_IGNORE_FILE_PATH
+                    );
+                } catch (err: unknown) {
+                    if (isSyncCancelledError(err) || isSignalAborted(signal)) {
+                        throw isSyncCancelledError(err)
+                            ? err
+                            : new SyncCancelledError();
+                    }
+                    const stillExists: boolean =
+                        await this.vault.adapter.exists(
+                            util.VAULTDAV_IGNORE_FILE_PATH
+                        );
+                    util.throwIfAborted(signal);
+                    if (!stillExists) {
+                        ignoreFileContent = "";
+                    } else {
+                        throw err;
+                    }
+                }
+                util.throwIfAborted(signal);
+                if (
+                    ignoreFileContent.length > util.MAX_IGNORE_FILE_BYTES ||
+                    (ignoreFileContent !== "" &&
+                        UTF8_ENCODER.encode(ignoreFileContent).byteLength >
+                            util.MAX_IGNORE_FILE_BYTES)
+                ) {
+                    throw new Error(
+                        `${util.VAULTDAV_IGNORE_FILE_PATH} exceeds maximum allowed size of ${util.MAX_IGNORE_FILE_BYTES} bytes.`
+                    );
+                }
+            }
+        }
+        const compilerWarnings: string[] = [];
+        const compiled: ReadonlyArray<CompiledIgnoreRule> =
+            util.compileIgnorePatterns(
+                [this.settings.ignorePatterns, ignoreFileContent],
+                compilerWarnings
+            );
+        for (const msg of compilerWarnings) {
+            log.warn(msg);
+            warnings?.push({
+                kind: "warning",
+                message: msg
+            });
+        }
+        return compiled;
+    }
+
     private migrateMovedDirectoryState(
         oldPath: string,
         newPath: string,
@@ -3528,6 +3821,20 @@ export class SyncEngine {
             }
             const migratedPath: string = `${newPrefix}${suffix}`;
             this.stateStore.removeRecord(record.path);
+            if (
+                util.isExcludedPath(
+                    migratedPath,
+                    this.configDir,
+                    ctx.customMatchers
+                )
+            ) {
+                if (record.isDirectory) {
+                    ctx.remoteDirCasingByLower.delete(
+                        record.path.toLowerCase()
+                    );
+                }
+                continue;
+            }
             this.stateStore.upsertRecord({
                 ...record,
                 etag: record.isDirectory ? "" : record.etag,
@@ -3580,7 +3887,8 @@ export class SyncEngine {
         localLowerMap: ReadonlyMap<string, LocalItem>,
         deletedRemotePathsLower: ReadonlySet<string>,
         taintedDirsLower: Set<string>,
-        now: number
+        now: number,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): Promise<void> {
         const survivingRemoteExactPaths: Set<string> = new Set<string>();
         const remoteDirsByExactPath: Map<string, RemoteItem> = new Map<
@@ -3596,7 +3904,11 @@ export class SyncEngine {
             const normRemotePath: string = util.normalizeVaultPath(item.path);
             if (
                 normRemotePath === "" ||
-                util.isExcludedPath(normRemotePath, this.configDir)
+                util.isExcludedPath(
+                    normRemotePath,
+                    this.configDir,
+                    customMatchers
+                )
             ) {
                 continue;
             }
@@ -3740,9 +4052,12 @@ export class SyncEngine {
 
     public async runSync(signal?: AbortSignal): Promise<SyncResult> {
         util.throwIfAborted(signal);
+        const walkWarnings: SyncLogEvent[] = [];
+        const customMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            await this.loadCustomIgnoreMatchers(walkWarnings, signal);
+        util.throwIfAborted(signal);
         await this.client.ensureRemoteBaseDir(signal);
         util.throwIfAborted(signal);
-        const walkWarnings: SyncLogEvent[] = [];
         const stateData: SyncStateData = await this.stateStore.load();
         util.throwIfAborted(signal);
 
@@ -3759,8 +4074,17 @@ export class SyncEngine {
             previousTarget !== "" &&
             normalizeRemoteTargetKey(previousTarget) ===
                 normalizeRemoteTargetKey(currentTarget);
+        const currentIgnoreSig: string =
+            util.computeIgnoreRulesSignature(customMatchers);
+        const previousIgnoreSig: string =
+            typeof stateData.ignoreRulesSignature === "string"
+                ? stateData.ignoreRulesSignature
+                : "";
+        const hasMatchingIgnoreRules: boolean =
+            previousIgnoreSig === currentIgnoreSig;
         const shouldAttemptPruning: boolean =
             hasMatchingTarget &&
+            hasMatchingIgnoreRules &&
             stateData.syncsSinceFullWalk !== undefined &&
             stateData.syncsSinceFullWalk < FULL_WALK_CADENCE - 1;
 
@@ -3770,15 +4094,24 @@ export class SyncEngine {
             walkOptions = {
                 canPruneDirectory: createDirectoryPruner(
                     stateData.records,
-                    this.configDir
+                    this.configDir,
+                    customMatchers
                 ),
+                ...(customMatchers.length > 0
+                    ? { customIgnoreMatchers: customMatchers }
+                    : {}),
                 onFullWalkFallback: (): void => {
                     fellBackToFullWalk = true;
                 },
                 ...(signal !== undefined ? { signal } : {})
             };
-        } else if (signal !== undefined) {
-            walkOptions = { signal };
+        } else if (customMatchers.length > 0 || signal !== undefined) {
+            walkOptions = {
+                ...(customMatchers.length > 0
+                    ? { customIgnoreMatchers: customMatchers }
+                    : {}),
+                ...(signal !== undefined ? { signal } : {})
+            };
         }
 
         const remoteWalkPromise: Promise<RemoteItem[]> =
@@ -3787,7 +4120,8 @@ export class SyncEngine {
                 : this.client.walkRemote();
         const localWalkPromise: Promise<LocalItem[]> = this.walkLocal(
             walkWarnings,
-            signal
+            signal,
+            customMatchers
         );
         const [remoteResult, localResult]: [
             PromiseSettledResult<RemoteItem[]>,
@@ -3842,14 +4176,16 @@ export class SyncEngine {
             remoteItems,
             effectiveRecords,
             Date.now(),
-            this.configDir
+            this.configDir,
+            customMatchers
         );
         const result: SyncResult = await this.executePlan(
             plan,
             localItems,
             remoteItems,
             walkWarnings,
-            signal
+            signal,
+            customMatchers
         );
 
         let shouldSaveFinalState: boolean = shouldPersistTarget;
@@ -3858,9 +4194,12 @@ export class SyncEngine {
                 !shouldAttemptPruning || fellBackToFullWalk;
             const previousCount: number | undefined =
                 this.stateStore.getSyncsSinceFullWalk();
+            const storedIgnoreSig: string =
+                this.stateStore.getIgnoreRulesSignature();
             if (performedFullWalk) {
                 if (result.errors.length === 0) {
                     this.stateStore.setSyncsSinceFullWalk(0);
+                    this.stateStore.setIgnoreRulesSignature(currentIgnoreSig);
                 }
             } else {
                 this.stateStore.setSyncsSinceFullWalk(
@@ -3870,7 +4209,10 @@ export class SyncEngine {
                     )
                 );
             }
-            if (this.stateStore.getSyncsSinceFullWalk() !== previousCount) {
+            if (
+                this.stateStore.getSyncsSinceFullWalk() !== previousCount ||
+                this.stateStore.getIgnoreRulesSignature() !== storedIgnoreSig
+            ) {
                 shouldSaveFinalState = true;
             }
         }
@@ -3904,6 +4246,42 @@ export class SyncEngine {
         }
         if (isSignalAborted(signal)) {
             result.cancelled = true;
+            return result;
+        }
+
+        const ignoreWarnings: SyncLogEvent[] = [];
+        let customMatchers: ReadonlyArray<CompiledIgnoreRule> = [];
+        try {
+            customMatchers = await this.loadCustomIgnoreMatchers(
+                ignoreWarnings,
+                signal
+            );
+            util.throwIfAborted(signal);
+        } catch (err: unknown) {
+            if (isSyncCancelledError(err) || isSignalAborted(signal)) {
+                result.cancelled = true;
+                return result;
+            }
+            throw err;
+        }
+        for (const warning of ignoreWarnings) {
+            result.events.push(warning);
+            summary.warnings += 1;
+        }
+
+        const {
+            batchPaths,
+            phase1DirEvents,
+            phase2FileEvents,
+            phase3FileDeletes,
+            phase4DirDeletes
+        } = this.filterTargetedEvents(events, customMatchers);
+        if (
+            phase1DirEvents.length === 0 &&
+            phase2FileEvents.length === 0 &&
+            phase3FileDeletes.length === 0 &&
+            phase4DirDeletes.length === 0
+        ) {
             return result;
         }
 
@@ -3963,72 +4341,12 @@ export class SyncEngine {
             }
         }
 
-        const batchPaths: Set<string> = new Set<string>();
-        const phase1DirEvents: QueuedVaultEvent[] = [];
-        const phase2FileEvents: QueuedVaultEvent[] = [];
-        const phase3FileDeletes: QueuedVaultEvent[] = [];
-        const phase4DirDeletes: string[] = [];
-
-        for (const rawEvent of events) {
-            const normalizedPath: string = util.normalizeVaultPath(
-                rawEvent.path
-            );
-            if (
-                normalizedPath === "" ||
-                util.isExcludedPath(normalizedPath, this.configDir)
-            ) {
-                continue;
-            }
-            let normalizedOldPath: string | undefined = undefined;
-            if (rawEvent.type === "rename") {
-                const candidateOld: string =
-                    typeof rawEvent.oldPath === "string"
-                        ? util.normalizeVaultPath(rawEvent.oldPath)
-                        : "";
-                if (
-                    candidateOld === "" ||
-                    util.isExcludedPath(candidateOld, this.configDir)
-                ) {
-                    continue;
-                }
-                normalizedOldPath = candidateOld;
-                batchPaths.add(candidateOld);
-            }
-            batchPaths.add(normalizedPath);
-            const normalizedEvent: QueuedVaultEvent = {
-                isDirectory: rawEvent.isDirectory,
-                path: normalizedPath,
-                timestamp: rawEvent.timestamp,
-                type: rawEvent.type
-            };
-            if (normalizedOldPath !== undefined) {
-                normalizedEvent.oldPath = normalizedOldPath;
-            }
-            if (rawEvent.hasLocalModification === true) {
-                normalizedEvent.hasLocalModification = true;
-            }
-
-            if (normalizedEvent.isDirectory) {
-                if (
-                    normalizedEvent.type === "create" ||
-                    normalizedEvent.type === "rename"
-                ) {
-                    phase1DirEvents.push(normalizedEvent);
-                } else if (normalizedEvent.type === "delete") {
-                    phase4DirDeletes.push(normalizedEvent.path);
-                }
-            } else if (normalizedEvent.type === "delete") {
-                phase3FileDeletes.push(normalizedEvent);
-            } else {
-                phase2FileEvents.push(normalizedEvent);
-            }
-        }
-
         const orderedPhase1Dirs: QueuedVaultEvent[] =
             orderPhase1DirectoryEvents(phase1DirEvents);
 
         const ctx: TargetedSyncContext = {
             batchPaths,
+            customMatchers,
             ensuredRemoteDirPromisesLower: new Map<string, Promise<void>>(),
             fallbackDeleteDirs: new Set<string>(),
             movedDirPrefixes: [],
@@ -4314,7 +4632,8 @@ export class SyncEngine {
 
     public async walkLocal(
         warnings?: SyncLogEvent[],
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): Promise<LocalItem[]> {
         util.throwIfAborted(signal);
         const discovered: LocalItem[] = [];
@@ -4363,7 +4682,11 @@ export class SyncEngine {
                     const depth: number = countNormalizedPathDepth(folderPath);
                     if (
                         folderPath === "" ||
-                        util.isExcludedPath(folderPath, this.configDir) ||
+                        util.isExcludedPath(
+                            folderPath,
+                            this.configDir,
+                            customMatchers
+                        ) ||
                         depth > util.MAX_WALK_DEPTH
                     ) {
                         continue;
@@ -4409,7 +4732,11 @@ export class SyncEngine {
                     const depth: number = countNormalizedPathDepth(filePath);
                     if (
                         filePath === "" ||
-                        util.isExcludedPath(filePath, this.configDir) ||
+                        util.isExcludedPath(
+                            filePath,
+                            this.configDir,
+                            customMatchers
+                        ) ||
                         depth > util.MAX_WALK_DEPTH
                     ) {
                         continue;

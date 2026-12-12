@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Add device-local selective sync ignore rules via plugin settings and an optional vault-root ignore file, excluding matched files and folders non-destructively across full and real-time synchronization.
 - Add optional real-time synchronization (disabled by default) with a configurable debounce delay to sync local edits, renames, and deletions shortly after changes occur.
 - Allow cancelling an active synchronization gracefully from the command palette, the sync log toolbar, or plugin unload while preserving completed sync state, cleaning up incomplete chunked uploads, and recording cancelled runs in sync history.
 

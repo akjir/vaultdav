@@ -6,7 +6,8 @@ import {
     MAX_PENDING_WATCHER_EVENTS,
     VaultWatcher
 } from "../src/sync/watcher";
-import type { QueuedVaultEvent } from "../src/types";
+import type { CompiledIgnoreRule, QueuedVaultEvent } from "../src/types";
+import { util } from "../src/utilities";
 
 describe("VaultWatcher event coalescing, suppression, and debounce", () => {
     beforeEach(() => {
@@ -577,5 +578,182 @@ describe("VaultWatcher event coalescing, suppression, and debounce", () => {
         }
         await vi.advanceTimersByTimeAsync(1000);
         expect(errorSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it("enforces customIgnoreMatchers on events, boundary-crossing renames, and prevents overflow on ignored bursts", () => {
+        const flushedBatches: QueuedVaultEvent[][] = [];
+        const onOverflow = vi.fn();
+        const matchers: ReadonlyArray<CompiledIgnoreRule> =
+            util.compileIgnorePatterns(["Assets/**\n*.pdf"]);
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            customIgnoreMatchers: matchers,
+            debounceSeconds: 2,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushedBatches.push(events);
+            },
+            onOverflow
+        });
+
+        const t0: number = 1_700_000_000_000;
+        // Ignored burst exceeding MAX_PENDING_WATCHER_EVENTS must not queue or trigger overflow
+        for (let i: number = 0; i < MAX_PENDING_WATCHER_EVENTS + 50; i += 1) {
+            watcher.enqueueEvent("create", `Assets/img-${i}.png`, false, undefined, t0 + i);
+            watcher.enqueueEvent("modify", `Docs/report-${i}.pdf`, false, undefined, t0 + i);
+        }
+        expect(watcher.getPendingCount()).toBe(0);
+        vi.advanceTimersByTime(5000);
+        expect(flushedBatches).toHaveLength(0);
+        expect(onOverflow).not.toHaveBeenCalled();
+
+        // Ignored suppressLocalMutation calls do not interfere with active paths
+        watcher.suppressLocalMutation("Assets/ignored.png", t0);
+
+        // Boundary-crossing renames
+        // 1. Both ignored -> dropped
+        watcher.enqueueEvent("rename", "Assets/b.png", false, "Assets/a.png", t0);
+        // 2. Ignored -> synced -> create
+        watcher.enqueueEvent("rename", "Notes/imported.png", false, "Assets/imported.png", t0);
+        // 3. Synced -> ignored -> delete
+        watcher.enqueueEvent("rename", "Assets/archived.md", false, "Notes/archived.md", t0);
+        // 4. Synced -> *.pdf -> delete
+        watcher.enqueueEvent("rename", "Notes/book.pdf", false, "Notes/book.md", t0);
+
+        expect(watcher.getPendingCount()).toBe(3);
+        vi.advanceTimersByTime(2000);
+        expect(flushedBatches).toHaveLength(1);
+        expect(flushedBatches[0]).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({ path: "Notes/imported.png", type: "create" }),
+                expect.objectContaining({ path: "Notes/archived.md", type: "delete" }),
+                expect.objectContaining({ path: "Notes/book.md", type: "delete" })
+            ])
+        );
+        expect(flushedBatches[0]).toHaveLength(3);
+    });
+
+    it("rebuilds pendingEvents safely on setCustomIgnoreMatchers(), handles create collision -> modify, cancels emptied timers, and preserves overflow state", () => {
+        const flushedBatches: QueuedVaultEvent[][] = [];
+        const onOverflow = vi.fn();
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 2,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushedBatches.push(events);
+            },
+            onOverflow
+        });
+
+        const t0: number = 1_700_000_000_000;
+        // 1. All pending events become excluded -> queue empties and timer cancels
+        watcher.enqueueEvent("modify", "Assets/a.png", false, undefined, t0);
+        watcher.enqueueEvent("create", "Docs/file.pdf", false, undefined, t0);
+        expect(watcher.getPendingCount()).toBe(2);
+        watcher.setCustomIgnoreMatchers(
+            util.compileIgnorePatterns(["Assets/**\n*.pdf"])
+        );
+        expect(watcher.getPendingCount()).toBe(0);
+        vi.advanceTimersByTime(5000);
+        expect(flushedBatches).toHaveLength(0);
+
+        // 2. Pending rename conversions & colliding create -> modify (both map insertion orders)
+        watcher.setCustomIgnoreMatchers([]);
+        // Order A: create at target BEFORE rename from target -> soon-to-be-ignored
+        watcher.enqueueEvent("create", "Notes/orderA.md", false, undefined, t0);
+        watcher.enqueueEvent("rename", "Ignored/orderA-moved.md", false, "Notes/orderA.md", t0 + 10);
+        // Wait: in normal coalescing create(A) + rename(A -> Ignored) becomes create(Ignored)!
+        // Test the real collision case: rename(B -> Ignored) THEN create(B)
+        watcher.enqueueEvent("rename", "Ignored/b-old.md", false, "Notes/b.md", t0 + 20);
+        watcher.enqueueEvent("create", "Notes/b.md", false, undefined, t0 + 30);
+        // Also test opposite map order: create(C) exists first via unrelated path then rename(C -> Ignored)
+        // Construct by: create(C) -> pending has C; rename(D -> Ignored) + rename(Ignored/src -> E) + rename(Ignored/x -> Ignored/y)
+        watcher.enqueueEvent("rename", "Ignored/d-moved.md", false, "Notes/d.md", t0 + 40);
+        watcher.enqueueEvent("rename", "Notes/e.md", false, "Ignored/e-src.md", t0 + 50);
+        watcher.enqueueEvent("rename", "Ignored/y.md", false, "Ignored/x.md", t0 + 60);
+        watcher.enqueueEvent("modify", "Notes/keep.md", false, undefined, t0 + 70);
+
+        // Seed reverse insertion order where create(Notes/c.md) appears BEFORE rename(Notes/c.md -> Ignored/c-old.md)
+        // Achieved via: delete(Notes/c.md) then rename(Notes/c.md -> Ignored/c-old.md)? No, create(Notes/c.md) in map first:
+        // rename(Notes/c.md -> Ignored/c-old.md) puts key "ignored/c-old.md", then create(Notes/c.md) puts key "notes/c.md".
+        // To put key "notes/c.md" BEFORE key "ignored/c-old.md" in Map insertion order:
+        // 1) enqueue create(Notes/c2.md) -> key "notes/c2.md" inserted first (value: create)
+        // 2) Wait: if we rename Notes/c2.md -> Ignored/c2-old.md while "notes/c2.md" is create, applyRenameDistinct deletes "notes/c2.md".
+        // Instead: enqueue delete(Notes/c2.md) -> rename(Notes/c2.md -> Ignored/c2-old.md) -> create(Notes/c2.md)?
+        // Better: verify direct Map insertion order with rename(Notes/swap.md -> Ignored/swap.md) AND rename(Ignored/in.md -> Notes/swap.md)!
+        watcher.enqueueEvent("rename", "Notes/swap.md", false, "Ignored/in.md", t0 + 80);
+        watcher.enqueueEvent("rename", "Ignored/swap-out.md", false, "Notes/swap.md", t0 + 90);
+        // Note: swap.md had rename(Ignored/in -> Notes/swap), then rename(Notes/swap -> Ignored/swap-out) coalesced to rename(Ignored/in -> Ignored/swap-out) -> both excluded!
+        // Now test create(Notes/first.md) in map BEFORE rename(Notes/first.md -> Ignored/first.md) via a second watcher with separate keys:
+        // Wait: in Watcher, `Notes/b.md` (create) was inserted AFTER `Ignored/b-old.md` (rename), and BOTH keys exist simultaneously!
+        // Let's also verify `rename(Notes/f.md -> Ignored/f-old.md)` followed by `rename(Notes/g.md -> Notes/f.md)` (rename target collision).
+        watcher.enqueueEvent("rename", "Ignored/f-old.md", false, "Notes/f.md", t0 + 100);
+        watcher.enqueueEvent("rename", "Notes/f.md", false, "Notes/g.md", t0 + 110);
+        // Reverse Map insertion order: create(Notes/rev.md) appears BEFORE rename(Notes/rev.md -> Ignored/rev-2.md)
+        watcher.enqueueEvent("rename", "Ignored/rev-1.md", false, "Notes/rev.md", t0 + 120);
+        watcher.enqueueEvent("create", "Notes/rev.md", false, undefined, t0 + 130);
+        watcher.enqueueEvent("rename", "Ignored/rev-2.md", false, "Ignored/rev-1.md", t0 + 140);
+
+        watcher.setCustomIgnoreMatchers(
+            util.compileIgnorePatterns(["Ignored/**"])
+        );
+        vi.advanceTimersByTime(2000);
+        expect(flushedBatches).toHaveLength(1);
+
+        const byLower: Map<string, QueuedVaultEvent> = new Map<
+            string,
+            QueuedVaultEvent
+        >(
+            (flushedBatches[0] ?? []).map((evt: QueuedVaultEvent) => [
+                evt.path.toLowerCase(),
+                evt
+            ])
+        );
+        // orderA became create(Ignored/orderA-moved.md) -> dropped
+        expect(byLower.has("ignored/ordera-moved.md")).toBe(false);
+        expect(byLower.has("notes/ordera.md")).toBe(false);
+        // b.md: rename(Notes/b.md -> Ignored/b-old.md) + create(Notes/b.md) -> modify(Notes/b.md)
+        expect(byLower.get("notes/b.md")).toMatchObject({
+            path: "Notes/b.md",
+            type: "modify"
+        });
+        // rev.md (reverse Map order: create BEFORE rename -> Ignored) also upgrades to modify(Notes/rev.md)
+        expect(byLower.get("notes/rev.md")).toMatchObject({
+            path: "Notes/rev.md",
+            type: "modify"
+        });
+        // d.md: rename(Notes/d.md -> Ignored/d-moved.md) -> delete(Notes/d.md)
+        expect(byLower.get("notes/d.md")).toMatchObject({
+            path: "Notes/d.md",
+            type: "delete"
+        });
+        // e.md: rename(Ignored/e-src.md -> Notes/e.md) -> create(Notes/e.md)
+        expect(byLower.get("notes/e.md")).toMatchObject({
+            path: "Notes/e.md",
+            type: "create"
+        });
+        // Ignored/x -> Ignored/y dropped
+        expect(byLower.has("ignored/y.md")).toBe(false);
+        // Notes/keep.md preserved
+        expect(byLower.get("notes/keep.md")).toMatchObject({
+            path: "Notes/keep.md",
+            type: "modify"
+        });
+        // Notes/f.md keeps rename(Notes/g.md -> Notes/f.md)
+        expect(byLower.get("notes/f.md")).toMatchObject({
+            oldPath: "Notes/g.md",
+            path: "Notes/f.md",
+            type: "rename"
+        });
+
+        // 3. Preserves overflowed state when setCustomIgnoreMatchers() is called while already overflowed
+        watcher.setCustomIgnoreMatchers([]);
+        for (let i: number = 0; i <= MAX_PENDING_WATCHER_EVENTS; i += 1) {
+            watcher.enqueueEvent("modify", `Bulk/file-${i}.md`, false, undefined, t0 + i);
+        }
+        watcher.setCustomIgnoreMatchers(util.compileIgnorePatterns(["Bulk/**"]));
+        vi.advanceTimersByTime(2000);
+        expect(onOverflow).toHaveBeenCalledTimes(1);
     });
 });

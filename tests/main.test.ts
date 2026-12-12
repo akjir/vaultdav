@@ -148,6 +148,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             chunkingThresholdMB: 90,
             conflictStrategy: "newest_wins",
             enableRealtimeSync: false,
+            ignorePatterns: "",
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
             syncInterval: 0,
@@ -1890,6 +1891,128 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         ]);
         expect(mobileRes).not.toBeNull();
         expect(targetedSpy).toHaveBeenCalledTimes(2);
+        plugin.onunload();
+    });
+
+    it("loads, persists, and propagates ignorePatterns and live setCustomIgnoreMatchers() updates to VaultWatcher", async () => {
+        vi.useFakeTimers();
+        const listeners: Map<string, Set<(...args: unknown[]) => void>> = new Map();
+        const emitVaultEvent = (name: string, ...args: unknown[]): void => {
+            const bucket: Set<(...args: unknown[]) => void> | undefined =
+                listeners.get(name);
+            if (bucket !== undefined) {
+                for (const cb of bucket) {
+                    cb(...args);
+                }
+            }
+        };
+        const layoutCallbacks: Array<() => void> = [];
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        (
+            app as unknown as {
+                vault: {
+                    on: (
+                        name: string,
+                        cb: (...args: unknown[]) => void
+                    ) => EventRef;
+                };
+                workspace: { onLayoutReady: (cb: () => void) => void };
+            }
+        ).vault.on = (
+            name: string,
+            cb: (...args: unknown[]) => void
+        ): EventRef => {
+            let bucket: Set<(...args: unknown[]) => void> | undefined =
+                listeners.get(name);
+            if (bucket === undefined) {
+                bucket = new Set<(...args: unknown[]) => void>();
+                listeners.set(name, bucket);
+            }
+            bucket.add(cb);
+            return {
+                off: (): void => {
+                    bucket?.delete(cb);
+                }
+            } as unknown as EventRef;
+        };
+        (
+            app as unknown as {
+                workspace: { onLayoutReady: (cb: () => void) => void };
+            }
+        ).workspace = {
+            onLayoutReady: (cb: () => void): void => {
+                layoutCallbacks.push(cb);
+            }
+        };
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            appPasswordSecret: DEFAULT_APP_PASSWORD_SECRET_ID,
+            enableRealtimeSync: true,
+            ignorePatterns: "Assets/**\r\n*.pdf\x00\x1f",
+            realtimeDebounceSeconds: 2,
+            remoteBaseDir: "ObsidianVault",
+            url: "https://cloud.example.com",
+            username: "alice"
+        });
+        const saveDataSpy = vi
+            .spyOn(plugin, "saveData")
+            .mockResolvedValue(undefined);
+        const targetedSpy = vi
+            .spyOn(SyncEngine.prototype, "runTargetedSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+
+        await plugin.onload();
+        expect(plugin.settings.ignorePatterns).toBe("Assets/**\n*.pdf");
+        layoutCallbacks[0]?.();
+
+        // Ignored files do not trigger targeted sync
+        const ignoredImg: MockTFile = new MockTFile();
+        ignoredImg.path = "Assets/photo.png";
+        const ignoredPdf: MockTFile = new MockTFile();
+        ignoredPdf.path = "Docs/manual.pdf";
+        emitVaultEvent("create", ignoredImg as unknown as TAbstractFile);
+        emitVaultEvent("modify", ignoredPdf as unknown as TAbstractFile);
+        await vi.advanceTimersByTimeAsync(2500);
+        expect(targetedSpy).not.toHaveBeenCalled();
+
+        // Queue a pending file, then add an ignore rule matching it before debounce expires -> live setCustomIgnoreMatchers() drops it!
+        const draftFile: MockTFile = new MockTFile();
+        draftFile.path = "Drafts/wip.md";
+        emitVaultEvent("modify", draftFile as unknown as TAbstractFile);
+        await vi.advanceTimersByTimeAsync(500);
+
+        plugin.settings.ignorePatterns = "Assets/**\r\nDrafts/**\x07";
+        await plugin.saveSettings();
+        expect(saveDataSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+                ignorePatterns: "Assets/**\nDrafts/**"
+            })
+        );
+
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(targetedSpy).not.toHaveBeenCalled();
+
+        // Removing the rule allows previously ignored paths to sync
+        plugin.settings.ignorePatterns = "";
+        await plugin.saveSettings();
+        emitVaultEvent("modify", draftFile as unknown as TAbstractFile);
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(targetedSpy).toHaveBeenCalledTimes(1);
+        expect(targetedSpy.mock.calls[0]?.[0]).toEqual([
+            expect.objectContaining({ path: "Drafts/wip.md", type: "modify" })
+        ]);
+
         plugin.onunload();
     });
 });

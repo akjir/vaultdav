@@ -1,12 +1,23 @@
 import { describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
-import { isSyncCancelledError, SyncCancelledError } from "../src/types";
 import {
+    type CompiledIgnoreRule,
+    isSyncCancelledError,
+    SyncCancelledError
+} from "../src/types";
+import {
+    compileIgnorePatterns,
+    computeIgnoreRulesSignature,
     MAX_FILE_SIZE_BYTES,
+    MAX_IGNORE_COMPILE_WARNINGS,
+    MAX_IGNORE_FILE_BYTES,
+    MAX_IGNORE_PATTERN_LENGTH,
+    MAX_IGNORE_PATTERNS,
     MAX_WALK_DEPTH,
     PLUGIN_DATA_RELATIVE_PATH,
     SYNC_STATE_RELATIVE_PATH,
-    util
+    util,
+    VAULTDAV_IGNORE_FILE_PATH
 } from "../src/utilities";
 
 describe("utilities and logging", () => {
@@ -1346,5 +1357,284 @@ describe("utilities and logging", () => {
                 customController.signal
             )
         ).rejects.toBe(customCancel);
+    });
+
+    it("exports selective sync ignore constants on module and util facade", () => {
+        expect(MAX_IGNORE_COMPILE_WARNINGS).toBe(10);
+        expect(MAX_IGNORE_FILE_BYTES).toBe(64 * 1024);
+        expect(MAX_IGNORE_PATTERN_LENGTH).toBe(256);
+        expect(MAX_IGNORE_PATTERNS).toBe(500);
+        expect(VAULTDAV_IGNORE_FILE_PATH).toBe(".vaultdavignore");
+
+        expect(util.MAX_IGNORE_COMPILE_WARNINGS).toBe(10);
+        expect(util.MAX_IGNORE_FILE_BYTES).toBe(64 * 1024);
+        expect(util.MAX_IGNORE_PATTERN_LENGTH).toBe(256);
+        expect(util.MAX_IGNORE_PATTERNS).toBe(500);
+        expect(util.VAULTDAV_IGNORE_FILE_PATH).toBe(".vaultdavignore");
+    });
+
+    it("compiles ignore patterns with comments, BOM, CRLF/LF, backslashes, NFC, literal !, globs, and regex metacharacters", () => {
+        const warnings: string[] = [];
+        const matchers: ReadonlyArray<CompiledIgnoreRule> = compileIgnorePatterns(
+            [
+                "\uFEFF# Leading comment\r\n" +
+                    "   \r\n" +
+                    "*.pdf\n" +
+                    "Assets/\r\n" +
+                    "/notes.md\n" +
+                    "!Inbox/\n" +
+                    "Archive\\2024\\*.zip\n" +
+                    "**/temp/**\n" +
+                    "a/**/**/b/**\n" +
+                    "draft-?.md\n" +
+                    "file (1)[draft]+.md\n" +
+                    "cafe\u0301/**\n" +
+                    "foo***bar.log\n"
+            ],
+            warnings
+        );
+
+        expect(warnings).toEqual([]);
+        expect(matchers).toHaveLength(11);
+        expect(Object.isFrozen(matchers)).toBe(true);
+        for (const rule of matchers) {
+            expect(Object.isFrozen(rule)).toBe(true);
+            expect(Object.isFrozen(rule.segments)).toBe(true);
+        }
+
+        // Unanchored extension wildcard (*.pdf)
+        expect(util.isExcludedPath("doc.pdf", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("a/b/DOC.PDF", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("dir.pdf/note.md", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("doc.pdfx", ".obsidian", matchers)).toBe(false);
+
+        // Root-anchored folder rule (Assets/) and prefix-closure
+        expect(util.isExcludedPath("Assets", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("assets/img/a.png", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("nested/Assets/img.png", ".obsidian", matchers)).toBe(false);
+
+        // Root-anchored file rule (/notes.md)
+        expect(util.isExcludedPath("notes.md", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("sub/notes.md", ".obsidian", matchers)).toBe(false);
+
+        // Literal leading ! (negation is unsupported; supports !Inbox/ convention)
+        expect(util.isExcludedPath("!Inbox", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("!Inbox/todo.md", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("Inbox/todo.md", ".obsidian", matchers)).toBe(false);
+
+        // Backslash-normalized anchored wildcard (Archive/2024/*.zip)
+        expect(util.isExcludedPath("Archive/2024/a.zip", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("Archive/2024/dir.zip/nested.txt", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("sub/Archive/2024/a.zip", ".obsidian", matchers)).toBe(false);
+        expect(util.isExcludedPath("Archive/2024", ".obsidian", matchers)).toBe(false);
+
+        // Nested double-star globs (**/temp/** and a/**/**/b/**)
+        expect(util.isExcludedPath("temp", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("a/temp", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("a/temp/x/y", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("a/b", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("a/x/y/b", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("a/x/y/b/z.md", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("other/a/b", ".obsidian", matchers)).toBe(false);
+
+        // Single-character wildcard (?)
+        expect(util.isExcludedPath("draft-1.md", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("sub/draft-a.md", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("draft-12.md", ".obsidian", matchers)).toBe(false);
+        expect(util.isExcludedPath("draft-.md", ".obsidian", matchers)).toBe(false);
+
+        // Literal regex metacharacters
+        expect(util.isExcludedPath("file (1)[draft]+.md", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("file 1draft+.md", ".obsidian", matchers)).toBe(false);
+
+        // Unicode NFD pattern normalized to NFC matches NFC path
+        expect(util.isExcludedPath("caf\u00e9/menu.md", ".obsidian", matchers)).toBe(true);
+
+        // Collapsed consecutive stars inside a segment (foo***bar.log -> foo*bar.log)
+        expect(util.isExcludedPath("foo123bar.log", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("foobar.log", ".obsidian", matchers)).toBe(true);
+        expect(util.isExcludedPath("foobaz.log", ".obsidian", matchers)).toBe(false);
+    });
+
+    it("enforces prefix-closure across folder and wildcard rules", () => {
+        const cases: ReadonlyArray<{
+            ancestor: string;
+            descendant: string;
+            nonMatch: string;
+            rule: string;
+        }> = [
+            {
+                ancestor: "Assets",
+                descendant: "Assets/sub/pic.png",
+                nonMatch: "Assets2/pic.png",
+                rule: "Assets"
+            },
+            {
+                ancestor: "Assets",
+                descendant: "Assets/sub/pic.png",
+                nonMatch: "other/Assets/pic.png",
+                rule: "Assets/"
+            },
+            {
+                ancestor: "Assets/sub",
+                descendant: "Assets/sub/pic.png",
+                nonMatch: "Assets",
+                rule: "Assets/*"
+            },
+            {
+                ancestor: "backup.tmp",
+                descendant: "backup.tmp/inner.md",
+                nonMatch: "backup.tmpx/inner.md",
+                rule: "*.tmp"
+            },
+            {
+                ancestor: "deep/backup.tmp",
+                descendant: "deep/backup.tmp/sub/inner.md",
+                nonMatch: "deep/backup.md",
+                rule: "*.tmp"
+            }
+        ];
+
+        for (const testCase of cases) {
+            const matchers: ReadonlyArray<CompiledIgnoreRule> =
+                compileIgnorePatterns([testCase.rule]);
+            expect(
+                util.isExcludedPath(testCase.ancestor, "", matchers),
+                `rule=${testCase.rule} ancestor=${testCase.ancestor}`
+            ).toBe(true);
+            expect(
+                util.isExcludedPath(testCase.descendant, "", matchers),
+                `rule=${testCase.rule} descendant=${testCase.descendant}`
+            ).toBe(true);
+            expect(
+                util.isExcludedPath(testCase.nonMatch, "", matchers),
+                `rule=${testCase.rule} nonMatch=${testCase.nonMatch}`
+            ).toBe(false);
+        }
+    });
+
+    it("enforces rule length, count, warning caps, and rejects control chars, empty slashes, and dots-only traversal", () => {
+        const rejectionWarnings: string[] = [];
+        const invalidLines: string[] = [
+            "/",
+            "///",
+            "\\\\",
+            ".",
+            "..",
+            "...",
+            "safe/../escape.md",
+            "safe/./stay.md",
+            "safe/.../dots.md",
+            "bad\0null.md",
+            "bad\tembedded-tab.md",
+            "bad\x1fctrl.md",
+            "bad\x7fdel.md",
+            "a".repeat(MAX_IGNORE_PATTERN_LENGTH + 1),
+            "\u0958".repeat(200)
+        ];
+        // Leading/trailing tabs trim away cleanly, while embedded tabs fail after trimming
+        const compiled: ReadonlyArray<CompiledIgnoreRule> = compileIgnorePatterns(
+            [invalidLines.join("\n") + "\n\tvalid-trimmed.md\t\n" + "a".repeat(MAX_IGNORE_PATTERN_LENGTH)],
+            rejectionWarnings
+        );
+
+        expect(compiled).toHaveLength(2);
+        expect(util.isExcludedPath("valid-trimmed.md", "", compiled)).toBe(true);
+        expect(
+            util.isExcludedPath("a".repeat(MAX_IGNORE_PATTERN_LENGTH), "", compiled)
+        ).toBe(true);
+        expect(rejectionWarnings).toHaveLength(MAX_IGNORE_COMPILE_WARNINGS);
+
+        // Exact 500 rules plus trailing comments/blanks must emit zero truncation warning
+        const exactLines: string[] = [];
+        for (let i: number = 0; i < MAX_IGNORE_PATTERNS; i += 1) {
+            exactLines.push(`rule-${i}.txt`);
+        }
+        exactLines.push("# trailing comment", "   ");
+        const exactWarnings: string[] = [];
+        const exactMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            compileIgnorePatterns([exactLines.join("\n")], exactWarnings);
+        expect(exactMatchers).toHaveLength(MAX_IGNORE_PATTERNS);
+        expect(exactWarnings).toEqual([]);
+
+        // Exceeding 500 rules caps at 500 and adds at most one truncation warning beyond rejection warnings
+        const overflowLines: string[] = [];
+        for (let i: number = 0; i < 15; i += 1) {
+            overflowLines.push(`../invalid-${i}`);
+        }
+        for (let i: number = 0; i < MAX_IGNORE_PATTERNS + 25; i += 1) {
+            overflowLines.push(`valid-${i}.bin`);
+        }
+        const overflowWarnings: string[] = [];
+        const overflowMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            compileIgnorePatterns([overflowLines.join("\n")], overflowWarnings);
+        expect(overflowMatchers).toHaveLength(MAX_IGNORE_PATTERNS);
+        expect(overflowWarnings).toHaveLength(MAX_IGNORE_COMPILE_WARNINGS + 1);
+        expect(util.isExcludedPath("valid-0.bin", "", overflowMatchers)).toBe(true);
+        expect(util.isExcludedPath("valid-499.bin", "", overflowMatchers)).toBe(true);
+        expect(util.isExcludedPath("valid-500.bin", "", overflowMatchers)).toBe(false);
+    });
+
+    it("executes wildcard and double-star matching in linear/polynomial time without ReDoS", () => {
+        const pathologicalSegmentPattern: string = `${"*a".repeat(40)}*b`;
+        const pathologicalPath: string = `${"a".repeat(120)}c`;
+        const pathologicalMultiStar: string = `${"**/a/".repeat(20)}**/z`;
+        const deepPath: string = `${"a/".repeat(40)}y`;
+
+        const matchers: ReadonlyArray<CompiledIgnoreRule> = compileIgnorePatterns([
+            pathologicalSegmentPattern,
+            pathologicalMultiStar,
+            "**/**/**/**/**/**/target.bin"
+        ]);
+
+        const startMs: number = Date.now();
+        expect(util.isExcludedPath(pathologicalPath, "", matchers)).toBe(false);
+        expect(util.isExcludedPath(deepPath, "", matchers)).toBe(false);
+        expect(util.isExcludedPath("x/y/target.bin", "", matchers)).toBe(true);
+        const elapsedMs: number = Date.now() - startMs;
+        expect(elapsedMs).toBeLessThan(200);
+    });
+
+    it("computes deterministic compact ignore rule signatures without exposing user path names", () => {
+        expect(computeIgnoreRulesSignature([])).toBe("");
+
+        const rulesA1: ReadonlyArray<CompiledIgnoreRule> = compileIgnorePatterns([
+            "PrivateVaultFolder/**\n*.pdf"
+        ]);
+        const rulesA2: ReadonlyArray<CompiledIgnoreRule> = compileIgnorePatterns([
+            "privatevaultfolder/\n*.PDF"
+        ]);
+        const rulesB: ReadonlyArray<CompiledIgnoreRule> = compileIgnorePatterns([
+            "PrivateVaultFolder/**\n*.png"
+        ]);
+        const rulesUnanchored: ReadonlyArray<CompiledIgnoreRule> =
+            compileIgnorePatterns(["PrivateVaultFolder\n*.pdf"]);
+
+        const sigA1: string = computeIgnoreRulesSignature(rulesA1);
+        const sigA2: string = computeIgnoreRulesSignature(rulesA2);
+        const sigB: string = computeIgnoreRulesSignature(rulesB);
+        const sigUnanchored: string =
+            computeIgnoreRulesSignature(rulesUnanchored);
+
+        expect(sigA1).toBe(sigA2);
+        expect(sigA1).toMatch(/^v1:2:[0-9a-f]{16}$/);
+        expect(sigA1.length).toBeLessThanOrEqual(32);
+        expect(sigA1.toLowerCase()).not.toContain("private");
+        expect(sigA1).not.toBe(sigB);
+        expect(sigA1).not.toBe(sigUnanchored);
+        expect(util.computeIgnoreRulesSignature(rulesA1)).toBe(sigA1);
+    });
+
+    it("preserves mandatory exclusions across custom configDir and empty customMatchers", () => {
+        const emptyMatchers: ReadonlyArray<CompiledIgnoreRule> = [];
+        expect(util.isExcludedPath(".vaultdavignore", "custom-config", emptyMatchers)).toBe(true);
+        expect(util.isExcludedPath(".git/config", "custom-config", emptyMatchers)).toBe(true);
+        expect(util.isExcludedPath(".trash/deleted.md", "custom-config", emptyMatchers)).toBe(true);
+        expect(util.isExcludedPath("custom-config/workspace.json", "custom-config", emptyMatchers)).toBe(true);
+        expect(util.isExcludedPath("custom-config-notes/a.md", "custom-config", emptyMatchers)).toBe(false);
+        expect(util.isExcludedPath("node_modules/pkg/index.js", "custom-config", emptyMatchers)).toBe(true);
+        expect(util.isExcludedPath("Thumbs.db", "custom-config", emptyMatchers)).toBe(true);
+        expect(util.isExcludedPath("desktop.ini", "custom-config", emptyMatchers)).toBe(true);
+        expect(util.isExcludedPath("Notes/hello.md", "custom-config", emptyMatchers)).toBe(false);
     });
 });

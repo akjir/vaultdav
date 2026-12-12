@@ -504,6 +504,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             "public getSettingDefinitions(): SettingDefinitionItem[]"
         );
         expect(settingsContent).toContain('type: "secret"');
+        expect(settingsContent).toContain('type: "textarea"');
         expect(settingsContent).not.toContain("public display(");
         expect(settingsContent).not.toContain("super.getSettingDefinitions");
         expect(settingsContent).not.toContain("this.display()");
@@ -660,7 +661,11 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain(
             "Seconds to wait after the last local edit before syncing changes (1 to 300)."
         );
+        expect(extractedLiterals).toContain("Ignore patterns");
+        expect(extractedLiterals).toContain(
+            "Newline-separated glob patterns or folder paths to exclude from synchronization (for example, assets/** or *.pdf)."
+        );
         expect(extractedLiterals).toContain("Enter username");
-        expect(extractedLiterals.length).toBeGreaterThanOrEqual(34);
+        expect(extractedLiterals.length).toBeGreaterThanOrEqual(36);
     });
 });

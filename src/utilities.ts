@@ -1,18 +1,31 @@
 import { normalizePath } from "obsidian";
-import { isSyncCancelledError, SyncCancelledError } from "./types";
+import {
+    type CompiledIgnoreRule,
+    isSyncCancelledError,
+    SyncCancelledError
+} from "./types";
 
 export const MAX_FILE_SIZE_BYTES: number = 50 * 1024 * 1024;
+export const MAX_IGNORE_COMPILE_WARNINGS: number = 10;
+export const MAX_IGNORE_FILE_BYTES: number = 64 * 1024;
+export const MAX_IGNORE_PATTERN_LENGTH: number = 256;
+export const MAX_IGNORE_PATTERNS: number = 500;
 export const MAX_WALK_DEPTH: number = 64;
 export const PLUGIN_DATA_RELATIVE_PATH: string = "plugins/vaultdav/data.json";
 export const SYNC_HISTORY_RELATIVE_PATH: string = "plugins/vaultdav/sync-history.json";
 export const SYNC_STATE_RELATIVE_PATH: string = "plugins/vaultdav/sync-state.json";
+export const VAULTDAV_IGNORE_FILE_PATH: string = ".vaultdavignore";
 
 const BACKSLASH_REGEX: RegExp = /\\/g;
 const BASE64_CHARS: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const CONFLICT_COPY_FILENAME_REGEX: RegExp =
     /^(.+)\.conflict-(\d{8}-\d{6})(?:-\d+)?(\.[^./]+)?$/i;
+const CONSECUTIVE_SLASHES_REGEX: RegExp = /\/{2,}/g;
 const DOTS_ONLY_REGEX: RegExp = /^\.+$/;
 const EXPLICIT_SCHEME_REGEX: RegExp = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//;
+const FNV1A_32_OFFSET_A: number = 0x811c9dc5;
+const FNV1A_32_OFFSET_B: number = 0x9e3779b9;
+const FNV1A_32_PRIME: number = 0x01000193;
 const FORBIDDEN_BARE_SCHEMES_LOWER: ReadonlySet<string> = new Set<string>([
     "about",
     "blob",
@@ -45,7 +58,9 @@ const IGNORED_SEGMENTS_LOWER: ReadonlySet<string> = new Set<string>([
     "thumbs.db"
 ]);
 const LEADING_SLASHES_REGEX: RegExp = /^\/+/;
+const LINE_SPLIT_REGEX: RegExp = /\r?\n/;
 const MAX_DATE_TIMESTAMP_MS: number = 8_640_000_000_000_000;
+const MULTI_STAR_REGEX: RegExp = /\*{2,}/g;
 const NEXTCLOUD_ALT_ENDPOINTS_LOWER: ReadonlySet<string> = new Set<string>([
     "index.php",
     "public.php",
@@ -131,6 +146,162 @@ export function buildNextcloudWebDavBaseUrl(
         return userRootUrl;
     }
     return `${userRootUrl}/${encodedBaseDir}`;
+}
+
+function compileIgnoreInputChunk(
+    rawInput: string,
+    compiled: CompiledIgnoreRule[],
+    warnings: string[] | undefined,
+    warningState: { rejectionCount: number; truncationWarned: boolean }
+): boolean {
+    const withoutBom: string = rawInput.startsWith("\uFEFF")
+        ? rawInput.slice(1)
+        : rawInput;
+    const lines: string[] = withoutBom.split(LINE_SPLIT_REGEX);
+    for (const rawLine of lines) {
+        const trimmed: string = rawLine.trim();
+        if (trimmed === "" || trimmed.startsWith("#")) {
+            continue;
+        }
+        if (compiled.length >= MAX_IGNORE_PATTERNS) {
+            if (!warningState.truncationWarned) {
+                warningState.truncationWarned = true;
+                warnings?.push(
+                    `Ignore rules exceeded maximum limit of ${MAX_IGNORE_PATTERNS}; remaining patterns were ignored.`
+                );
+            }
+            return true;
+        }
+        const parsed: { error?: string; rule?: CompiledIgnoreRule } =
+            compileSingleIgnoreLine(trimmed);
+        if (parsed.rule !== undefined) {
+            compiled.push(parsed.rule);
+        } else if (
+            parsed.error !== undefined &&
+            warningState.rejectionCount < MAX_IGNORE_COMPILE_WARNINGS
+        ) {
+            warningState.rejectionCount += 1;
+            warnings?.push(parsed.error);
+        }
+    }
+    return false;
+}
+
+export function compileIgnorePatterns(
+    rawInputs: ReadonlyArray<string>,
+    warnings?: string[]
+): ReadonlyArray<CompiledIgnoreRule> {
+    const compiled: CompiledIgnoreRule[] = [];
+    const warningState: { rejectionCount: number; truncationWarned: boolean } = {
+        rejectionCount: 0,
+        truncationWarned: false
+    };
+    for (const rawInput of rawInputs) {
+        if (typeof rawInput !== "string" || rawInput === "") {
+            continue;
+        }
+        const truncated: boolean = compileIgnoreInputChunk(
+            rawInput,
+            compiled,
+            warnings,
+            warningState
+        );
+        if (truncated) {
+            break;
+        }
+    }
+    return Object.freeze(compiled);
+}
+
+function compileSingleIgnoreLine(
+    trimmed: string
+): { error?: string; rule?: CompiledIgnoreRule } {
+    if (trimmed.length > MAX_IGNORE_PATTERN_LENGTH) {
+        return {
+            error: `Skipped ignore pattern exceeding ${MAX_IGNORE_PATTERN_LENGTH} characters.`
+        };
+    }
+    const nfcLine: string = trimmed.normalize("NFC");
+    if (nfcLine.length > MAX_IGNORE_PATTERN_LENGTH) {
+        return {
+            error: `Skipped ignore pattern exceeding ${MAX_IGNORE_PATTERN_LENGTH} characters.`
+        };
+    }
+    if (hasControlChars(nfcLine)) {
+        return {
+            error: "Skipped ignore pattern containing control characters."
+        };
+    }
+    const slashed: string = nfcLine.replace(BACKSLASH_REGEX, "/");
+    const hasSlash: boolean = slashed.includes("/");
+    const collapsed: string = slashed
+        .replace(CONSECUTIVE_SLASHES_REGEX, "/")
+        .replace(LEADING_SLASHES_REGEX, "")
+        .replace(TRAILING_SLASHES_REGEX, "");
+    if (collapsed === "") {
+        return {
+            error: "Skipped empty ignore pattern."
+        };
+    }
+    const rawSegments: string[] = collapsed.split("/");
+    const normalizedSegments: string[] = [];
+    for (const rawSegment of rawSegments) {
+        const trimmedSegment: string = rawSegment.trim();
+        if (
+            rawSegment === "" ||
+            DOTS_ONLY_REGEX.test(rawSegment) ||
+            DOTS_ONLY_REGEX.test(trimmedSegment)
+        ) {
+            return {
+                error: "Skipped ignore pattern containing an invalid traversal segment."
+            };
+        }
+        const lowerSegment: string = rawSegment.toLowerCase();
+        const normalizedSegment: string =
+            lowerSegment === "**"
+                ? "**"
+                : lowerSegment.replace(MULTI_STAR_REGEX, "*");
+        if (
+            normalizedSegment === "**" &&
+            normalizedSegments[normalizedSegments.length - 1] === "**"
+        ) {
+            continue;
+        }
+        normalizedSegments.push(normalizedSegment);
+    }
+    if (
+        normalizedSegments.length > 1 &&
+        normalizedSegments[normalizedSegments.length - 1] === "**"
+    ) {
+        normalizedSegments.pop();
+    }
+    return {
+        rule: Object.freeze<CompiledIgnoreRule>({
+            anchored: hasSlash,
+            segments: Object.freeze(normalizedSegments)
+        })
+    };
+}
+
+export function computeIgnoreRulesSignature(
+    matchers: ReadonlyArray<CompiledIgnoreRule>
+): string {
+    if (matchers.length === 0) {
+        return "";
+    }
+    const tuples: string[] = [];
+    for (const rule of matchers) {
+        const prefix: string = rule.anchored ? "A:" : "U:";
+        tuples.push(`${prefix}${rule.segments.join("/")}`);
+    }
+    const canonical: string = tuples.join("\n");
+    const hexA: string = fnv1a32HashForward(canonical)
+        .toString(16)
+        .padStart(8, "0");
+    const hexB: string = fnv1a32HashReverse(canonical)
+        .toString(16)
+        .padStart(8, "0");
+    return `v1:${matchers.length}:${hexA}${hexB}`;
 }
 
 function decodeUriSegment(part: string): string | null {
@@ -377,6 +548,30 @@ function findAuthorityEnd(value: string): number {
     return end;
 }
 
+function fnv1a32HashForward(text: string): number {
+    let hash: number = FNV1A_32_OFFSET_A;
+    for (let i: number = 0; i < text.length; i += 1) {
+        const code: number = text.charCodeAt(i);
+        hash ^= code & 0xff;
+        hash = Math.imul(hash, FNV1A_32_PRIME) >>> 0;
+        hash ^= (code >>> 8) & 0xff;
+        hash = Math.imul(hash, FNV1A_32_PRIME) >>> 0;
+    }
+    return hash >>> 0;
+}
+
+function fnv1a32HashReverse(text: string): number {
+    let hash: number = FNV1A_32_OFFSET_B;
+    for (let i: number = text.length - 1; i >= 0; i -= 1) {
+        const code: number = text.charCodeAt(i);
+        hash ^= (code >>> 8) & 0xff;
+        hash = Math.imul(hash, FNV1A_32_PRIME) >>> 0;
+        hash ^= code & 0xff;
+        hash = Math.imul(hash, FNV1A_32_PRIME) >>> 0;
+    }
+    return hash >>> 0;
+}
+
 export function formatByteSize(bytes: number): string {
     if (!Number.isFinite(bytes) || bytes <= 0) {
         return "0 B";
@@ -557,7 +752,11 @@ export function hasControlChars(value: string): boolean {
     return false;
 }
 
-export function isExcludedPath(path: string, configDir: string = ""): boolean {
+export function isExcludedPath(
+    path: string,
+    configDir: string = "",
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): boolean {
     if (hasControlChars(path)) {
         return true;
     }
@@ -590,6 +789,13 @@ export function isExcludedPath(path: string, configDir: string = ""): boolean {
             return true;
         }
     }
+    if (customMatchers !== undefined && customMatchers.length > 0) {
+        for (const rule of customMatchers) {
+            if (matchesCompiledIgnoreRule(rule, segments)) {
+                return true;
+            }
+        }
+    }
     return false;
 }
 
@@ -611,6 +817,111 @@ function isInvalidPathSegment(segment: string): boolean {
         segment.includes(":") ||
         FORBIDDEN_OBJECT_KEYS.has(trimmedSegment.toLowerCase())
     );
+}
+
+function matchAnchoredRule(
+    ruleSegments: ReadonlyArray<string>,
+    pathSegments: ReadonlyArray<string>
+): boolean {
+    const ruleLen: number = ruleSegments.length;
+    const pathLen: number = pathSegments.length;
+    if (ruleLen === 0) {
+        return false;
+    }
+    let ruleIndex: number = 0;
+    let pathIndex: number = 0;
+    let starRuleIndex: number = -1;
+    let starPathIndex: number = 0;
+
+    while (pathIndex < pathLen) {
+        if (ruleIndex === ruleLen) {
+            return true;
+        }
+        const ruleSegment: string = ruleSegments[ruleIndex] ?? "";
+        if (ruleSegment === "**") {
+            starRuleIndex = ruleIndex;
+            starPathIndex = pathIndex;
+            ruleIndex += 1;
+            if (ruleIndex === ruleLen) {
+                return true;
+            }
+        } else if (
+            matchGlobSegment(ruleSegment, pathSegments[pathIndex] ?? "")
+        ) {
+            ruleIndex += 1;
+            pathIndex += 1;
+            if (ruleIndex === ruleLen) {
+                return true;
+            }
+        } else if (starRuleIndex !== -1) {
+            ruleIndex = starRuleIndex + 1;
+            starPathIndex += 1;
+            pathIndex = starPathIndex;
+        } else {
+            return false;
+        }
+    }
+    while (ruleIndex < ruleLen && ruleSegments[ruleIndex] === "**") {
+        ruleIndex += 1;
+    }
+    return ruleIndex === ruleLen;
+}
+
+function matchesCompiledIgnoreRule(
+    rule: CompiledIgnoreRule,
+    pathSegments: ReadonlyArray<string>
+): boolean {
+    if (rule.segments.length === 0) {
+        return false;
+    }
+    if (!rule.anchored) {
+        const patternSegment: string = rule.segments[0] ?? "";
+        for (const segment of pathSegments) {
+            if (matchGlobSegment(patternSegment, segment)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return matchAnchoredRule(rule.segments, pathSegments);
+}
+
+function matchGlobSegment(pattern: string, text: string): boolean {
+    if (!pattern.includes("*") && !pattern.includes("?")) {
+        return pattern === text;
+    }
+    let patternIndex: number = 0;
+    let textIndex: number = 0;
+    let starPatternIndex: number = -1;
+    let starTextIndex: number = 0;
+    const patternLen: number = pattern.length;
+    const textLen: number = text.length;
+
+    while (textIndex < textLen) {
+        const patternChar: string =
+            patternIndex < patternLen ? pattern.charAt(patternIndex) : "";
+        if (patternChar === "*") {
+            starPatternIndex = patternIndex;
+            starTextIndex = textIndex;
+            patternIndex += 1;
+        } else if (
+            patternIndex < patternLen &&
+            (patternChar === "?" || patternChar === text.charAt(textIndex))
+        ) {
+            patternIndex += 1;
+            textIndex += 1;
+        } else if (starPatternIndex !== -1) {
+            patternIndex = starPatternIndex + 1;
+            starTextIndex += 1;
+            textIndex = starTextIndex;
+        } else {
+            return false;
+        }
+    }
+    while (patternIndex < patternLen && pattern.charAt(patternIndex) === "*") {
+        patternIndex += 1;
+    }
+    return patternIndex === patternLen;
 }
 
 export function normalizeEtag(rawEtag: string | null | undefined): string {
@@ -949,12 +1260,19 @@ export function toSecondPrecision(ms: number): number {
 
 export const util = {
     MAX_FILE_SIZE_BYTES,
+    MAX_IGNORE_COMPILE_WARNINGS,
+    MAX_IGNORE_FILE_BYTES,
+    MAX_IGNORE_PATTERN_LENGTH,
+    MAX_IGNORE_PATTERNS,
     MAX_WALK_DEPTH,
     PLUGIN_DATA_RELATIVE_PATH,
     SYNC_HISTORY_RELATIVE_PATH,
     SYNC_STATE_RELATIVE_PATH,
+    VAULTDAV_IGNORE_FILE_PATH,
     areArrayBuffersEqual,
     buildNextcloudWebDavBaseUrl,
+    compileIgnorePatterns,
+    computeIgnoreRulesSignature,
     decodeWebDavHref,
     delay,
     encodeBasicAuth,

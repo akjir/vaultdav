@@ -22,6 +22,7 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
         chunkingThresholdMB: 90,
         conflictStrategy: "keep_both",
         enableRealtimeSync: false,
+        ignorePatterns: "",
         realtimeDebounceSeconds: 5,
         remoteBaseDir: "",
         syncInterval: 0,
@@ -253,6 +254,47 @@ export function sanitizeEnableRealtimeSync(value: unknown): boolean {
     return value === true;
 }
 
+export function sanitizeIgnorePatterns(value: unknown): string {
+    if (typeof value !== "string") {
+        return DEFAULT_SETTINGS.ignorePatterns;
+    }
+    const maxLen: number = util.MAX_IGNORE_FILE_BYTES;
+    const parts: string[] = [];
+    let outLen: number = 0;
+    let runStart: number = 0;
+    let index: number = 0;
+    while (index < value.length && outLen < maxLen) {
+        const code: number = value.charCodeAt(index);
+        if (code === 0x09 || code === 0x0a || (code > 0x1f && code !== 0x7f)) {
+            outLen += 1;
+            index += 1;
+            continue;
+        }
+        if (index > runStart) {
+            parts.push(value.slice(runStart, index));
+        }
+        if (code === 0x0d) {
+            if (
+                index + 1 < value.length &&
+                value.charCodeAt(index + 1) === 0x0a
+            ) {
+                index += 1;
+            }
+            parts.push("\n");
+            outLen += 1;
+        }
+        index += 1;
+        runStart = index;
+    }
+    if (index > runStart) {
+        if (parts.length === 0) {
+            return value.slice(runStart, index);
+        }
+        parts.push(value.slice(runStart, index));
+    }
+    return parts.join("");
+}
+
 export function sanitizeRealtimeDebounceSeconds(value: unknown): number {
     if (
         typeof value === "number" &&
@@ -471,6 +513,8 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 return this.pluginInstance.settings.conflictStrategy;
             case "enableRealtimeSync":
                 return this.pluginInstance.settings.enableRealtimeSync;
+            case "ignorePatterns":
+                return this.pluginInstance.settings.ignorePatterns;
             case "realtimeDebounceSeconds":
                 return this.pluginInstance.settings.realtimeDebounceSeconds;
             case "remoteBaseDir":
@@ -637,6 +681,17 @@ export class VaultDavSettingTab extends PluginSettingTab {
                         },
                         desc: "Days to retain local sync history (1 to 365).",
                         name: "Sync log retention"
+                    },
+                    {
+                        control: {
+                            defaultValue: DEFAULT_SETTINGS.ignorePatterns,
+                            key: "ignorePatterns",
+                            placeholder: "Assets/**\n*.pdf",
+                            rows: 4,
+                            type: "textarea"
+                        },
+                        desc: "Newline-separated glob patterns or folder paths to exclude from synchronization (for example, assets/** or *.pdf).",
+                        name: "Ignore patterns"
                     }
                 ],
                 type: "group"
@@ -702,6 +757,10 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 if (typeof this.refreshDomState === "function") {
                     this.refreshDomState();
                 }
+                break;
+            case "ignorePatterns":
+                this.pluginInstance.settings.ignorePatterns =
+                    sanitizeIgnorePatterns(value);
                 break;
             case "realtimeDebounceSeconds":
                 this.pluginInstance.settings.realtimeDebounceSeconds =

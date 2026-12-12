@@ -37,6 +37,7 @@ Bidirectional Nextcloud WebDAV sync for Obsidian on Desktop, Android, and iOS. R
 | Chunking threshold | File size in MB (`1` to `512`, default `90`) above which uploads use Nextcloud chunked transfer. |
 | Chunk size | Chunk size in MB (`1` to `512`, default `10`) for chunked uploads and parallel range downloads. |
 | Sync log retention | Days to keep local sync history (`1` to `365`, default `30`). |
+| Ignore patterns | Newline-separated glob patterns or folder paths to exclude from synchronization on this device (for example, `assets/**` or `*.pdf`). |
 
 ## Commands
 
@@ -49,7 +50,8 @@ On desktop, the status bar displays live transfer progress and stays clickable w
 
 ## Sync Behavior
 
-- Syncs vault content only (notes, attachments, and regular folders). Excludes `<config-dir>`, all hidden dot-files and dot-folders (for example `.trash/`, `.git/`, `.svn/`, `.DS_Store`), `node_modules/`, `Thumbs.db`, and `desktop.ini`.
+- Syncs vault content only (notes, attachments, and regular folders). Excludes `<config-dir>`, all hidden dot-files and dot-folders (for example `.trash/`, `.git/`, `.svn/`, `.DS_Store`, `.vaultdavignore`), `node_modules/`, `Thumbs.db`, and `desktop.ini`.
+- Supports device-local selective sync rules via **Ignore patterns** in settings and an optional vault-root `.vaultdavignore` file (`#` comments, `*`, `?`, `**`, and root-anchored paths containing `/`; `!` matches literally). `.vaultdavignore` is not synced across devices. Adding an ignore rule stops syncing matched paths without deleting existing local or remote copies, and editing rules automatically triggers a full remote scan to rediscover newly un-ignored remote files.
 - Tracks modification times and ETags locally to sync additions, edits, and deletions. Changing the server, username, or remote base directory resets local sync state automatically so existing files are not deleted.
 - Transfers files as binary data, using Nextcloud chunked uploads above the configured threshold and parallel range downloads for files larger than 5 MB.
 - Resolves identical concurrent edits without creating copies. For differing edits, `Keep both` creates a `.conflict-*` copy and `Newest wins` keeps the newer file.
@@ -71,7 +73,7 @@ VaultDAV uses the following Obsidian capabilities:
 | Capability | Purpose |
 | :--- | :--- |
 | **Vault Enumeration** | Uses `vault.adapter.list` (with `adapter.stat`) during sync to list non-excluded files and folders, verify that a folder is empty before local deletion, and prevent `.conflict-*` filename collisions during targeted conflict resolution. Uses `vault.getFiles` in the sync log pane to list active `.conflict-*` conflict copies in the vault. |
-| **Vault Read** | Uses `vault.adapter.readBinary` to read non-excluded local files as binary data for Nextcloud uploads and conflict resolution (byte comparison and conflict copy creation). Uses `vault.adapter.read` and Obsidian `loadData` only to read VaultDAV's own files in `<config-dir>/plugins/vaultdav/` (`data.json`, `sync-state.json`, and `sync-history.json`). |
+| **Vault Read** | Uses `vault.adapter.readBinary` to read non-excluded local files as binary data for Nextcloud uploads and conflict resolution (byte comparison and conflict copy creation). Uses `vault.adapter.read` and Obsidian `loadData` to read VaultDAV's own files in `<config-dir>/plugins/vaultdav/` (`data.json`, `sync-state.json`, and `sync-history.json`) and the optional device-local vault-root `.vaultdavignore` file. |
 | **Vault Write** | Uses `vault.adapter.writeBinary` to save downloaded files and `.conflict-*` copies, `vault.adapter.mkdir` to create synced folders and parent directories, and `vault.adapter.trashLocal` (falling back to `remove` or empty-only `rmdir`) to remove non-excluded items deleted on Nextcloud. Uses `vault.adapter.write` and Obsidian `saveData` to store VaultDAV settings, `sync-state.json`, and `sync-history.json` in `<config-dir>/plugins/vaultdav/`. |
 | **Clipboard Access** | Write-only (`navigator.clipboard.writeText`). Runs only when the user clicks **Copy summary** in the sync log pane to copy a Markdown summary of the selected sync run (with credentials redacted and excluded paths filtered). VaultDAV never reads existing clipboard contents. |
 

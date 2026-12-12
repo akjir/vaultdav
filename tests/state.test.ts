@@ -1,7 +1,7 @@
 import type { DataAdapter } from "obsidian";
 import { describe, expect, it, vi } from "vitest";
 import { MAX_SYNCS_SINCE_FULL_WALK, SyncStateStore } from "../src/sync/state";
-import type { SyncStateData, SyncStateRecord } from "../src/types";
+import type { CompiledIgnoreRule, SyncStateData, SyncStateRecord } from "../src/types";
 import { util } from "../src/utilities";
 
 const TEST_CONFIG_DIR: string = ".obsidian";
@@ -978,5 +978,161 @@ describe("SyncStateStore", () => {
         files.set(SYNC_STATE_FILE_PATH, "x".repeat(50 * 1024 * 1024 + 1));
         await store.load();
         expect(store.getSyncsSinceFullWalk()).toBeUndefined();
+    });
+
+    it("persists, validates, omits empty, and resets ignoreRulesSignature safely", async () => {
+        const { adapter, files } = createMockAdapter();
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+
+        expect(store.getIgnoreRulesSignature()).toBe("");
+        await store.save();
+        const emptyJson: Record<string, unknown> = JSON.parse(
+            files.get(SYNC_STATE_FILE_PATH) ?? "{}"
+        ) as Record<string, unknown>;
+        expect(Object.hasOwn(emptyJson, "ignoreRulesSignature")).toBe(false);
+
+        const validSig: string = "v1:2:0123456789abcdef";
+        store.setIgnoreRulesSignature(validSig);
+        expect(store.getIgnoreRulesSignature()).toBe(validSig);
+        await store.save();
+
+        const reloaded: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const loaded: SyncStateData = await reloaded.load();
+        expect(loaded.ignoreRulesSignature).toBe(validSig);
+        expect(reloaded.getIgnoreRulesSignature()).toBe(validSig);
+
+        // Invalid signatures rejected on setter and load()
+        for (const badSig of [
+            "",
+            "UPPERCASE:1:abc",
+            "has spaces",
+            "v1:1:abc/def",
+            "v1:1:abc\ndef",
+            "a".repeat(65)
+        ]) {
+            reloaded.setIgnoreRulesSignature(validSig);
+            reloaded.setIgnoreRulesSignature(badSig);
+            expect(
+                reloaded.getIgnoreRulesSignature(),
+                `bad signature ${JSON.stringify(badSig)} must sanitize to empty`
+            ).toBe("");
+        }
+
+        for (const badRaw of [
+            "",
+            "BAD_SIG",
+            "v1:1:a/b",
+            "a".repeat(65),
+            123,
+            null,
+            {}
+        ]) {
+            files.set(
+                SYNC_STATE_FILE_PATH,
+                JSON.stringify({
+                    ignoreRulesSignature: badRaw,
+                    records: {},
+                    version: 1
+                })
+            );
+            const loadedBad: SyncStateData = await reloaded.load();
+            expect(loadedBad.ignoreRulesSignature).toBeUndefined();
+            expect(Object.hasOwn(loadedBad, "ignoreRulesSignature")).toBe(false);
+            expect(reloaded.getIgnoreRulesSignature()).toBe("");
+        }
+
+        // clear() and resetForRemoteTarget() clear ignoreRulesSignature
+        reloaded.setIgnoreRulesSignature(validSig);
+        await reloaded.clear();
+        expect(reloaded.getIgnoreRulesSignature()).toBe("");
+        const clearedJson: Record<string, unknown> = JSON.parse(
+            files.get(SYNC_STATE_FILE_PATH) ?? "{}"
+        ) as Record<string, unknown>;
+        expect(Object.hasOwn(clearedJson, "ignoreRulesSignature")).toBe(false);
+
+        reloaded.setIgnoreRulesSignature(validSig);
+        reloaded.resetForRemoteTarget(
+            "https://cloud.example.com/remote.php/dav/files/alice/VaultB"
+        );
+        expect(reloaded.getIgnoreRulesSignature()).toBe("");
+    });
+
+    it("prunes excluded records via pruneExcludedRecords() and cleans up case-insensitive index", () => {
+        const { adapter } = createMockAdapter();
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+
+        const recordsToSeed: SyncStateRecord[] = [
+            {
+                etag: "e-dir",
+                isDirectory: true,
+                lastSyncTime: 1000,
+                localMtime: 1000,
+                path: "Assets",
+                remoteMtime: 1000,
+                size: 0
+            },
+            {
+                etag: "e-img",
+                isDirectory: false,
+                lastSyncTime: 1000,
+                localMtime: 1000,
+                path: "Assets/Photo.png",
+                remoteMtime: 1000,
+                size: 500
+            },
+            {
+                etag: "e-pdf",
+                isDirectory: false,
+                lastSyncTime: 1000,
+                localMtime: 1000,
+                path: "Docs/Report.PDF",
+                remoteMtime: 1000,
+                size: 1200
+            },
+            {
+                etag: "e-note",
+                isDirectory: false,
+                lastSyncTime: 1000,
+                localMtime: 1000,
+                path: "Notes/Keep.md",
+                remoteMtime: 1000,
+                size: 50
+            }
+        ];
+        for (const rec of recordsToSeed) {
+            store.upsertRecord(rec);
+        }
+
+        // With no custom matchers, none of the valid records are pruned
+        expect(store.pruneExcludedRecords()).toBe(0);
+        expect(store.pruneExcludedRecords([])).toBe(0);
+        expect(Object.keys(store.getAll())).toHaveLength(4);
+
+        const matchers: ReadonlyArray<CompiledIgnoreRule> =
+            util.compileIgnorePatterns(["Assets/**\n*.pdf"]);
+        const removed: number = store.pruneExcludedRecords(matchers);
+        expect(removed).toBe(3);
+
+        // Case-insensitive lookup and getAll() must reflect pruned state cleanly
+        expect(store.getRecord("assets")).toBeUndefined();
+        expect(store.getRecord("assets/photo.png")).toBeUndefined();
+        expect(store.getRecord("docs/report.pdf")).toBeUndefined();
+        expect(store.getRecord("notes/keep.md")?.etag).toBe("e-note");
+        expect(Object.keys(store.getAll())).toEqual(["Notes/Keep.md"]);
+
+        // Second call is idempotent
+        expect(store.pruneExcludedRecords(matchers)).toBe(0);
     });
 });

@@ -1,6 +1,7 @@
 import { requestUrl, type RequestUrlParam, type RequestUrlResponse } from "obsidian";
 import { log } from "../log";
 import {
+    type CompiledIgnoreRule,
     type DownloadedFile,
     isSyncCancelledError,
     type MultiStatusResult,
@@ -756,7 +757,8 @@ export class WebDavClient {
         cachedDescendants: ReadonlyArray<RemoteItem>,
         discovered: RemoteItem[],
         seenLowerPaths: Map<string, string>,
-        visitedLowerDirs: Set<string>
+        visitedLowerDirs: Set<string>,
+        customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): void {
         const requiredPrefix: string = `${parentDirPath}/`;
         for (const descendant of cachedDescendants) {
@@ -773,7 +775,11 @@ export class WebDavClient {
             if (
                 normDescPath === "" ||
                 !normDescPath.startsWith(requiredPrefix) ||
-                util.isExcludedPath(normDescPath, this.configDir) ||
+                util.isExcludedPath(
+                    normDescPath,
+                    this.configDir,
+                    customIgnoreMatchers
+                ) ||
                 util.getPathDepth(normDescPath) > util.MAX_WALK_DEPTH
             ) {
                 continue;
@@ -984,13 +990,18 @@ export class WebDavClient {
         seenLowerPaths: Map<string, string>,
         visitedLowerDirs: Set<string>,
         nextQueue: string[],
-        activePruneFn: ((dir: RemoteItem) => RemoteItem[] | null) | undefined
+        activePruneFn: ((dir: RemoteItem) => RemoteItem[] | null) | undefined,
+        customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): void {
         for (const item of children) {
             const depth: number = util.getPathDepth(item.path);
             if (
                 item.path === "" ||
-                util.isExcludedPath(item.path, this.configDir) ||
+                util.isExcludedPath(
+                    item.path,
+                    this.configDir,
+                    customIgnoreMatchers
+                ) ||
                 depth > util.MAX_WALK_DEPTH
             ) {
                 continue;
@@ -1027,7 +1038,8 @@ export class WebDavClient {
                         cachedDescendants,
                         discovered,
                         seenLowerPaths,
-                        visitedLowerDirs
+                        visitedLowerDirs,
+                        customIgnoreMatchers
                     );
                     continue;
                 }
@@ -1470,6 +1482,9 @@ export class WebDavClient {
 
     public async walkRemote(options?: RemoteWalkOptions): Promise<RemoteItem[]> {
         const signal: AbortSignal | undefined = options?.signal;
+        const customIgnoreMatchers:
+            | ReadonlyArray<CompiledIgnoreRule>
+            | undefined = options?.customIgnoreMatchers;
         util.throwIfAborted(signal);
         const discovered: RemoteItem[] = [];
         const seenLowerPaths: Map<string, string> = new Map<string, string>();
@@ -1519,7 +1534,8 @@ export class WebDavClient {
                     seenLowerPaths,
                     visitedLowerDirs,
                     currentQueue,
-                    activePruneFn
+                    activePruneFn,
+                    customIgnoreMatchers
                 );
             }
         }

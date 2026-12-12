@@ -6,6 +6,11 @@ export interface ActiveConflictItem {
     timestampUtc: string;
 }
 
+export interface CompiledIgnoreRule {
+    readonly anchored: boolean;
+    readonly segments: ReadonlyArray<string>;
+}
+
 export interface ConflictOutcome {
     bytesDownloaded: number;
     bytesUploaded: number;
@@ -66,6 +71,7 @@ export interface RemoteItem {
 
 export interface RemoteWalkOptions {
     canPruneDirectory?: (dir: RemoteItem) => RemoteItem[] | null;
+    customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>;
     onFullWalkFallback?: () => void;
     signal?: AbortSignal;
 }
@@ -173,6 +179,7 @@ export interface SyncRunSummary {
 export type SyncRunTrigger = "auto" | "manual";
 
 export interface SyncStateData {
+    ignoreRulesSignature?: string;
     records: Record<string, SyncStateRecord>;
     remoteTarget?: string;
     syncsSinceFullWalk?: number;
@@ -195,6 +202,7 @@ export interface VaultDavSettings {
     chunkSizeMB: number;
     conflictStrategy: ConflictStrategy;
     enableRealtimeSync: boolean;
+    ignorePatterns: string;
     realtimeDebounceSeconds: number;
     remoteBaseDir: string;
     syncInterval: number;

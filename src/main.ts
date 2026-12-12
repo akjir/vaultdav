@@ -18,6 +18,7 @@ import {
     sanitizeChunkingThresholdMB,
     sanitizeChunkSizeMB,
     sanitizeEnableRealtimeSync,
+    sanitizeIgnorePatterns,
     sanitizeRealtimeDebounceSeconds,
     sanitizeRemoteBaseDir,
     sanitizeSecretId,
@@ -32,6 +33,7 @@ import { createEmptyRunSummary, SyncHistoryStore } from "./sync/history";
 import { SyncStateStore } from "./sync/state";
 import { VaultWatcher } from "./sync/watcher";
 import {
+    type CompiledIgnoreRule,
     type ConflictStrategy,
     isSyncCancelledError,
     type ProgressReporter,
@@ -170,6 +172,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         if (!this.isLayoutReady) {
             return;
         }
+        const customIgnoreMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            util.compileIgnorePatterns([
+                sanitizeIgnorePatterns(this.settings.ignorePatterns)
+            ]);
         if (
             this.realtimeWatcher !== null &&
             this.realtimeSyncComponent !== null
@@ -177,6 +183,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.realtimeWatcher.setDebounceSeconds(
                 this.settings.realtimeDebounceSeconds
             );
+            this.realtimeWatcher.setCustomIgnoreMatchers(customIgnoreMatchers);
             return;
         }
         if (typeof this.app.vault.on !== "function") {
@@ -185,6 +192,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.clearRealtimeSync();
         const watcher: VaultWatcher = new VaultWatcher({
             configDir: this.app.vault.configDir,
+            customIgnoreMatchers,
             debounceSeconds: this.settings.realtimeDebounceSeconds,
             isSyncing: (): boolean => this.isSyncing,
             onFlush: (events: QueuedVaultEvent[]): void => {
@@ -376,6 +384,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         const enableRealtimeSync: boolean = sanitizeEnableRealtimeSync(
             record.enableRealtimeSync
         );
+        const ignorePatterns: string = sanitizeIgnorePatterns(
+            record.ignorePatterns
+        );
         const realtimeDebounceSeconds: number = sanitizeRealtimeDebounceSeconds(
             record.realtimeDebounceSeconds
         );
@@ -432,6 +443,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             chunkingThresholdMB,
             conflictStrategy,
             enableRealtimeSync,
+            ignorePatterns,
             realtimeDebounceSeconds,
             remoteBaseDir,
             syncInterval,
@@ -653,6 +665,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             chunkingThresholdMB: this.settings.chunkingThresholdMB,
             conflictStrategy: this.settings.conflictStrategy,
             enableRealtimeSync: this.settings.enableRealtimeSync,
+            ignorePatterns: sanitizeIgnorePatterns(
+                this.settings.ignorePatterns
+            ),
             realtimeDebounceSeconds: this.settings.realtimeDebounceSeconds,
             remoteBaseDir: this.settings.remoteBaseDir,
             syncInterval: this.settings.syncInterval,

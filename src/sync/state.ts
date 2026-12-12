@@ -1,6 +1,10 @@
 import type { DataAdapter, Stat } from "obsidian";
 import { log } from "../log";
-import type { SyncStateData, SyncStateRecord } from "../types";
+import type {
+    CompiledIgnoreRule,
+    SyncStateData,
+    SyncStateRecord
+} from "../types";
 import { MAX_FILE_SIZE_BYTES, util } from "../utilities";
 import {
     ensureStoreParentDirectory,
@@ -12,6 +16,7 @@ import {
 export const MAX_SYNCS_SINCE_FULL_WALK: number = 1000;
 
 const CURRENT_STATE_VERSION: number = 1;
+const IGNORE_RULES_SIGNATURE_REGEX: RegExp = /^[a-z0-9:_-]{1,64}$/;
 const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
 
 function cloneRecord(record: SyncStateRecord): SyncStateRecord {
@@ -86,6 +91,13 @@ function parseStateRecords(
     return { lowerKeyMap, records };
 }
 
+function sanitizeIgnoreRulesSignature(value: unknown): string {
+    if (typeof value !== "string" || !IGNORE_RULES_SIGNATURE_REGEX.test(value)) {
+        return "";
+    }
+    return value;
+}
+
 function sanitizeRecordSize(value: unknown): number {
     if (
         typeof value !== "number" ||
@@ -144,6 +156,7 @@ export class SyncStateStore {
     private readonly adapter: DataAdapter;
     private readonly configDir: string;
     private ensureParentDirPromise: Promise<void> | null = null;
+    private ignoreRulesSignature: string = "";
     private isParentDirEnsured: boolean = false;
     private lowerKeyMap: Map<string, string> = new Map<string, string>();
     private records: Map<string, SyncStateRecord> = new Map<
@@ -175,6 +188,7 @@ export class SyncStateStore {
     public async clear(): Promise<void> {
         this.records.clear();
         this.lowerKeyMap.clear();
+        this.ignoreRulesSignature = "";
         this.remoteTarget = "";
         this.syncsSinceFullWalk = undefined;
         await this.save();
@@ -205,6 +219,10 @@ export class SyncStateStore {
 
     public getAll(): Record<string, SyncStateRecord> {
         return cloneRecordMap(this.records);
+    }
+
+    public getIgnoreRulesSignature(): string {
+        return this.ignoreRulesSignature;
     }
 
     public getRecord(path: string): SyncStateRecord | undefined {
@@ -280,6 +298,8 @@ export class SyncStateStore {
                 Object.hasOwn(parsed, "records") &&
                 isPlainRecord(parsed.records)
             ) {
+                const validatedIgnoreRulesSignature: string =
+                    sanitizeIgnoreRulesSignature(parsed.ignoreRulesSignature);
                 const validatedTarget: string = sanitizeRemoteTarget(
                     parsed.remoteTarget
                 );
@@ -291,12 +311,16 @@ export class SyncStateStore {
                 );
                 this.records = parsedState.records;
                 this.lowerKeyMap = parsedState.lowerKeyMap;
+                this.ignoreRulesSignature = validatedIgnoreRulesSignature;
                 this.remoteTarget = validatedTarget;
                 this.syncsSinceFullWalk = validatedSyncsSinceFullWalk;
                 const result: SyncStateData = {
                     records: cloneRecordMap(this.records),
                     version: CURRENT_STATE_VERSION
                 };
+                if (this.ignoreRulesSignature !== "") {
+                    result.ignoreRulesSignature = this.ignoreRulesSignature;
+                }
                 if (this.remoteTarget !== "") {
                     result.remoteTarget = this.remoteTarget;
                 }
@@ -310,6 +334,19 @@ export class SyncStateStore {
         }
 
         return this.resetInMemoryState();
+    }
+
+    public pruneExcludedRecords(
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    ): number {
+        let removed: number = 0;
+        for (const path of Array.from(this.records.keys())) {
+            if (util.isExcludedPath(path, this.configDir, customMatchers)) {
+                this.removeRecord(path);
+                removed += 1;
+            }
+        }
+        return removed;
     }
 
     public removeRecord(path: string): void {
@@ -329,6 +366,7 @@ export class SyncStateStore {
     public resetForRemoteTarget(target: string): void {
         this.records.clear();
         this.lowerKeyMap.clear();
+        this.ignoreRulesSignature = "";
         this.remoteTarget = sanitizeRemoteTarget(target);
         this.syncsSinceFullWalk = undefined;
     }
@@ -336,6 +374,7 @@ export class SyncStateStore {
     private resetInMemoryState(): SyncStateData {
         this.records.clear();
         this.lowerKeyMap.clear();
+        this.ignoreRulesSignature = "";
         this.remoteTarget = "";
         this.syncsSinceFullWalk = undefined;
         return {
@@ -351,6 +390,9 @@ export class SyncStateStore {
                 records: cloneRecordMap(this.records),
                 version: CURRENT_STATE_VERSION
             };
+            if (this.ignoreRulesSignature !== "") {
+                payload.ignoreRulesSignature = this.ignoreRulesSignature;
+            }
             if (this.remoteTarget !== "") {
                 payload.remoteTarget = this.remoteTarget;
             }
@@ -367,6 +409,10 @@ export class SyncStateStore {
         );
         this.savePromise = nextPromise.catch(() => undefined);
         return nextPromise;
+    }
+
+    public setIgnoreRulesSignature(signature: string): void {
+        this.ignoreRulesSignature = sanitizeIgnoreRulesSignature(signature);
     }
 
     public setRemoteTarget(target: string): void {

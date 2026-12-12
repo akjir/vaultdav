@@ -7,6 +7,7 @@ import * as obsidian from "obsidian";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
 import {
+    type CompiledIgnoreRule,
     type RemoteItem,
     SyncCancelledError,
     type WebDavClientConfig
@@ -3965,6 +3966,177 @@ describe("WebDavClient", () => {
         await expect(
             client.moveItem("a.md", "b.md", false, midAbort.signal)
         ).rejects.toThrow(SyncCancelledError);
+    });
+
+    it("skips excluded remote directories and files and filters pruned descendants when customIgnoreMatchers is passed to walkRemote()", async () => {
+        const propfindUrls: string[] = [];
+        const requestSpy = vi
+            .spyOn(obsidian, "requestUrl")
+            .mockImplementation(
+                (request: string | RequestUrlParam): RequestUrlResponsePromise => {
+                    const url: string =
+                        typeof request === "string" ? request : request.url;
+                    propfindUrls.push(url);
+                    if (url.endsWith("/Vault/SubVault/")) {
+                    return createMockResponse(
+                        207,
+                        `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:resourcetype><d:collection/></d:resourcetype>
+                <d:getetag>"root-etag"</d:getetag>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/Assets/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:resourcetype><d:collection/></d:resourcetype>
+                <d:getetag>"assets-etag"</d:getetag>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/Docs/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:resourcetype><d:collection/></d:resourcetype>
+                <d:getetag>"docs-etag"</d:getetag>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/manual.pdf</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:resourcetype/>
+                <d:getcontentlength>4096</d:getcontentlength>
+                <d:getetag>"pdf-etag"</d:getetag>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/note.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:resourcetype/>
+                <d:getcontentlength>120</d:getcontentlength>
+                <d:getetag>"note-etag"</d:getetag>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+                    );
+                }
+                    if (url.endsWith("/Vault/SubVault/Docs/")) {
+                    return createMockResponse(
+                        207,
+                        `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/Docs/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:resourcetype><d:collection/></d:resourcetype>
+                <d:getetag>"docs-etag"</d:getetag>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/Docs/keep.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:resourcetype/>
+                <d:getcontentlength>55</d:getcontentlength>
+                <d:getetag>"keep-etag"</d:getetag>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/Docs/skip.pdf</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:resourcetype/>
+                <d:getcontentlength>800</d:getcontentlength>
+                <d:getetag>"skip-etag"</d:getetag>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+                    );
+                }
+                    throw new Error(`Unexpected PROPFIND URL: ${url}`);
+                }
+            );
+
+        const client: WebDavClient = new WebDavClient(
+            DEFAULT_TEST_SETTINGS,
+            0,
+            ".obsidian"
+        );
+        const matchers: ReadonlyArray<CompiledIgnoreRule> =
+            util.compileIgnorePatterns(["Assets/**\n*.pdf"]);
+
+        // 1. Full walk skips Assets/ without issuing PROPFIND on Assets/ and skips *.pdf files
+        const fullItems: RemoteItem[] = await client.walkRemote({
+            customIgnoreMatchers: matchers
+        });
+        expect(fullItems.map((item: RemoteItem) => item.path).sort()).toEqual([
+            "Docs",
+            "Docs/keep.md",
+            "note.md"
+        ]);
+        expect(propfindUrls.some((url: string) => url.includes("/Assets/"))).toBe(
+            false
+        );
+
+        // 2. Pruned walk filters excluded descendants returned by canPruneDirectory inside ingestPrunedDescendants()
+        propfindUrls.length = 0;
+        const prunedItems: RemoteItem[] = await client.walkRemote({
+            canPruneDirectory: (dir: RemoteItem): RemoteItem[] | null => {
+                if (dir.path === "Docs") {
+                    return [
+                        {
+                            etag: "keep-etag",
+                            href: "",
+                            isDirectory: false,
+                            mtime: 1000,
+                            path: "Docs/keep.md",
+                            size: 55
+                        },
+                        {
+                            etag: "cached-pdf-etag",
+                            href: "",
+                            isDirectory: false,
+                            mtime: 1000,
+                            path: "Docs/cached.pdf",
+                            size: 900
+                        }
+                    ];
+                }
+                return null;
+            },
+            customIgnoreMatchers: matchers
+        });
+        expect(prunedItems.map((item: RemoteItem) => item.path).sort()).toEqual([
+            "Docs",
+            "Docs/keep.md",
+            "note.md"
+        ]);
+        expect(propfindUrls).toHaveLength(1);
+        expect(requestSpy).toHaveBeenCalled();
     });
 });
 

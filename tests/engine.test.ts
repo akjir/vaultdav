@@ -21,6 +21,7 @@ import {
 } from "../src/sync/engine";
 import { SyncStateStore } from "../src/sync/state";
 import {
+    type CompiledIgnoreRule,
     type LocalItem,
     type ProgressReporter,
     type QueuedVaultEvent,
@@ -335,6 +336,7 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkingThresholdMB: 90,
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
+            ignorePatterns: "",
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -491,6 +493,7 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkingThresholdMB: 90,
             conflictStrategy: "newest_wins",
             enableRealtimeSync: false,
+            ignorePatterns: "",
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -575,6 +578,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -658,6 +662,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -740,6 +745,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -797,6 +803,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -846,6 +853,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -883,6 +891,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -936,6 +945,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -1064,6 +1074,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -1212,6 +1223,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -1292,6 +1304,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -1487,6 +1500,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     chunkingThresholdMB: 90,
                     conflictStrategy: "keep_both",
                     enableRealtimeSync: false,
+                    ignorePatterns: "",
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
@@ -1565,6 +1579,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -1718,6 +1733,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 5000,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -1820,6 +1836,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -1983,6 +2000,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -2126,6 +2144,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -2327,6 +2346,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -2468,6 +2488,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -2599,6 +2620,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -2713,6 +2735,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -2911,6 +2934,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -3052,6 +3076,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "VaultB",
                 syncInterval: 0,
@@ -3138,6 +3163,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -3355,6 +3381,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     chunkingThresholdMB: 90,
                     conflictStrategy: "keep_both",
                     enableRealtimeSync: false,
+                    ignorePatterns: "",
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "vault",
                     syncInterval: 0,
@@ -3396,6 +3423,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     chunkingThresholdMB: 90,
                     conflictStrategy: "keep_both",
                     enableRealtimeSync: false,
+                    ignorePatterns: "",
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
@@ -3491,6 +3519,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -3893,6 +3922,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -4165,6 +4195,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     chunkingThresholdMB: 90,
                     conflictStrategy: "keep_both",
                     enableRealtimeSync: false,
+                    ignorePatterns: "",
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
@@ -4260,6 +4291,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     chunkingThresholdMB: 90,
                     conflictStrategy: "keep_both",
                     enableRealtimeSync: false,
+                    ignorePatterns: "",
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "VaultA",
                     syncInterval: 0,
@@ -4473,6 +4505,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -4534,6 +4567,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "newest_wins",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -4749,6 +4783,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     chunkingThresholdMB: 90,
                     conflictStrategy: "keep_both",
                     enableRealtimeSync: false,
+                    ignorePatterns: "",
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
@@ -4834,6 +4869,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -4901,6 +4937,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -4976,6 +5013,7 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkingThresholdMB: 90,
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
+            ignorePatterns: "",
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -5205,6 +5243,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
+                ignorePatterns: "",
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -5733,6 +5772,7 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkingThresholdMB: 1,
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
+            ignorePatterns: "",
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -6361,6 +6401,7 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkingThresholdMB: 90,
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
+            ignorePatterns: "",
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -6592,6 +6633,7 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkingThresholdMB: 90,
             conflictStrategy: "keep_both",
             enableRealtimeSync: true,
+            ignorePatterns: "",
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -6744,6 +6786,7 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkingThresholdMB: 90,
             conflictStrategy: "keep_both",
             enableRealtimeSync: true,
+            ignorePatterns: "",
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -6927,6 +6970,7 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkingThresholdMB: 90,
             conflictStrategy: "keep_both",
             enableRealtimeSync: true,
+            ignorePatterns: "",
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -7210,6 +7254,7 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkingThresholdMB: 90,
             conflictStrategy: "newest_wins",
             enableRealtimeSync: true,
+            ignorePatterns: "",
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -7416,6 +7461,7 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkingThresholdMB: 90,
             conflictStrategy: "keep_both",
             enableRealtimeSync: true,
+            ignorePatterns: "",
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -7600,6 +7646,7 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkingThresholdMB: 90,
             conflictStrategy: "newest_wins",
             enableRealtimeSync: true,
+            ignorePatterns: "",
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -7731,6 +7778,789 @@ describe("SyncEngine delta calculation and execution", () => {
         );
         expect(abortRes.cancelled).toBe(true);
         expect(phase3DeleteSpy).not.toHaveBeenCalled();
+    });
+
+    it("skips excluded folders and files in walkLocal() without descending or calling stat(), and filters createDirectoryPruner() via customMatchers", async () => {
+        const listedDirs: string[] = [];
+        const statCalls: string[] = [];
+        const t1: number = 1728928291000;
+        const adapter: Partial<DataAdapter> = {
+            exists: async (): Promise<boolean> => false,
+            list: async (path: string): Promise<ListedFiles> => {
+                listedDirs.push(path);
+                if (path === "") {
+                    return {
+                        files: ["keep.md", "skip.pdf"],
+                        folders: ["Assets", "Notes"]
+                    };
+                }
+                if (path === "Notes") {
+                    return {
+                        files: ["Notes/ok.md", "Notes/manual.pdf"],
+                        folders: []
+                    };
+                }
+                throw new Error(`Should not descend into excluded dir: ${path}`);
+            },
+            stat: async (path: string): Promise<Stat | null> => {
+                statCalls.push(path);
+                if (path === "Notes") {
+                    return { ctime: t1, mtime: t1, size: 0, type: "folder" };
+                }
+                return { ctime: t1, mtime: t1, size: 100, type: "file" };
+            }
+        };
+        const settings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: false,
+            ignorePatterns: "Assets/**\n*.pdf",
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const engine: SyncEngine = new SyncEngine(
+            { adapter: adapter as DataAdapter, configDir: TEST_CONFIG_DIR } as Vault,
+            {} as WebDavClient,
+            stateStore,
+            settings
+        );
+
+        const matchers: ReadonlyArray<CompiledIgnoreRule> =
+            util.compileIgnorePatterns(["Assets/**\n*.pdf"]);
+        const localItems: LocalItem[] = await engine.walkLocal(
+            undefined,
+            undefined,
+            matchers
+        );
+        expect(localItems.map((item: LocalItem) => item.path).sort()).toEqual([
+            "Notes",
+            "Notes/ok.md",
+            "keep.md"
+        ]);
+        expect(listedDirs).not.toContain("Assets");
+        expect(statCalls).not.toContain("Assets");
+        expect(statCalls).not.toContain("skip.pdf");
+        expect(statCalls).not.toContain("Notes/manual.pdf");
+
+        // createDirectoryPruner filters excluded directories and descendants via customMatchers
+        const pruner = createDirectoryPruner(
+            {
+                Assets: makeState("Assets", t1, t1, 0, "etag-assets", true),
+                "Assets/img.png": makeState("Assets/img.png", t1, t1, 50, "etag-img"),
+                Notes: makeState("Notes", t1, t1, 0, "etag-notes", true),
+                "Notes/manual.pdf": makeState("Notes/manual.pdf", t1, t1, 80, "etag-pdf"),
+                "Notes/ok.md": makeState("Notes/ok.md", t1, t1, 20, "etag-ok")
+            },
+            TEST_CONFIG_DIR,
+            matchers
+        );
+        expect(pruner(makeRemote("Assets", t1, 0, "etag-assets", true))).toBeNull();
+        const prunedNotes: RemoteItem[] | null = pruner(
+            makeRemote("Notes", t1, 0, "etag-notes", true)
+        );
+        expect(prunedNotes).not.toBeNull();
+        expect(prunedNotes?.map((item: RemoteItem) => item.path)).toEqual([
+            "Notes/ok.md"
+        ]);
+    });
+
+    it("transitions newly ignored paths non-destructively, skips state pruning on pre-aborted executePlan(), enforces helper guards, and keeps conflict copy creation working when *.conflict-* is ignored", async () => {
+        const t1: number = 1728928291000;
+        const t2: number = t1 + 5000;
+        const textFiles: Map<string, string> = new Map<string, string>();
+        const binaryFiles: Map<string, { buf: ArrayBuffer; mtime: number }> =
+            new Map<string, { buf: ArrayBuffer; mtime: number }>([
+                [
+                    "Notes/conflict.md",
+                    { buf: new TextEncoder().encode("local-v2").buffer, mtime: t2 }
+                ]
+            ]);
+        const adapter: Partial<DataAdapter> = {
+            exists: async (path: string): Promise<boolean> =>
+                textFiles.has(path) || binaryFiles.has(path),
+            mkdir: async (): Promise<void> => undefined,
+            read: async (path: string): Promise<string> =>
+                textFiles.get(path) ?? "",
+            readBinary: async (path: string): Promise<ArrayBuffer> => {
+                const entry = binaryFiles.get(path);
+                if (entry === undefined) {
+                    throw new Error(`Missing ${path}`);
+                }
+                return entry.buf;
+            },
+            stat: async (path: string): Promise<Stat | null> => {
+                const entry = binaryFiles.get(path);
+                if (entry !== undefined) {
+                    return {
+                        ctime: entry.mtime,
+                        mtime: entry.mtime,
+                        size: entry.buf.byteLength,
+                        type: "file"
+                    };
+                }
+                return null;
+            },
+            write: async (path: string, data: string): Promise<void> => {
+                textFiles.set(path, data);
+            },
+            writeBinary: async (
+                path: string,
+                data: ArrayBuffer
+            ): Promise<void> => {
+                binaryFiles.set(path, { buf: data, mtime: t2 });
+            }
+        };
+
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        stateStore.upsertRecord(makeState("Assets", t1, t1, 0, "etag-assets", true));
+        stateStore.upsertRecord(makeState("Assets/pic.png", t1, t1, 100, "etag-pic"));
+        stateStore.upsertRecord(makeState("Notes/keep.md", t1, t1, 10, "etag-keep"));
+        await stateStore.save();
+
+        const matchers: ReadonlyArray<CompiledIgnoreRule> =
+            util.compileIgnorePatterns(["Assets/**\n*.conflict-*"]);
+
+        // 1. buildSyncPlan skips Assets and Assets/pic.png across local, remote, and state -> zero deletes
+        const plan: SyncPlan = buildSyncPlan(
+            [
+                makeLocal("Assets", t1, 0, true),
+                makeLocal("Assets/pic.png", t1, 100),
+                makeLocal("Notes/keep.md", t1, 10)
+            ],
+            [
+                makeRemote("Assets", t1, 0, "etag-assets", true),
+                makeRemote("Assets/pic.png", t1, 100, "etag-pic"),
+                makeRemote("Notes/keep.md", t1, 10, "etag-keep")
+            ],
+            stateStore.getAll(),
+            t2,
+            TEST_CONFIG_DIR,
+            matchers
+        );
+        expect(plan.actions.map((a: SyncAction) => a.path)).not.toContain("Assets");
+        expect(plan.actions.map((a: SyncAction) => a.path)).not.toContain(
+            "Assets/pic.png"
+        );
+        expect(
+            plan.actions.some(
+                (a: SyncAction) =>
+                    a.type === "delete_local" || a.type === "delete_remote"
+            )
+        ).toBe(false);
+
+        const settings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: false,
+            ignorePatterns: "Assets/**\n*.conflict-*",
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+        const deleteRemoteSpy = vi.fn();
+        const uploadedPaths: string[] = [];
+        const engine: SyncEngine = new SyncEngine(
+            { adapter: adapter as DataAdapter, configDir: TEST_CONFIG_DIR } as Vault,
+            {
+                createDirectory: async (): Promise<void> => undefined,
+                deleteItem: deleteRemoteSpy,
+                downloadFileWithMetadata: async (): Promise<{
+                    content: ArrayBuffer;
+                    etag: string;
+                    mtime: number;
+                }> => ({
+                    content: new TextEncoder().encode("remote-v2").buffer,
+                    etag: "etag-remote-v2",
+                    mtime: t2
+                }),
+                uploadFile: async (
+                    path: string,
+                    content: ArrayBuffer,
+                    mtime: number
+                ): Promise<RemoteItem> => {
+                    uploadedPaths.push(path);
+                    return makeRemote(path, mtime, content.byteLength, `etag-${path}`);
+                }
+            } as unknown as WebDavClient,
+            stateStore,
+            settings
+        );
+
+        // 2. Pre-aborted executePlan() performs zero state mutations or saves
+        const saveSpy = vi.spyOn(stateStore, "save");
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        const abortedRes: SyncResult = await engine.executePlan(
+            plan,
+            [makeLocal("Notes/keep.md", t1, 10)],
+            [makeRemote("Notes/keep.md", t1, 10, "etag-keep")],
+            [],
+            preAborted.signal,
+            matchers
+        );
+        expect(abortedRes.cancelled).toBe(true);
+        expect(saveSpy).not.toHaveBeenCalled();
+        expect(stateStore.getRecord("Assets/pic.png")).toBeDefined();
+
+        // 3. Normal executePlan() prunes ignored state records without emitting deletions
+        const res: SyncResult = await engine.executePlan(
+            plan,
+            [makeLocal("Notes/keep.md", t1, 10)],
+            [makeRemote("Notes/keep.md", t1, 10, "etag-keep")],
+            [],
+            undefined,
+            matchers
+        );
+        expect(res.errors).toEqual([]);
+        expect(deleteRemoteSpy).not.toHaveBeenCalled();
+        expect(stateStore.getRecord("Assets")).toBeUndefined();
+        expect(stateStore.getRecord("Assets/pic.png")).toBeUndefined();
+        expect(stateStore.getRecord("Notes/keep.md")).toBeDefined();
+        expect(saveSpy).toHaveBeenCalled();
+
+        // 4. Direct helper guards refuse excluded paths under customMatchers
+        await expect(
+            engine.createLocalDirectory("Assets/Sub", undefined, undefined, matchers)
+        ).rejects.toThrow(/excluded/i);
+        await expect(
+            engine.deleteLocalItem("Assets/pic.png", false, undefined, undefined, matchers)
+        ).rejects.toThrow(/excluded/i);
+        await expect(
+            engine.executeUpload(
+                "Assets/pic.png",
+                new Map(),
+                t2,
+                1,
+                1,
+                undefined,
+                undefined,
+                undefined,
+                matchers
+            )
+        ).rejects.toThrow(/excluded/i);
+        await expect(
+            engine.executeDownload(
+                "Assets/pic.png",
+                new Map(),
+                t2,
+                1,
+                1,
+                undefined,
+                undefined,
+                undefined,
+                matchers
+            )
+        ).rejects.toThrow(/excluded/i);
+        await expect(
+            engine.executeConflict(
+                {
+                    depth: 2,
+                    isDirectory: false,
+                    path: "Assets/pic.png",
+                    type: "conflict"
+                },
+                new Map(),
+                new Map(),
+                new Set(),
+                t2,
+                1,
+                1,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                matchers
+            )
+        ).rejects.toThrow(/excluded/i);
+
+        // 5. Ignoring *.conflict-* does NOT block conflict copy creation for non-ignored Notes/conflict.md
+        const conflictPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("Notes/conflict.md", t2, 8)],
+            [makeRemote("Notes/conflict.md", t2, 9, "etag-remote-v2")],
+            { "Notes/conflict.md": makeState("Notes/conflict.md", t1, t1, 5, "etag-old") },
+            t2,
+            TEST_CONFIG_DIR,
+            matchers
+        );
+        const conflictRes: SyncResult = await engine.executePlan(
+            conflictPlan,
+            [makeLocal("Notes/conflict.md", t2, 8)],
+            [makeRemote("Notes/conflict.md", t2, 9, "etag-remote-v2")],
+            [],
+            undefined,
+            matchers
+        );
+        expect(conflictRes.errors).toEqual([]);
+        expect(conflictRes.conflictsResolved).toBe(1);
+        expect(
+            uploadedPaths.some((p: string) => p.includes(".conflict-"))
+        ).toBe(true);
+    });
+
+    it("loads .vaultdavignore fail-closed (oversized stat/UTF-8, directory, read error, concurrent ENOENT, abort) and invalidates folder ETag pruning via ignoreRulesSignature in runSync()", async () => {
+        const t1: number = 1728928291000;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+        const textFiles: Map<string, string> = new Map<string, string>();
+        let ignoreStatOverride: Stat | null | undefined = undefined;
+        let ignoreReadError: Error | null = null;
+        let removeOnReadError: boolean = false;
+        const ensureCalls: number[] = [];
+        const walkRemoteOptionsLog: Array<RemoteWalkOptions | undefined> = [];
+
+        const downloadedLocalFiles: Set<string> = new Set<string>();
+        const adapter: Partial<DataAdapter> = {
+            exists: async (path: string): Promise<boolean> =>
+                textFiles.has(path) || downloadedLocalFiles.has(path),
+            list: async (path: string): Promise<ListedFiles> => {
+                if (path === "") {
+                    return { files: [], folders: ["Docs"] };
+                }
+                if (path === "Docs") {
+                    const docsFiles: string[] = ["Docs/keep.md"];
+                    if (downloadedLocalFiles.has("Docs/report.pdf")) {
+                        docsFiles.push("Docs/report.pdf");
+                    }
+                    return { files: docsFiles, folders: [] };
+                }
+                return { files: [], folders: [] };
+            },
+            mkdir: async (): Promise<void> => undefined,
+            read: async (path: string): Promise<string> => {
+                if (path === util.VAULTDAV_IGNORE_FILE_PATH && ignoreReadError !== null) {
+                    const err: Error = ignoreReadError;
+                    ignoreReadError = null;
+                    if (removeOnReadError) {
+                        textFiles.delete(util.VAULTDAV_IGNORE_FILE_PATH);
+                    }
+                    throw err;
+                }
+                const data: string | undefined = textFiles.get(path);
+                if (data === undefined) {
+                    throw new Error(`ENOENT: ${path}`);
+                }
+                return data;
+            },
+            readBinary: async (): Promise<ArrayBuffer> =>
+                new TextEncoder().encode("keep").buffer,
+            stat: async (path: string): Promise<Stat | null> => {
+                if (path === util.VAULTDAV_IGNORE_FILE_PATH) {
+                    if (ignoreStatOverride !== undefined) {
+                        return ignoreStatOverride;
+                    }
+                    const content: string | undefined = textFiles.get(path);
+                    return content !== undefined
+                        ? {
+                              ctime: t1,
+                              mtime: t1,
+                              size: new TextEncoder().encode(content).byteLength,
+                              type: "file"
+                          }
+                        : null;
+                }
+                if (path === "Docs") {
+                    return { ctime: t1, mtime: t1, size: 0, type: "folder" };
+                }
+                if (path === "Docs/keep.md") {
+                    return { ctime: t1, mtime: t1, size: 4, type: "file" };
+                }
+                if (
+                    path === "Docs/report.pdf" &&
+                    downloadedLocalFiles.has("Docs/report.pdf")
+                ) {
+                    return { ctime: t1, mtime: t1, size: 8, type: "file" };
+                }
+                return null;
+            },
+            write: async (path: string, data: string): Promise<void> => {
+                textFiles.set(path, data);
+            },
+            writeBinary: async (path: string): Promise<void> => {
+                downloadedLocalFiles.add(path);
+            }
+        };
+
+        const settings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: false,
+            ignorePatterns: "*.tmp",
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+
+        const createEngine = (stateStore: SyncStateStore): SyncEngine =>
+            new SyncEngine(
+                { adapter: adapter as DataAdapter, configDir: TEST_CONFIG_DIR } as Vault,
+                {
+                    downloadFileWithMetadata: async (): Promise<{
+                        content: ArrayBuffer;
+                        etag: string;
+                        mtime: number;
+                    }> => ({
+                        content: new TextEncoder().encode("pdf-data").buffer,
+                        etag: "etag-pdf",
+                        mtime: t1
+                    }),
+                    ensureRemoteBaseDir: async (): Promise<void> => {
+                        ensureCalls.push(1);
+                    },
+                    getRemoteTarget: (): string => targetUrl,
+                    walkRemote: async (
+                        options?: RemoteWalkOptions
+                    ): Promise<RemoteItem[]> => {
+                        walkRemoteOptionsLog.push(options);
+                        const allRemote: RemoteItem[] = [
+                            makeRemote("Docs", t1, 0, "etag-docs-dir", true),
+                            makeRemote("Docs/keep.md", t1, 4, "etag-keep"),
+                            makeRemote("Docs/report.pdf", t1, 8, "etag-pdf")
+                        ];
+                        return allRemote.filter(
+                            (item: RemoteItem) =>
+                                !util.isExcludedPath(
+                                    item.path,
+                                    TEST_CONFIG_DIR,
+                                    options?.customIgnoreMatchers
+                                )
+                        );
+                    }
+                } as unknown as WebDavClient,
+                stateStore,
+                settings
+            );
+
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const engine: SyncEngine = createEngine(stateStore);
+
+        // 1. Fail-closed before ensureRemoteBaseDir: directory at .vaultdavignore
+        textFiles.set(util.VAULTDAV_IGNORE_FILE_PATH, "");
+        ignoreStatOverride = { ctime: t1, mtime: t1, size: 0, type: "folder" };
+        await expect(engine.runSync()).rejects.toThrow(/directory/i);
+        expect(ensureCalls).toHaveLength(0);
+
+        // 2. Fail-closed before ensureRemoteBaseDir: oversized stat.size
+        ignoreStatOverride = {
+            ctime: t1,
+            mtime: t1,
+            size: util.MAX_IGNORE_FILE_BYTES + 1,
+            type: "file"
+        };
+        await expect(engine.runSync()).rejects.toThrow(/size/i);
+        expect(ensureCalls).toHaveLength(0);
+
+        // 3. Fail-closed on multi-byte UTF-8 exceeding MAX_IGNORE_FILE_BYTES even when UTF-16 length <= MAX_IGNORE_FILE_BYTES
+        ignoreStatOverride = { ctime: t1, mtime: t1, size: 10, type: "file" };
+        textFiles.set(util.VAULTDAV_IGNORE_FILE_PATH, "\u20AC".repeat(22000));
+        await expect(engine.runSync()).rejects.toThrow(/size/i);
+        expect(ensureCalls).toHaveLength(0);
+        ignoreStatOverride = undefined;
+
+        // 4. Fail-closed on unreadable .vaultdavignore when file still exists
+        textFiles.set(util.VAULTDAV_IGNORE_FILE_PATH, "*.pdf\n");
+        ignoreReadError = new Error("EACCES: permission denied");
+        removeOnReadError = false;
+        await expect(engine.runSync()).rejects.toThrow(/EACCES/);
+        expect(ensureCalls).toHaveLength(0);
+
+        // 5. Concurrent ENOENT deletion (read throws, re-check exists === false) succeeds cleanly
+        ignoreReadError = new Error("ENOENT: deleted concurrently");
+        removeOnReadError = true;
+        const concurrentMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            await engine.loadCustomIgnoreMatchers();
+        expect(concurrentMatchers).toHaveLength(1);
+        expect(util.isExcludedPath("a.tmp", TEST_CONFIG_DIR, concurrentMatchers)).toBe(
+            true
+        );
+
+        // 6. AbortSignal cancellation in loadCustomIgnoreMatchers
+        const abortCtrl: AbortController = new AbortController();
+        abortCtrl.abort();
+        await expect(
+            engine.loadCustomIgnoreMatchers(undefined, abortCtrl.signal)
+        ).rejects.toThrow(SyncCancelledError);
+
+        // 7. Run 1 with .vaultdavignore = "*.pdf\n../bad" -> full walk skips Docs/report.pdf, records warning, persists ignoreRulesSignature + syncsSinceFullWalk=0
+        textFiles.set(util.VAULTDAV_IGNORE_FILE_PATH, "*.pdf\n../bad\n");
+        const run1: SyncResult = await engine.runSync();
+        expect(run1.errors).toEqual([]);
+        expect(run1.downloaded).toBe(0);
+        expect(run1.summary.warnings).toBeGreaterThanOrEqual(1);
+        expect(walkRemoteOptionsLog[0]?.canPruneDirectory).toBeUndefined();
+        const sigWithPdf: string = stateStore.getIgnoreRulesSignature();
+        expect(sigWithPdf).toMatch(/^v1:2:[0-9a-f]{16}$/);
+        expect(stateStore.getSyncsSinceFullWalk()).toBe(0);
+
+        // 8. Run 2 with identical rules -> ETag pruning is ENABLED (canPruneDirectory provided)
+        const run2: SyncResult = await engine.runSync();
+        expect(run2.errors).toEqual([]);
+        expect(walkRemoteOptionsLog[1]?.canPruneDirectory).toBeDefined();
+        expect(stateStore.getSyncsSinceFullWalk()).toBe(1);
+
+        // 9. Run 3 removes *.pdf from .vaultdavignore -> signature mismatch INVALIDATES ETag pruning, forces full walk, discovers & downloads Docs/report.pdf, and persists new signature!
+        textFiles.delete(util.VAULTDAV_IGNORE_FILE_PATH);
+        const run3: SyncResult = await engine.runSync();
+        expect(run3.errors).toEqual([]);
+        expect(walkRemoteOptionsLog[2]?.canPruneDirectory).toBeUndefined();
+        expect(run3.downloaded).toBe(1);
+        const sigAfterRemove: string = stateStore.getIgnoreRulesSignature();
+        expect(sigAfterRemove).toMatch(/^v1:1:[0-9a-f]{16}$/);
+        expect(sigAfterRemove).not.toBe(sigWithPdf);
+        expect(stateStore.getSyncsSinceFullWalk()).toBe(0);
+
+        // 10. Run 4 edits ignorePatterns while syncsSinceFullWalk is ALREADY 0 -> must still persist new ignoreRulesSignature!
+        settings.ignorePatterns = "";
+        const saveSpy = vi.spyOn(stateStore, "save");
+        const run4: SyncResult = await engine.runSync();
+        expect(run4.errors).toEqual([]);
+        expect(walkRemoteOptionsLog[3]?.canPruneDirectory).toBeUndefined();
+        expect(stateStore.getSyncsSinceFullWalk()).toBe(0);
+        expect(stateStore.getIgnoreRulesSignature()).toBe("");
+        expect(saveSpy).toHaveBeenCalled();
+
+        // Reload state from disk to prove empty ignoreRulesSignature was persisted
+        const verifyStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        await verifyStore.load();
+        expect(verifyStore.getIgnoreRulesSignature()).toBe("");
+    });
+
+    it("enforces .vaultdavignore and settings.ignorePatterns in runTargetedSync(), returns early with zero network calls when all events excluded, guards malformed renames, and skips migrating excluded descendants", async () => {
+        const t1: number = 1728928291000;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+        const textFiles: Map<string, string> = new Map<string, string>([
+            [util.VAULTDAV_IGNORE_FILE_PATH, "*.pdf\n../bad-rule\n"]
+        ]);
+        const localBinaries: Map<string, { buf: ArrayBuffer; mtime: number }> =
+            new Map<string, { buf: ArrayBuffer; mtime: number }>([
+                [
+                    "Notes/from-ignored.md",
+                    { buf: new TextEncoder().encode("imported").buffer, mtime: t1 }
+                ]
+            ]);
+        const localDirs: Set<string> = new Set<string>(["DestDir"]);
+        const networkOps: string[] = [];
+
+        const adapter: Partial<DataAdapter> = {
+            exists: async (path: string): Promise<boolean> =>
+                textFiles.has(path) ||
+                localBinaries.has(path) ||
+                localDirs.has(path),
+            mkdir: async (): Promise<void> => undefined,
+            read: async (path: string): Promise<string> => {
+                const val: string | undefined = textFiles.get(path);
+                if (val === undefined) {
+                    throw new Error(`ENOENT: ${path}`);
+                }
+                return val;
+            },
+            readBinary: async (path: string): Promise<ArrayBuffer> => {
+                const entry = localBinaries.get(path);
+                if (entry === undefined) {
+                    throw new Error(`Missing ${path}`);
+                }
+                return entry.buf;
+            },
+            stat: async (path: string): Promise<Stat | null> => {
+                if (path === util.VAULTDAV_IGNORE_FILE_PATH) {
+                    const val: string | undefined = textFiles.get(path);
+                    return val !== undefined
+                        ? { ctime: t1, mtime: t1, size: val.length, type: "file" }
+                        : null;
+                }
+                if (localDirs.has(path)) {
+                    return { ctime: t1, mtime: t1, size: 0, type: "folder" };
+                }
+                const bin = localBinaries.get(path);
+                if (bin !== undefined) {
+                    return {
+                        ctime: bin.mtime,
+                        mtime: bin.mtime,
+                        size: bin.buf.byteLength,
+                        type: "file"
+                    };
+                }
+                return null;
+            },
+            write: async (path: string, data: string): Promise<void> => {
+                textFiles.set(path, data);
+            }
+        };
+
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        stateStore.setRemoteTarget(targetUrl);
+        stateStore.upsertRecord(makeState("Notes/to-ignored.md", t1, t1, 5, "etag-old"));
+        stateStore.upsertRecord(makeState("SrcDir", t1, t1, 0, "etag-src", true));
+        stateStore.upsertRecord(makeState("SrcDir/keep.md", t1, t1, 10, "etag-k"));
+        stateStore.upsertRecord(makeState("SrcDir/skip.bin", t1, t1, 10, "etag-s"));
+        await stateStore.save();
+
+        const settings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: true,
+            ignorePatterns: "Ignored/**\nDestDir/*.bin",
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+
+        const engine: SyncEngine = new SyncEngine(
+            { adapter: adapter as DataAdapter, configDir: TEST_CONFIG_DIR } as Vault,
+            {
+                createDirectory: async (path: string): Promise<void> => {
+                    networkOps.push(`mkcol:${path}`);
+                },
+                deleteItem: async (path: string): Promise<void> => {
+                    networkOps.push(`delete:${path}`);
+                },
+                ensureRemoteBaseDir: async (): Promise<void> => {
+                    networkOps.push("ensureBase");
+                },
+                getRemoteTarget: (): string => targetUrl,
+                moveItem: async (src: string, dest: string): Promise<boolean> => {
+                    networkOps.push(`move:${src}->${dest}`);
+                    return true;
+                },
+                statRemote: async (path: string): Promise<RemoteItem | null> => {
+                    networkOps.push(`stat:${path}`);
+                    if (path === "Notes/to-ignored.md") {
+                        return makeRemote(path, t1, 5, "etag-old");
+                    }
+                    if (path === "SrcDir") {
+                        return makeRemote(path, t1, 0, "etag-src", true);
+                    }
+                    return null;
+                },
+                uploadFile: async (
+                    path: string,
+                    content: ArrayBuffer,
+                    mtime: number
+                ): Promise<RemoteItem> => {
+                    networkOps.push(`upload:${path}`);
+                    return makeRemote(path, mtime, content.byteLength, `etag-${path}`);
+                }
+            } as unknown as WebDavClient,
+            stateStore,
+            settings
+        );
+
+        // 1. All events excluded (plus malformed renames) -> early return with ZERO network calls & preserved compiler warning
+        const allExcludedRes: SyncResult = await engine.runTargetedSync([
+            { isDirectory: false, path: "Ignored/a.md", timestamp: t1, type: "create" },
+            { isDirectory: false, path: "Docs/book.pdf", timestamp: t1, type: "modify" },
+            {
+                isDirectory: false,
+                oldPath: "Ignored/x.md",
+                path: "Docs/y.pdf",
+                timestamp: t1,
+                type: "rename"
+            },
+            // Malformed renames MUST NOT convert to create or delete
+            {
+                isDirectory: false,
+                oldPath: "../escape.md",
+                path: "Notes/from-ignored.md",
+                timestamp: t1,
+                type: "rename"
+            },
+            {
+                isDirectory: false,
+                oldPath: "Notes/to-ignored.md",
+                path: "../escape.md",
+                timestamp: t1,
+                type: "rename"
+            },
+            {
+                isDirectory: false,
+                path: "Notes/from-ignored.md",
+                timestamp: t1,
+                type: "rename"
+            }
+        ]);
+        expect(networkOps).toEqual([]);
+        expect(allExcludedRes.errors).toEqual([]);
+        expect(allExcludedRes.summary.warnings).toBe(1);
+        expect(allExcludedRes.events[0]?.kind).toBe("warning");
+
+        // 2. Boundary-crossing renames + moved directory with descendant matching customMatchers
+        const mixedRes: SyncResult = await engine.runTargetedSync([
+            // Ignored -> Synced becomes create/upload of Notes/from-ignored.md
+            {
+                isDirectory: false,
+                oldPath: "Ignored/from-ignored.md",
+                path: "Notes/from-ignored.md",
+                timestamp: t1,
+                type: "rename"
+            },
+            // Synced -> Ignored becomes delete of Notes/to-ignored.md
+            {
+                isDirectory: false,
+                oldPath: "Notes/to-ignored.md",
+                path: "Ignored/to-ignored.md",
+                timestamp: t1,
+                type: "rename"
+            },
+            // Directory MOVE SrcDir -> DestDir migrates SrcDir/keep.md -> DestDir/keep.md,
+            // removes SrcDir/skip.bin WITHOUT upserting excluded DestDir/skip.bin!
+            {
+                isDirectory: true,
+                oldPath: "SrcDir",
+                path: "DestDir",
+                timestamp: t1,
+                type: "rename"
+            }
+        ]);
+        expect(mixedRes.errors).toEqual([]);
+        expect(networkOps).toContain("ensureBase");
+        expect(networkOps).toContain("upload:Notes/from-ignored.md");
+        expect(networkOps).toContain("delete:Notes/to-ignored.md");
+        expect(networkOps).toContain("move:SrcDir->DestDir");
+        expect(stateStore.getRecord("DestDir/keep.md")?.etag).toBe("etag-k");
+        expect(stateStore.getRecord("SrcDir/skip.bin")).toBeUndefined();
+        expect(stateStore.getRecord("DestDir/skip.bin")).toBeUndefined();
     });
 });
 

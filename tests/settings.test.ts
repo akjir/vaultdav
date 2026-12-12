@@ -23,11 +23,13 @@ import {
     resolveRemoteBaseDir,
     resolveWebDavUrlPreview,
     sanitizeEnableRealtimeSync,
+    sanitizeIgnorePatterns,
     sanitizeRealtimeDebounceSeconds,
     sanitizeSecretId,
     sanitizeServerUrl,
     VaultDavSettingTab
 } from "../src/settings";
+import { MAX_IGNORE_FILE_BYTES } from "../src/utilities";
 import {
     PluginSettingTab as MockPluginSettingTab,
     SecretStorage as MockSecretStorage,
@@ -129,6 +131,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             "chunkingThresholdMB",
             "conflictStrategy",
             "enableRealtimeSync",
+            "ignorePatterns",
             "realtimeDebounceSeconds",
             "remoteBaseDir",
             "syncInterval",
@@ -142,6 +145,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             chunkingThresholdMB: 90,
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
+            ignorePatterns: "",
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
             syncInterval: 0,
@@ -200,7 +204,8 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                 names: [
                     "Chunking threshold",
                     "Chunk size",
-                    "Sync log retention"
+                    "Sync log retention",
+                    "Ignore patterns"
                 ],
                 type: "group"
             }
@@ -402,6 +407,17 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             },
             desc: "Days to retain local sync history (1 to 365).",
             name: "Sync log retention"
+        });
+        expect(advancedItems[3]).toEqual({
+            control: {
+                defaultValue: "",
+                key: "ignorePatterns",
+                placeholder: "Assets/**\n*.pdf",
+                rows: 4,
+                type: "textarea"
+            },
+            desc: "Newline-separated glob patterns or folder paths to exclude from synchronization (for example, assets/** or *.pdf).",
+            name: "Ignore patterns"
         });
 
         expect(cleanups.length).toBe(4);
@@ -1011,5 +1027,41 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(plugin.settings.realtimeDebounceSeconds).toBe(5);
         expect(refreshSpy).toHaveBeenCalledTimes(2);
         expect(saveSpy).toHaveBeenCalledTimes(7);
+    });
+
+    it("sanitizes ignorePatterns and persists them via getControlValue/setControlValue", async () => {
+        expect(sanitizeIgnorePatterns(undefined)).toBe("");
+        expect(sanitizeIgnorePatterns(null)).toBe("");
+        expect(sanitizeIgnorePatterns(123)).toBe("");
+        expect(sanitizeIgnorePatterns(["*.pdf"])).toBe("");
+        expect(sanitizeIgnorePatterns("Assets/**\r\n*.pdf\rTemp/\n")).toBe(
+            "Assets/**\n*.pdf\nTemp/\n"
+        );
+        expect(
+            sanitizeIgnorePatterns("a\x00b\x07c\x1fd\x7fe\tf\ng")
+        ).toBe("abcde\tf\ng");
+        expect(
+            sanitizeIgnorePatterns("x".repeat(MAX_IGNORE_FILE_BYTES + 250))
+        ).toHaveLength(MAX_IGNORE_FILE_BYTES);
+        expect(
+            sanitizeIgnorePatterns("\r\n".repeat(MAX_IGNORE_FILE_BYTES + 10))
+        ).toBe("\n".repeat(MAX_IGNORE_FILE_BYTES));
+
+        const { app, plugin } = createTestPlugin();
+        const saveSpy = vi
+            .spyOn(plugin, "saveSettings")
+            .mockResolvedValue(undefined);
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+
+        expect(tab.getControlValue("ignorePatterns")).toBe("");
+        await tab.setControlValue(
+            "ignorePatterns",
+            "Assets/**\r\n*.pdf\x00\x1f"
+        );
+        expect(plugin.settings.ignorePatterns).toBe("Assets/**\n*.pdf");
+        expect(tab.getControlValue("ignorePatterns")).toBe("Assets/**\n*.pdf");
+        await tab.setControlValue("ignorePatterns", 42);
+        expect(plugin.settings.ignorePatterns).toBe("");
+        expect(saveSpy).toHaveBeenCalledTimes(2);
     });
 });
