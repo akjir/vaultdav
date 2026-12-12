@@ -1805,5 +1805,35 @@ describe("SyncLogView and formatting helpers", () => {
         );
         expect(cancellingButtons[1]?.textContent).toBe("Cancelling...");
         expect(cancellingButtons[1]?.disabled).toBe(true);
+
+        // 6. Selecting a cancelled run with completed uploads and pre-cancel errors shows Cancelled badge, compact counts, pills, and events
+        const runItems: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll(".vaultdav-log-run-item")
+        );
+        expect(runItems.length).toBe(2);
+        const issueRunItem: HTMLButtonElement | undefined = runItems[1];
+        expect(
+            issueRunItem?.querySelector(".vaultdav-log-badge")?.textContent
+        ).toBe("Cancelled");
+        expect(
+            issueRunItem
+                ?.querySelector(".vaultdav-log-badge")
+                ?.classList.contains("vaultdav-log-badge-muted")
+        ).toBe(true);
+        const issueCompactText: string =
+            issueRunItem?.querySelector(".vaultdav-log-run-summary")
+                ?.textContent ?? "";
+        expect(issueCompactText).toContain("1 up (512 B)");
+        expect(issueCompactText).toContain("1 error");
+        expect(issueCompactText).not.toBe("Sync cancelled");
+
+        issueRunItem?.click();
+        const detailsText: string =
+            view.contentEl.querySelector(".vaultdav-log-details-section")
+                ?.textContent ?? "";
+        expect(detailsText).toContain("1 uploaded (512 B)");
+        expect(detailsText).toContain("1 error");
+        expect(detailsText).toContain("Notes/Done.md");
+        expect(detailsText).toContain("Notes/Fail.md");
     });
 });

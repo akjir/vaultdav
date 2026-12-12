@@ -918,8 +918,10 @@ export class SyncEngine {
 
     public async createLocalDirectory(
         path: string,
-        fsPath?: string
+        fsPath?: string,
+        signal?: AbortSignal
     ): Promise<void> {
+        util.throwIfAborted(signal);
         const normalizedPath: string = util.normalizeVaultPath(path);
         if (normalizedPath === "" || util.isExcludedPath(normalizedPath, this.configDir)) {
             throw new Error(`Local mkdir refused on invalid or excluded path: ${path}`);
@@ -950,8 +952,10 @@ export class SyncEngine {
             }
         }
         for (const folder of levels) {
+            util.throwIfAborted(signal);
             const exists: boolean = await this.vault.adapter.exists(folder);
             if (!exists) {
+                util.throwIfAborted(signal);
                 await this.vault.adapter.mkdir(folder);
             }
         }
@@ -960,8 +964,10 @@ export class SyncEngine {
     public async deleteLocalItem(
         path: string,
         isDirectory: boolean,
-        fsPath?: string
+        fsPath?: string,
+        signal?: AbortSignal
     ): Promise<void> {
+        util.throwIfAborted(signal);
         const normalizedPath: string = util.normalizeVaultPath(path);
         if (normalizedPath === "" || util.isExcludedPath(normalizedPath, this.configDir)) {
             throw new Error(`Local delete refused on invalid or excluded path: ${path}`);
@@ -973,8 +979,10 @@ export class SyncEngine {
         );
         let targetPath: string = normalizedPath;
         let exists: boolean = await this.vault.adapter.exists(targetPath);
+        util.throwIfAborted(signal);
         if (!exists && safeFsPath !== normalizedPath) {
             exists = await this.vault.adapter.exists(safeFsPath);
+            util.throwIfAborted(signal);
             if (exists) {
                 targetPath = safeFsPath;
             }
@@ -986,6 +994,7 @@ export class SyncEngine {
             const targetStat: Stat | null = await this.vault.adapter.stat(
                 targetPath
             );
+            util.throwIfAborted(signal);
             if (targetStat !== null) {
                 if (!isDirectory && targetStat.type === "folder") {
                     throw new Error(
@@ -1001,12 +1010,14 @@ export class SyncEngine {
         }
         if (isDirectory && typeof this.vault.adapter.list === "function") {
             const listed: ListedFiles = await this.vault.adapter.list(targetPath);
+            util.throwIfAborted(signal);
             if (listed.files.length > 0 || listed.folders.length > 0) {
                 throw new Error(
                     `ENOTEMPTY: Local directory not empty: ${normalizedPath}`
                 );
             }
         }
+        util.throwIfAborted(signal);
         if (typeof this.vault.adapter.trashLocal === "function") {
             await this.vault.adapter.trashLocal(targetPath);
             return;
@@ -1310,7 +1321,7 @@ export class SyncEngine {
             const parentFsDir: string = getNormalizedParentPath(
                 localConflictWritePath
             );
-            await this.createLocalDirectory(parentDir, parentFsDir);
+            await this.createLocalDirectory(parentDir, parentFsDir, signal);
             util.throwIfAborted(signal);
         }
 
@@ -1430,7 +1441,7 @@ export class SyncEngine {
         const parentDir: string = getNormalizedParentPath(normalizedPath);
         if (parentDir !== "") {
             const parentFsDir: string = getNormalizedParentPath(localWritePath);
-            await this.createLocalDirectory(parentDir, parentFsDir);
+            await this.createLocalDirectory(parentDir, parentFsDir, signal);
             util.throwIfAborted(signal);
         }
 
@@ -1735,7 +1746,8 @@ export class SyncEngine {
                             );
                             await this.createLocalDirectory(
                                 normalizedDir,
-                                localDirWritePath
+                                localDirWritePath,
+                                signal
                             );
                             const lowerDir: string = normalizedDir.toLowerCase();
                             if (!localDirFsPathByLower.has(lowerDir)) {
@@ -1848,7 +1860,8 @@ export class SyncEngine {
                         await this.deleteLocalItem(
                             normalizedPath,
                             false,
-                            localMap.get(normalizedPath)?.fsPath
+                            localMap.get(normalizedPath)?.fsPath,
+                            signal
                         );
                         result.deletedLocal += 1;
                         summary.deletedLocal += 1;
@@ -2000,7 +2013,8 @@ export class SyncEngine {
                             await this.deleteLocalItem(
                                 normalizedDir,
                                 true,
-                                localMap.get(normalizedDir)?.fsPath
+                                localMap.get(normalizedDir)?.fsPath,
+                                signal
                             );
                             summary.deletedLocalDirs += 1;
                             events.push({

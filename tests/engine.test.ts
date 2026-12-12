@@ -5177,6 +5177,7 @@ describe("SyncEngine delta calculation and execution", () => {
             expect(preResult.summary.warnings).toBe(1);
             expect(storePre.getRecord("Stale.md")).toBeDefined();
             expect(stateSaveCalls).toBe(0);
+            expect(progressMessages).toEqual([]);
 
             // 2. Mid-wave upload abort: persists completed upload, clears tainted FolderA ETag, does NOT commit FolderB new ETag, records zero errors
             const storeMid: SyncStateStore = new SyncStateStore(
@@ -5502,9 +5503,733 @@ describe("SyncEngine delta calculation and execution", () => {
             expect(writtenBinaryPaths.length).toBe(1);
             expect(writtenBinaryPaths[0]).toContain(".conflict-");
             expect(writtenBinaryPaths.includes("FolderA/Conflict.md")).toBe(false);
+
+            // 7. executePlan() Phase 3 (file deletions) and Phase 4 (dir deletions) stop cleanly on cancel without recording errors and clear tainted directory ETags
+            const phase3Controller: AbortController = new AbortController();
+            const phase3Store: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            phase3Store.upsertRecord(
+                makeState("FolderA", t0, t0, 0, "etag-folder-a-old", true)
+            );
+            phase3Store.upsertRecord(
+                makeState("FolderA/Del1.md", t0, t0, 4, "e-d1")
+            );
+            phase3Store.upsertRecord(
+                makeState("FolderA/Del2.md", t0, t0, 4, "e-d2")
+            );
+            const phase3Calls: string[] = [];
+            const phase3Client: Partial<WebDavClient> = {
+                deleteItem: async (
+                    p: string,
+                    _isDir: boolean,
+                    signal?: AbortSignal
+                ): Promise<void> => {
+                    util.throwIfAborted(signal);
+                    phase3Calls.push(`delete:${p}`);
+                    if (p === "FolderA/Del1.md") {
+                        phase3Controller.abort();
+                        return;
+                    }
+                    util.throwIfAborted(signal);
+                },
+                uploadFile: async (p: string): Promise<RemoteItem> => {
+                    phase3Calls.push(`upload:${p}`);
+                    return makeRemote(p, t1, 3, "e-up");
+                }
+            };
+            const phase3Engine: SyncEngine = new SyncEngine(
+                {
+                    adapter: adapter as DataAdapter,
+                    configDir: TEST_CONFIG_DIR
+                } as Vault,
+                phase3Client as WebDavClient,
+                phase3Store,
+                baseSettings,
+                reporter
+            );
+            const phase3Result: SyncResult = await phase3Engine.executePlan(
+                {
+                    actions: [
+                        { depth: 2, isDirectory: false, path: "FolderA/Del1.md", type: "delete_remote" },
+                        { depth: 2, isDirectory: false, path: "FolderA/Del2.md", type: "delete_remote" },
+                        { depth: 1, isDirectory: true, path: "FolderA", type: "delete_remote" },
+                        { depth: 2, isDirectory: false, path: "FolderA/File1.md", type: "upload" }
+                    ],
+                    timestamp: t1,
+                    warnings: []
+                },
+                [makeLocal("FolderA/File1.md", t1, 3)],
+                [
+                    makeRemote("FolderA", t0, 0, "etag-folder-a-old", true),
+                    makeRemote("FolderA/Del1.md", t0, 4, "e-d1"),
+                    makeRemote("FolderA/Del2.md", t0, 4, "e-d2")
+                ],
+                [],
+                phase3Controller.signal
+            );
+            expect(phase3Result.cancelled).toBe(true);
+            expect(phase3Result.deletedRemote).toBe(1);
+            expect(phase3Result.errors).toEqual([]);
+            expect(errorSpy).not.toHaveBeenCalled();
+            expect(phase3Calls).toEqual(["delete:FolderA/Del1.md"]);
+            expect(phase3Store.getRecord("FolderA/Del1.md")).toBeUndefined();
+            expect(phase3Store.getRecord("FolderA/Del2.md")).toBeDefined();
+            expect(phase3Store.getRecord("FolderA")?.etag).toBe("");
+
+            const phase4Controller: AbortController = new AbortController();
+            const phase4Store: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            phase4Store.upsertRecord(
+                makeState("FolderA", t0, t0, 0, "etag-folder-a-old", true)
+            );
+            phase4Store.upsertRecord(
+                makeState("FolderA/ChildDir", t0, t0, 0, "etag-child-old", true)
+            );
+            const phase4Calls: string[] = [];
+            const phase4Client: Partial<WebDavClient> = {
+                deleteItem: async (
+                    p: string,
+                    _isDir: boolean,
+                    signal?: AbortSignal
+                ): Promise<void> => {
+                    util.throwIfAborted(signal);
+                    phase4Calls.push(`rmdir:${p}`);
+                    phase4Controller.abort();
+                    throw new SyncCancelledError();
+                },
+                uploadFile: async (p: string): Promise<RemoteItem> => {
+                    phase4Calls.push(`upload:${p}`);
+                    return makeRemote(p, t1, 3, "e-up");
+                }
+            };
+            const phase4Engine: SyncEngine = new SyncEngine(
+                {
+                    adapter: adapter as DataAdapter,
+                    configDir: TEST_CONFIG_DIR
+                } as Vault,
+                phase4Client as WebDavClient,
+                phase4Store,
+                baseSettings,
+                reporter
+            );
+            const phase4Result: SyncResult = await phase4Engine.executePlan(
+                {
+                    actions: [
+                        { depth: 2, isDirectory: true, path: "FolderA/ChildDir", type: "delete_remote" },
+                        { depth: 1, isDirectory: true, path: "FolderA", type: "delete_remote" },
+                        { depth: 2, isDirectory: false, path: "FolderA/File1.md", type: "upload" }
+                    ],
+                    timestamp: t1,
+                    warnings: []
+                },
+                [makeLocal("FolderA/File1.md", t1, 3)],
+                [
+                    makeRemote("FolderA", t0, 0, "etag-folder-a-old", true),
+                    makeRemote("FolderA/ChildDir", t0, 0, "etag-child-old", true)
+                ],
+                [],
+                phase4Controller.signal
+            );
+            expect(phase4Result.cancelled).toBe(true);
+            expect(phase4Result.errors).toEqual([]);
+            expect(errorSpy).not.toHaveBeenCalled();
+            expect(phase4Calls).toEqual(["rmdir:FolderA/ChildDir"]);
+            expect(phase4Store.getRecord("FolderA")?.etag).toBe("");
+            expect(phase4Store.getRecord("FolderA/ChildDir")?.etag).toBe("");
         } finally {
             errorSpy.mockRestore();
         }
+    });
+
+    it("prevents post-abort local mkdir/delete, guards chunk progress callbacks, drains keep_both reads, forwards newest_wins signal, and preserves pruning/target state in runSync()", async () => {
+        const t0: number = Date.UTC(2026, 9, 14, 18, 0, 0);
+        const t1: number = Date.UTC(2026, 9, 14, 19, 0, 0);
+        const baseSettings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 1,
+            chunkingThresholdMB: 1,
+            conflictStrategy: "keep_both",
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+
+        // 1. createLocalDirectory() and deleteLocalItem() must not mutate the vault if signal aborts during exists/stat/list
+        const mkdirAbortController: AbortController = new AbortController();
+        const mkdirCalls: string[] = [];
+        const mkdirAdapter: Partial<DataAdapter> = {
+            exists: async (): Promise<boolean> => {
+                mkdirAbortController.abort();
+                return false;
+            },
+            mkdir: async (p: string): Promise<void> => {
+                mkdirCalls.push(p);
+            }
+        };
+        const mkdirEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: mkdirAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {} as WebDavClient,
+            new SyncStateStore(
+                mkdirAdapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            baseSettings
+        );
+        await expect(
+            mkdirEngine.createLocalDirectory(
+                "DirA/SubB",
+                undefined,
+                mkdirAbortController.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(mkdirCalls).toEqual([]);
+
+        const delFileController: AbortController = new AbortController();
+        const delMutations: string[] = [];
+        const delFileAdapter: Partial<DataAdapter> = {
+            exists: async (): Promise<boolean> => true,
+            remove: async (p: string): Promise<void> => {
+                delMutations.push(`remove:${p}`);
+            },
+            stat: async (): Promise<Stat | null> => {
+                delFileController.abort();
+                return { ctime: t0, mtime: t0, size: 10, type: "file" };
+            },
+            trashLocal: async (p: string): Promise<void> => {
+                delMutations.push(`trash:${p}`);
+            }
+        };
+        const delFileEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: delFileAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {} as WebDavClient,
+            new SyncStateStore(
+                delFileAdapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            baseSettings
+        );
+        await expect(
+            delFileEngine.deleteLocalItem(
+                "Notes/Doc.md",
+                false,
+                undefined,
+                delFileController.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(delMutations).toEqual([]);
+
+        const delDirController: AbortController = new AbortController();
+        const delDirAdapter: Partial<DataAdapter> = {
+            exists: async (): Promise<boolean> => true,
+            list: async (): Promise<ListedFiles> => {
+                delDirController.abort();
+                return { files: ["OldDir/Leftover.md"], folders: [] };
+            },
+            rmdir: async (p: string): Promise<void> => {
+                delMutations.push(`rmdir:${p}`);
+            },
+            stat: async (): Promise<Stat | null> => ({
+                ctime: t0,
+                mtime: t0,
+                size: 0,
+                type: "folder"
+            }),
+            trashLocal: async (p: string): Promise<void> => {
+                delMutations.push(`trash:${p}`);
+            }
+        };
+        const delDirEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: delDirAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {} as WebDavClient,
+            new SyncStateStore(
+                delDirAdapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            baseSettings
+        );
+        await expect(
+            delDirEngine.deleteLocalItem(
+                "OldDir",
+                true,
+                undefined,
+                delDirController.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(delMutations).toEqual([]);
+
+        // 2. executeUpload() aborts after stat() and after readBinary() without calling uploadFile()
+        const uploadMock = vi.fn();
+        for (const abortStage of ["stat", "read"] as const) {
+            const upController: AbortController = new AbortController();
+            const upAdapter: Partial<DataAdapter> = {
+                readBinary: async (): Promise<ArrayBuffer> => {
+                    if (abortStage === "read") {
+                        upController.abort();
+                    }
+                    return new Uint8Array([1, 2, 3]).buffer;
+                },
+                stat: async (): Promise<Stat | null> => {
+                    if (abortStage === "stat") {
+                        upController.abort();
+                    }
+                    return { ctime: t1, mtime: t1, size: 3, type: "file" };
+                }
+            };
+            const upEngine: SyncEngine = new SyncEngine(
+                {
+                    adapter: upAdapter as DataAdapter,
+                    configDir: TEST_CONFIG_DIR
+                } as Vault,
+                { uploadFile: uploadMock } as unknown as WebDavClient,
+                new SyncStateStore(
+                    upAdapter as DataAdapter,
+                    TEST_STATE_PATH,
+                    TEST_CONFIG_DIR
+                ),
+                baseSettings
+            );
+            await expect(
+                upEngine.executeUpload(
+                    "Notes/A.md",
+                    new Map<string, LocalItem>([
+                        ["Notes/A.md", makeLocal("Notes/A.md", t1, 3)]
+                    ]),
+                    t1,
+                    1,
+                    1,
+                    undefined,
+                    undefined,
+                    upController.signal
+                )
+            ).rejects.toThrow(SyncCancelledError);
+        }
+        expect(uploadMock).not.toHaveBeenCalled();
+
+        // 3. Late chunk onProgress callbacks in uploadContent() and downloadContent() are suppressed once signal aborts
+        const progressMessages: string[] = [];
+        const chunkReporter: ProgressReporter = {
+            reportProgress: (msg: string): void => {
+                progressMessages.push(msg);
+            }
+        };
+        const largeBytes: ArrayBuffer = new Uint8Array(
+            6 * 1024 * 1024
+        ).buffer;
+        const chunkProgressAdapter: Partial<DataAdapter> = {
+            exists: async (): Promise<boolean> => true,
+            readBinary: async (): Promise<ArrayBuffer> => largeBytes,
+            stat: async (): Promise<Stat | null> => ({
+                ctime: t1,
+                mtime: t1,
+                size: largeBytes.byteLength,
+                type: "file"
+            }),
+            writeBinary: async (): Promise<void> => undefined
+        };
+        const upChunkController: AbortController = new AbortController();
+        const dlChunkController: AbortController = new AbortController();
+        const chunkProgressClient: Partial<WebDavClient> = {
+            downloadFileChunked: async (
+                _p: string,
+                _size: number,
+                onProgress?: (c: number, t: number) => void
+            ): Promise<ArrayBuffer> => {
+                onProgress?.(1, 6);
+                dlChunkController.abort();
+                onProgress?.(2, 6);
+                throw new SyncCancelledError();
+            },
+            uploadFileChunked: async (
+                _p: string,
+                _content: ArrayBuffer,
+                _mtime: number,
+                onProgress?: (c: number, t: number) => void
+            ): Promise<RemoteItem> => {
+                onProgress?.(1, 6);
+                upChunkController.abort();
+                onProgress?.(2, 6);
+                throw new SyncCancelledError();
+            }
+        };
+        const chunkProgressEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: chunkProgressAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            chunkProgressClient as WebDavClient,
+            new SyncStateStore(
+                chunkProgressAdapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            baseSettings,
+            chunkReporter
+        );
+        await expect(
+            chunkProgressEngine.executeUpload(
+                "Large/Up.bin",
+                new Map<string, LocalItem>([
+                    ["Large/Up.bin", makeLocal("Large/Up.bin", t1, largeBytes.byteLength)]
+                ]),
+                t1,
+                1,
+                1,
+                undefined,
+                undefined,
+                upChunkController.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        await expect(
+            chunkProgressEngine.executeDownload(
+                "Large/Down.bin",
+                new Map<string, RemoteItem>([
+                    [
+                        "Large/Down.bin",
+                        makeRemote(
+                            "Large/Down.bin",
+                            t1,
+                            largeBytes.byteLength,
+                            "e-big"
+                        )
+                    ]
+                ]),
+                t1,
+                1,
+                1,
+                undefined,
+                undefined,
+                dlChunkController.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(progressMessages.length).toBe(2);
+        expect(progressMessages[0]).toContain("(1/6");
+        expect(progressMessages[1]).toContain("(1/6");
+        expect(progressMessages.some((m: string) => m.includes("(2/6"))).toBe(
+            false
+        );
+
+        // 4. executeConflict(newest_wins) forwards signal to upload/download; executeConflict(keep_both) drains slow readBinary and skips identical-buffer upsert on abort
+        const newestSettings: VaultDavSettings = {
+            ...baseSettings,
+            conflictStrategy: "newest_wins"
+        };
+        const nwPreAborted: AbortController = new AbortController();
+        nwPreAborted.abort();
+        const nwUploadSpy = vi.fn();
+        const nwDownloadSpy = vi.fn();
+        const nwEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: chunkProgressAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {
+                downloadFileWithMetadata: nwDownloadSpy,
+                uploadFile: nwUploadSpy
+            } as unknown as WebDavClient,
+            new SyncStateStore(
+                chunkProgressAdapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            newestSettings
+        );
+        await expect(
+            nwEngine.executeConflict(
+                { depth: 1, isDirectory: false, path: "Note.md", type: "conflict" },
+                new Map<string, LocalItem>([["Note.md", makeLocal("Note.md", t1, 5)]]),
+                new Map<string, RemoteItem>([
+                    ["Note.md", makeRemote("Note.md", t0, 5, "e-old")]
+                ]),
+                new Set<string>(["Note.md"]),
+                t1,
+                1,
+                1,
+                undefined,
+                undefined,
+                undefined,
+                nwPreAborted.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        await expect(
+            nwEngine.executeConflict(
+                { depth: 1, isDirectory: false, path: "Note.md", type: "conflict" },
+                new Map<string, LocalItem>([["Note.md", makeLocal("Note.md", t0, 5)]]),
+                new Map<string, RemoteItem>([
+                    ["Note.md", makeRemote("Note.md", t1, 5, "e-new")]
+                ]),
+                new Set<string>(["Note.md"]),
+                t1,
+                1,
+                1,
+                undefined,
+                undefined,
+                undefined,
+                nwPreAborted.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(nwUploadSpy).not.toHaveBeenCalled();
+        expect(nwDownloadSpy).not.toHaveBeenCalled();
+
+        // keep_both: drains slow readBinary via Promise.allSettled before throwing SyncCancelledError, and skips identical-buffer state upsert
+        let releaseRead!: () => void;
+        let readSettled: boolean = false;
+        const identicalBytes: ArrayBuffer = new TextEncoder().encode("same").buffer;
+        const kbController: AbortController = new AbortController();
+        const kbStore: SyncStateStore = new SyncStateStore(
+            { exists: async () => false } as unknown as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const kbAdapter: Partial<DataAdapter> = {
+            readBinary: async (): Promise<ArrayBuffer> => {
+                await new Promise<void>((resolve) => {
+                    releaseRead = resolve;
+                });
+                readSettled = true;
+                return identicalBytes;
+            }
+        };
+        const kbEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: kbAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {
+                downloadFileWithMetadata: async (): Promise<{
+                    content: ArrayBuffer;
+                    etag: string;
+                    mtime: number;
+                }> => {
+                    kbController.abort();
+                    return { content: identicalBytes, etag: "e-same", mtime: t1 };
+                }
+            } as unknown as WebDavClient,
+            kbStore,
+            baseSettings
+        );
+        let kbDone: boolean = false;
+        const kbPromise: Promise<unknown> = kbEngine
+            .executeConflict(
+                { depth: 1, isDirectory: false, path: "Same.md", type: "conflict" },
+                new Map<string, LocalItem>([["Same.md", makeLocal("Same.md", t1, 4)]]),
+                new Map<string, RemoteItem>([
+                    ["Same.md", makeRemote("Same.md", t1, 4, "e-same")]
+                ]),
+                new Set<string>(["Same.md"]),
+                t1,
+                1,
+                1,
+                undefined,
+                undefined,
+                undefined,
+                kbController.signal
+            )
+            .finally(() => {
+                kbDone = true;
+            });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(kbDone).toBe(false);
+        expect(readSettled).toBe(false);
+        releaseRead();
+        await expect(kbPromise).rejects.toThrow(SyncCancelledError);
+        expect(readSettled).toBe(true);
+        expect(kbStore.getRecord("Same.md")).toBeUndefined();
+
+        // 5. runSync() passes signal alongside canPruneDirectory when pruning is active, flushes target change on cancelled executePlan, and stops after aborted ensureRemoteBaseDir/load
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+        const stateTextFiles: Map<string, string> = new Map<string, string>([
+            [
+                TEST_STATE_PATH,
+                JSON.stringify({
+                    records: {},
+                    remoteTarget: targetUrl,
+                    syncsSinceFullWalk: 2,
+                    version: 1
+                })
+            ]
+        ]);
+        let stateWrites: number = 0;
+        const rsAdapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> => stateTextFiles.has(p),
+            list: async (): Promise<ListedFiles> => ({ files: [], folders: [] }),
+            mkdir: async (): Promise<void> => undefined,
+            read: async (p: string): Promise<string> => stateTextFiles.get(p) ?? "{}",
+            stat: async (): Promise<Stat | null> => null,
+            write: async (p: string, data: string): Promise<void> => {
+                stateWrites += 1;
+                stateTextFiles.set(p, data);
+            }
+        };
+        const seenWalkOpts: Array<RemoteWalkOptions | undefined> = [];
+        const rsStore: SyncStateStore = new SyncStateStore(
+            rsAdapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const rsController: AbortController = new AbortController();
+        const rsEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: rsAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string => targetUrl,
+                walkRemote: async (
+                    opts?: RemoteWalkOptions
+                ): Promise<RemoteItem[]> => {
+                    seenWalkOpts.push(opts);
+                    return [];
+                }
+            } as unknown as WebDavClient,
+            rsStore,
+            baseSettings
+        );
+        await rsEngine.runSync(rsController.signal);
+        expect(seenWalkOpts[0]?.signal).toBe(rsController.signal);
+        expect(typeof seenWalkOpts[0]?.canPruneDirectory).toBe("function");
+        expect(typeof seenWalkOpts[0]?.onFullWalkFallback).toBe("function");
+
+        // Target change + cancelled executePlan still flushes the new remoteTarget while leaving syncsSinceFullWalk undefined
+        stateWrites = 0;
+        stateTextFiles.set(
+            TEST_STATE_PATH,
+            JSON.stringify({
+                records: {},
+                remoteTarget:
+                    "https://old.example.com/remote.php/dav/files/alice/Vault",
+                syncsSinceFullWalk: 4,
+                version: 1
+            })
+        );
+        const targetStore: SyncStateStore = new SyncStateStore(
+            rsAdapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const targetEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: rsAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string => targetUrl,
+                walkRemote: async (): Promise<RemoteItem[]> => []
+            } as unknown as WebDavClient,
+            targetStore,
+            baseSettings
+        );
+        vi.spyOn(targetEngine, "executePlan").mockResolvedValueOnce({
+            cancelled: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: {
+                bytesDownloaded: 0,
+                bytesUploaded: 0,
+                conflictsIdentical: 0,
+                conflictsKeepBoth: 0,
+                conflictsNewestWins: 0,
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedLocalDirs: 0,
+                deletedRemote: 0,
+                deletedRemoteDirs: 0,
+                dirsCreatedLocal: 0,
+                dirsCreatedRemote: 0,
+                downloaded: 0,
+                errors: 0,
+                uploaded: 0,
+                warnings: 0
+            },
+            timestamp: t1,
+            uploaded: 0
+        });
+        const targetRes: SyncResult = await targetEngine.runSync(
+            new AbortController().signal
+        );
+        expect(targetRes.cancelled).toBe(true);
+        expect(stateWrites).toBe(1);
+        expect(targetStore.getRemoteTarget()).toBe(targetUrl);
+        expect(targetStore.getSyncsSinceFullWalk()).toBeUndefined();
+
+        // Pre-plan abort during ensureRemoteBaseDir or stateStore.load skips later discovery stages
+        const ensureAbortController: AbortController = new AbortController();
+        const walkSpy = vi.fn().mockResolvedValue([]);
+        const loadSpy = vi.fn().mockResolvedValue({ records: {}, version: 1 });
+        const ensureAbortEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: rsAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {
+                ensureRemoteBaseDir: async (): Promise<void> => {
+                    ensureAbortController.abort();
+                },
+                getRemoteTarget: (): string => targetUrl,
+                walkRemote: walkSpy
+            } as unknown as WebDavClient,
+            { load: loadSpy } as unknown as SyncStateStore,
+            baseSettings
+        );
+        await expect(
+            ensureAbortEngine.runSync(ensureAbortController.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        expect(loadSpy).not.toHaveBeenCalled();
+        expect(walkSpy).not.toHaveBeenCalled();
+
+        const loadAbortController: AbortController = new AbortController();
+        const loadAbortEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: rsAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string => targetUrl,
+                walkRemote: walkSpy
+            } as unknown as WebDavClient,
+            {
+                load: async (): Promise<{
+                    records: Record<string, SyncStateRecord>;
+                    version: number;
+                }> => {
+                    loadAbortController.abort();
+                    return { records: {}, version: 1 };
+                }
+            } as unknown as SyncStateStore,
+            baseSettings
+        );
+        await expect(
+            loadAbortEngine.runSync(loadAbortController.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        expect(walkSpy).not.toHaveBeenCalled();
     });
 });
 

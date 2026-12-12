@@ -247,6 +247,7 @@ export class WebDavClient {
                 },
                 true
             );
+            util.throwIfAborted(signal);
             if (listResp.status === 404) {
                 return;
             }
@@ -502,6 +503,7 @@ export class WebDavClient {
             },
             false
         );
+        util.throwIfAborted(signal);
         if (response.status === 200) {
             const byteLength: number = response.arrayBuffer.byteLength;
             if (byteLength > MAX_FILE_SIZE_BYTES) {
@@ -554,6 +556,7 @@ export class WebDavClient {
                 true,
                 targetUrl
             );
+            util.throwIfAborted(signal);
 
             if (propfindResp.status === 207 || propfindResp.status === 200) {
                 if (propfindResp.text.trim() !== "") {
@@ -846,6 +849,7 @@ export class WebDavClient {
             },
             true
         );
+        util.throwIfAborted(signal);
 
         if (response.status !== 207 && response.status !== 200) {
             throw this.formatStatusError(
@@ -1093,6 +1097,7 @@ export class WebDavClient {
             },
             isDirectory
         );
+        util.throwIfAborted(signal);
 
         if (response.status === 404) {
             return null;

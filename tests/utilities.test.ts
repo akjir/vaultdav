@@ -1304,5 +1304,47 @@ describe("utilities and logging", () => {
                 activeController.signal
             )
         ).rejects.toThrow("boom");
+
+        // 4. When a worker throws a non-cancel error and signal aborts before remaining workers settle, SyncCancelledError wins
+        const raceController: AbortController = new AbortController();
+        let releaseSlowWorker!: () => void;
+        const racePromise: Promise<number[]> = util.runConcurrent(
+            [
+                async (): Promise<number> => {
+                    throw new Error("transient network error");
+                },
+                async (): Promise<number> => {
+                    await new Promise<void>((resolve) => {
+                        releaseSlowWorker = resolve;
+                    });
+                    return 2;
+                }
+            ],
+            2,
+            raceController.signal
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        raceController.abort("untrusted-reason");
+        releaseSlowWorker();
+        await expect(racePromise).rejects.toThrow(SyncCancelledError);
+
+        // 5. When firstError is already a SyncCancelledError and signal is aborted, that instance is preserved
+        const customController: AbortController = new AbortController();
+        const customCancel: SyncCancelledError = new SyncCancelledError(
+            "Custom abort message."
+        );
+        await expect(
+            util.runConcurrent(
+                [
+                    async (): Promise<number> => {
+                        customController.abort();
+                        throw customCancel;
+                    }
+                ],
+                2,
+                customController.signal
+            )
+        ).rejects.toBe(customCancel);
     });
 });

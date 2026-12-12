@@ -1078,5 +1078,29 @@ describe("SyncHistoryStore and Hybrid Tiered Retention", () => {
         expect(reloaded.runs[1]?.status).toBe("cancelled");
         expect(reloaded.runs[2]?.status).toBe("cancelled");
         expect(reloaded.runs[2]?.collapsedCount).toBe(1);
+
+        // Clean cancelled runs are evicted before critical cancelled runs under maxRuns pressure
+        const pruned: SyncRunRecord[] = pruneHistoryRuns(
+            [
+                makeRun({
+                    finishedAt: baseNow,
+                    id: "newest-success",
+                    status: "success"
+                }),
+                cleanCancelled,
+                cancelledWithError,
+                cancelledWithConflict,
+                cancelledWithWarning
+            ],
+            baseNow,
+            30,
+            4
+        );
+        expect(pruned.map((r: SyncRunRecord) => r.id)).toEqual([
+            "newest-success",
+            "cancelled-warning",
+            "cancelled-conflict",
+            "cancelled-error"
+        ]);
     });
 });

@@ -2976,6 +2976,26 @@ describe("WebDavClient", () => {
             );
         expect(committed.status).toBe(201);
         expect(committed.headers["ETag"]).toBe('"committed-etag"');
+
+        // 6. Non-retryable timeout error (retryOnTimeout: false) when aborted mid-request throws SyncCancelledError
+        const timeoutAbortController: AbortController = new AbortController();
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise => {
+            timeoutAbortController.abort();
+            return Promise.reject(
+                new Error("WebDAV MOVE Large/Video.bin timed out after 300000ms")
+            ) as unknown as RequestUrlResponsePromise;
+        });
+        await expect(
+            exhaustedClient.requestWithRetry(
+                {
+                    method: "MOVE",
+                    path: "Large/Video.bin",
+                    retryOnTimeout: false,
+                    signal: timeoutAbortController.signal
+                },
+                false
+            )
+        ).rejects.toThrow(SyncCancelledError);
     });
 
     it("preserves uploadFile() post-PUT metadata on abort before or during fallbackStat", async () => {
@@ -3422,6 +3442,363 @@ describe("WebDavClient", () => {
         ).rejects.toThrow(SyncCancelledError);
         expect(waveUrls.some((u: string) => u.includes("SubA"))).toBe(false);
         expect(waveUrls.some((u: string) => u.includes("SubB"))).toBe(false);
+
+        // 4. Pruned walkRemote() aborts right after root listDirectoryWithSelf without invoking callbacks or descending
+        const prunedController: AbortController = new AbortController();
+        const canPruneSpy = vi.fn(() => []);
+        const fallbackSpy = vi.fn();
+        const rootNoEtagXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/DirA/</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>"dir-a-etag"</d:getetag><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const prunedUrls: string[] = [];
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                prunedUrls.push(param.url);
+                prunedController.abort();
+                return createMockResponse(207, rootNoEtagXml);
+            }
+        );
+        await expect(
+            client.walkRemote({
+                canPruneDirectory: canPruneSpy,
+                onFullWalkFallback: fallbackSpy,
+                signal: prunedController.signal
+            })
+        ).rejects.toThrow(SyncCancelledError);
+        expect(prunedUrls).toEqual([
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/"
+        ]);
+        expect(fallbackSpy).not.toHaveBeenCalled();
+        expect(canPruneSpy).not.toHaveBeenCalled();
+    });
+
+    it("cleans up staging dir when uploadFileChunked() aborts during MKCOL and preserves post-commit metadata when fallbackStat aborts mid-request", async () => {
+        const chunkSettings: WebDavClientConfig = {
+            ...DEFAULT_TEST_SETTINGS,
+            chunkSizeMB: 1,
+            chunkingThresholdMB: 1
+        };
+        const client: WebDavClient = new WebDavClient(chunkSettings, 5000);
+        const twoChunkBytes: ArrayBuffer = new Uint8Array(
+            1024 * 1024 + 16
+        ).buffer;
+        const smallPayload: ArrayBuffer = new Uint8Array([1, 2, 3, 4]).buffer;
+
+        // 1. Abort during MKCOL (returns 201) skips chunk PUTs and deletes the created staging dir
+        const mkcolAbortController: AbortController = new AbortController();
+        const mkcolMethods: string[] = [];
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const method: string = param.method ?? "GET";
+                mkcolMethods.push(method);
+                if (method === "MKCOL") {
+                    mkcolAbortController.abort();
+                    return createMockResponse(201);
+                }
+                if (method === "DELETE") {
+                    return createMockResponse(204);
+                }
+                return createMockResponse(500);
+            }
+        );
+        await expect(
+            client.uploadFileChunked(
+                "Large/Video.bin",
+                twoChunkBytes,
+                1728928291000,
+                undefined,
+                mkcolAbortController.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(mkcolMethods).toEqual(["MKCOL", "DELETE"]);
+
+        // 2. Abort during post-MOVE fallbackStat (while statRemote retries 503) catches SyncCancelledError and returns committed metadata
+        vi.useFakeTimers();
+        try {
+            const statRetryController: AbortController = new AbortController();
+            const statRetryMethods: string[] = [];
+            let resolvePropfindStarted!: () => void;
+            const propfindStarted: Promise<void> = new Promise<void>(
+                (resolve) => {
+                    resolvePropfindStarted = resolve;
+                }
+            );
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    const method: string = param.method ?? "GET";
+                    statRetryMethods.push(method);
+                    if (method === "MKCOL" || method === "PUT" || method === "MOVE") {
+                        return createMockResponse(201, "", {});
+                    }
+                    resolvePropfindStarted();
+                    return createMockResponse(503, "", {});
+                }
+            );
+            const uploadPromise: Promise<RemoteItem> = client.uploadFileChunked(
+                "Large/Video.bin",
+                twoChunkBytes,
+                1728928291000,
+                undefined,
+                statRetryController.signal
+            );
+            await propfindStarted;
+            for (let i: number = 0; i < 6; i += 1) {
+                await Promise.resolve();
+            }
+            statRetryController.abort();
+            const assembled: RemoteItem = await uploadPromise;
+            expect(statRetryMethods).toEqual([
+                "MKCOL",
+                "PUT",
+                "PUT",
+                "MOVE",
+                "PROPFIND"
+            ]);
+            expect(assembled.etag).toBe("");
+            expect(assembled.size).toBe(twoChunkBytes.byteLength);
+        } finally {
+            vi.useRealTimers();
+        }
+
+        // 3. Abort during post-PUT fallbackStat that returns non-retryable 500 still throws SyncCancelledError inside statRemote so uploadFile preserves committed metadata
+        const statErrController: AbortController = new AbortController();
+        const statErrMethods: string[] = [];
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const method: string = param.method ?? "GET";
+                statErrMethods.push(method);
+                if (method === "PUT") {
+                    return createMockResponse(204, "", {});
+                }
+                statErrController.abort();
+                return createMockResponse(500, "", {});
+            }
+        );
+        const uploaded: RemoteItem = await client.uploadFile(
+            "Notes/Committed.md",
+            smallPayload,
+            1728928291000,
+            statErrController.signal
+        );
+        expect(statErrMethods).toEqual(["PUT", "PROPFIND"]);
+        expect(uploaded.etag).toBe("");
+        expect(uploaded.size).toBe(4);
+    });
+
+    it("aborts read-only PROPFIND/GET WebDAV methods cleanly on mid-flight abort and propagates signal across remaining client methods", async () => {
+        const singleLevelClient: WebDavClient = new WebDavClient(
+            { ...DEFAULT_TEST_SETTINGS, remoteBaseDir: "Vault" },
+            1
+        );
+        const multiLevelClient: WebDavClient = new WebDavClient(
+            DEFAULT_TEST_SETTINGS,
+            1
+        );
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+
+        // 1. Pre-aborted checkConnection, createDirectory, deleteItem(file), downloadFile, listDirectory, statRemote make zero requests
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        await expect(
+            multiLevelClient.checkConnection(preAborted.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        await expect(
+            multiLevelClient.createDirectory("Notes", preAborted.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        await expect(
+            multiLevelClient.deleteItem("Notes/A.md", false, preAborted.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        await expect(
+            multiLevelClient.downloadFile("Notes/A.md", preAborted.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        await expect(
+            multiLevelClient.listDirectory("Notes", preAborted.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        await expect(
+            multiLevelClient.statRemote("Notes/A.md", false, preAborted.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        // 2. deleteItem(dir, true, signal): mid-PROPFIND abort throws SyncCancelledError (not ENOTEMPTY on non-empty 207, not resolved on 404) without sending DELETE
+        const nonEmptyDirXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/OldDir/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/OldDir/Child.md</d:href>
+        <d:propstat>
+            <d:prop><d:getcontentlength>10</d:getcontentlength></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        for (const propfindResp of [
+            { status: 207, xml: nonEmptyDirXml },
+            { status: 404, xml: "" }
+        ]) {
+            const delController: AbortController = new AbortController();
+            const delMethods: string[] = [];
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    delMethods.push(param.method ?? "GET");
+                    delController.abort();
+                    return createMockResponse(
+                        propfindResp.status,
+                        propfindResp.xml
+                    );
+                }
+            );
+            await expect(
+                multiLevelClient.deleteItem(
+                    "OldDir",
+                    true,
+                    delController.signal
+                )
+            ).rejects.toThrow(SyncCancelledError);
+            expect(delMethods).toEqual(["PROPFIND"]);
+        }
+
+        // Committed DELETE 204 still resolves if aborted while DELETE is in flight
+        const committedDelController: AbortController = new AbortController();
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise => {
+            committedDelController.abort();
+            return createMockResponse(204);
+        });
+        await expect(
+            multiLevelClient.deleteItem(
+                "Notes/Deleted.md",
+                false,
+                committedDelController.signal
+            )
+        ).resolves.toBeUndefined();
+
+        // 3. ensureRemoteBaseDir(signal): mid-PROPFIND abort on single-level base dir throws SyncCancelledError on 207 or 403; multi-level stops between levels
+        const singleDirXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        for (const status of [207, 403]) {
+            const baseController: AbortController = new AbortController();
+            requestSpy.mockImplementationOnce((): RequestUrlResponsePromise => {
+                baseController.abort();
+                return createMockResponse(
+                    status,
+                    status === 207 ? singleDirXml : ""
+                );
+            });
+            await expect(
+                singleLevelClient.ensureRemoteBaseDir(baseController.signal)
+            ).rejects.toThrow(SyncCancelledError);
+        }
+
+        const multiController: AbortController = new AbortController();
+        const multiUrls: string[] = [];
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                multiUrls.push(param.url);
+                multiController.abort();
+                return createMockResponse(404);
+            }
+        );
+        await expect(
+            multiLevelClient.ensureRemoteBaseDir(multiController.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        expect(multiUrls).toEqual([
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/"
+        ]);
+
+        // 4. downloadFileWithMetadata / downloadFile: mid-GET abort throws SyncCancelledError on 200, 500, or oversized body without logging warning
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        try {
+            for (const status of [200, 500]) {
+                const dlController: AbortController = new AbortController();
+                requestSpy.mockImplementationOnce(
+                    (): RequestUrlResponsePromise => {
+                        dlController.abort();
+                        return createMockResponse(
+                            status,
+                            "",
+                            {},
+                            new Uint8Array([1, 2, 3]).buffer
+                        );
+                    }
+                );
+                await expect(
+                    multiLevelClient.downloadFileWithMetadata(
+                        "Notes/A.md",
+                        dlController.signal
+                    )
+                ).rejects.toThrow(SyncCancelledError);
+            }
+            expect(warnSpy).not.toHaveBeenCalled();
+        } finally {
+            warnSpy.mockRestore();
+        }
+
+        // 5. listDirectory / statRemote: mid-PROPFIND abort throws SyncCancelledError on 207 and 500
+        for (const status of [207, 500]) {
+            const listController: AbortController = new AbortController();
+            requestSpy.mockImplementationOnce((): RequestUrlResponsePromise => {
+                listController.abort();
+                return createMockResponse(status, "");
+            });
+            await expect(
+                multiLevelClient.listDirectory("Notes", listController.signal)
+            ).rejects.toThrow(SyncCancelledError);
+
+            const statController: AbortController = new AbortController();
+            requestSpy.mockImplementationOnce((): RequestUrlResponsePromise => {
+                statController.abort();
+                return createMockResponse(status, "");
+            });
+            await expect(
+                multiLevelClient.statRemote(
+                    "Notes/A.md",
+                    false,
+                    statController.signal
+                )
+            ).rejects.toThrow(SyncCancelledError);
+        }
     });
 });
 

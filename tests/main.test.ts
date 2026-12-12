@@ -1319,5 +1319,57 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(notifySpy).toHaveBeenCalledTimes(1); // Only "Starting synchronization..."
         expect(plugin.isSyncing).toBe(false);
         expect(plugin.isCancellingSync()).toBe(false);
+
+        // 7. onunload() while awaiting recordSyncRunSafely() after mid-plan cancel or pre-plan cancel suppresses post-unload notices and view refreshes
+        for (const outcomeKind of ["mid-plan", "pre-plan"] as const) {
+            await plugin.onload();
+            plugin.settings = createConfiguredSettings();
+            recordRunSpy.mockClear();
+            notifySpy.mockClear();
+            refreshFullSpy.mockClear();
+            reportProgressSpy.mockClear();
+
+            let releaseRecordRun!: () => void;
+            let resolveRecordStarted!: () => void;
+            const recordStarted: Promise<void> = new Promise<void>(
+                (resolve) => {
+                    resolveRecordStarted = resolve;
+                }
+            );
+            recordRunSpy.mockImplementationOnce(async () => {
+                resolveRecordStarted();
+                await new Promise<void>((resolve) => {
+                    releaseRecordRun = resolve;
+                });
+                return [];
+            });
+            if (outcomeKind === "mid-plan") {
+                runSyncSpy.mockResolvedValueOnce({
+                    cancelled: true,
+                    conflictsResolved: 0,
+                    deletedLocal: 0,
+                    deletedRemote: 0,
+                    downloaded: 0,
+                    errors: [],
+                    events: [],
+                    summary: createEmptyRunSummary(),
+                    timestamp: 1700000025000,
+                    uploaded: 0
+                });
+            } else {
+                runSyncSpy.mockRejectedValueOnce(new SyncCancelledError());
+            }
+
+            const pendingPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("manual");
+            await recordStarted;
+            plugin.onunload();
+            releaseRecordRun();
+            expect(await pendingPromise).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(1); // Only "Starting synchronization..."
+            expect(refreshFullSpy).not.toHaveBeenCalled();
+            expect(plugin.isSyncing).toBe(false);
+            expect(plugin.isCancellingSync()).toBe(false);
+        }
     });
 });
