@@ -371,8 +371,12 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             expect.any(Function)
         );
         expect(statusBarSpy).toHaveBeenCalledTimes(1);
+        expect(statusBarEl.classList.contains("vaultdav-status")).toBe(true);
         plugin.reportProgress("Uploading notes.md (3/12 · file 5/18)");
         expect(setTextSpy).toHaveBeenCalledWith("Uploading notes.md (3/12 · file 5/18)");
+        expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
+        plugin.reportProgress("");
+        expect(statusBarEl.getAttribute("title")).toBeNull();
         expect(commandSpy).toHaveBeenCalledTimes(4);
         expect(registeredCommands.map((cmd: Command) => cmd.id)).toEqual([
             "sync-now",

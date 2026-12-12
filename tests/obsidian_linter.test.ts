@@ -32,6 +32,12 @@ const ASCII_PRINTABLE_REGEX: RegExp = /^[\x20-\x7e]+$/;
 const BARE_TIMER_CALL_REGEX: RegExp =
     /(?:^|[^.\w])(?:setTimeout|clearTimeout|setInterval|clearInterval)\s*\(/;
 const CONTROL_CHAR_REGEX_LITERAL: RegExp = /\/[^\n/]*\\x00[^\n/]*\//;
+const CSS_BLOCK_COMMENT_REGEX: RegExp = /\/\*[\s\S]*?\*\//g;
+const CSS_BOX_SHADOW_NONE_REGEX: RegExp = /\bbox-shadow\s*:\s*none\b/i;
+const CSS_CLASS_TOKEN_REGEX: RegExp = /\.(vaultdav-[a-z0-9-]+)\b/g;
+const CSS_FOCUS_VISIBLE_CLASS_REGEX: RegExp =
+    /\.(vaultdav-[a-z0-9-]+)(?:[.:[\]a-zA-Z0-9_-]*):focus-visible\b/g;
+const CSS_RULE_BLOCK_REGEX: RegExp = /([^{}@]+)\{([^{}]+)\}/g;
 const DIRECT_CALL_SET_HEADING_REGEX: RegExp =
     /(?:(?:^|[;={(\n])\s*|\breturn\s+)[A-Za-z_$][A-Za-z0-9_$]*\([^)]*\)\s*\.\s*setHeading\s*\(/;
 const EXPLICIT_ANY_REGEX: RegExp = /(:\s*any\b|\bas\s+any\b|<any>)/;
@@ -39,7 +45,7 @@ const FORBIDDEN_CONSOLE_REGEX: RegExp = /\bconsole\.(log|info)\s*\(/;
 const FORBIDDEN_DOM_HTML_REGEX: RegExp = /\.(innerHTML|outerHTML|insertAdjacentHTML)\b/;
 const FORBIDDEN_GLOBAL_NETWORK_REGEX: RegExp = /\b(fetch\s*\(|XMLHttpRequest\b)/;
 const FORBIDDEN_INLINE_STYLE_REGEX: RegExp =
-    /(\.style\.[a-zA-Z_$][a-zA-Z0-9_$]*\s*=|\.setAttribute\(\s*["']style["']|\.setAttr\(\s*["']style["'])/;
+    /(\.style(?:\.[a-zA-Z_$][a-zA-Z0-9_$]*\s*=|\.(?:setProperty|cssText)\b)|\.setAttribute\(\s*["']style["']|\.setAttr\(\s*["']style["']|\.setCssStyles\s*\(|\battr\s*:\s*\{[^}]*\bstyle\s*:)/;
 const FORBIDDEN_NODE_IMPORT_REGEX: RegExp =
     /from\s+["'](node:|fs\b|path\b|http\b|https\b|crypto\b)/;
 const FORBIDDEN_PLATFORM_REGEX: RegExp = /\bnavigator\.(platform|userAgent)\b/;
@@ -116,13 +122,19 @@ function isSentenceCase(label: string): boolean {
     return true;
 }
 
+function stripCssComments(cssText: string): string {
+    return cssText.replace(CSS_BLOCK_COMMENT_REGEX, "");
+}
+
 describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () => {
     let sourceFiles: SourceFileEntry[] = [];
+    let stylesCssContent: string = "";
 
     beforeAll(async () => {
         const fsModuleName: string = "node:fs";
         const fs: NodeFsModule = (await import(fsModuleName)) as NodeFsModule;
         sourceFiles = collectSourceFiles(fs, "src");
+        stylesCssContent = fs.readFileSync("styles.css", "utf-8");
     });
 
     it("loads all TypeScript source files from src/", () => {
@@ -171,6 +183,21 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
     });
 
     it("prohibits innerHTML, outerHTML, insertAdjacentHTML, and inline style assignments (no-inner-html, no-static-styles-assignment)", () => {
+        expect(FORBIDDEN_INLINE_STYLE_REGEX.test("el.style.color = 'red';")).toBe(true);
+        expect(
+            FORBIDDEN_INLINE_STYLE_REGEX.test("el.style.setProperty('--x', '1');")
+        ).toBe(true);
+        expect(
+            FORBIDDEN_INLINE_STYLE_REGEX.test("el.setCssStyles({ margin: '0' });")
+        ).toBe(true);
+        expect(
+            FORBIDDEN_INLINE_STYLE_REGEX.test(
+                "el.createEl('div', { attr: { style: 'color: red' } });"
+            )
+        ).toBe(true);
+        expect(
+            FORBIDDEN_INLINE_STYLE_REGEX.test("el.classList.add('vaultdav-box');")
+        ).toBe(false);
         for (const file of sourceFiles) {
             expect(
                 FORBIDDEN_DOM_HTML_REGEX.test(file.content),
@@ -180,6 +207,72 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 FORBIDDEN_INLINE_STYLE_REGEX.test(file.content),
                 `${file.relativePath} must not assign inline styles (use CSS classes in styles.css)`
             ).toBe(false);
+        }
+    });
+
+    it("keeps styles.css classes synchronized with src/ and enforces :focus-visible parity for box-shadow resets", () => {
+        const strippedCss: string = stripCssComments(stylesCssContent);
+        const allSrcContent: string = sourceFiles
+            .map((file: SourceFileEntry): string => file.content)
+            .join("\n");
+
+        const cssClasses: Set<string> = new Set<string>();
+        CSS_CLASS_TOKEN_REGEX.lastIndex = 0;
+        let classMatch: RegExpExecArray | null = CSS_CLASS_TOKEN_REGEX.exec(strippedCss);
+        while (classMatch !== null) {
+            const className: string = classMatch[1] ?? "";
+            if (className !== "") {
+                cssClasses.add(className);
+            }
+            classMatch = CSS_CLASS_TOKEN_REGEX.exec(strippedCss);
+        }
+        expect(cssClasses.size).toBeGreaterThanOrEqual(45);
+        for (const className of cssClasses) {
+            expect(
+                allSrcContent.includes(className),
+                `styles.css defines dead class '.${className}' not referenced in src/`
+            ).toBe(true);
+        }
+
+        const focusVisibleClasses: Set<string> = new Set<string>();
+        CSS_FOCUS_VISIBLE_CLASS_REGEX.lastIndex = 0;
+        let focusMatch: RegExpExecArray | null =
+            CSS_FOCUS_VISIBLE_CLASS_REGEX.exec(strippedCss);
+        while (focusMatch !== null) {
+            const className: string = focusMatch[1] ?? "";
+            if (className !== "") {
+                focusVisibleClasses.add(className);
+            }
+            focusMatch = CSS_FOCUS_VISIBLE_CLASS_REGEX.exec(strippedCss);
+        }
+
+        const resetShadowClasses: Set<string> = new Set<string>();
+        CSS_RULE_BLOCK_REGEX.lastIndex = 0;
+        let ruleMatch: RegExpExecArray | null = CSS_RULE_BLOCK_REGEX.exec(strippedCss);
+        while (ruleMatch !== null) {
+            const selectorHeader: string = ruleMatch[1] ?? "";
+            const body: string = ruleMatch[2] ?? "";
+            if (CSS_BOX_SHADOW_NONE_REGEX.test(body)) {
+                CSS_CLASS_TOKEN_REGEX.lastIndex = 0;
+                let resetClassMatch: RegExpExecArray | null =
+                    CSS_CLASS_TOKEN_REGEX.exec(selectorHeader);
+                while (resetClassMatch !== null) {
+                    const className: string = resetClassMatch[1] ?? "";
+                    if (className !== "") {
+                        resetShadowClasses.add(className);
+                    }
+                    resetClassMatch = CSS_CLASS_TOKEN_REGEX.exec(selectorHeader);
+                }
+            }
+            ruleMatch = CSS_RULE_BLOCK_REGEX.exec(strippedCss);
+        }
+
+        expect(resetShadowClasses.size).toBeGreaterThanOrEqual(3);
+        for (const className of resetShadowClasses) {
+            expect(
+                focusVisibleClasses.has(className),
+                `styles.css resets box-shadow on '.${className}' without a matching :focus-visible rule`
+            ).toBe(true);
         }
     });
 

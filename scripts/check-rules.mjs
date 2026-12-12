@@ -12,12 +12,193 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ADVISORY_PROD_LINE_LIMIT = 900;
-const CSS_AT_WRAPPER_REGEX = /^@(?:container|media|supports)\b/i;
+const BOARD_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const BOARD_ID_REGEX = /^\d{3}$/;
+const BOARD_LINK_REGEX = /^\[`?([^\]`]+)`?\]\(([^)\s]+)\)$/;
+const BOARD_RELATIVE_PATH = ".agents/proposals/BOARD.md";
+const BOARD_REQUIRED_SECTIONS = [
+    "### Active Proposals",
+    "### Completed Proposals"
+];
+const BOARD_SECTION_STATUSES = new Map([
+    ["### Active Proposals", new Set(["Approved", "Draft"])],
+    ["### Completed Proposals", new Set(["Implemented"])],
+    ["### Rejected Proposals", new Set(["Rejected"])]
+]);
+const BOARD_TABLE_SEPARATOR_REGEX = /^\|(?:\s*:?-+:?\s*\|)+$/;
+const CSS_ATTR_CLASS_SUBSTRING_REGEX = /\[\s*class\s*\*\s*=/i;
+const CSS_AT_WRAPPER_REGEX =
+    /^@(?:container|media|supports|layer|scope|starting-style)\b/i;
+const CSS_COLOR_FUNC_REGEX =
+    /\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\s*\(/i;
 const CSS_COLOR_HEX_REGEX = /#[0-9a-fA-F]{3,8}\b/;
-const CSS_COLOR_FUNC_REGEX = /\b(?:rgba?|hsla?)\s*\(/i;
+const CSS_COLOR_PROPERTY_REGEX =
+    /^(?:color|background(?:-color)?|border(?:-(?:top|right|bottom|left|inline|block|inline-start|inline-end|block-start|block-end))?(?:-color)?|outline(?:-color)?|fill|stroke|caret-color|accent-color|text-decoration-color|box-shadow|text-shadow)$/i;
+const CSS_CUSTOM_PROP_REF_REGEX = /--[a-zA-Z0-9_-]+/g;
+const CSS_CUSTOM_PROP_VALID_REGEX = /^--vaultdav-[a-z0-9-]+$/i;
 const CSS_EXTERNAL_URL_REGEX = /\burl\(\s*["']?(?:https?:|\/\/)/i;
+const CSS_ID_SELECTOR_REGEX = /#[a-zA-Z_-]/;
 const CSS_IMPORTANT_REGEX = /!important\b/i;
 const CSS_IMPORT_RULE_REGEX = /^@import\b/i;
+const CSS_KEYFRAMES_REGEX = /^@(?:-[a-z]+-)?keyframes\s+["']?([^\s{"']+)["']?/i;
+const CSS_NAMED_COLORS = new Set([
+    "aliceblue",
+    "antiquewhite",
+    "aqua",
+    "aquamarine",
+    "azure",
+    "beige",
+    "bisque",
+    "black",
+    "blanchedalmond",
+    "blue",
+    "blueviolet",
+    "brown",
+    "burlywood",
+    "cadetblue",
+    "chartreuse",
+    "chocolate",
+    "coral",
+    "cornflowerblue",
+    "cornsilk",
+    "crimson",
+    "cyan",
+    "darkblue",
+    "darkcyan",
+    "darkgoldenrod",
+    "darkgray",
+    "darkgreen",
+    "darkgrey",
+    "darkkhaki",
+    "darkmagenta",
+    "darkolivegreen",
+    "darkorange",
+    "darkorchid",
+    "darkred",
+    "darksalmon",
+    "darkseagreen",
+    "darkslateblue",
+    "darkslategray",
+    "darkslategrey",
+    "darkturquoise",
+    "darkviolet",
+    "deeppink",
+    "deepskyblue",
+    "dimgray",
+    "dimgrey",
+    "dodgerblue",
+    "firebrick",
+    "floralwhite",
+    "forestgreen",
+    "fuchsia",
+    "gainsboro",
+    "ghostwhite",
+    "gold",
+    "goldenrod",
+    "gray",
+    "green",
+    "greenyellow",
+    "grey",
+    "honeydew",
+    "hotpink",
+    "indianred",
+    "indigo",
+    "ivory",
+    "khaki",
+    "lavender",
+    "lavenderblush",
+    "lawngreen",
+    "lemonchiffon",
+    "lightblue",
+    "lightcoral",
+    "lightcyan",
+    "lightgoldenrodyellow",
+    "lightgray",
+    "lightgreen",
+    "lightgrey",
+    "lightpink",
+    "lightsalmon",
+    "lightseagreen",
+    "lightskyblue",
+    "lightslategray",
+    "lightslategrey",
+    "lightsteelblue",
+    "lightyellow",
+    "lime",
+    "limegreen",
+    "linen",
+    "magenta",
+    "maroon",
+    "mediumaquamarine",
+    "mediumblue",
+    "mediumorchid",
+    "mediumpurple",
+    "mediumseagreen",
+    "mediumslateblue",
+    "mediumspringgreen",
+    "mediumturquoise",
+    "mediumvioletred",
+    "midnightblue",
+    "mintcream",
+    "mistyrose",
+    "moccasin",
+    "navajowhite",
+    "navy",
+    "oldlace",
+    "olive",
+    "olivedrab",
+    "orange",
+    "orangered",
+    "orchid",
+    "palegoldenrod",
+    "palegreen",
+    "paleturquoise",
+    "palevioletred",
+    "papayawhip",
+    "peachpuff",
+    "peru",
+    "pink",
+    "plum",
+    "powderblue",
+    "purple",
+    "rebeccapurple",
+    "red",
+    "rosybrown",
+    "royalblue",
+    "saddlebrown",
+    "salmon",
+    "sandybrown",
+    "seagreen",
+    "seashell",
+    "sienna",
+    "silver",
+    "skyblue",
+    "slateblue",
+    "slategray",
+    "slategrey",
+    "snow",
+    "springgreen",
+    "steelblue",
+    "tan",
+    "teal",
+    "thistle",
+    "tomato",
+    "turquoise",
+    "violet",
+    "wheat",
+    "white",
+    "whitesmoke",
+    "yellow",
+    "yellowgreen"
+]);
+const CSS_OUTLINE_NONE_REGEX = /^(?:none|0(?:[a-z%]+)?)$/i;
+const CSS_PROPERTY_AT_RULE_REGEX = /^@property\s+([^\s{]+)/i;
+const CSS_SCOPED_KEYFRAME_REGEX = /^vaultdav-[a-z0-9-]+$/i;
+const CSS_SCOPED_SELECTOR_REGEX = /^\.vaultdav-[a-z0-9-]+/;
+const CSS_UNIVERSAL_SELECTOR_REGEX = /(?:^|[\s>+~,(])\*(?!\s*=)/;
+const CSS_WORD_BREAK_DEPRECATED_REGEX = /\bbreak-word\b/i;
+const CSS_WORD_TOKEN_REGEX = /[a-zA-Z-]+/g;
+const CSS_Z_INDEX_INT_REGEX = /^-?\d+$/;
 const DEFAULT_ROOT = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
     ".."
@@ -29,8 +210,10 @@ const GENERATED_FILES = new Set([
     "release-notes.md"
 ]);
 const MAX_AGENTS_MD_BYTES = 24_000;
-const PROPOSAL_DATE_REGEX = /^-\s+\*\*Date:\*\*\s*\d{4}-\d{2}-\d{2}\s*$/;
-const PROPOSAL_FILENAME_REGEX = /^\d{3}-[a-z0-9]+(?:-[a-z0-9]+)*\.md$/;
+const MAX_CSS_NUMERIC_Z_INDEX = 9;
+const MAX_CSS_SELECTOR_DEPTH = 3;
+const PROPOSAL_DATE_REGEX = /^-\s+\*\*Date:\*\*\s*(\d{4}-\d{2}-\d{2})\s*$/;
+const PROPOSAL_FILENAME_REGEX = /^(\d{3})-[a-z0-9]+(?:-[a-z0-9]+)*\.md$/;
 const PROPOSAL_REQUIRED_SECTIONS = [
     "## 1. Objective",
     "## 2. Technical Design",
@@ -40,6 +223,12 @@ const PROPOSAL_REQUIRED_SECTIONS = [
 const PROPOSAL_SCOPE_REGEX = /^-\s+\*\*Scope:\*\*\s*\S+/;
 const PROPOSAL_STATUS_REGEX =
     /^[-*]\s+\*\*Status:\*\*\s*(Draft|Approved|Implemented|Rejected)\s*$/;
+const PROPOSAL_STATUS_VALUES = new Set([
+    "Approved",
+    "Draft",
+    "Implemented",
+    "Rejected"
+]);
 const SKIP_DIRS = new Set([
     ".git",
     "build",
@@ -76,6 +265,11 @@ const TS_FORBIDDEN_CODE_PATTERNS = [
     {
         pattern: /\.srcdoc\b|\bcreateContextualFragment\s*\(/,
         reason: "forbidden HTML injection sink"
+    },
+    {
+        pattern:
+            /\.style(?:\.[a-zA-Z_$][a-zA-Z0-9_$]*\s*=|\.(?:setProperty|cssText)\b)|\.setAttr(?:ibute)?\(\s*["']style["']|\.setCssStyles\s*\(/,
+        reason: "forbidden inline style mutation (use CSS classes in styles.css)"
     },
     {
         pattern: /\beval\s*\(|\bnew\s+Function\s*\(/,
@@ -147,6 +341,87 @@ function checkAgentsBudget(rootDir, errors) {
     }
 }
 
+function checkCssAtRuleHeader(relativePath, lineNumber, header, errors) {
+    if (CSS_AT_WRAPPER_REGEX.test(header)) {
+        return "at-wrapper";
+    }
+    const keyframeMatch = CSS_KEYFRAMES_REGEX.exec(header);
+    if (keyframeMatch !== null) {
+        const keyframeName = keyframeMatch[1] ?? "";
+        if (!CSS_SCOPED_KEYFRAME_REGEX.test(keyframeName)) {
+            errors.push(
+                `${relativePath}:${lineNumber}: unscoped @keyframes name '${keyframeName}' (must start with vaultdav-)`
+            );
+        }
+        return "at-keyframes";
+    }
+    const propertyMatch = CSS_PROPERTY_AT_RULE_REGEX.exec(header);
+    if (propertyMatch !== null) {
+        const propName = propertyMatch[1] ?? "";
+        if (!CSS_CUSTOM_PROP_VALID_REGEX.test(propName)) {
+            errors.push(
+                `${relativePath}:${lineNumber}: unscoped @property name '${propName}' (must start with --vaultdav-)`
+            );
+        }
+    }
+    return "at-other";
+}
+
+function checkCssDeclaration(relativePath, lineNumber, rawDecl, errors) {
+    const colonIndex = rawDecl.indexOf(":");
+    if (colonIndex === -1) {
+        return;
+    }
+    const prop = rawDecl.slice(0, colonIndex).trim().toLowerCase();
+    const value = rawDecl.slice(colonIndex + 1).trim();
+    if (prop === "" || value === "") {
+        return;
+    }
+    if (prop.startsWith("--") && !CSS_CUSTOM_PROP_VALID_REGEX.test(prop)) {
+        errors.push(
+            `${relativePath}:${lineNumber}: unscoped CSS custom property '${prop}' (must start with --vaultdav-)`
+        );
+    }
+    if (
+        (prop === "outline" || prop === "outline-style") &&
+        CSS_OUTLINE_NONE_REGEX.test(value)
+    ) {
+        errors.push(
+            `${relativePath}:${lineNumber}: forbidden focus outline suppression ('${prop}: ${value}')`
+        );
+    }
+    if (
+        prop === "word-break" &&
+        CSS_WORD_BREAK_DEPRECATED_REGEX.test(value)
+    ) {
+        errors.push(
+            `${relativePath}:${lineNumber}: deprecated word-break: break-word (use overflow-wrap: break-word or word-break: break-all)`
+        );
+    }
+    if (prop === "z-index" && CSS_Z_INDEX_INT_REGEX.test(value)) {
+        const numericZ = Number.parseInt(value, 10);
+        if (numericZ > MAX_CSS_NUMERIC_Z_INDEX) {
+            errors.push(
+                `${relativePath}:${lineNumber}: hardcoded high z-index '${value}' (use Obsidian --layer-* CSS variables)`
+            );
+        }
+    }
+    if (CSS_COLOR_PROPERTY_REGEX.test(prop)) {
+        const cleanedValue = value.replace(CSS_CUSTOM_PROP_REF_REGEX, "");
+        CSS_WORD_TOKEN_REGEX.lastIndex = 0;
+        let tokenMatch = CSS_WORD_TOKEN_REGEX.exec(cleanedValue);
+        while (tokenMatch !== null) {
+            const token = (tokenMatch[0] ?? "").toLowerCase();
+            if (CSS_NAMED_COLORS.has(token)) {
+                errors.push(
+                    `${relativePath}:${lineNumber}: hardcoded CSS named color '${token}' (use Obsidian CSS variables)`
+                );
+            }
+            tokenMatch = CSS_WORD_TOKEN_REGEX.exec(cleanedValue);
+        }
+    }
+}
+
 function checkCssDeclarationLine(relativePath, lineNumber, line, errors) {
     if (CSS_IMPORTANT_REGEX.test(line)) {
         errors.push(`${relativePath}:${lineNumber}: forbidden !important override`);
@@ -160,6 +435,13 @@ function checkCssDeclarationLine(relativePath, lineNumber, line, errors) {
         errors.push(
             `${relativePath}:${lineNumber}: forbidden external CSS url() resource`
         );
+    }
+    const declarations = line.split(";");
+    for (const rawDecl of declarations) {
+        const trimmed = rawDecl.trim();
+        if (trimmed !== "") {
+            checkCssDeclaration(relativePath, lineNumber, trimmed, errors);
+        }
     }
 }
 
@@ -194,11 +476,14 @@ function checkCssRules(rootDir, errors) {
             const currentContext =
                 blockStack.length > 0 ? blockStack[blockStack.length - 1] : "root";
             if (header.startsWith("@")) {
-                if (CSS_AT_WRAPPER_REGEX.test(header)) {
-                    blockStack.push("at-wrapper");
-                } else {
-                    blockStack.push("at-other");
-                }
+                blockStack.push(
+                    checkCssAtRuleHeader(
+                        relativePath,
+                        bufferStartLine,
+                        header,
+                        errors
+                    )
+                );
             } else if (currentContext === "root" || currentContext === "at-wrapper") {
                 validateCssSelectors(relativePath, bufferStartLine, header, errors);
                 blockStack.push("rule");
@@ -211,7 +496,11 @@ function checkCssRules(rootDir, errors) {
         }
         if (ch === "}") {
             const closedContext = blockStack.pop();
-            if (closedContext === "rule" || closedContext === "nested") {
+            if (
+                closedContext === "rule" ||
+                closedContext === "nested" ||
+                closedContext === "at-other"
+            ) {
                 checkCssRuleBody(relativePath, bufferStartLine, buffer, errors);
             }
             buffer = "";
@@ -276,19 +565,160 @@ function checkLinePatterns(relativePath, lineNumber, line, patterns, errors) {
     }
 }
 
-function checkProposalFile(relativePath, filePath, errors) {
-    const fileName = path.basename(filePath);
-    if (!PROPOSAL_FILENAME_REGEX.test(fileName)) {
+function checkProposalBoard(boardFilePath, existingFiles, proposals, errors) {
+    const text = fs.readFileSync(boardFilePath, "utf8");
+    const lines = text.split("\n");
+    const foundSections = new Set();
+    const state = {
+        existingFiles,
+        proposals,
+        seenIds: new Set(),
+        seenTargets: new Set()
+    };
+    let currentSection = "";
+
+    for (let i = 0; i < lines.length; i += 1) {
+        const trimmed = lines[i].trim();
+        if (trimmed.startsWith("## ") || trimmed.startsWith("### ")) {
+            if (BOARD_SECTION_STATUSES.has(trimmed)) {
+                currentSection = trimmed;
+                foundSections.add(trimmed);
+            } else {
+                currentSection = "";
+            }
+            continue;
+        }
+        if (currentSection === "" || !trimmed.startsWith("|")) {
+            continue;
+        }
+        if (BOARD_TABLE_SEPARATOR_REGEX.test(trimmed)) {
+            continue;
+        }
+        const cells = parseBoardRowCells(trimmed);
+        if (cells === null) {
+            errors.push(`${BOARD_RELATIVE_PATH}:${i + 1}: malformed proposal board table row`);
+            continue;
+        }
+        if (cells[0] === "ID" && cells[4] === "Specification") {
+            continue;
+        }
+        checkProposalBoardRow(i + 1, currentSection, cells, state, errors);
+    }
+
+    for (const section of BOARD_REQUIRED_SECTIONS) {
+        if (!foundSections.has(section)) {
+            errors.push(`${BOARD_RELATIVE_PATH}: missing required section '${section}'`);
+        }
+    }
+
+    for (const fileName of existingFiles) {
+        if (!state.seenTargets.has(fileName)) {
+            errors.push(
+                `.agents/proposals/${fileName}: missing from ${BOARD_RELATIVE_PATH}`
+            );
+        }
+    }
+}
+
+function checkProposalBoardRow(lineNumber, sectionHeading, cells, state, errors) {
+    const id = stripWrappingBackticks(cells[0]);
+    const title = cells[1];
+    const date = stripWrappingBackticks(cells[2]);
+    const status = stripWrappingBackticks(cells[3]);
+    const specCell = cells[4];
+
+    if (!BOARD_ID_REGEX.test(id)) {
+        errors.push(`${BOARD_RELATIVE_PATH}:${lineNumber}: invalid proposal ID '${id}'`);
+    }
+    if (title === "") {
+        errors.push(`${BOARD_RELATIVE_PATH}:${lineNumber}: missing proposal title`);
+    }
+    if (!BOARD_DATE_REGEX.test(date)) {
         errors.push(
-            `${relativePath}: invalid proposal filename (expected NNN-short-kebab-title.md)`
+            `${BOARD_RELATIVE_PATH}:${lineNumber}: invalid proposal date '${date}' (expected YYYY-MM-DD)`
+        );
+    }
+    const allowedStatuses = BOARD_SECTION_STATUSES.get(sectionHeading);
+    if (!PROPOSAL_STATUS_VALUES.has(status)) {
+        errors.push(
+            `${BOARD_RELATIVE_PATH}:${lineNumber}: invalid proposal status '${status}'`
+        );
+    } else if (allowedStatuses !== undefined && !allowedStatuses.has(status)) {
+        errors.push(
+            `${BOARD_RELATIVE_PATH}:${lineNumber}: status '${status}' does not belong under '${sectionHeading}'`
+        );
+    }
+
+    const linkMatch = BOARD_LINK_REGEX.exec(specCell);
+    if (linkMatch === null) {
+        errors.push(
+            `${BOARD_RELATIVE_PATH}:${lineNumber}: invalid specification link '${specCell}'`
         );
         return;
     }
+
+    const target = linkMatch[2];
+    const targetMatch = PROPOSAL_FILENAME_REGEX.exec(target);
+    if (targetMatch === null) {
+        errors.push(
+            `${BOARD_RELATIVE_PATH}:${lineNumber}: invalid proposal link target '${target}'`
+        );
+        return;
+    }
+    if (BOARD_ID_REGEX.test(id) && targetMatch[1] !== id) {
+        errors.push(
+            `${BOARD_RELATIVE_PATH}:${lineNumber}: proposal ID '${id}' does not match target file ID '${targetMatch[1]}'`
+        );
+    }
+    if (state.seenTargets.has(target) || (BOARD_ID_REGEX.test(id) && state.seenIds.has(id))) {
+        errors.push(
+            `${BOARD_RELATIVE_PATH}:${lineNumber}: duplicate proposal entry '${target}' (ID '${id}')`
+        );
+        return;
+    }
+    state.seenTargets.add(target);
+    if (BOARD_ID_REGEX.test(id)) {
+        state.seenIds.add(id);
+    }
+
+    if (!state.existingFiles.has(target)) {
+        errors.push(
+            `${BOARD_RELATIVE_PATH}:${lineNumber}: target '${target}' does not exist in .agents/proposals/`
+        );
+        return;
+    }
+
+    const proposal = state.proposals.get(target);
+    if (proposal === undefined) {
+        return;
+    }
+    if (PROPOSAL_STATUS_VALUES.has(status) && proposal.status !== status) {
+        errors.push(
+            `${BOARD_RELATIVE_PATH}:${lineNumber}: status mismatch for '${target}' (board: '${status}', proposal: '${proposal.status}')`
+        );
+    }
+    if (BOARD_DATE_REGEX.test(date) && proposal.date !== "" && proposal.date !== date) {
+        errors.push(
+            `${BOARD_RELATIVE_PATH}:${lineNumber}: date mismatch for '${target}' (board: '${date}', proposal: '${proposal.date}')`
+        );
+    }
+}
+
+function checkProposalFile(relativePath, filePath, errors) {
+    const relativeName = relativePath.slice(".agents/proposals/".length);
+    const fileMatch = PROPOSAL_FILENAME_REGEX.exec(relativeName);
+    if (fileMatch === null) {
+        errors.push(
+            `${relativePath}: invalid proposal filename (expected NNN-short-kebab-title.md)`
+        );
+        return null;
+    }
+    const fileName = relativeName;
     const text = fs.readFileSync(filePath, "utf8");
     const lines = text.split("\n");
     const headerLines = lines.slice(0, 12);
     let status = "";
-    let hasDate = false;
+    let date = "";
     let hasScope = false;
 
     for (const line of headerLines) {
@@ -296,8 +726,9 @@ function checkProposalFile(relativePath, filePath, errors) {
         if (statusMatch !== null && status === "") {
             status = statusMatch[1];
         }
-        if (PROPOSAL_DATE_REGEX.test(line)) {
-            hasDate = true;
+        const dateMatch = PROPOSAL_DATE_REGEX.exec(line);
+        if (dateMatch !== null && date === "") {
+            date = dateMatch[1];
         }
         if (PROPOSAL_SCOPE_REGEX.test(line)) {
             hasScope = true;
@@ -308,12 +739,12 @@ function checkProposalFile(relativePath, filePath, errors) {
         errors.push(
             `${relativePath}: missing valid Status header (Draft | Approved | Implemented | Rejected)`
         );
-        return;
+        return { date, fileName, id: fileMatch[1], status };
     }
     if (status !== "Draft") {
-        return;
+        return { date, fileName, id: fileMatch[1], status };
     }
-    if (!hasDate) {
+    if (date === "") {
         errors.push(`${relativePath}: Draft proposal missing '- **Date:** YYYY-MM-DD' header`);
     }
     if (!hasScope) {
@@ -324,10 +755,15 @@ function checkProposalFile(relativePath, filePath, errors) {
             errors.push(`${relativePath}: Draft proposal missing required section '${heading}'`);
         }
     }
+    return { date, fileName, id: fileMatch[1], status };
 }
 
 function checkProposalHygiene(rootDir, files, errors) {
     const proposalsPrefix = ".agents/proposals/";
+    const existingFiles = new Set();
+    const proposals = new Map();
+    let boardFilePath = null;
+
     for (const filePath of files) {
         const relativePath = toPosixPath(path.relative(rootDir, filePath));
         if (!relativePath.startsWith(proposalsPrefix)) {
@@ -336,8 +772,27 @@ function checkProposalHygiene(rootDir, files, errors) {
         if (path.extname(filePath) !== ".md") {
             continue;
         }
-        checkProposalFile(relativePath, filePath, errors);
+        if (relativePath === BOARD_RELATIVE_PATH) {
+            boardFilePath = filePath;
+            continue;
+        }
+        const parsed = checkProposalFile(relativePath, filePath, errors);
+        if (parsed === null) {
+            continue;
+        }
+        existingFiles.add(parsed.fileName);
+        if (parsed.status !== "") {
+            proposals.set(parsed.fileName, parsed);
+        }
     }
+
+    if (boardFilePath === null) {
+        if (existingFiles.size > 0) {
+            errors.push(`${BOARD_RELATIVE_PATH}: missing proposal board file`);
+        }
+        return;
+    }
+    checkProposalBoard(boardFilePath, existingFiles, proposals, errors);
 }
 
 function checkTypeScriptFileLines(relativePath, rawText, errors) {
@@ -426,6 +881,71 @@ function collectModuleImports(relativePath, filePath, rawText, errors) {
     }
 
     return targets;
+}
+
+function countCssSelectorDepth(selector) {
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let inSingleQuote = false;
+    let inDoubleQuote = false;
+    let escaped = false;
+    let inSegment = false;
+    let segments = 0;
+
+    for (let i = 0; i < selector.length; i += 1) {
+        const ch = selector[i];
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if ((inSingleQuote || inDoubleQuote) && ch === "\\") {
+            escaped = true;
+            continue;
+        }
+        if (!inDoubleQuote && ch === "'") {
+            inSingleQuote = !inSingleQuote;
+            continue;
+        }
+        if (!inSingleQuote && ch === '"') {
+            inDoubleQuote = !inDoubleQuote;
+            continue;
+        }
+        if (inSingleQuote || inDoubleQuote) {
+            continue;
+        }
+        if (ch === "(") {
+            parenDepth += 1;
+            continue;
+        }
+        if (ch === ")" && parenDepth > 0) {
+            parenDepth -= 1;
+            continue;
+        }
+        if (ch === "[") {
+            bracketDepth += 1;
+            continue;
+        }
+        if (ch === "]" && bracketDepth > 0) {
+            bracketDepth -= 1;
+            continue;
+        }
+        if (parenDepth === 0 && bracketDepth === 0) {
+            const isCombinator =
+                ch === " " ||
+                ch === "\t" ||
+                ch === "\n" ||
+                ch === ">" ||
+                ch === "+" ||
+                ch === "~";
+            if (isCombinator) {
+                inSegment = false;
+            } else if (!inSegment) {
+                inSegment = true;
+                segments += 1;
+            }
+        }
+    }
+    return segments;
 }
 
 function countLines(text) {
@@ -575,6 +1095,18 @@ function main() {
     return 0;
 }
 
+function parseBoardRowCells(trimmedLine) {
+    if (!trimmedLine.startsWith("|") || !trimmedLine.endsWith("|")) {
+        return null;
+    }
+    const inner = trimmedLine.slice(1, -1);
+    const cells = inner.split("|").map((cell) => cell.trim());
+    if (cells.length !== 5) {
+        return null;
+    }
+    return cells;
+}
+
 function parseCliArgs(argv) {
     let rootDir = DEFAULT_ROOT;
     let showAdvisories = false;
@@ -611,6 +1143,60 @@ function resolveTsTarget(sourceFilePath, specifier) {
         }
     }
     return null;
+}
+
+function splitTopLevelCssSelectors(rawHeader) {
+    const selectors = [];
+    let current = "";
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let inSingleQuote = false;
+    let inDoubleQuote = false;
+    let escaped = false;
+
+    for (let i = 0; i < rawHeader.length; i += 1) {
+        const ch = rawHeader[i];
+        if (escaped) {
+            current += ch;
+            escaped = false;
+            continue;
+        }
+        if ((inSingleQuote || inDoubleQuote) && ch === "\\") {
+            current += ch;
+            escaped = true;
+            continue;
+        }
+        if (!inDoubleQuote && ch === "'") {
+            inSingleQuote = !inSingleQuote;
+            current += ch;
+            continue;
+        }
+        if (!inSingleQuote && ch === '"') {
+            inDoubleQuote = !inDoubleQuote;
+            current += ch;
+            continue;
+        }
+        if (!inSingleQuote && !inDoubleQuote) {
+            if (ch === "(") {
+                parenDepth += 1;
+            } else if (ch === ")" && parenDepth > 0) {
+                parenDepth -= 1;
+            } else if (ch === "[") {
+                bracketDepth += 1;
+            } else if (ch === "]" && bracketDepth > 0) {
+                bracketDepth -= 1;
+            } else if (ch === "," && parenDepth === 0 && bracketDepth === 0) {
+                selectors.push(current);
+                current = "";
+                continue;
+            }
+        }
+        current += ch;
+    }
+    if (current !== "") {
+        selectors.push(current);
+    }
+    return selectors;
 }
 
 function stripBlockCommentsPreservingNewlines(text) {
@@ -670,20 +1256,48 @@ function stripSingleLineComment(line) {
     return line;
 }
 
+function stripWrappingBackticks(value) {
+    if (value.length >= 2 && value.startsWith("`") && value.endsWith("`")) {
+        return value.slice(1, -1).trim();
+    }
+    return value;
+}
+
 function toPosixPath(filePath) {
     return filePath.split(path.sep).join("/");
 }
 
 function validateCssSelectors(relativePath, lineNumber, rawHeader, errors) {
-    const selectors = rawHeader.split(",");
+    const selectors = splitTopLevelCssSelectors(rawHeader);
     for (const rawSelector of selectors) {
         const selector = rawSelector.trim();
         if (selector === "") {
             continue;
         }
-        if (!selector.startsWith(".vaultdav-")) {
+        if (!CSS_SCOPED_SELECTOR_REGEX.test(selector)) {
             errors.push(
                 `${relativePath}:${lineNumber}: unscoped CSS selector '${selector}' (must start with .vaultdav-)`
+            );
+        }
+        if (CSS_UNIVERSAL_SELECTOR_REGEX.test(selector)) {
+            errors.push(
+                `${relativePath}:${lineNumber}: forbidden universal '*' selector in '${selector}'`
+            );
+        }
+        if (CSS_ID_SELECTOR_REGEX.test(selector)) {
+            errors.push(
+                `${relativePath}:${lineNumber}: forbidden ID selector in '${selector}'`
+            );
+        }
+        if (CSS_ATTR_CLASS_SUBSTRING_REGEX.test(selector)) {
+            errors.push(
+                `${relativePath}:${lineNumber}: forbidden attribute-substring [class*=] selector in '${selector}'`
+            );
+        }
+        const depth = countCssSelectorDepth(selector);
+        if (depth > MAX_CSS_SELECTOR_DEPTH) {
+            errors.push(
+                `${relativePath}:${lineNumber}: excessive CSS selector depth (${depth} > ${MAX_CSS_SELECTOR_DEPTH}) in '${selector}'`
             );
         }
     }

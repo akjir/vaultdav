@@ -15,11 +15,11 @@ Execute this end-to-end workflow autonomously whenever the user invokes `/releas
    - Remote tags: `git ls-remote --tags origin "refs/tags/X.Y.Z" "refs/tags/vX.Y.Z"` must return empty.
    - GitHub Releases: `gh release view X.Y.Z` and `gh release view vX.Y.Z` must report not found.
    Abort immediately on any conflict.
-4. **Repository, Workflow, & Documentation Check:** Verify that required root files exist (`README.md`, `LICENSE`, `manifest.json`, `styles.css`, `versions.json`), `.github/workflows/release.yml` includes the zero-warning `eslint-plugin-obsidianmd` scan, `actions/attest-build-provenance`, and `gh release create` with `main.js`, `manifest.json`, and `styles.css`, `README.md` and `AGENTS.md` match `src/` (per `update-documentation`), and implemented proposals in `.agents/proposals/` have `- **Status:** Implemented`.
+4. **Repository, Workflow, & Documentation Check:** Verify that required root files exist (`README.md`, `LICENSE`, `manifest.json`, `styles.css`, `versions.json`), `.github/workflows/release.yml` includes the zero-warning `eslint-plugin-obsidianmd` scan, `actions/attest-build-provenance`, and `gh release create` with `main.js`, `manifest.json`, and `styles.css`, `README.md` and `AGENTS.md` match `src/` (per `update-documentation`), and implemented proposals in `.agents/proposals/` have `- **Status:** Implemented` and match `.agents/proposals/BOARD.md`.
 
 ## 2. Pre-Release Verification Gate
 Run the full verification suite before modifying metadata via `scripts/verify.sh --eslint`:
-1. `node scripts/check-rules.mjs` (hygiene, zero-dependency imports, acyclic runtime DAG, CSS scoping, `AGENTS.md` budget, and proposal metadata).
+1. `node scripts/check-rules.mjs` (hygiene, zero-dependency imports, acyclic runtime DAG, CSS scoping, `AGENTS.md` budget, and proposal/board metadata).
 2. `npm run typecheck` (`tsc --noEmit`).
 3. `npm test` (`vitest run` — all unit, security, metadata, zero-dependency, rule-checker, and `tests/obsidian_linter.test.ts` checks must pass).
 4. `npm run build` (`node esbuild.config.mjs production`).

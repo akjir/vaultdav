@@ -8,6 +8,9 @@ All notable changes to this project will be documented in this file.
 - Add optional real-time synchronization (disabled by default) with a configurable debounce delay to sync local edits, renames, and deletions shortly after changes occur.
 - Allow cancelling an active synchronization gracefully from the command palette, the sync log toolbar, or plugin unload while preserving completed sync state, cleaning up incomplete chunked uploads, and recording cancelled runs in sync history.
 
+### Fixed
+- Improve sync log keyboard focus visibility, mobile touch target sizing, right-to-left layout alignment, numeric counter alignment, and screen-reader labels.
+
 ## [1.4.0] - 2026-12-09
 
 ### Changed

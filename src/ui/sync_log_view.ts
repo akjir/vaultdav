@@ -1661,6 +1661,7 @@ export class SyncLogView extends ItemView {
         searchInput.autocomplete = "off";
         searchInput.spellcheck = false;
         searchInput.placeholder = "Filter by file path";
+        searchInput.setAttribute("aria-label", "Filter by file path");
         searchInput.value = this.eventSearchQuery;
 
         const eventsList: HTMLElement = section.createDiv({
@@ -1832,6 +1833,10 @@ export class SyncLogView extends ItemView {
         runSearchInput.autocomplete = "off";
         runSearchInput.spellcheck = false;
         runSearchInput.placeholder = "Search runs by path, error, or date";
+        runSearchInput.setAttribute(
+            "aria-label",
+            "Search runs by path, error, or date"
+        );
         runSearchInput.value = this.runSearchQuery;
         runSearchInput.addEventListener("input", (): void => {
             this.runSearchQuery = runSearchInput.value;

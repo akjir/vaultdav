@@ -1,0 +1,52 @@
+# Proposal Development Platform
+
+This directory serves as the collaborative feature roadmap and specification hub between developer and AI assistant. Every feature idea, enhancement, or architectural change is tracked as an individual, version-controlled proposal.
+
+## Proposal Board
+
+### Active Proposals
+
+| ID | Title | Date | Status | Specification |
+| :--- | :--- | :--- | :--- | :--- |
+| `005` | Selective Sync and `.vaultdavignore` | `2026-10-15` | `Draft` | [005-selective-sync-and-vaultdavignore.md](005-selective-sync-and-vaultdavignore.md) |
+| `006` | Mass Deletion Safety Guard | `2026-10-15` | `Draft` | [006-mass-deletion-safety-guard.md](006-mass-deletion-safety-guard.md) |
+| `007` | Client-Side End-to-End Encryption | `2026-10-15` | `Draft` | [007-client-side-e2ee.md](007-client-side-e2ee.md) |
+| `008` | Visual Conflict Resolution and Diff UI | `2026-10-15` | `Draft` | [008-visual-conflict-resolution.md](008-visual-conflict-resolution.md) |
+| `009` | Mobile Network and Power State Detection | `2026-10-15` | `Draft` | [009-mobile-network-detection.md](009-mobile-network-detection.md) |
+| `014` | Quiet Auto-Sync Notifications and Discovery Progress | `2026-12-09` | `Draft` | [014-quiet-auto-sync-and-discovery-progress.md](014-quiet-auto-sync-and-discovery-progress.md) |
+| `015` | Non-Mutating Connection Test Probe | `2026-12-09` | `Draft` | [015-non-mutating-connection-probe.md](015-non-mutating-connection-probe.md) |
+| `016` | Native Obsidian Trash Preference and Skipped-Path Diagnostics | `2026-12-09` | `Draft` | [016-native-trash-and-skipped-path-diagnostics.md](016-native-trash-and-skipped-path-diagnostics.md) |
+| `017` | DevDependency SemVer Pinning and Package Hygiene Guard | `2026-12-09` | `Draft` | [017-dependency-pinning-and-ci-tooling.md](017-dependency-pinning-and-ci-tooling.md) |
+
+### Completed Proposals
+
+| ID | Title | Date | Status | Specification |
+| :--- | :--- | :--- | :--- | :--- |
+| `001` | Core Sync and WebDAV Architecture | `2026-10-14` | `Implemented` | [001-core-sync-and-webdav-architecture.md](001-core-sync-and-webdav-architecture.md) |
+| `002` | Security Audit and Hardening | `2026-10-14` | `Implemented` | [002-security-audit-and-hardening.md](002-security-audit-and-hardening.md) |
+| `003` | Large File Handling & Chunked Transfers | `2026-10-15` | `Implemented` | [003-large-file-chunking.md](003-large-file-chunking.md) |
+| `004` | Event-Based Real-Time Synchronization | `2026-10-15` | `Implemented` | [004-event-based-realtime-sync.md](004-event-based-realtime-sync.md) |
+| `010` | Sync History Log, Activity Overview, and Retention Strategy | `2026-11-24` | `Implemented` | [010-sync-history-log-and-overview.md](010-sync-history-log-and-overview.md) |
+| `011` | WebDAV Retry Jitter, Retry-After, 502 Handling, and OC-Total-Length | `2026-12-09` | `Implemented` | [011-webdav-retry-jitter-and-oc-total-length.md](011-webdav-retry-jitter-and-oc-total-length.md) |
+| `012` | Incremental Folder ETag Pruning for Remote Discovery | `2026-12-09` | `Implemented` | [012-incremental-folder-etag-pruning.md](012-incremental-folder-etag-pruning.md) |
+| `013` | Cancellable Sync and Graceful Abort | `2026-12-09` | `Implemented` | [013-cancellable-sync-and-graceful-abort.md](013-cancellable-sync-and-graceful-abort.md) |
+
+## Status Lifecycle
+
+```text
+Draft ---> Approved ---> Implemented
+      \--> Rejected
+```
+
+- **`Draft`:** Initial specification defining objective, technical design, verification plan, and implementation steps. Editable during `/verify-proposal`.
+- **`Approved`:** Verified specification approved by the user for implementation via `/implement` or `vaultdav-dev-workflow`.
+- **`Implemented`:** Implemented, verified against `scripts/verify.sh` (and `eslint-plugin-obsidianmd` when applicable), and finalized. Retained permanently for historical traceability.
+- **`Rejected`:** Decided against, with documented reasoning. Listed under `### Rejected Proposals` when applicable.
+
+## Workflow & Guidelines
+
+Refer to the proposal skills for standard procedures:
+
+- [`.agents/skills/proposal-workflow/SKILL.md`](../skills/proposal-workflow/SKILL.md): Creating, structuring, and updating proposals and `BOARD.md`.
+- [`.agents/skills/proposal-verification-loop/SKILL.md`](../skills/proposal-verification-loop/SKILL.md): Bounded verification loop (`/verify-proposal <filepath>`) for `Draft` proposals.
+- [`.agents/skills/implement/SKILL.md`](../skills/implement/SKILL.md): Three-phase isolated implementation pipeline (`/implement <proposal> [push]`).

@@ -1835,5 +1835,16 @@ describe("SyncLogView and formatting helpers", () => {
         expect(detailsText).toContain("1 error");
         expect(detailsText).toContain("Notes/Done.md");
         expect(detailsText).toContain("Notes/Fail.md");
+
+        const runSearchEl: HTMLInputElement | null =
+            view.contentEl.querySelector(".vaultdav-log-run-search-input");
+        const eventSearchEl: HTMLInputElement | null =
+            view.contentEl.querySelector(".vaultdav-log-search-input");
+        expect(runSearchEl?.getAttribute("aria-label")).toBe(
+            "Search runs by path, error, or date"
+        );
+        expect(eventSearchEl?.getAttribute("aria-label")).toBe(
+            "Filter by file path"
+        );
     });
 });

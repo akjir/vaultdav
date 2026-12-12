@@ -20,6 +20,13 @@
     min-height: 28px;
 }
 
+.vaultdav-log-run-item:focus-visible,
+.vaultdav-log-chip:focus-visible,
+.vaultdav-log-path-link:focus-visible {
+    outline: 2px solid var(--background-modifier-border-focus);
+    outline-offset: 2px;
+}
+
 .vaultdav-log-workspace {
     container-type: inline-size;
     min-width: 0;
@@ -38,7 +45,7 @@
     gap: var(--size-4-2);
     min-width: 0;
     padding: var(--size-4-3);
-    border: 1px solid var(--background-modifier-border);
+    border: var(--border-width) solid var(--background-modifier-border);
     border-radius: var(--radius-m);
     background-color: var(--background-secondary);
 }
@@ -48,7 +55,7 @@
 }
 
 .vaultdav-log-conflicts-active {
-    border-left: 3px solid var(--text-warning);
+    border-inline-start: 3px solid var(--text-warning);
 }
 
 .vaultdav-log-section-header {
@@ -57,6 +64,7 @@
     justify-content: space-between;
     align-items: center;
     gap: var(--size-4-2);
+    min-width: 0;
 }
 
 .vaultdav-log-section-title {
@@ -72,18 +80,20 @@
     flex-wrap: wrap;
     gap: var(--size-4-1);
     align-items: center;
+    font-variant-numeric: tabular-nums;
 }
 
 .vaultdav-log-meta {
     font-size: var(--font-ui-smaller);
     color: var(--text-muted);
-    word-break: break-word;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: break-word;
 }
 
 .vaultdav-log-badge {
     display: inline-flex;
     align-items: center;
-    padding: 2px 7px;
+    padding: var(--size-2-1) var(--size-4-2);
     border-radius: var(--radius-s);
     font-size: var(--font-ui-smaller);
     font-weight: var(--font-medium);
@@ -94,31 +104,31 @@
 .vaultdav-log-badge-success {
     background-color: var(--background-primary);
     color: var(--text-success);
-    border: 1px solid var(--background-modifier-border);
+    border: var(--border-width) solid var(--background-modifier-border);
 }
 
 .vaultdav-log-badge-info {
     background-color: var(--background-primary);
     color: var(--text-accent);
-    border: 1px solid var(--background-modifier-border);
+    border: var(--border-width) solid var(--background-modifier-border);
 }
 
 .vaultdav-log-badge-warning {
     background-color: var(--background-primary);
     color: var(--text-warning);
-    border: 1px solid var(--background-modifier-border);
+    border: var(--border-width) solid var(--background-modifier-border);
 }
 
 .vaultdav-log-badge-danger {
     background-color: var(--background-primary);
     color: var(--text-error);
-    border: 1px solid var(--background-modifier-border);
+    border: var(--border-width) solid var(--background-modifier-border);
 }
 
 .vaultdav-log-badge-muted {
     background-color: var(--background-primary);
     color: var(--text-muted);
-    border: 1px solid var(--background-modifier-border);
+    border: var(--border-width) solid var(--background-modifier-border);
 }
 
 .vaultdav-log-conflict-list,
@@ -127,24 +137,40 @@
     display: flex;
     flex-direction: column;
     gap: var(--size-4-1);
+    min-width: 0;
 }
 
 .vaultdav-log-conflict-list {
     max-height: 200px;
     overflow-y: auto;
+    overscroll-behavior: contain;
 }
 
 .vaultdav-log-run-list {
     max-height: 240px;
     overflow-y: auto;
-    padding-right: 2px;
+    overscroll-behavior: contain;
+    padding-inline-end: var(--size-2-1);
+}
+
+.vaultdav-log-conflict-footer:empty,
+.vaultdav-log-run-footer:empty,
+.vaultdav-status:empty {
+    display: none;
+}
+
+.vaultdav-log-conflict-info {
+    display: flex;
+    flex-direction: column;
+    gap: var(--size-2-1);
+    min-width: 0;
 }
 
 .vaultdav-log-date-group {
     font-size: var(--font-ui-smaller);
     font-weight: var(--font-semibold);
     color: var(--text-muted);
-    padding: var(--size-4-1) 2px 2px;
+    padding: var(--size-4-1) var(--size-2-1) var(--size-2-1);
 }
 
 .vaultdav-log-date-group:first-child {
@@ -156,8 +182,9 @@
     display: flex;
     flex-direction: column;
     gap: var(--size-4-1);
+    min-width: 0;
     padding: var(--size-4-2);
-    border: 1px solid var(--background-modifier-border);
+    border: var(--border-width) solid var(--background-modifier-border);
     border-radius: var(--radius-s);
     background-color: var(--background-primary);
 }
@@ -171,8 +198,9 @@
 
 .vaultdav-log-mini-btn {
     font-size: var(--font-ui-smaller);
-    padding: 2px 8px;
+    padding: var(--size-2-1) var(--size-4-2);
     height: auto;
+    min-height: 24px;
 }
 
 .vaultdav-log-run-item {
@@ -180,26 +208,30 @@
     flex-direction: column;
     align-items: stretch;
     justify-content: flex-start;
-    gap: 3px;
+    gap: var(--size-4-1);
     width: 100%;
+    min-width: 0;
     height: auto;
-    padding: 6px 8px;
-    text-align: left;
+    padding: var(--size-4-1) var(--size-4-2);
+    text-align: start;
     white-space: normal;
-    border: 1px solid var(--background-modifier-border);
+    border: var(--border-width) solid var(--background-modifier-border);
     border-radius: var(--radius-s);
     background-color: var(--background-primary);
+    color: var(--text-normal);
     box-shadow: none;
     cursor: pointer;
 }
 
 .vaultdav-log-run-item:hover {
+    border-color: var(--background-modifier-border-hover);
     background-color: var(--background-modifier-hover);
 }
 
 .vaultdav-log-run-item.is-selected {
     border-color: var(--interactive-accent);
-    box-shadow: inset 3px 0 0 var(--interactive-accent);
+    border-inline-start: 3px solid var(--interactive-accent);
+    padding-inline-start: calc(var(--size-4-2) - 3px + var(--border-width));
     background-color: var(--background-modifier-hover);
 }
 
@@ -209,6 +241,7 @@
     justify-content: space-between;
     align-items: center;
     gap: var(--size-4-2);
+    min-width: 0;
 }
 
 .vaultdav-log-run-time {
@@ -222,7 +255,8 @@
 .vaultdav-log-size {
     font-size: var(--font-ui-smaller);
     color: var(--text-muted);
-    word-break: break-word;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: break-word;
 }
 
 .vaultdav-log-filters {
@@ -233,9 +267,10 @@
 
 .vaultdav-log-chip {
     font-size: var(--font-ui-smaller);
-    padding: 2px 8px;
+    padding: var(--size-2-1) var(--size-4-2);
     height: auto;
-    border: 1px solid var(--background-modifier-border);
+    min-height: 24px;
+    border: var(--border-width) solid var(--background-modifier-border);
     border-radius: var(--radius-s);
     background-color: var(--background-primary);
     color: var(--text-muted);
@@ -244,6 +279,7 @@
 }
 
 .vaultdav-log-chip:hover {
+    border-color: var(--background-modifier-border-hover);
     background-color: var(--background-modifier-hover);
     color: var(--text-normal);
 }
@@ -254,13 +290,21 @@
     color: var(--text-on-accent);
 }
 
+.vaultdav-log-chip.is-active:hover {
+    border-color: var(--interactive-accent-hover);
+    background-color: var(--interactive-accent-hover);
+    color: var(--text-on-accent);
+}
+
 .vaultdav-log-search-wrap {
     display: flex;
+    min-width: 0;
 }
 
 .vaultdav-log-run-search-input,
 .vaultdav-log-search-input {
     width: 100%;
+    min-width: 0;
 }
 
 .vaultdav-log-pagination {
@@ -270,7 +314,7 @@
     align-items: center;
     gap: var(--size-4-2);
     padding-top: var(--size-4-1);
-    border-top: 1px solid var(--background-modifier-border);
+    border-top: var(--border-width) solid var(--background-modifier-border);
 }
 
 .vaultdav-log-event-header {
@@ -278,29 +322,36 @@
     flex-wrap: wrap;
     align-items: center;
     gap: var(--size-4-2);
+    min-width: 0;
 }
 
 .vaultdav-log-path-link {
     background: transparent;
     border: none;
+    border-radius: var(--radius-s);
     box-shadow: none;
     padding: 0;
     height: auto;
+    max-width: 100%;
+    min-width: 0;
     color: var(--text-accent);
     font-family: var(--font-monospace);
     font-size: var(--font-ui-smaller);
-    text-align: left;
+    text-align: start;
     white-space: normal;
     word-break: break-all;
     cursor: pointer;
 }
 
 .vaultdav-log-path-link:hover {
+    color: var(--text-accent-hover);
     text-decoration: underline;
     background: transparent;
 }
 
 .vaultdav-log-path-text {
+    max-width: 100%;
+    min-width: 0;
     font-family: var(--font-monospace);
     font-size: var(--font-ui-smaller);
     color: var(--text-normal);
@@ -311,21 +362,28 @@
 .vaultdav-log-event-message {
     font-size: var(--font-ui-smaller);
     color: var(--text-muted);
-    word-break: break-word;
+    overflow-wrap: break-word;
 }
 
 .vaultdav-log-notice-box {
     padding: var(--size-4-2);
-    border: 1px solid var(--background-modifier-border);
+    border: var(--border-width) solid var(--background-modifier-border);
     border-radius: var(--radius-s);
     background-color: var(--background-primary);
     font-size: var(--font-ui-smaller);
     color: var(--text-muted);
+    overflow-wrap: break-word;
 }
 
 .vaultdav-log-empty {
     font-size: var(--font-ui-small);
     color: var(--text-muted);
+    overflow-wrap: break-word;
+}
+
+.vaultdav-status {
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
 }
 
 .vaultdav-status-error {
@@ -333,9 +391,13 @@
     cursor: pointer;
 }
 
+.vaultdav-status-error:hover {
+    text-decoration: underline;
+}
+
 .vaultdav-settings-endpoint-row .setting-item-info {
     width: 100%;
-    padding-right: 0;
+    padding-inline-end: 0;
 }
 
 .vaultdav-settings-endpoint-row .setting-item-control {
@@ -345,7 +407,7 @@
 .vaultdav-settings-endpoint-preview {
     margin-top: var(--size-4-2);
     padding: var(--size-4-2);
-    border: 1px solid var(--background-modifier-border);
+    border: var(--border-width) solid var(--background-modifier-border);
     border-radius: var(--radius-s);
     background-color: var(--background-primary);
     font-family: var(--font-monospace);
@@ -361,7 +423,7 @@
     color: var(--text-muted);
     user-select: none;
     -webkit-user-select: none;
-    word-break: break-word;
+    overflow-wrap: break-word;
 }
 
 .vaultdav-settings-endpoint-preview.is-error {
@@ -370,7 +432,7 @@
     color: var(--text-error);
     user-select: none;
     -webkit-user-select: none;
-    word-break: break-word;
+    overflow-wrap: break-word;
 }
 
 @container (min-width: 680px) {
@@ -380,5 +442,23 @@
 
     .vaultdav-log-run-list {
         max-height: 60vh;
+    }
+}
+
+@media (pointer: coarse) {
+    .vaultdav-log-toolbar button,
+    .vaultdav-log-mini-btn,
+    .vaultdav-log-chip {
+        min-height: 36px;
+        padding: var(--size-4-1) var(--size-4-3);
+    }
+
+    .vaultdav-log-run-item {
+        min-height: 44px;
+        padding: var(--size-4-2);
+    }
+
+    .vaultdav-log-run-item.is-selected {
+        padding-inline-start: calc(var(--size-4-2) - 3px + var(--border-width));
     }
 }

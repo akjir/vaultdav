@@ -5,11 +5,11 @@ description: Executes the test-driven development (TDD), build, verification loo
 
 # VaultDAV Development Workflow
 
-Execute this closed-loop workflow for all code changes in `src/`, `styles.css`, `scripts/`, and `tests/`. Always activate and enforce **`typescript-standards`** (`.agents/skills/typescript-standards/SKILL.md`) for `.ts`/`.mjs` work and **`css-standards`** (`.agents/skills/css-standards/SKILL.md`) for `styles.css` work.
+Execute this closed-loop workflow for all code changes in `src/`, `styles.css`, `scripts/`, and `tests/`. Always activate and enforce **`typescript-standards`** (`.agents/skills/typescript-standards/SKILL.md`) for `.ts`/`.mjs` work and **`css-standards`** (`.agents/skills/css-standards/SKILL.md`) for `styles.css` and UI class work.
 
 ## 1. Pre-Flight Check
 1. Verify all target files against `AGENTS.md`, `typescript-standards`, and `css-standards`.
-2. If the task changes architecture or adds complex logic, verify whether an approved proposal exists in `.agents/proposals/` (run `/verify-proposal <filepath>` on `Draft` proposals before requesting approval).
+2. If the task changes architecture or adds complex logic, check `.agents/proposals/BOARD.md` for an approved proposal (run `/verify-proposal <filepath>` on `Draft` proposals before requesting approval).
 
 ## 2. Test-Driven Development (TDD) Loop
 Execute changes autonomously in this strict sequence until all checks pass with zero regressions:

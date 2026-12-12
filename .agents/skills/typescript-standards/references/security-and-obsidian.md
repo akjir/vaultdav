@@ -4,8 +4,8 @@ Details for Section 3 of [SKILL.md](../SKILL.md).
 
 ## 1. DOM XSS, Dynamic Code and Obsidian DOM Builders (`P-NO-INNER-HTML`, `P-NO-DYNAMIC-CODE`)
 - Forbid `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `document.writeln`, `iframe.srcdoc`, and `Range.createContextualFragment` everywhere in `src/`.
-- Build UI exclusively with Obsidian helpers (`containerEl.empty()`, `createEl()`, `createDiv()`, `createSpan()`, `setText()`, `addClass()`, `toggleClass()`) and `addEventListener` / `registerDomEvent` (zero inline `on*` attributes).
-- Never assign inline styles (`el.style.* = ...`, `setAttribute("style", ...)`, `setAttr("style", ...)`); toggle classes declared in `styles.css` instead (`no-static-styles-assignment`).
+- Build UI exclusively with Obsidian helpers (`containerEl.empty()`, `createEl()`, `createDiv()`, `createSpan()`, `setText()`), `classList` (or `addClass()`/`toggleClass()`), and `addEventListener` / `registerDomEvent` (zero inline `on*` attributes).
+- Never assign static inline styles (`el.style.* = ...`, `el.style.setProperty(...)`, `el.style.cssText`, `setAttribute("style", ...)`, `setAttr("style", ...)`, `setCssStyles(...)`); toggle classes declared in `styles.css` instead (`no-static-styles-assignment`).
 - Forbid `eval()`, `new Function()`, and string arguments to `window.setTimeout()` / `window.setInterval()`. Validate every `JSON.parse()` payload for object shape, field types, and numeric/string bounds before trusting it.
 - Treat untrusted XML and SVG as hostile: parse WebDAV `207 Multi-Status` XML strictly via native `DOMParser` (`"application/xml"`), inspect parser errors, and never attach parsed XML nodes directly into the active HTML DOM.
 

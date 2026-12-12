@@ -530,6 +530,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         );
         this.statusBarItem = this.addStatusBarItem() ?? null;
         if (this.statusBarItem !== null) {
+            this.statusBarItem.classList.add("vaultdav-status");
             this.registerDomEvent(this.statusBarItem, "click", (): void => {
                 void this.openSyncLogView();
             });
@@ -706,9 +707,13 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             return;
         }
         this.statusBarItem.classList.remove("vaultdav-status-error");
-        this.statusBarItem.removeAttribute("title");
         const safeText: string =
             message === "" ? "" : redactSensitiveText(message);
+        if (safeText === "") {
+            this.statusBarItem.removeAttribute("title");
+        } else {
+            this.statusBarItem.setAttribute("title", "Open sync log");
+        }
         if (typeof this.statusBarItem.setText === "function") {
             this.statusBarItem.setText(safeText);
         } else {
