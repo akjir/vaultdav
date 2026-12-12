@@ -6,6 +6,21 @@ export interface ActiveConflictItem {
     timestampUtc: string;
 }
 
+export interface AutoSyncEligibility {
+    allowed: boolean;
+    reason: string;
+}
+
+export type AutoSyncEligibilitySettings = Pick<
+    VaultDavSettings,
+    "pauseAutoSyncOnLowBattery" | "syncOnlyOnWifi"
+>;
+
+export interface BatteryManagerLike {
+    readonly charging: boolean;
+    readonly level: number;
+}
+
 export interface CompiledIgnoreRule {
     readonly anchored: boolean;
     readonly segments: ReadonlyArray<string>;
@@ -88,6 +103,17 @@ export interface MassDeletionSummary {
 export interface MultiStatusResult {
     items: RemoteItem[];
     self: RemoteItem | null;
+}
+
+export interface NavigatorEnvironmentLike {
+    readonly connection?: NetworkInformationLike;
+    getBattery?: () => Promise<BatteryManagerLike>;
+    readonly onLine?: boolean;
+}
+
+export interface NetworkInformationLike {
+    readonly saveData?: boolean;
+    readonly type?: string;
 }
 
 export interface ProgressReporter {
@@ -251,10 +277,12 @@ export interface VaultDavSettings {
     ignorePatterns: string;
     massDeleteFileThreshold: number;
     massDeletePercentThreshold: number;
+    pauseAutoSyncOnLowBattery: boolean;
     realtimeDebounceSeconds: number;
     remoteBaseDir: string;
     syncInterval: number;
     syncLogRetentionDays: number;
+    syncOnlyOnWifi: boolean;
     url: string;
     username: string;
 }

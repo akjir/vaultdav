@@ -772,7 +772,18 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain(
             "Synchronization aborted by mass deletion safety guard."
         );
+        expect(extractedLiterals).toContain("Mobile and network");
+        expect(extractedLiterals).toContain(
+            "Pause auto-sync on cellular or metered networks"
+        );
+        expect(extractedLiterals).toContain(
+            "Skip automatic background and real-time sync when connected to a cellular, metered, or data-saver network."
+        );
+        expect(extractedLiterals).toContain("Pause auto-sync on low battery");
+        expect(extractedLiterals).toContain(
+            "Skip automatic background and real-time sync when the device is discharging at or below 15% battery or data saver is active."
+        );
         expect(extractedLiterals).toContain("Enter username");
-        expect(extractedLiterals.length).toBeGreaterThanOrEqual(50);
+        expect(extractedLiterals.length).toBeGreaterThanOrEqual(55);
     });
 });

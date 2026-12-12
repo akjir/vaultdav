@@ -345,10 +345,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -504,10 +506,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -591,10 +595,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -677,10 +683,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -762,10 +770,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -822,10 +832,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -874,10 +886,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -914,10 +928,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -970,10 +986,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -1101,10 +1119,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -1252,10 +1272,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             },
@@ -1335,10 +1357,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -1533,10 +1557,12 @@ describe("SyncEngine delta calculation and execution", () => {
                     ignorePatterns: "",
                     massDeleteFileThreshold: 50,
                     massDeletePercentThreshold: 10,
+                    pauseAutoSyncOnLowBattery: false,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
+                    syncOnlyOnWifi: false,
                     url: "https://cloud.example.com",
                     username: "alice"
                 }
@@ -1614,10 +1640,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -1770,10 +1798,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -1875,10 +1905,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -2041,10 +2073,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -2187,10 +2221,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -2391,10 +2427,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -2535,10 +2573,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -2669,10 +2709,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -2786,10 +2828,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -2987,10 +3031,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -3131,10 +3177,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "VaultB",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -3220,10 +3268,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -3440,10 +3490,12 @@ describe("SyncEngine delta calculation and execution", () => {
                     ignorePatterns: "",
                     massDeleteFileThreshold: 50,
                     massDeletePercentThreshold: 10,
+                    pauseAutoSyncOnLowBattery: false,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "vault",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
+                    syncOnlyOnWifi: false,
                     url: "https://cloud.example.com",
                     username: "alice"
                 }
@@ -3484,10 +3536,12 @@ describe("SyncEngine delta calculation and execution", () => {
                     ignorePatterns: "",
                     massDeleteFileThreshold: 50,
                     massDeletePercentThreshold: 10,
+                    pauseAutoSyncOnLowBattery: false,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
+                    syncOnlyOnWifi: false,
                     url: "https://cloud.example.com",
                     username: "alice"
                 }
@@ -3582,10 +3636,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -3987,10 +4043,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -4262,10 +4320,12 @@ describe("SyncEngine delta calculation and execution", () => {
                     ignorePatterns: "",
                     massDeleteFileThreshold: 50,
                     massDeletePercentThreshold: 10,
+                    pauseAutoSyncOnLowBattery: false,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
+                    syncOnlyOnWifi: false,
                     url: "https://cloud.example.com",
                     username: "alice"
                 }
@@ -4360,10 +4420,12 @@ describe("SyncEngine delta calculation and execution", () => {
                     ignorePatterns: "",
                     massDeleteFileThreshold: 50,
                     massDeletePercentThreshold: 10,
+                    pauseAutoSyncOnLowBattery: false,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "VaultA",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
+                    syncOnlyOnWifi: false,
                     url: "https://cloud.example.com",
                     username: "alice"
                 }
@@ -4576,10 +4638,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -4640,10 +4704,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -4858,10 +4924,12 @@ describe("SyncEngine delta calculation and execution", () => {
                     ignorePatterns: "",
                     massDeleteFileThreshold: 50,
                     massDeletePercentThreshold: 10,
+                    pauseAutoSyncOnLowBattery: false,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
+                    syncOnlyOnWifi: false,
                     url: "https://cloud.example.com",
                     username: "alice"
                 }
@@ -4946,10 +5014,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -5016,10 +5086,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             }
@@ -5094,10 +5166,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -5327,10 +5401,12 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "alice"
             };
@@ -5858,10 +5934,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -6490,10 +6568,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -6724,10 +6804,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -6879,10 +6961,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -7065,10 +7149,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -7351,10 +7437,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -7560,10 +7648,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -7747,10 +7837,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -7919,10 +8011,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "Assets/**\n*.pdf",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -8074,10 +8168,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "Assets/**\n*.conflict-*",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -8313,10 +8409,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "*.tmp",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -8547,10 +8645,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "Ignored/**\nDestDir/*.bin",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -8764,10 +8864,12 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };
@@ -8835,10 +8937,12 @@ describe("Mass deletion safety guard (evaluateMassDeletionRisk, executePlan, run
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice",
             ...overrides
@@ -9963,10 +10067,12 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "V",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
+                syncOnlyOnWifi: false,
                 url: "https://cloud.example.com",
                 username: "u"
             };
@@ -10475,10 +10581,12 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 5,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://cloud.example.com",
             username: "alice"
         };

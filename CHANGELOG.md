@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Add network and power state detection to skip automatic and real-time sync while offline and optionally pause them on cellular, metered, data-saver, or low-battery conditions while keeping manual sync available.
 - Add an interactive conflict resolution strategy with a unified visual diff and merge dialog during manual synchronization, with metadata-only selection for binary or large files and non-interruptive conflict-copy fallback during automatic and real-time syncs.
 - Add a mass deletion safety guard with configurable file-count and percentage thresholds that blocks automatic and real-time syncs fail-closed and prompts for confirmation on manual syncs before deleting files.
 - Add device-local selective sync ignore rules via plugin settings and an optional vault-root ignore file, excluding matched files and folders non-destructively across full and real-time synchronization.

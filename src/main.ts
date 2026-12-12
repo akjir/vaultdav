@@ -22,12 +22,14 @@ import {
     sanitizeIgnorePatterns,
     sanitizeMassDeleteFileThreshold,
     sanitizeMassDeletePercentThreshold,
+    sanitizePauseAutoSyncOnLowBattery,
     sanitizeRealtimeDebounceSeconds,
     sanitizeRemoteBaseDir,
     sanitizeSecretId,
     sanitizeServerUrl,
     sanitizeSyncInterval,
     sanitizeSyncLogRetentionDays,
+    sanitizeSyncOnlyOnWifi,
     sanitizeUsername,
     VaultDavSettingTab
 } from "./settings";
@@ -36,6 +38,7 @@ import { createEmptyRunSummary, SyncHistoryStore } from "./sync/history";
 import { SyncStateStore } from "./sync/state";
 import { VaultWatcher } from "./sync/watcher";
 import {
+    type AutoSyncEligibility,
     type CompiledIgnoreRule,
     type ConflictModalContext,
     type ConflictResolutionDecision,
@@ -80,6 +83,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private activeSyncInterval: number = 0;
     private autoSyncComponent: Component | null = null;
     private historyStore: SyncHistoryStore | null = null;
+    private isCheckingAutoSyncEligibility: boolean = false;
     private isLayoutReady: boolean = false;
     public isSyncing: boolean = false;
     private isUnloaded: boolean = false;
@@ -91,6 +95,29 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private stateStore: SyncStateStore | null = null;
     private statusBarItem: HTMLElement | null = null;
     private syncIntervalId: number | null = null;
+
+    private async awaitAutoSyncEligibility(
+        skipLogPrefix: string
+    ): Promise<boolean> {
+        if (this.isCheckingAutoSyncEligibility) {
+            return false;
+        }
+        this.isCheckingAutoSyncEligibility = true;
+        try {
+            const eligibility: AutoSyncEligibility =
+                await util.checkAutoSyncEligibility(this.settings);
+            if (this.isUnloaded || this.isSyncing) {
+                return false;
+            }
+            if (!eligibility.allowed) {
+                log.debug(`${skipLogPrefix}: ${eligibility.reason}`);
+                return false;
+            }
+            return true;
+        } finally {
+            this.isCheckingAutoSyncEligibility = false;
+        }
+    }
 
     public cancelActiveSync(): void {
         if (
@@ -412,6 +439,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             sanitizeMassDeletePercentThreshold(
                 record.massDeletePercentThreshold
             );
+        const pauseAutoSyncOnLowBattery: boolean =
+            sanitizePauseAutoSyncOnLowBattery(
+                record.pauseAutoSyncOnLowBattery
+            );
         const realtimeDebounceSeconds: number = sanitizeRealtimeDebounceSeconds(
             record.realtimeDebounceSeconds
         );
@@ -422,6 +453,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         const syncInterval: number = sanitizeSyncInterval(record.syncInterval);
         const syncLogRetentionDays: number = sanitizeSyncLogRetentionDays(
             record.syncLogRetentionDays
+        );
+        const syncOnlyOnWifi: boolean = sanitizeSyncOnlyOnWifi(
+            record.syncOnlyOnWifi
         );
         const rawUrl: string = typeof record.url === "string" ? record.url : "";
         const hadEmbeddedUrlCredentials: boolean =
@@ -471,10 +505,12 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             ignorePatterns,
             massDeleteFileThreshold,
             massDeletePercentThreshold,
+            pauseAutoSyncOnLowBattery,
             realtimeDebounceSeconds,
             remoteBaseDir,
             syncInterval,
             syncLogRetentionDays,
+            syncOnlyOnWifi,
             url,
             username
         };
@@ -553,6 +589,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
 
     public async onload(): Promise<void> {
         this.isUnloaded = false;
+        this.isCheckingAutoSyncEligibility = false;
         this.isLayoutReady = false;
         await this.loadSettings();
         if (this.isUnloaded) {
@@ -703,10 +740,14 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             massDeletePercentThreshold: sanitizeMassDeletePercentThreshold(
                 this.settings.massDeletePercentThreshold
             ),
+            pauseAutoSyncOnLowBattery: sanitizePauseAutoSyncOnLowBattery(
+                this.settings.pauseAutoSyncOnLowBattery
+            ),
             realtimeDebounceSeconds: this.settings.realtimeDebounceSeconds,
             remoteBaseDir: this.settings.remoteBaseDir,
             syncInterval: this.settings.syncInterval,
             syncLogRetentionDays: this.settings.syncLogRetentionDays,
+            syncOnlyOnWifi: sanitizeSyncOnlyOnWifi(this.settings.syncOnlyOnWifi),
             url: sanitizeServerUrl(this.settings.url),
             username: this.settings.username
         };
@@ -910,6 +951,22 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         if (this.isSyncing) {
             log.notify("Synchronization is already in progress.");
             return null;
+        }
+        if (trigger === "auto") {
+            const syncEligibility: AutoSyncEligibility | null =
+                util.checkAutoSyncEligibilitySync(this.settings);
+            if (syncEligibility !== null && !syncEligibility.allowed) {
+                log.debug(`Skipping auto-sync: ${syncEligibility.reason}`);
+                return null;
+            }
+            if (syncEligibility === null) {
+                const allowed: boolean = await this.awaitAutoSyncEligibility(
+                    "Skipping auto-sync"
+                );
+                if (!allowed || this.isUnloaded || this.isSyncing) {
+                    return null;
+                }
+            }
         }
         if (!this.hasSecretStorage()) {
             log.notify(
@@ -1177,6 +1234,25 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.isSyncing
         ) {
             return null;
+        }
+        const syncEligibility: AutoSyncEligibility | null =
+            util.checkAutoSyncEligibilitySync(this.settings);
+        if (syncEligibility !== null && !syncEligibility.allowed) {
+            log.debug(`Skipping real-time sync: ${syncEligibility.reason}`);
+            return null;
+        }
+        if (syncEligibility === null) {
+            const allowed: boolean = await this.awaitAutoSyncEligibility(
+                "Skipping real-time sync"
+            );
+            if (
+                !allowed ||
+                this.isUnloaded ||
+                this.isSyncing ||
+                !this.settings.enableRealtimeSync
+            ) {
+                return null;
+            }
         }
         if (!this.hasSecretStorage() || !this.isConfigured()) {
             log.debug("Skipping real-time sync: plugin is not configured.");

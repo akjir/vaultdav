@@ -25,10 +25,12 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
         ignorePatterns: "",
         massDeleteFileThreshold: 50,
         massDeletePercentThreshold: 10,
+        pauseAutoSyncOnLowBattery: false,
         realtimeDebounceSeconds: 5,
         remoteBaseDir: "",
         syncInterval: 0,
         syncLogRetentionDays: 30,
+        syncOnlyOnWifi: false,
         url: "",
         username: ""
     });
@@ -332,6 +334,10 @@ export function sanitizeMassDeletePercentThreshold(value: unknown): number {
     return DEFAULT_SETTINGS.massDeletePercentThreshold;
 }
 
+export function sanitizePauseAutoSyncOnLowBattery(value: unknown): boolean {
+    return value === true;
+}
+
 export function sanitizeRealtimeDebounceSeconds(value: unknown): number {
     if (
         typeof value === "number" &&
@@ -401,6 +407,10 @@ export function sanitizeSyncLogRetentionDays(value: unknown): number {
         return Math.min(MAX_SYNC_LOG_RETENTION_DAYS, Math.floor(value));
     }
     return DEFAULT_SETTINGS.syncLogRetentionDays;
+}
+
+export function sanitizeSyncOnlyOnWifi(value: unknown): boolean {
+    return value === true;
 }
 
 export function sanitizeUsername(value: string): string {
@@ -556,6 +566,8 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 return this.pluginInstance.settings.massDeleteFileThreshold;
             case "massDeletePercentThreshold":
                 return this.pluginInstance.settings.massDeletePercentThreshold;
+            case "pauseAutoSyncOnLowBattery":
+                return this.pluginInstance.settings.pauseAutoSyncOnLowBattery;
             case "realtimeDebounceSeconds":
                 return this.pluginInstance.settings.realtimeDebounceSeconds;
             case "remoteBaseDir":
@@ -564,6 +576,8 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 return this.pluginInstance.settings.syncInterval;
             case "syncLogRetentionDays":
                 return this.pluginInstance.settings.syncLogRetentionDays;
+            case "syncOnlyOnWifi":
+                return this.pluginInstance.settings.syncOnlyOnWifi;
             case "url":
                 return this.pluginInstance.settings.url;
             case "username":
@@ -765,6 +779,31 @@ export class VaultDavSettingTab extends PluginSettingTab {
                     }
                 ],
                 type: "group"
+            },
+            {
+                heading: "Mobile and network",
+                items: [
+                    {
+                        control: {
+                            defaultValue: DEFAULT_SETTINGS.syncOnlyOnWifi,
+                            key: "syncOnlyOnWifi",
+                            type: "toggle"
+                        },
+                        desc: "Skip automatic background and real-time sync when connected to a cellular, metered, or data-saver network.",
+                        name: "Pause auto-sync on cellular or metered networks"
+                    },
+                    {
+                        control: {
+                            defaultValue:
+                                DEFAULT_SETTINGS.pauseAutoSyncOnLowBattery,
+                            key: "pauseAutoSyncOnLowBattery",
+                            type: "toggle"
+                        },
+                        desc: "Skip automatic background and real-time sync when the device is discharging at or below 15% battery or data saver is active.",
+                        name: "Pause auto-sync on low battery"
+                    }
+                ],
+                type: "group"
             }
         ];
 
@@ -840,6 +879,10 @@ export class VaultDavSettingTab extends PluginSettingTab {
                         parseNumericInput(value)
                     );
                 break;
+            case "pauseAutoSyncOnLowBattery":
+                this.pluginInstance.settings.pauseAutoSyncOnLowBattery =
+                    sanitizePauseAutoSyncOnLowBattery(value);
+                break;
             case "realtimeDebounceSeconds":
                 this.pluginInstance.settings.realtimeDebounceSeconds =
                     sanitizeRealtimeDebounceSeconds(parseNumericInput(value));
@@ -859,6 +902,10 @@ export class VaultDavSettingTab extends PluginSettingTab {
             case "syncLogRetentionDays":
                 this.pluginInstance.settings.syncLogRetentionDays =
                     sanitizeSyncLogRetentionDays(parseNumericInput(value));
+                break;
+            case "syncOnlyOnWifi":
+                this.pluginInstance.settings.syncOnlyOnWifi =
+                    sanitizeSyncOnlyOnWifi(value);
                 break;
             case "url":
                 this.pluginInstance.settings.url = sanitizeServerUrl(

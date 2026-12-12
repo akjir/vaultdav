@@ -17,6 +17,7 @@ import { SyncEngine } from "../src/sync/engine";
 import { createEmptyRunSummary, SyncHistoryStore } from "../src/sync/history";
 import { MAX_PENDING_WATCHER_EVENTS } from "../src/sync/watcher";
 import {
+    type BatteryManagerLike,
     type LocalItem,
     type QueuedVaultEvent,
     type RemoteItem,
@@ -26,6 +27,7 @@ import {
     type VaultDavSettings
 } from "../src/types";
 import { SYNC_LOG_VIEW_TYPE, SyncLogView } from "../src/ui/sync_log_view";
+import { util } from "../src/utilities";
 import { WebDavClient } from "../src/webdav/client";
 import {
     Component as MockComponent,
@@ -97,6 +99,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
 
     afterEach(() => {
         vi.useRealTimers();
+        vi.unstubAllGlobals();
     });
 
     it("falls back safely in loadSettings() when loadData() returns null, primitives, or malformed fields, and migrates legacy plaintext appPassword into SecretStorage", async () => {
@@ -158,10 +161,12 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "https://nc.example.com",
             username: "bob"
         });
@@ -2907,6 +2912,497 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             expect(result?.summary.conflictsKeepBoth).toBe(1);
             expect(result?.summary.conflictsInteractive).toBe(0);
             expect(result?.events[0]?.resolution).toBe("keep_both");
+            plugin.onunload();
+        }
+    });
+
+    it("loads, sanitizes, and persists pauseAutoSyncOnLowBattery and syncOnlyOnWifi in loadSettings() and saveSettings()", async () => {
+        const { plugin } = createTestPlugin();
+        const saveDataSpy = vi
+            .spyOn(plugin, "saveData")
+            .mockResolvedValue(undefined);
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            pauseAutoSyncOnLowBattery: true,
+            syncOnlyOnWifi: true
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.pauseAutoSyncOnLowBattery).toBe(true);
+        expect(plugin.settings.syncOnlyOnWifi).toBe(true);
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            pauseAutoSyncOnLowBattery: "true",
+            syncOnlyOnWifi: 1
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.pauseAutoSyncOnLowBattery).toBe(false);
+        expect(plugin.settings.syncOnlyOnWifi).toBe(false);
+
+        plugin.settings.pauseAutoSyncOnLowBattery = true;
+        plugin.settings.syncOnlyOnWifi = true;
+        await plugin.saveSettings();
+        expect(saveDataSpy).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                pauseAutoSyncOnLowBattery: true,
+                syncOnlyOnWifi: true
+            })
+        );
+
+        (
+            plugin.settings as unknown as {
+                pauseAutoSyncOnLowBattery: unknown;
+                syncOnlyOnWifi: unknown;
+            }
+        ).pauseAutoSyncOnLowBattery = "yes";
+        (
+            plugin.settings as unknown as {
+                pauseAutoSyncOnLowBattery: unknown;
+                syncOnlyOnWifi: unknown;
+            }
+        ).syncOnlyOnWifi = 1;
+        await plugin.saveSettings();
+        expect(saveDataSpy).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                pauseAutoSyncOnLowBattery: false,
+                syncOnlyOnWifi: false
+            })
+        );
+    });
+
+    it("skips automatic and real-time sync quietly on offline, cellular, or low battery while preserving manual sync bypass and status bar errors", async () => {
+        vi.useFakeTimers();
+
+        const createSuccessResult = (): SyncResult => ({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: 1_700_000_000_000,
+            uploaded: 0
+        });
+
+        const vaultListeners: Map<
+            string,
+            Array<(file: TAbstractFile, oldPath?: string) => void>
+        > = new Map();
+        const layoutCallbacks: Array<() => void> = [];
+        const registeredCommands: Command[] = [];
+        const ribbonCallbacks: Map<string, (evt: MouseEvent) => void> =
+            new Map();
+
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        (
+            app as unknown as {
+                vault: {
+                    on: (
+                        name: string,
+                        cb: (file: TAbstractFile, oldPath?: string) => void
+                    ) => EventRef;
+                };
+                workspace: { onLayoutReady: (cb: () => void) => void };
+            }
+        ).vault.on = (
+            name: string,
+            cb: (file: TAbstractFile, oldPath?: string) => void
+        ): EventRef => {
+            const list = vaultListeners.get(name) ?? [];
+            list.push(cb);
+            vaultListeners.set(name, list);
+            return {
+                unload: (): void => undefined
+            } as unknown as EventRef;
+        };
+        (
+            app as unknown as {
+                workspace: { onLayoutReady: (cb: () => void) => void };
+            }
+        ).workspace = {
+            onLayoutReady: (cb: () => void): void => {
+                layoutCallbacks.push(cb);
+            }
+        };
+
+        const statusBarEl: HTMLElement = document.createElement("div");
+        vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+        vi.spyOn(plugin, "addCommand").mockImplementation(
+            (command: Command): Command => {
+                registeredCommands.push(command);
+                return command;
+            }
+        );
+        vi.spyOn(plugin, "addRibbonIcon").mockImplementation(
+            (
+                _icon: string,
+                title: string,
+                callback: (evt: MouseEvent) => void
+            ): HTMLElement => {
+                ribbonCallbacks.set(title, callback);
+                return document.createElement("div");
+            }
+        );
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+            createConfiguredSettings({
+                enableRealtimeSync: true,
+                pauseAutoSyncOnLowBattery: true,
+                realtimeDebounceSeconds: 1,
+                syncInterval: 1,
+                syncOnlyOnWifi: true
+            })
+        );
+
+        const debugSpy = vi
+            .spyOn(log, "debug")
+            .mockImplementation((): void => undefined);
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const recordRunSpy = vi
+            .spyOn(SyncHistoryStore.prototype, "recordRun")
+            .mockResolvedValue([]);
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockResolvedValue(createSuccessResult());
+        const runTargetedSpy = vi
+            .spyOn(SyncEngine.prototype, "runTargetedSync")
+            .mockResolvedValue(createSuccessResult());
+
+        await plugin.onload();
+        layoutCallbacks[0]?.();
+
+        // Seed an existing error status bar indicator that quiet skips must NOT overwrite
+        statusBarEl.textContent = "VaultDAV: 1 sync error";
+        statusBarEl.classList.add("vaultdav-status-error");
+        statusBarEl.setAttribute("title", "Open sync log");
+
+        const sampleEvents: QueuedVaultEvent[] = [
+            {
+                isDirectory: false,
+                path: "Notes/a.md",
+                timestamp: 1_700_000_000_000,
+                type: "modify"
+            }
+        ];
+
+        // 1. Offline blocks scheduled interval, triggerSync("auto"), triggerTargetedSync, and watcher overflow quietly
+        vi.stubGlobal("navigator", { onLine: false });
+        expect(await plugin.triggerSync("auto")).toBeNull();
+        expect(await plugin.triggerTargetedSync(sampleEvents)).toBeNull();
+
+        // Scheduled interval tick skips quietly
+        await vi.advanceTimersByTimeAsync(60_000);
+        // Overflow fallback triggers triggerSync("auto") which skips quietly
+        for (let i: number = 0; i <= MAX_PENDING_WATCHER_EVENTS; i += 1) {
+            const file: MockTFile = new MockTFile();
+            file.path = `Notes/overflow-${i}.md`;
+            for (const listener of vaultListeners.get("modify") ?? []) {
+                listener(file as unknown as TAbstractFile);
+            }
+        }
+        await vi.advanceTimersByTimeAsync(1_000);
+
+        expect(runSyncSpy).not.toHaveBeenCalled();
+        expect(runTargetedSpy).not.toHaveBeenCalled();
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(recordRunSpy).not.toHaveBeenCalled();
+        expect(statusBarEl.textContent).toBe("VaultDAV: 1 sync error");
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            true
+        );
+        expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
+        expect(debugSpy).toHaveBeenCalledWith(
+            "Skipping auto-sync: Device is offline"
+        );
+        expect(debugSpy).toHaveBeenCalledWith(
+            "Skipping real-time sync: Device is offline"
+        );
+
+        // 2. Cellular network with syncOnlyOnWifi skips auto and real-time sync quietly
+        debugSpy.mockClear();
+        vi.stubGlobal("navigator", {
+            connection: { type: "cellular" },
+            onLine: true
+        });
+        expect(await plugin.triggerSync("auto")).toBeNull();
+        expect(await plugin.triggerTargetedSync(sampleEvents)).toBeNull();
+        expect(runSyncSpy).not.toHaveBeenCalled();
+        expect(runTargetedSpy).not.toHaveBeenCalled();
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(recordRunSpy).not.toHaveBeenCalled();
+        expect(statusBarEl.textContent).toBe("VaultDAV: 1 sync error");
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            true
+        );
+        expect(debugSpy).toHaveBeenCalledWith(
+            "Skipping auto-sync: Network connection is cellular"
+        );
+        expect(debugSpy).toHaveBeenCalledWith(
+            "Skipping real-time sync: Network connection is cellular"
+        );
+
+        // 3. Low battery skips auto and real-time sync quietly
+        debugSpy.mockClear();
+        vi.stubGlobal("navigator", {
+            connection: { type: "wifi" },
+            getBattery: async (): Promise<BatteryManagerLike> => ({
+                charging: false,
+                level: 0.1
+            }),
+            onLine: true
+        });
+        expect(await plugin.triggerSync("auto")).toBeNull();
+        expect(await plugin.triggerTargetedSync(sampleEvents)).toBeNull();
+        expect(runSyncSpy).not.toHaveBeenCalled();
+        expect(runTargetedSpy).not.toHaveBeenCalled();
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(recordRunSpy).not.toHaveBeenCalled();
+        expect(statusBarEl.textContent).toBe("VaultDAV: 1 sync error");
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            true
+        );
+        expect(debugSpy).toHaveBeenCalledWith(
+            "Skipping auto-sync: Battery level is low"
+        );
+        expect(debugSpy).toHaveBeenCalledWith(
+            "Skipping real-time sync: Battery level is low"
+        );
+
+        // 4. Manual sync (direct, command, ribbon icon) completely bypasses eligibility checks even when offline/cellular/low battery
+        const syncEligibilitySpy = vi.spyOn(
+            util,
+            "checkAutoSyncEligibilitySync"
+        );
+        const asyncEligibilitySpy = vi.spyOn(util, "checkAutoSyncEligibility");
+
+        vi.stubGlobal("navigator", {
+            connection: { saveData: true, type: "cellular" },
+            getBattery: async (): Promise<BatteryManagerLike> => ({
+                charging: false,
+                level: 0.05
+            }),
+            onLine: false
+        });
+
+        const directManualResult: SyncResult | null =
+            await plugin.triggerSync("manual");
+        expect(directManualResult).not.toBeNull();
+        expect(runSyncSpy).toHaveBeenCalledTimes(1);
+
+        const syncNowCmd: Command | undefined = registeredCommands.find(
+            (command: Command): boolean => command.id === "sync-now"
+        );
+        expect(syncNowCmd?.callback).toBeDefined();
+        syncNowCmd?.callback?.();
+        await vi.waitFor(() => {
+            expect(runSyncSpy).toHaveBeenCalledTimes(2);
+            expect(plugin.isSyncing).toBe(false);
+        });
+
+        const ribbonSyncCallback: ((evt: MouseEvent) => void) | undefined =
+            ribbonCallbacks.get("Synchronize with Nextcloud");
+        expect(ribbonSyncCallback).toBeDefined();
+        ribbonSyncCallback?.(new MouseEvent("click"));
+        await vi.waitFor(() => {
+            expect(runSyncSpy).toHaveBeenCalledTimes(3);
+            expect(plugin.isSyncing).toBe(false);
+        });
+
+        expect(syncEligibilitySpy).not.toHaveBeenCalled();
+        expect(asyncEligibilitySpy).not.toHaveBeenCalled();
+
+        plugin.onunload();
+    });
+
+    it("preserves synchronous start when no async battery probe is needed and enforces post-await race guards during pending battery probes", async () => {
+        const createSuccessResult = (): SyncResult => ({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: 1_700_000_000_000,
+            uploaded: 0
+        });
+        const sampleEvents: QueuedVaultEvent[] = [
+            {
+                isDirectory: false,
+                path: "Notes/a.md",
+                timestamp: 1_700_000_000_000,
+                type: "modify"
+            }
+        ];
+
+        const createLoadedPlugin = async (
+            overrides: Partial<VaultDavSettings> = {}
+        ): Promise<VaultDavPlugin> => {
+            const { plugin, secretStorage } = createTestPlugin();
+            secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+            vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+                createConfiguredSettings({
+                    enableRealtimeSync: true,
+                    pauseAutoSyncOnLowBattery: true,
+                    ...overrides
+                })
+            );
+            await plugin.onload();
+            return plugin;
+        };
+
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+
+        // 1. Synchronous start (isSyncing === true before any await) when no async battery probe is required
+        {
+            vi.stubGlobal("navigator", { onLine: true });
+            const plugin: VaultDavPlugin = await createLoadedPlugin({
+                pauseAutoSyncOnLowBattery: false
+            });
+            let resolveAutoSync: (result: SyncResult) => void = (): void =>
+                undefined;
+            vi.spyOn(SyncEngine.prototype, "runSync").mockImplementationOnce(
+                (): Promise<SyncResult> =>
+                    new Promise<SyncResult>((resolve) => {
+                        resolveAutoSync = resolve;
+                    })
+            );
+            const autoPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("auto");
+            expect(plugin.isSyncing).toBe(true);
+            resolveAutoSync(createSuccessResult());
+            expect(await autoPromise).not.toBeNull();
+            expect(plugin.isSyncing).toBe(false);
+
+            let resolveTargetedSync: (result: SyncResult) => void = (): void =>
+                undefined;
+            vi.spyOn(
+                SyncEngine.prototype,
+                "runTargetedSync"
+            ).mockImplementationOnce(
+                (): Promise<SyncResult> =>
+                    new Promise<SyncResult>((resolve) => {
+                        resolveTargetedSync = resolve;
+                    })
+            );
+            const targetedPromise: Promise<SyncResult | null> =
+                plugin.triggerTargetedSync(sampleEvents);
+            expect(plugin.isSyncing).toBe(true);
+            resolveTargetedSync(createSuccessResult());
+            expect(await targetedPromise).not.toBeNull();
+            expect(plugin.isSyncing).toBe(false);
+            plugin.onunload();
+        }
+
+        // 2. Overlapping auto/real-time triggers during a pending getBattery() do not spawn duplicate probes,
+        //    and a concurrent manual sync starts immediately while aborting the pending auto trigger after probe resolves
+        {
+            let resolveBattery: (battery: BatteryManagerLike) => void =
+                (): void => undefined;
+            const getBatterySpy = vi.fn(
+                (): Promise<BatteryManagerLike> =>
+                    new Promise<BatteryManagerLike>((resolve) => {
+                        resolveBattery = resolve;
+                    })
+            );
+            vi.stubGlobal("navigator", {
+                getBattery: getBatterySpy,
+                onLine: true
+            });
+
+            const plugin: VaultDavPlugin = await createLoadedPlugin();
+            let resolveManualSync: (result: SyncResult) => void = (): void =>
+                undefined;
+            const runSyncSpy = vi
+                .spyOn(SyncEngine.prototype, "runSync")
+                .mockImplementation(
+                    (): Promise<SyncResult> =>
+                        new Promise<SyncResult>((resolve) => {
+                            resolveManualSync = resolve;
+                        })
+                );
+            const runTargetedSpy = vi
+                .spyOn(SyncEngine.prototype, "runTargetedSync")
+                .mockResolvedValue(createSuccessResult());
+
+            const autoProbePromise: Promise<SyncResult | null> =
+                plugin.triggerSync("auto");
+            expect(getBatterySpy).toHaveBeenCalledTimes(1);
+            expect(plugin.isSyncing).toBe(false);
+
+            // Second overlapping auto and real-time triggers skip immediately without a second probe
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(await plugin.triggerTargetedSync(sampleEvents)).toBeNull();
+            expect(getBatterySpy).toHaveBeenCalledTimes(1);
+
+            // Manual sync is NOT blocked by pending eligibility probe and sets isSyncing synchronously
+            const manualPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("manual");
+            expect(plugin.isSyncing).toBe(true);
+            expect(runSyncSpy).toHaveBeenCalledTimes(1);
+
+            // Battery probe resolves healthy while manual sync is running -> auto sync aborts safely
+            resolveBattery({ charging: true, level: 0.9 });
+            expect(await autoProbePromise).toBeNull();
+            expect(runSyncSpy).toHaveBeenCalledTimes(1);
+            expect(runTargetedSpy).not.toHaveBeenCalled();
+
+            resolveManualSync(createSuccessResult());
+            expect(await manualPromise).not.toBeNull();
+            plugin.onunload();
+        }
+
+        // 3. onunload() during pending battery probe prevents auto-sync from starting after probe resolves
+        {
+            let resolveBattery: (battery: BatteryManagerLike) => void =
+                (): void => undefined;
+            vi.stubGlobal("navigator", {
+                getBattery: (): Promise<BatteryManagerLike> =>
+                    new Promise<BatteryManagerLike>((resolve) => {
+                        resolveBattery = resolve;
+                    }),
+                onLine: true
+            });
+
+            const plugin: VaultDavPlugin = await createLoadedPlugin();
+            const runSyncSpy = vi
+                .spyOn(SyncEngine.prototype, "runSync")
+                .mockResolvedValue(createSuccessResult());
+
+            const autoPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("auto");
+            plugin.onunload();
+            resolveBattery({ charging: true, level: 1 });
+            expect(await autoPromise).toBeNull();
+            expect(runSyncSpy).not.toHaveBeenCalled();
+        }
+
+        // 4. Disabling enableRealtimeSync during pending battery probe prevents targeted sync from starting
+        {
+            let resolveBattery: (battery: BatteryManagerLike) => void =
+                (): void => undefined;
+            vi.stubGlobal("navigator", {
+                getBattery: (): Promise<BatteryManagerLike> =>
+                    new Promise<BatteryManagerLike>((resolve) => {
+                        resolveBattery = resolve;
+                    }),
+                onLine: true
+            });
+
+            const plugin: VaultDavPlugin = await createLoadedPlugin();
+            const runTargetedSpy = vi
+                .spyOn(SyncEngine.prototype, "runTargetedSync")
+                .mockResolvedValue(createSuccessResult());
+
+            const targetedPromise: Promise<SyncResult | null> =
+                plugin.triggerTargetedSync(sampleEvents);
+            plugin.settings.enableRealtimeSync = false;
+            resolveBattery({ charging: true, level: 1 });
+            expect(await targetedPromise).toBeNull();
+            expect(runTargetedSpy).not.toHaveBeenCalled();
             plugin.onunload();
         }
     });

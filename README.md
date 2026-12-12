@@ -40,6 +40,8 @@ Bidirectional Nextcloud WebDAV sync for Obsidian on Desktop, Android, and iOS. R
 | Ignore patterns | Newline-separated glob patterns or folder paths to exclude from synchronization on this device (for example, `assets/**` or `*.pdf`). |
 | Mass deletion file threshold | Warn before deleting at least this many files in a single sync (`0` to `10000`, default `50`; `0` disables). |
 | Mass deletion percentage threshold | Warn before deleting at least this percentage of tracked files in a single sync (`0` to `100`, default `10`; `0` disables). |
+| Pause auto-sync on cellular or metered networks | Skip automatic background and real-time sync when connected to a cellular, metered, or data-saver network (disabled by default). |
+| Pause auto-sync on low battery | Skip automatic background and real-time sync when the device is discharging at or below 15% battery or data saver is active (disabled by default). |
 
 ## Commands
 
@@ -58,6 +60,7 @@ On desktop, the status bar displays live transfer progress and stays clickable w
 - Transfers files as binary data, using Nextcloud chunked uploads above the configured threshold and parallel range downloads for files larger than 5 MB.
 - Resolves identical concurrent edits without creating copies. For differing edits, `Keep both` creates a `.conflict-*` copy, `Newest wins` keeps the newer file, and `Ask me (visual diff)` opens a unified diff and merge modal during manual syncs (with metadata-only selection for binary, >1 MB, or >5000-line files, and non-interruptive `Keep both` fallback during automatic background and real-time syncs).
 - Supports optional real-time sync (disabled by default) that coalesces rapid local edits, renames, and deletions and syncs only changed paths after the configured debounce delay, falling back to a full sync on large bursts.
+- Skips scheduled background and real-time syncs quietly while offline, and optionally pauses them on cellular, metered, data-saver, or low-battery conditions (failing open on platforms such as iOS/WebKit where network-type or battery APIs are unavailable), while keeping manual sync available at all times.
 - Protects against accidental bulk deletions via configurable file-count and percentage thresholds (percentage checks require at least 10 tracked files). Automatic background and real-time syncs abort fail-closed without deleting files when a threshold is reached, while manual syncs pause before applying changes and prompt for confirmation.
 - Supports graceful cancellation mid-sync or on plugin unload, preserving completed transfers in sync state, cleaning up incomplete chunked upload staging folders, and recording a `Cancelled` run in sync history.
 - Stores sync state and history per device under `<config-dir>/plugins/vaultdav/` (`sync-state.json` and `sync-history.json`). History is pruned automatically by age, run count, and a 1 MB size limit.

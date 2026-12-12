@@ -29,9 +29,11 @@ import {
     sanitizeIgnorePatterns,
     sanitizeMassDeleteFileThreshold,
     sanitizeMassDeletePercentThreshold,
+    sanitizePauseAutoSyncOnLowBattery,
     sanitizeRealtimeDebounceSeconds,
     sanitizeSecretId,
     sanitizeServerUrl,
+    sanitizeSyncOnlyOnWifi,
     VaultDavSettingTab
 } from "../src/settings";
 import { MAX_IGNORE_FILE_BYTES } from "../src/utilities";
@@ -139,10 +141,12 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             "ignorePatterns",
             "massDeleteFileThreshold",
             "massDeletePercentThreshold",
+            "pauseAutoSyncOnLowBattery",
             "realtimeDebounceSeconds",
             "remoteBaseDir",
             "syncInterval",
             "syncLogRetentionDays",
+            "syncOnlyOnWifi",
             "url",
             "username"
         ]);
@@ -155,10 +159,12 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
             url: "",
             username: ""
         });
@@ -174,7 +180,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
 
         const { cleanups, groups } = renderDeclarativeTab(tab);
-        expect(groups.length).toBe(4);
+        expect(groups.length).toBe(5);
         expect(
             groups.map((group: SettingDefinitionGroup) => ({
                 heading: group.heading ?? "",
@@ -217,6 +223,14 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                     "Ignore patterns",
                     "Mass deletion file threshold",
                     "Mass deletion percentage threshold"
+                ],
+                type: "group"
+            },
+            {
+                heading: "Mobile and network",
+                names: [
+                    "Pause auto-sync on cellular or metered networks",
+                    "Pause auto-sync on low battery"
                 ],
                 type: "group"
             }
@@ -457,6 +471,28 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             desc: "Warn before deleting at least this percentage of tracked files in a single sync (0 to disable).",
             name: "Mass deletion percentage threshold"
         });
+
+        const mobileNetworkItems = groups[4]?.items ?? [];
+        expect(mobileNetworkItems).toEqual([
+            {
+                control: {
+                    defaultValue: false,
+                    key: "syncOnlyOnWifi",
+                    type: "toggle"
+                },
+                desc: "Skip automatic background and real-time sync when connected to a cellular, metered, or data-saver network.",
+                name: "Pause auto-sync on cellular or metered networks"
+            },
+            {
+                control: {
+                    defaultValue: false,
+                    key: "pauseAutoSyncOnLowBattery",
+                    type: "toggle"
+                },
+                desc: "Skip automatic background and real-time sync when the device is discharging at or below 15% battery or data saver is active.",
+                name: "Pause auto-sync on low battery"
+            }
+        ]);
 
         expect(cleanups.length).toBe(4);
         for (const cleanup of cleanups) {
@@ -1195,5 +1231,50 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(sanitizeConflictStrategy(undefined)).toBe("keep_both");
         expect(sanitizeConflictStrategy(123)).toBe("keep_both");
         expect(sanitizeConflictStrategy("__proto__")).toBe("keep_both");
+    });
+
+    it("sanitizes syncOnlyOnWifi and pauseAutoSyncOnLowBattery and persists them via getControlValue/setControlValue", async () => {
+        expect(sanitizeSyncOnlyOnWifi(true)).toBe(true);
+        expect(sanitizeSyncOnlyOnWifi(false)).toBe(false);
+        expect(sanitizeSyncOnlyOnWifi(undefined)).toBe(false);
+        expect(sanitizeSyncOnlyOnWifi(null)).toBe(false);
+        expect(sanitizeSyncOnlyOnWifi("true")).toBe(false);
+        expect(sanitizeSyncOnlyOnWifi(1)).toBe(false);
+        expect(sanitizeSyncOnlyOnWifi({})).toBe(false);
+
+        expect(sanitizePauseAutoSyncOnLowBattery(true)).toBe(true);
+        expect(sanitizePauseAutoSyncOnLowBattery(false)).toBe(false);
+        expect(sanitizePauseAutoSyncOnLowBattery(undefined)).toBe(false);
+        expect(sanitizePauseAutoSyncOnLowBattery(null)).toBe(false);
+        expect(sanitizePauseAutoSyncOnLowBattery("true")).toBe(false);
+        expect(sanitizePauseAutoSyncOnLowBattery(1)).toBe(false);
+        expect(sanitizePauseAutoSyncOnLowBattery({})).toBe(false);
+
+        const { app, plugin } = createTestPlugin();
+        const saveSpy = vi
+            .spyOn(plugin, "saveSettings")
+            .mockResolvedValue(undefined);
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+
+        expect(tab.getControlValue("syncOnlyOnWifi")).toBe(false);
+        expect(tab.getControlValue("pauseAutoSyncOnLowBattery")).toBe(false);
+
+        await tab.setControlValue("syncOnlyOnWifi", true);
+        expect(plugin.settings.syncOnlyOnWifi).toBe(true);
+        expect(tab.getControlValue("syncOnlyOnWifi")).toBe(true);
+
+        await tab.setControlValue("syncOnlyOnWifi", "true");
+        expect(plugin.settings.syncOnlyOnWifi).toBe(false);
+        expect(tab.getControlValue("syncOnlyOnWifi")).toBe(false);
+
+        await tab.setControlValue("pauseAutoSyncOnLowBattery", true);
+        expect(plugin.settings.pauseAutoSyncOnLowBattery).toBe(true);
+        expect(tab.getControlValue("pauseAutoSyncOnLowBattery")).toBe(true);
+
+        await tab.setControlValue("pauseAutoSyncOnLowBattery", 1);
+        expect(plugin.settings.pauseAutoSyncOnLowBattery).toBe(false);
+        expect(tab.getControlValue("pauseAutoSyncOnLowBattery")).toBe(false);
+
+        expect(saveSpy).toHaveBeenCalledTimes(4);
     });
 });

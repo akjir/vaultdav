@@ -1,13 +1,21 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
 import {
+    type AutoSyncEligibility,
+    type AutoSyncEligibilitySettings,
+    type BatteryManagerLike,
     type CompiledIgnoreRule,
     isSyncCancelledError,
+    type NavigatorEnvironmentLike,
     SyncCancelledError
 } from "../src/types";
 import {
+    checkAutoSyncEligibility,
+    checkAutoSyncEligibilitySync,
     compileIgnorePatterns,
     computeIgnoreRulesSignature,
+    LOW_BATTERY_THRESHOLD,
+    MAX_BATTERY_PROBE_TIMEOUT_MS,
     MAX_FILE_SIZE_BYTES,
     MAX_IGNORE_COMPILE_WARNINGS,
     MAX_IGNORE_FILE_BYTES,
@@ -1670,5 +1678,450 @@ describe("utilities and logging", () => {
         expect(util.isExcludedPath("Thumbs.db", "custom-config", emptyMatchers)).toBe(true);
         expect(util.isExcludedPath("desktop.ini", "custom-config", emptyMatchers)).toBe(true);
         expect(util.isExcludedPath("Notes/hello.md", "custom-config", emptyMatchers)).toBe(false);
+    });
+});
+
+describe("auto-sync network and battery eligibility probes", () => {
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+    });
+
+    it("exports thresholds and eligibility helpers directly and on the util facade", () => {
+        expect(LOW_BATTERY_THRESHOLD).toBe(0.15);
+        expect(MAX_BATTERY_PROBE_TIMEOUT_MS).toBe(2000);
+        expect(util.LOW_BATTERY_THRESHOLD).toBe(LOW_BATTERY_THRESHOLD);
+        expect(util.MAX_BATTERY_PROBE_TIMEOUT_MS).toBe(
+            MAX_BATTERY_PROBE_TIMEOUT_MS
+        );
+        expect(util.checkAutoSyncEligibility).toBe(checkAutoSyncEligibility);
+        expect(util.checkAutoSyncEligibilitySync).toBe(
+            checkAutoSyncEligibilitySync
+        );
+    });
+
+    it("blocks automatic sync when offline even when both toggles are disabled", async () => {
+        const disabledSettings: AutoSyncEligibilitySettings = {
+            pauseAutoSyncOnLowBattery: false,
+            syncOnlyOnWifi: false
+        };
+        const offlineNav: NavigatorEnvironmentLike = { onLine: false };
+        const expected: AutoSyncEligibility = {
+            allowed: false,
+            reason: "Device is offline"
+        };
+
+        expect(
+            checkAutoSyncEligibilitySync(disabledSettings, offlineNav)
+        ).toEqual(expected);
+        expect(
+            await checkAutoSyncEligibility(disabledSettings, offlineNav)
+        ).toEqual(expected);
+    });
+
+    it("allows automatic sync synchronously when both toggles are disabled and device is not offline", async () => {
+        const disabledSettings: AutoSyncEligibilitySettings = {
+            pauseAutoSyncOnLowBattery: false,
+            syncOnlyOnWifi: false
+        };
+        const getBatterySpy = vi.fn(
+            async (): Promise<BatteryManagerLike> => ({
+                charging: false,
+                level: 0.02
+            })
+        );
+        const nav: NavigatorEnvironmentLike = {
+            connection: { saveData: true, type: "cellular" },
+            getBattery: getBatterySpy,
+            onLine: true
+        };
+        const expected: AutoSyncEligibility = { allowed: true, reason: "" };
+
+        expect(checkAutoSyncEligibilitySync(disabledSettings, nav)).toEqual(
+            expected
+        );
+        expect(await checkAutoSyncEligibility(disabledSettings, nav)).toEqual(
+            expected
+        );
+        expect(getBatterySpy).not.toHaveBeenCalled();
+
+        const unknownOnlineNav: NavigatorEnvironmentLike = {};
+        expect(
+            checkAutoSyncEligibilitySync(disabledSettings, unknownOnlineNav)
+        ).toEqual(expected);
+    });
+
+    it("enforces syncOnlyOnWifi across metered types, whitespace/case variants, saveData, and iOS/WebKit fallback", async () => {
+        const wifiOnlySettings: AutoSyncEligibilitySettings = {
+            pauseAutoSyncOnLowBattery: false,
+            syncOnlyOnWifi: true
+        };
+
+        for (const meteredType of ["bluetooth", "cellular", "none", "wimax"]) {
+            const nav: NavigatorEnvironmentLike = {
+                connection: { type: meteredType },
+                onLine: true
+            };
+            const expected: AutoSyncEligibility = {
+                allowed: false,
+                reason: `Network connection is ${meteredType}`
+            };
+            expect(
+                checkAutoSyncEligibilitySync(wifiOnlySettings, nav),
+                `sync meteredType=${meteredType}`
+            ).toEqual(expected);
+            expect(
+                await checkAutoSyncEligibility(wifiOnlySettings, nav),
+                `async meteredType=${meteredType}`
+            ).toEqual(expected);
+        }
+
+        expect(
+            checkAutoSyncEligibilitySync(wifiOnlySettings, {
+                connection: { type: " CELLULAR " },
+                onLine: true
+            })
+        ).toEqual({
+            allowed: false,
+            reason: "Network connection is cellular"
+        });
+        expect(
+            checkAutoSyncEligibilitySync(wifiOnlySettings, {
+                connection: { type: "\tWiMax\n" },
+                onLine: true
+            })
+        ).toEqual({
+            allowed: false,
+            reason: "Network connection is wimax"
+        });
+
+        expect(
+            checkAutoSyncEligibilitySync(wifiOnlySettings, {
+                connection: { saveData: true, type: "wifi" },
+                onLine: true
+            })
+        ).toEqual({
+            allowed: false,
+            reason: "Data saver mode is active"
+        });
+        expect(
+            checkAutoSyncEligibilitySync(wifiOnlySettings, {
+                connection: { saveData: true },
+                onLine: true
+            })
+        ).toEqual({
+            allowed: false,
+            reason: "Data saver mode is active"
+        });
+
+        for (const allowedType of [
+            "wifi",
+            "WIFI",
+            "ethernet",
+            "unknown",
+            "other",
+            "",
+            undefined
+        ]) {
+            const nav: NavigatorEnvironmentLike = {
+                connection:
+                    allowedType === undefined ? {} : { type: allowedType },
+                onLine: true
+            };
+            expect(
+                checkAutoSyncEligibilitySync(wifiOnlySettings, nav),
+                `allowedType=${String(allowedType)}`
+            ).toEqual({ allowed: true, reason: "" });
+        }
+
+        // iOS / WebKit fallback when navigator.connection is absent
+        const webkitNav: NavigatorEnvironmentLike = { onLine: true };
+        expect(checkAutoSyncEligibilitySync(wifiOnlySettings, webkitNav)).toEqual(
+            { allowed: true, reason: "" }
+        );
+        expect(
+            await checkAutoSyncEligibility(wifiOnlySettings, webkitNav)
+        ).toEqual({ allowed: true, reason: "" });
+    });
+
+    it("enforces pauseAutoSyncOnLowBattery for data saver, discharging thresholds, charging, and this-binding", async () => {
+        const batterySettings: AutoSyncEligibilitySettings = {
+            pauseAutoSyncOnLowBattery: true,
+            syncOnlyOnWifi: false
+        };
+
+        // saveData blocks synchronously without invoking getBattery
+        const getBatteryUnused = vi.fn(
+            async (): Promise<BatteryManagerLike> => ({
+                charging: true,
+                level: 1
+            })
+        );
+        expect(
+            checkAutoSyncEligibilitySync(batterySettings, {
+                connection: { saveData: true },
+                getBattery: getBatteryUnused,
+                onLine: true
+            })
+        ).toEqual({
+            allowed: false,
+            reason: "Data saver mode is active"
+        });
+        expect(getBatteryUnused).not.toHaveBeenCalled();
+
+        // Missing getBattery resolves synchronously (iOS / WebKit fallback)
+        expect(
+            checkAutoSyncEligibilitySync(batterySettings, { onLine: true })
+        ).toEqual({ allowed: true, reason: "" });
+        expect(
+            await checkAutoSyncEligibility(batterySettings, { onLine: true })
+        ).toEqual({ allowed: true, reason: "" });
+
+        // Present getBattery returns null from sync fast path to request async probe
+        const thisCheckingNav: NavigatorEnvironmentLike = {
+            getBattery: function (
+                this: NavigatorEnvironmentLike
+            ): Promise<BatteryManagerLike> {
+                if (this !== thisCheckingNav) {
+                    throw new TypeError("Illegal invocation");
+                }
+                return Promise.resolve({
+                    charging: false,
+                    level: LOW_BATTERY_THRESHOLD
+                });
+            },
+            onLine: true
+        };
+        expect(
+            checkAutoSyncEligibilitySync(batterySettings, thisCheckingNav)
+        ).toBeNull();
+        expect(
+            await checkAutoSyncEligibility(batterySettings, thisCheckingNav)
+        ).toEqual({
+            allowed: false,
+            reason: "Battery level is low"
+        });
+
+        // Discharging at 0 blocks; discharging at 0.16 allows; charging at 0.05 allows
+        expect(
+            await checkAutoSyncEligibility(batterySettings, {
+                getBattery: async (): Promise<BatteryManagerLike> => ({
+                    charging: false,
+                    level: 0
+                }),
+                onLine: true
+            })
+        ).toEqual({ allowed: false, reason: "Battery level is low" });
+
+        expect(
+            await checkAutoSyncEligibility(batterySettings, {
+                getBattery: async (): Promise<BatteryManagerLike> => ({
+                    charging: false,
+                    level: 0.16
+                }),
+                onLine: true
+            })
+        ).toEqual({ allowed: true, reason: "" });
+
+        expect(
+            await checkAutoSyncEligibility(batterySettings, {
+                getBattery: async (): Promise<BatteryManagerLike> => ({
+                    charging: true,
+                    level: 0.05
+                }),
+                onLine: true
+            })
+        ).toEqual({ allowed: true, reason: "" });
+
+        // Non-Promise synchronous return value from getBattery is wrapped safely
+        const nonPromiseNav: NavigatorEnvironmentLike = {
+            getBattery: (() => ({
+                charging: false,
+                level: 0.1
+            })) as unknown as () => Promise<BatteryManagerLike>,
+            onLine: true
+        };
+        expect(
+            await checkAutoSyncEligibility(batterySettings, nonPromiseNav)
+        ).toEqual({ allowed: false, reason: "Battery level is low" });
+    });
+
+    it("fails open safely on invalid battery payloads, throws, rejections, getter errors, and probe timeouts with timer cleanup", async () => {
+        const bothSettings: AutoSyncEligibilitySettings = {
+            pauseAutoSyncOnLowBattery: true,
+            syncOnlyOnWifi: true
+        };
+
+        const invalidPayloads: unknown[] = [
+            null,
+            undefined,
+            "not-an-object",
+            42,
+            { charging: false, level: -0.1 },
+            { charging: false, level: Number.NaN },
+            { charging: false, level: Number.POSITIVE_INFINITY },
+            { charging: false, level: Number.NEGATIVE_INFINITY },
+            { charging: false, level: "0.05" },
+            { charging: "false", level: 0.05 }
+        ];
+        for (const payload of invalidPayloads) {
+            const nav: NavigatorEnvironmentLike = {
+                getBattery: async (): Promise<BatteryManagerLike> =>
+                    payload as BatteryManagerLike,
+                onLine: true
+            };
+            expect(
+                await checkAutoSyncEligibility(bothSettings, nav),
+                `payload=${String(payload)}`
+            ).toEqual({ allowed: true, reason: "" });
+        }
+
+        // Synchronous throw and rejected promise from getBattery
+        expect(
+            await checkAutoSyncEligibility(bothSettings, {
+                getBattery: (): Promise<BatteryManagerLike> => {
+                    throw new Error("Battery API blocked");
+                },
+                onLine: true
+            })
+        ).toEqual({ allowed: true, reason: "" });
+
+        expect(
+            await checkAutoSyncEligibility(bothSettings, {
+                getBattery: async (): Promise<BatteryManagerLike> => {
+                    throw new Error("Permission denied");
+                },
+                onLine: true
+            })
+        ).toEqual({ allowed: true, reason: "" });
+
+        // Throwing property getters on navigator, connection, and battery
+        const throwingNav: NavigatorEnvironmentLike = {};
+        Object.defineProperty(throwingNav, "onLine", {
+            get(): boolean {
+                throw new Error("onLine blocked");
+            }
+        });
+        Object.defineProperty(throwingNav, "connection", {
+            get(): never {
+                throw new Error("connection blocked");
+            }
+        });
+        Object.defineProperty(throwingNav, "getBattery", {
+            get(): never {
+                throw new Error("getBattery blocked");
+            }
+        });
+        expect(checkAutoSyncEligibilitySync(bothSettings, throwingNav)).toEqual(
+            { allowed: true, reason: "" }
+        );
+        expect(
+            await checkAutoSyncEligibility(bothSettings, throwingNav)
+        ).toEqual({ allowed: true, reason: "" });
+
+        const throwingConnection: Record<string, unknown> = {};
+        Object.defineProperty(throwingConnection, "type", {
+            get(): string {
+                throw new Error("type blocked");
+            }
+        });
+        Object.defineProperty(throwingConnection, "saveData", {
+            get(): boolean {
+                throw new Error("saveData blocked");
+            }
+        });
+        expect(
+            checkAutoSyncEligibilitySync(bothSettings, {
+                connection: throwingConnection,
+                onLine: true
+            })
+        ).toEqual({ allowed: true, reason: "" });
+
+        const throwingBattery: Record<string, unknown> = {};
+        Object.defineProperty(throwingBattery, "charging", {
+            get(): boolean {
+                throw new Error("charging blocked");
+            }
+        });
+        expect(
+            await checkAutoSyncEligibility(bothSettings, {
+                getBattery: async (): Promise<BatteryManagerLike> =>
+                    throwingBattery as unknown as BatteryManagerLike,
+                onLine: true
+            })
+        ).toEqual({ allowed: true, reason: "" });
+
+        // Timeout bounds hung getBattery probes and absorbs late rejections without unhandled rejections
+        vi.useFakeTimers();
+        const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+        let rejectHungBattery: (err: Error) => void = (): void => undefined;
+        const hungPromise: Promise<BatteryManagerLike> = new Promise<BatteryManagerLike>(
+            (
+                _resolve: (value: BatteryManagerLike) => void,
+                reject: (reason: Error) => void
+            ): void => {
+                rejectHungBattery = reject;
+            }
+        );
+        const timeoutCheck: Promise<AutoSyncEligibility> =
+            checkAutoSyncEligibility(bothSettings, {
+                getBattery: (): Promise<BatteryManagerLike> => hungPromise,
+                onLine: true
+            });
+        await vi.advanceTimersByTimeAsync(MAX_BATTERY_PROBE_TIMEOUT_MS);
+        expect(await timeoutCheck).toEqual({ allowed: true, reason: "" });
+        expect(clearTimeoutSpy).toHaveBeenCalled();
+
+        // Trigger late rejection after timeout to confirm it is safely caught
+        rejectHungBattery(new Error("late battery rejection"));
+        await Promise.resolve();
+
+        // Fast settlement clears the timeout immediately
+        clearTimeoutSpy.mockClear();
+        const fastCheck: Promise<AutoSyncEligibility> =
+            checkAutoSyncEligibility(bothSettings, {
+                getBattery: async (): Promise<BatteryManagerLike> => ({
+                    charging: false,
+                    level: 0.1
+                }),
+                onLine: true
+            });
+        expect(await fastCheck).toEqual({
+            allowed: false,
+            reason: "Battery level is low"
+        });
+        expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("resolves default global navigator safely when nav is omitted or navigator is undefined", async () => {
+        const settings: AutoSyncEligibilitySettings = {
+            pauseAutoSyncOnLowBattery: false,
+            syncOnlyOnWifi: false
+        };
+        expect(checkAutoSyncEligibilitySync(settings)).toEqual({
+            allowed: true,
+            reason: ""
+        });
+        expect(await checkAutoSyncEligibility(settings)).toEqual({
+            allowed: true,
+            reason: ""
+        });
+
+        vi.stubGlobal("navigator", { onLine: false });
+        expect(checkAutoSyncEligibilitySync(settings)).toEqual({
+            allowed: false,
+            reason: "Device is offline"
+        });
+
+        vi.stubGlobal("navigator", undefined);
+        expect(checkAutoSyncEligibilitySync(settings)).toEqual({
+            allowed: true,
+            reason: ""
+        });
+        expect(await checkAutoSyncEligibility(settings)).toEqual({
+            allowed: true,
+            reason: ""
+        });
     });
 });
