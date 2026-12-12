@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.5.0] - 2026-12-13
 
 ### Added
 - Add network and power state detection to skip automatic and real-time sync while offline and optionally pause them on cellular, metered, data-saver, or low-battery conditions while keeping manual sync available.
