@@ -13,6 +13,17 @@ This directory serves as the collaborative feature roadmap and specification hub
 | `015` | Non-Mutating Connection Test Probe | `2026-12-09` | `Draft` | [015-non-mutating-connection-probe.md](015-non-mutating-connection-probe.md) |
 | `016` | Native Obsidian Trash Preference and Skipped-Path Diagnostics | `2026-12-09` | `Draft` | [016-native-trash-and-skipped-path-diagnostics.md](016-native-trash-and-skipped-path-diagnostics.md) |
 | `017` | DevDependency SemVer Pinning and Package Hygiene Guard | `2026-12-09` | `Draft` | [017-dependency-pinning-and-ci-tooling.md](017-dependency-pinning-and-ci-tooling.md) |
+| `018` | Lifecycle Sync Triggers (Startup, Resume, and Reconnect) | `2026-12-13` | `Draft` | [018-lifecycle-sync-triggers.md](018-lifecycle-sync-triggers.md) |
+| `019` | Temporary Pause for Automatic and Real-Time Sync | `2026-12-13` | `Draft` | [019-temporary-pause-auto-sync.md](019-temporary-pause-auto-sync.md) |
+| `020` | Per-Device Maximum File Size Filter | `2026-12-13` | `Draft` | [020-per-device-max-file-size.md](020-per-device-max-file-size.md) |
+| `021` | Resolve Active Conflict Copies from Sync Log | `2026-12-13` | `Draft` | [021-sync-log-conflict-resolution.md](021-sync-log-conflict-resolution.md) |
+| `022` | Dry-Run Sync Preview Modal | `2026-12-13` | `Draft` | [022-dry-run-sync-preview.md](022-dry-run-sync-preview.md) |
+| `023` | Sync Direction Modes and State Recovery Commands | `2026-12-13` | `Draft` | [023-sync-direction-and-recovery-tools.md](023-sync-direction-and-recovery-tools.md) |
+| `024` | Nextcloud Login Flow v2 Authentication | `2026-12-13` | `Draft` | [024-nextcloud-login-flow-v2.md](024-nextcloud-login-flow-v2.md) |
+| `025` | Remote Folder Browser and Nextcloud Storage Quota Indicator | `2026-12-13` | `Draft` | [025-remote-folder-browser-and-quota.md](025-remote-folder-browser-and-quota.md) |
+| `026` | Remote Rename Detection via Nextcloud File IDs | `2026-12-13` | `Draft` | [026-remote-rename-detection-oc-fileid.md](026-remote-rename-detection-oc-fileid.md) |
+| `027` | File Explorer Context Menu Actions | `2026-12-13` | `Draft` | [027-file-explorer-context-actions.md](027-file-explorer-context-actions.md) |
+| `028` | Opt-In Safe Obsidian Configuration Sync | `2026-12-13` | `Draft` | [028-opt-in-safe-config-sync.md](028-opt-in-safe-config-sync.md) |
 
 ### Completed Proposals
 
