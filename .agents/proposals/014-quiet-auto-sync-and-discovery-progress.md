@@ -1,6 +1,6 @@
 # Proposal 014: Quiet Auto-Sync Notifications and Discovery Progress
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-12-09
 - **Scope:** `src/main.ts`, `tests/main.test.ts`, `tests/obsidian_linter.test.ts`, `README.md`
 

@@ -3777,7 +3777,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(notifySpy).toHaveBeenCalledTimes(1);
         expect(notifySpy).toHaveBeenLastCalledWith("Sync cancelled.");
 
-        // 9. onunload() during an active auto-sync emits zero notices
+        // 9. onunload() during an active auto-sync emits zero notices (both on rejection and late resolution)
         notifySpy.mockClear();
         let rejectAutoOnUnload!: (err: unknown) => void;
         runSyncSpy.mockImplementationOnce(
@@ -3791,6 +3791,24 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         plugin.onunload();
         rejectAutoOnUnload(new SyncCancelledError());
         expect(await unloadAutoPromise).toBeNull();
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+            createConfiguredSettings()
+        );
+        await plugin.onload();
+        let resolveAutoOnUnload!: (res: SyncResult) => void;
+        runSyncSpy.mockImplementationOnce(
+            (): Promise<SyncResult> =>
+                new Promise<SyncResult>((resolve) => {
+                    resolveAutoOnUnload = resolve;
+                })
+        );
+        const unloadResolvedAutoPromise: Promise<SyncResult | null> =
+            plugin.triggerSync("auto");
+        plugin.onunload();
+        resolveAutoOnUnload(makeResult({ uploaded: 1 }));
+        expect(await unloadResolvedAutoPromise).toBeNull();
         expect(notifySpy).not.toHaveBeenCalled();
     });
 
@@ -4148,7 +4166,20 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             expect(statusBarEl.textContent).toBe("");
             expect(statusBarEl.getAttribute("title")).toBeNull();
 
-            // Skipped runs (offline, already syncing, unconfigured) never emit "Scanning vault..." and preserve vaultdav-status-error
+            // Clean no-op auto run transitions directly from "Scanning vault..." to "" in finally
+            reportProgressSpy.mockClear();
+            runSyncSpy.mockResolvedValueOnce(createCleanResult());
+            expect(await plugin.triggerSync("auto")).not.toBeNull();
+            expect(reportProgressSpy).toHaveBeenCalledTimes(2);
+            expect(reportProgressSpy).toHaveBeenNthCalledWith(
+                1,
+                "Scanning vault..."
+            );
+            expect(reportProgressSpy).toHaveBeenNthCalledWith(2, "");
+            expect(statusBarEl.textContent).toBe("");
+            expect(statusBarEl.getAttribute("title")).toBeNull();
+
+            // Skipped runs (offline, low battery async probe, already syncing, unconfigured, missing password) never emit "Scanning vault..." and preserve vaultdav-status-error
             statusBarEl.textContent = "VaultDAV: 2 sync errors";
             statusBarEl.classList.add("vaultdav-status-error");
             statusBarEl.setAttribute("title", "Open sync log");
@@ -4156,6 +4187,16 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
 
             vi.stubGlobal("navigator", { onLine: false });
             expect(await plugin.triggerSync("auto")).toBeNull();
+            vi.stubGlobal("navigator", {
+                getBattery: async (): Promise<BatteryManagerLike> => ({
+                    charging: false,
+                    level: 0.1
+                }),
+                onLine: true
+            });
+            plugin.settings.pauseAutoSyncOnLowBattery = true;
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            plugin.settings.pauseAutoSyncOnLowBattery = false;
             vi.stubGlobal("navigator", { onLine: true });
 
             plugin.isSyncing = true;
@@ -4166,6 +4207,13 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             plugin.settings.url = "";
             expect(await plugin.triggerSync("auto")).toBeNull();
             plugin.settings.url = savedUrl;
+
+            secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "");
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            secretStorage.setSecret(
+                DEFAULT_APP_PASSWORD_SECRET_ID,
+                "app-password-123"
+            );
 
             expect(reportProgressSpy).not.toHaveBeenCalled();
             expect(statusBarEl.textContent).toBe("VaultDAV: 2 sync errors");
@@ -4222,12 +4270,24 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             );
             await plugin.onload();
 
+            const mobileProgressSpy = vi.spyOn(plugin, "reportProgress");
             vi.spyOn(SyncEngine.prototype, "runSync").mockResolvedValue(
                 createCleanResult({ uploaded: 1 })
             );
 
             expect(await plugin.triggerSync("manual")).not.toBeNull();
             expect(await plugin.triggerSync("auto")).not.toBeNull();
+            expect(mobileProgressSpy).toHaveBeenCalledTimes(4);
+            expect(mobileProgressSpy).toHaveBeenNthCalledWith(
+                1,
+                "Scanning vault..."
+            );
+            expect(mobileProgressSpy).toHaveBeenNthCalledWith(2, "");
+            expect(mobileProgressSpy).toHaveBeenNthCalledWith(
+                3,
+                "Scanning vault..."
+            );
+            expect(mobileProgressSpy).toHaveBeenNthCalledWith(4, "");
             plugin.onunload();
         }
     });
