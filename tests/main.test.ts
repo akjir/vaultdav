@@ -9,7 +9,11 @@ import {
 } from "../src/settings";
 import { SyncEngine } from "../src/sync/engine";
 import { createEmptyRunSummary, SyncHistoryStore } from "../src/sync/history";
-import type { SyncResult, VaultDavSettings } from "../src/types";
+import {
+    SyncCancelledError,
+    type SyncResult,
+    type VaultDavSettings
+} from "../src/types";
 import { SYNC_LOG_VIEW_TYPE, SyncLogView } from "../src/ui/sync_log_view";
 import { WebDavClient } from "../src/webdav/client";
 import {
@@ -327,6 +331,12 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         const openSyncLogSpy = vi
             .spyOn(plugin, "openSyncLogView")
             .mockResolvedValue(undefined);
+        const cancelActiveSyncSpy = vi
+            .spyOn(plugin, "cancelActiveSync")
+            .mockImplementation((): void => undefined);
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
         const registerViewSpy = vi.spyOn(plugin, "registerView");
 
         await plugin.onload();
@@ -351,16 +361,18 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(statusBarSpy).toHaveBeenCalledTimes(1);
         plugin.reportProgress("Uploading notes.md (3/12 · file 5/18)");
         expect(setTextSpy).toHaveBeenCalledWith("Uploading notes.md (3/12 · file 5/18)");
-        expect(commandSpy).toHaveBeenCalledTimes(3);
+        expect(commandSpy).toHaveBeenCalledTimes(4);
         expect(registeredCommands.map((cmd: Command) => cmd.id)).toEqual([
             "sync-now",
             "test-connection",
-            "open-sync-log"
+            "open-sync-log",
+            "cancel-sync"
         ]);
         expect(registeredCommands.map((cmd: Command) => cmd.name)).toEqual([
             "Synchronize now",
             "Test Nextcloud WebDAV connection",
-            "Open sync log"
+            "Open sync log",
+            "Cancel synchronization"
         ]);
         expect(settingTabSpy).toHaveBeenCalledTimes(1);
         expect(settingTabSpy.mock.calls[0]?.[0]).toBeInstanceOf(VaultDavSettingTab);
@@ -384,6 +396,17 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
 
         registeredCommands[2]?.callback?.();
         expect(openSyncLogSpy).toHaveBeenCalledTimes(2);
+
+        registeredCommands[3]?.callback?.();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "No synchronization is currently in progress."
+        );
+        expect(cancelActiveSyncSpy).not.toHaveBeenCalled();
+
+        plugin.isSyncing = true;
+        registeredCommands[3]?.callback?.();
+        expect(cancelActiveSyncSpy).toHaveBeenCalledTimes(1);
+        plugin.isSyncing = false;
 
         statusBarEl.dispatchEvent(new MouseEvent("click"));
         expect(openSyncLogSpy).toHaveBeenCalledTimes(3);
@@ -1085,5 +1108,216 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         runSyncSpy.mockClear();
         expect(await plugin.triggerSync("manual")).toBeNull();
         expect(runSyncSpy).not.toHaveBeenCalled();
+    });
+
+    it("manages AbortController lifecycle in cancelActiveSync(), onunload(), and cancelled triggerSync() runs", async () => {
+        const { app, plugin, secretStorage } = createTestPlugin("MyVault");
+        const statusBarEl: HTMLElement = document.createElement("div");
+        statusBarEl.setText = (val: string): void => {
+            statusBarEl.textContent = val;
+        };
+        vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+        const leaf: MockWorkspaceLeaf = new MockWorkspaceLeaf(app);
+        Object.assign(app, {
+            workspace: {
+                getLeavesOfType: (): MockWorkspaceLeaf[] => [leaf]
+            }
+        });
+        const view: SyncLogView = new SyncLogView(
+            leaf as unknown as import("obsidian").WorkspaceLeaf,
+            plugin
+        );
+        leaf.view = view;
+        const refreshStatusSpy = vi
+            .spyOn(view, "refreshSyncStatus")
+            .mockImplementation((): void => undefined);
+        const refreshFullSpy = vi
+            .spyOn(view, "refresh")
+            .mockImplementation((): void => undefined);
+
+        await plugin.onload();
+        secretStorage.setSecret(
+            DEFAULT_APP_PASSWORD_SECRET_ID,
+            "app-password-123"
+        );
+        plugin.settings = createConfiguredSettings();
+
+        // 1. Idle cancelActiveSync() is a safe no-op
+        expect(plugin.isCancellingSync()).toBe(false);
+        plugin.cancelActiveSync();
+        expect(plugin.isCancellingSync()).toBe(false);
+        expect(statusBarEl.textContent).toBe("");
+
+        // 2. Mid-plan cancelled SyncResult with completed transfers preserves counts, avoids error status, and resets controller
+        let capturedSignal: AbortSignal | undefined = undefined;
+        let resolveRun!: (res: SyncResult) => void;
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockImplementationOnce(
+                (signal?: AbortSignal): Promise<SyncResult> => {
+                    capturedSignal = signal;
+                    return new Promise<SyncResult>((resolve) => {
+                        resolveRun = resolve;
+                    });
+                }
+            );
+        const syncPromise1: Promise<SyncResult | null> =
+            plugin.triggerSync("manual");
+        expect(capturedSignal).toBeDefined();
+        expect(capturedSignal!.aborted).toBe(false);
+        expect(plugin.isCancellingSync()).toBe(false);
+        expect(refreshStatusSpy).toHaveBeenCalledTimes(1);
+
+        plugin.cancelActiveSync();
+        expect(capturedSignal!.aborted).toBe(true);
+        expect(plugin.isCancellingSync()).toBe(true);
+        expect(statusBarEl.textContent).toBe("Cancelling synchronization...");
+        expect(refreshStatusSpy).toHaveBeenCalledTimes(2);
+        // Repeated cancelActiveSync() is idempotent
+        plugin.cancelActiveSync();
+        expect(refreshStatusSpy).toHaveBeenCalledTimes(2);
+
+        const cancelledWithTransfers: SyncResult = {
+            cancelled: true,
+            conflictsResolved: 0,
+            deletedLocal: 1,
+            deletedRemote: 0,
+            downloaded: 2,
+            errors: [],
+            events: [
+                { isDirectory: false, kind: "upload", path: "A.md", size: 50 }
+            ],
+            summary: {
+                ...createEmptyRunSummary(),
+                deletedLocal: 1,
+                downloaded: 2,
+                uploaded: 3
+            },
+            timestamp: 1700000020000,
+            uploaded: 3
+        };
+        resolveRun(cancelledWithTransfers);
+        const out1: SyncResult | null = await syncPromise1;
+        expect(out1).toEqual(cancelledWithTransfers);
+        expect(plugin.isSyncing).toBe(false);
+        expect(plugin.isCancellingSync()).toBe(false);
+        expect(statusBarEl.textContent).toBe("");
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            false
+        );
+        expect(plugin.getSyncHistoryRuns()[0]?.status).toBe("cancelled");
+        expect(plugin.getSyncHistoryRuns()[0]?.summary.uploaded).toBe(3);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Sync cancelled (up: 3, down: 2, conflicts: 0, del: 1)."
+        );
+
+        // 3. Mid-plan cancelled SyncResult with pre-cancel errors reports error count without setting status bar error styling
+        runSyncSpy.mockResolvedValueOnce({
+            cancelled: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 1,
+            errors: ["B.md: HTTP 500"],
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "error",
+                    message: "HTTP 500",
+                    path: "B.md"
+                }
+            ],
+            summary: {
+                ...createEmptyRunSummary(),
+                downloaded: 1,
+                errors: 1,
+                uploaded: 2
+            },
+            timestamp: 1700000021000,
+            uploaded: 2
+        });
+        await plugin.triggerSync("manual");
+        expect(statusBarEl.textContent).toBe("");
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            false
+        );
+        expect(plugin.getSyncHistoryRuns()[0]?.status).toBe("cancelled");
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Sync cancelled with 1 error(s) (up: 2, down: 1)."
+        );
+
+        // 4. Mid-plan cancelled SyncResult with zero completed changes emits simple "Sync cancelled."
+        runSyncSpy.mockResolvedValueOnce({
+            cancelled: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: 1700000022000,
+            uploaded: 0
+        });
+        await plugin.triggerSync("manual");
+        expect(notifySpy).toHaveBeenLastCalledWith("Sync cancelled.");
+        expect(plugin.getSyncHistoryRuns()[0]?.status).toBe("cancelled");
+
+        // 5. Pre-plan SyncCancelledError records cancelled run with empty summary, zero errors, no log.error(), returns null
+        errorSpy.mockClear();
+        runSyncSpy.mockRejectedValueOnce(new SyncCancelledError());
+        const outPrePlan: SyncResult | null = await plugin.triggerSync("auto");
+        expect(outPrePlan).toBeNull();
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            false
+        );
+        expect(plugin.getSyncHistoryRuns()[0]?.status).toBe("cancelled");
+        expect(plugin.getSyncHistoryRuns()[0]?.summary.errors).toBe(0);
+        expect(plugin.getSyncHistoryRuns()[0]?.events).toEqual([]);
+        expect(notifySpy).toHaveBeenLastCalledWith("Sync cancelled.");
+
+        // 6. onunload() aborts active AbortController without mutating DOM or recording post-unload history/notices
+        const recordRunSpy = vi.spyOn(SyncHistoryStore.prototype, "recordRun");
+        recordRunSpy.mockClear();
+        notifySpy.mockClear();
+        refreshStatusSpy.mockClear();
+        refreshFullSpy.mockClear();
+        const unloadSignals: Array<AbortSignal | undefined> = [];
+        let rejectUnloadRun!: (err: unknown) => void;
+        runSyncSpy.mockImplementationOnce(
+            (signal?: AbortSignal): Promise<SyncResult> => {
+                unloadSignals.push(signal);
+                return new Promise<SyncResult>((_resolve, reject) => {
+                    rejectUnloadRun = reject;
+                });
+            }
+        );
+        const unloadSyncPromise: Promise<SyncResult | null> =
+            plugin.triggerSync("manual");
+        expect(refreshStatusSpy).toHaveBeenCalledTimes(1);
+        const reportProgressSpy = vi.spyOn(plugin, "reportProgress");
+
+        plugin.onunload();
+        expect(unloadSignals[0]?.aborted).toBe(true);
+        // onunload calls reportProgress("") once and must NOT write "Cancelling synchronization..." or refresh views
+        expect(reportProgressSpy).not.toHaveBeenCalledWith(
+            "Cancelling synchronization..."
+        );
+        expect(refreshStatusSpy).toHaveBeenCalledTimes(1);
+
+        rejectUnloadRun(new SyncCancelledError());
+        expect(await unloadSyncPromise).toBeNull();
+        expect(recordRunSpy).not.toHaveBeenCalled();
+        expect(refreshFullSpy).not.toHaveBeenCalled();
+        expect(notifySpy).toHaveBeenCalledTimes(1); // Only "Starting synchronization..."
+        expect(plugin.isSyncing).toBe(false);
+        expect(plugin.isCancellingSync()).toBe(false);
     });
 });

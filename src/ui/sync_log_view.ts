@@ -667,7 +667,13 @@ function getCompactRunSummaryText(run: SyncRunRecord): string {
         parts.push(errorsCount === 1 ? "1 error" : `${errorsCount} errors`);
     }
     if (parts.length === 0) {
-        return run.status === "failed" ? "Sync failed" : "No changes";
+        if (run.status === "failed") {
+            return "Sync failed";
+        }
+        if (run.status === "cancelled") {
+            return "Sync cancelled";
+        }
+        return "No changes";
     }
     return parts.join(" · ");
 }
@@ -692,6 +698,9 @@ function getRunStatusMeta(run: SyncRunRecord): {
 } {
     if (run.status === "failed") {
         return { badgeCls: "vaultdav-log-badge-danger", label: "Failed" };
+    }
+    if (run.status === "cancelled") {
+        return { badgeCls: "vaultdav-log-badge-muted", label: "Cancelled" };
     }
     if (run.status === "partial" || toSafeCount(run.summary.errors) > 0) {
         return { badgeCls: "vaultdav-log-badge-danger", label: "Errors" };
@@ -1598,7 +1607,10 @@ export class SyncLogView extends ItemView {
             } else {
                 section.createDiv({
                     cls: "vaultdav-log-empty",
-                    text: "No changes were needed during this sync."
+                    text:
+                        selectedRun.status === "cancelled"
+                            ? "Synchronization was cancelled before any changes completed."
+                            : "No changes were needed during this sync."
                 });
             }
             return;
@@ -1986,6 +1998,23 @@ export class SyncLogView extends ItemView {
         syncBtn.addEventListener("click", (): void => {
             void this.handleTriggerSync();
         });
+
+        if (this.plugin.isSyncing) {
+            const isCancelling: boolean =
+                typeof this.plugin.isCancellingSync === "function" &&
+                this.plugin.isCancellingSync();
+            const cancelSyncBtn: HTMLButtonElement = toolbar.createEl("button", {
+                cls: "mod-warning",
+                text: isCancelling ? "Cancelling..." : "Cancel sync"
+            });
+            cancelSyncBtn.type = "button";
+            cancelSyncBtn.disabled = isCancelling;
+            cancelSyncBtn.addEventListener("click", (): void => {
+                if (typeof this.plugin.cancelActiveSync === "function") {
+                    this.plugin.cancelActiveSync();
+                }
+            });
+        }
 
         const refreshBtn: HTMLButtonElement = toolbar.createEl("button", {
             text: "Refresh"

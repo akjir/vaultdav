@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
+import { isSyncCancelledError, SyncCancelledError } from "../src/types";
 import {
     MAX_FILE_SIZE_BYTES,
     MAX_WALK_DEPTH,
@@ -1114,5 +1115,194 @@ describe("utilities and logging", () => {
         ]) {
             expect(() => util.normalizeServerUrl(zeroPortUrl)).toThrow(/Invalid/i);
         }
+    });
+
+    it("implements SyncCancelledError, isSyncCancelledError, and util.throwIfAborted()", () => {
+        const defaultErr: SyncCancelledError = new SyncCancelledError();
+        expect(defaultErr).toBeInstanceOf(Error);
+        expect(defaultErr).toBeInstanceOf(SyncCancelledError);
+        expect(defaultErr.name).toBe("SyncCancelledError");
+        expect(defaultErr.message).toBe("Synchronization cancelled.");
+        expect(isSyncCancelledError(defaultErr)).toBe(true);
+
+        const renamedErr: Error = new Error("Custom cancel");
+        renamedErr.name = "SyncCancelledError";
+        expect(isSyncCancelledError(renamedErr)).toBe(true);
+        expect(isSyncCancelledError(new Error("Normal failure"))).toBe(false);
+        expect(isSyncCancelledError("SyncCancelledError")).toBe(false);
+        expect(isSyncCancelledError(null)).toBe(false);
+
+        const controller: AbortController = new AbortController();
+        expect(() => util.throwIfAborted(undefined)).not.toThrow();
+        expect(() => util.throwIfAborted(controller.signal)).not.toThrow();
+
+        controller.abort("untrusted-secret-reason");
+        let caught: unknown = null;
+        try {
+            util.throwIfAborted(controller.signal);
+        } catch (err: unknown) {
+            caught = err;
+        }
+        expect(isSyncCancelledError(caught)).toBe(true);
+        expect((caught as Error).message).toBe("Synchronization cancelled.");
+    });
+
+    it("supports cooperative AbortSignal cancellation and listener cleanup in util.delay()", async () => {
+        vi.useFakeTimers();
+        try {
+            const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+            const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+
+            // 1. Pre-aborted signal rejects immediately for positive, zero, negative, and NaN ms without scheduling timers or listeners
+            const preAborted: AbortController = new AbortController();
+            preAborted.abort("secret-token");
+            const preAddSpy = vi.spyOn(preAborted.signal, "addEventListener");
+            for (const ms of [500, 0, -10, Number.NaN]) {
+                await expect(
+                    util.delay(ms, preAborted.signal)
+                ).rejects.toThrow(SyncCancelledError);
+            }
+            expect(setTimeoutSpy).not.toHaveBeenCalled();
+            expect(preAddSpy).not.toHaveBeenCalled();
+
+            // 2. Mid-delay abort cancels timeout with window.clearTimeout and removes listener
+            const midController: AbortController = new AbortController();
+            const midAddSpy = vi.spyOn(midController.signal, "addEventListener");
+            const midRemoveSpy = vi.spyOn(
+                midController.signal,
+                "removeEventListener"
+            );
+            const midDelayPromise: Promise<void> = util.delay(
+                5000,
+                midController.signal
+            );
+            expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
+            expect(midAddSpy).toHaveBeenCalledWith(
+                "abort",
+                expect.any(Function),
+                { once: true }
+            );
+            midController.abort();
+            await expect(midDelayPromise).rejects.toThrow(SyncCancelledError);
+            expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+            expect(midRemoveSpy).toHaveBeenCalledWith(
+                "abort",
+                expect.any(Function)
+            );
+
+            // 3. Normal timeout completion removes the abort listener to avoid leaks
+            const normalController: AbortController = new AbortController();
+            const normalRemoveSpy = vi.spyOn(
+                normalController.signal,
+                "removeEventListener"
+            );
+            const normalPromise: Promise<void> = util.delay(
+                250,
+                normalController.signal
+            );
+            await vi.advanceTimersByTimeAsync(250);
+            await expect(normalPromise).resolves.toBeUndefined();
+            expect(normalRemoveSpy).toHaveBeenCalledWith(
+                "abort",
+                expect.any(Function)
+            );
+        } finally {
+            vi.useRealTimers();
+            vi.restoreAllMocks();
+        }
+    });
+
+    it("supports cooperative AbortSignal cancellation and worker settlement in util.runConcurrent()", async () => {
+        // 1. Already-aborted signal rejects immediately even when tasks is empty
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        await expect(
+            util.runConcurrent([], 4, preAborted.signal)
+        ).rejects.toThrow(SyncCancelledError);
+
+        let ranPreAbortedTask: boolean = false;
+        await expect(
+            util.runConcurrent(
+                [
+                    async (): Promise<number> => {
+                        ranPreAbortedTask = true;
+                        return 1;
+                    }
+                ],
+                4,
+                preAborted.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(ranPreAbortedTask).toBe(false);
+
+        // 2. Mid-queue abort stops claiming queued tasks and waits for all in-flight workers to settle
+        const controller: AbortController = new AbortController();
+        const started: number[] = [];
+        const settled: number[] = [];
+        let releaseFirst!: () => void;
+        let releaseSecond!: () => void;
+
+        const tasks: Array<() => Promise<number>> = [
+            async (): Promise<number> => {
+                started.push(0);
+                await new Promise<void>((resolve) => {
+                    releaseFirst = resolve;
+                });
+                settled.push(0);
+                return 0;
+            },
+            async (): Promise<number> => {
+                started.push(1);
+                await new Promise<void>((resolve) => {
+                    releaseSecond = resolve;
+                });
+                settled.push(1);
+                return 1;
+            },
+            async (): Promise<number> => {
+                started.push(2);
+                return 2;
+            },
+            async (): Promise<number> => {
+                started.push(3);
+                return 3;
+            }
+        ];
+
+        let runDone: boolean = false;
+        const runPromise: Promise<number[]> = util
+            .runConcurrent(tasks, 2, controller.signal)
+            .finally(() => {
+                runDone = true;
+            });
+
+        await Promise.resolve();
+        expect(started).toEqual([0, 1]);
+
+        controller.abort();
+        releaseFirst();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(runDone).toBe(false);
+        expect(started).toEqual([0, 1]);
+
+        releaseSecond();
+        await expect(runPromise).rejects.toThrow(SyncCancelledError);
+        expect(settled).toEqual([0, 1]);
+        expect(started).toEqual([0, 1]);
+
+        // 3. Normal non-aborted error propagation remains intact
+        const activeController: AbortController = new AbortController();
+        await expect(
+            util.runConcurrent(
+                [
+                    async (): Promise<number> => {
+                        throw new Error("boom");
+                    }
+                ],
+                2,
+                activeController.signal
+            )
+        ).rejects.toThrow("boom");
     });
 });

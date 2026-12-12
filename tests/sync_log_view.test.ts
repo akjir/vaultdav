@@ -1651,5 +1651,159 @@ describe("SyncLogView and formatting helpers", () => {
         );
         expect(syncButton?.textContent).toBe("Syncing...");
         expect(syncButton?.disabled).toBe(true);
+        // Partial plugin mock without cancelActiveSync / isCancellingSync still renders Cancel sync safely without throwing on click
+        const partialCancelBtn: HTMLButtonElement | null =
+            view.contentEl.querySelector(
+                ".vaultdav-log-toolbar button.mod-warning"
+            );
+        expect(partialCancelBtn?.textContent).toBe("Cancel sync");
+        expect(partialCancelBtn?.disabled).toBe(false);
+        expect(() => partialCancelBtn?.click()).not.toThrow();
+    });
+
+    it("renders Cancel sync / Cancelling... toolbar controls and Cancelled run status, summaries, Markdown export, and filters", async () => {
+        const cleanCancelledRun: SyncRunRecord = createSampleRun({
+            events: [],
+            finishedAt: 1_760_000_020_000,
+            id: "run-cancelled-clean",
+            status: "cancelled",
+            summary: createEmptyRunSummary()
+        });
+        const issueCancelledRun: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "upload",
+                    path: "Notes/Done.md",
+                    size: 512
+                },
+                {
+                    isDirectory: false,
+                    kind: "error",
+                    message: "HTTP 500",
+                    path: "Notes/Fail.md"
+                }
+            ],
+            finishedAt: 1_760_000_010_000,
+            id: "run-cancelled-issue",
+            status: "cancelled",
+            summary: {
+                ...createEmptyRunSummary(),
+                bytesUploaded: 512,
+                errors: 1,
+                uploaded: 1
+            }
+        });
+
+        // 1. Run filters & Markdown summary for cancelled runs
+        expect(matchesRunFilter(cleanCancelledRun, "all", "")).toBe(true);
+        expect(matchesRunFilter(cleanCancelledRun, "changes", "")).toBe(true);
+        expect(matchesRunFilter(cleanCancelledRun, "issues", "")).toBe(false);
+        expect(matchesRunFilter(cleanCancelledRun, "all", "cancelled")).toBe(
+            true
+        );
+        expect(matchesRunFilter(issueCancelledRun, "issues", "")).toBe(true);
+
+        const mdClean: string = formatRunSummaryMarkdown(
+            cleanCancelledRun,
+            [],
+            ".obsidian"
+        );
+        expect(mdClean).toContain("- Status: Cancelled");
+
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getAbstractFileByPath: (): TFile | null => null,
+                getFiles: (): TFile[] => []
+            },
+            workspace: {
+                openLinkText: vi.fn().mockResolvedValue(undefined)
+            }
+        } as unknown as App;
+
+        let syncing: boolean = false;
+        let cancelling: boolean = false;
+        const cancelActiveSyncSpy = vi.fn((): void => {
+            cancelling = true;
+        });
+        const mockPlugin: VaultDavPlugin = {
+            cancelActiveSync: cancelActiveSyncSpy,
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [
+                cleanCancelledRun,
+                issueCancelledRun
+            ],
+            isCancellingSync: (): boolean => cancelling,
+            get isSyncing(): boolean {
+                return syncing;
+            },
+            loadSyncHistory: vi
+                .fn()
+                .mockResolvedValue([cleanCancelledRun, issueCancelledRun]),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(
+                mockApp
+            ) as unknown as import("obsidian").WorkspaceLeaf,
+            mockPlugin
+        );
+        await view.onOpen();
+
+        // 2. Idle state: no Cancel sync button in toolbar
+        const idleButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
+        );
+        expect(
+            idleButtons.some((btn: HTMLButtonElement) =>
+                btn.textContent?.includes("Cancel sync")
+            )
+        ).toBe(false);
+
+        // 3. Cancelled run list badge, compact summary, and empty details text
+        const firstRunItem: HTMLButtonElement | null =
+            view.contentEl.querySelector(".vaultdav-log-run-item");
+        expect(firstRunItem).not.toBeNull();
+        const badge: HTMLElement | null =
+            firstRunItem?.querySelector(".vaultdav-log-badge") ?? null;
+        expect(badge?.textContent).toBe("Cancelled");
+        expect(badge?.classList.contains("vaultdav-log-badge-muted")).toBe(
+            true
+        );
+        expect(
+            firstRunItem?.querySelector(".vaultdav-log-run-summary")
+                ?.textContent
+        ).toBe("Sync cancelled");
+        expect(
+            view.contentEl.querySelector(".vaultdav-log-details-section")
+                ?.textContent
+        ).toContain(
+            "Synchronization was cancelled before any changes completed."
+        );
+
+        // 4. Syncing state: Cancel sync button appears right beside disabled Syncing...
+        syncing = true;
+        view.refreshSyncStatus();
+        const syncingButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
+        );
+        expect(syncingButtons[0]?.textContent).toBe("Syncing...");
+        expect(syncingButtons[0]?.disabled).toBe(true);
+        expect(syncingButtons[1]?.textContent).toBe("Cancel sync");
+        expect(syncingButtons[1]?.type).toBe("button");
+        expect(syncingButtons[1]?.classList.contains("mod-warning")).toBe(true);
+        expect(syncingButtons[1]?.disabled).toBe(false);
+
+        // 5. Clicking Cancel sync invokes cancelActiveSync() and transitions to disabled Cancelling...
+        syncingButtons[1]?.click();
+        expect(cancelActiveSyncSpy).toHaveBeenCalledTimes(1);
+        view.refreshSyncStatus();
+        const cancellingButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
+        );
+        expect(cancellingButtons[1]?.textContent).toBe("Cancelling...");
+        expect(cancellingButtons[1]?.disabled).toBe(true);
     });
 });

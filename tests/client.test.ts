@@ -6,7 +6,11 @@ import type {
 import * as obsidian from "obsidian";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
-import type { RemoteItem, WebDavClientConfig } from "../src/types";
+import {
+    type RemoteItem,
+    SyncCancelledError,
+    type WebDavClientConfig
+} from "../src/types";
 import { util } from "../src/utilities";
 import { WebDavClient } from "../src/webdav/client";
 
@@ -2857,6 +2861,567 @@ describe("WebDavClient", () => {
         expect(items[1]?.size).toBe(10);
         expect(warnSpy).toHaveBeenCalledTimes(1);
         expect(String(warnSpy.mock.calls[0]?.[0])).toContain("Notes/doc.md");
+    });
+
+    it("supports cooperative AbortSignal cancellation in requestWithRetry() without breaking committed responses", async () => {
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 5000);
+
+        // 1. Pre-aborted signal aborts before sending any HTTP request
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        await expect(
+            client.requestWithRetry(
+                { method: "GET", path: "Notes/A.md", signal: preAborted.signal },
+                false
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        // 2. Abort during HTTP 503 retry backoff wakes up immediately and never retries SyncCancelledError
+        vi.useFakeTimers();
+        try {
+            const retryController: AbortController = new AbortController();
+            let statusAttempts: number = 0;
+            requestSpy.mockImplementation(
+                (): RequestUrlResponsePromise => {
+                    statusAttempts += 1;
+                    return createMockResponse(503);
+                }
+            );
+            const retryPromise: Promise<RequestUrlResponse> =
+                client.requestWithRetry(
+                    {
+                        method: "GET",
+                        path: "Notes/Retry.md",
+                        signal: retryController.signal
+                    },
+                    false
+                );
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(statusAttempts).toBe(1);
+            retryController.abort();
+            await expect(retryPromise).rejects.toThrow(SyncCancelledError);
+            expect(statusAttempts).toBe(1);
+
+            // 3. Abort during caught network error retry backoff wakes up immediately
+            const errorController: AbortController = new AbortController();
+            let errorAttempts: number = 0;
+            requestSpy.mockImplementation((): RequestUrlResponsePromise => {
+                errorAttempts += 1;
+                return Promise.reject(
+                    new Error("ECONNRESET")
+                ) as unknown as RequestUrlResponsePromise;
+            });
+            const errPromise: Promise<RequestUrlResponse> =
+                client.requestWithRetry(
+                    {
+                        method: "GET",
+                        path: "Notes/NetErr.md",
+                        signal: errorController.signal
+                    },
+                    false
+                );
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(errorAttempts).toBe(1);
+            errorController.abort();
+            await expect(errPromise).rejects.toThrow(SyncCancelledError);
+            expect(errorAttempts).toBe(1);
+        } finally {
+            vi.useRealTimers();
+        }
+
+        // 4. Exhausted retryable status when aborted mid-attempt throws SyncCancelledError instead of returning 503
+        const exhaustedClient: WebDavClient = new WebDavClient(
+            DEFAULT_TEST_SETTINGS,
+            0
+        );
+        const exhaustedController: AbortController = new AbortController();
+        let attemptCount: number = 0;
+        requestSpy.mockImplementation((): RequestUrlResponsePromise => {
+            attemptCount += 1;
+            if (attemptCount === 4) {
+                exhaustedController.abort();
+            }
+            return createMockResponse(503);
+        });
+        await expect(
+            exhaustedClient.requestWithRetry(
+                {
+                    method: "GET",
+                    path: "Notes/Exhausted.md",
+                    signal: exhaustedController.signal
+                },
+                false
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(attemptCount).toBe(4);
+
+        // 5. Already-received non-retryable 201/204 response is still returned if aborted mid-request
+        const commitController: AbortController = new AbortController();
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise => {
+            commitController.abort();
+            return createMockResponse(201, "", { ETag: '"committed-etag"' });
+        });
+        const committed: RequestUrlResponse =
+            await exhaustedClient.requestWithRetry(
+                {
+                    method: "PUT",
+                    path: "Notes/Committed.md",
+                    signal: commitController.signal
+                },
+                false
+            );
+        expect(committed.status).toBe(201);
+        expect(committed.headers["ETag"]).toBe('"committed-etag"');
+    });
+
+    it("preserves uploadFile() post-PUT metadata on abort before or during fallbackStat", async () => {
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 5000);
+        const payload: ArrayBuffer = new Uint8Array([1, 2, 3, 4]).buffer;
+
+        // 1. Aborted while PUT is in flight -> PUT returns 204 without ETag -> skips fallback statRemote
+        const controller1: AbortController = new AbortController();
+        const methods1: string[] = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                methods1.push(param.method ?? "GET");
+                controller1.abort();
+                return createMockResponse(204, "", {});
+            }
+        );
+        const uploaded1: RemoteItem = await client.uploadFile(
+            "Notes/NoEtag.md",
+            payload,
+            1728928291000,
+            controller1.signal
+        );
+        expect(methods1).toEqual(["PUT"]);
+        expect(uploaded1.etag).toBe("");
+        expect(uploaded1.size).toBe(4);
+        expect(uploaded1.path).toBe("Notes/NoEtag.md");
+
+        // 2. Aborted while fallback statRemote is retrying 503 -> catches SyncCancelledError and still returns committed metadata
+        vi.useFakeTimers();
+        try {
+            const controller2: AbortController = new AbortController();
+            const methods2: string[] = [];
+            let resolvePropfindStarted!: () => void;
+            const propfindStarted: Promise<void> = new Promise<void>(
+                (resolve) => {
+                    resolvePropfindStarted = resolve;
+                }
+            );
+            vi.spyOn(obsidian, "requestUrl").mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    const method: string = param.method ?? "GET";
+                    methods2.push(method);
+                    if (method === "PUT") {
+                        return createMockResponse(204, "", {});
+                    }
+                    resolvePropfindStarted();
+                    return createMockResponse(503, "", {});
+                }
+            );
+            const uploadPromise: Promise<RemoteItem> = client.uploadFile(
+                "Notes/RetryStat.md",
+                payload,
+                1728928291000,
+                controller2.signal
+            );
+            await propfindStarted;
+            // Let requestWithRetry receive the 503 and enter util.delay()
+            for (let i: number = 0; i < 6; i += 1) {
+                await Promise.resolve();
+            }
+            controller2.abort();
+            const uploaded2: RemoteItem = await uploadPromise;
+            expect(methods2).toEqual(["PUT", "PROPFIND"]);
+            expect(uploaded2.etag).toBe("");
+            expect(uploaded2.size).toBe(4);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("handles cooperative AbortSignal in uploadFileChunked() across MKCOL, chunks, MOVE, cleanup, and post-MOVE fallbackStat", async () => {
+        const chunkSettings: WebDavClientConfig = {
+            ...DEFAULT_TEST_SETTINGS,
+            chunkSizeMB: 1,
+            chunkingThresholdMB: 1
+        };
+        const client: WebDavClient = new WebDavClient(chunkSettings, 5000);
+        const twoChunkBytes: ArrayBuffer = new Uint8Array(
+            1024 * 1024 + 16
+        ).buffer;
+
+        // 1. Pre-aborted signal aborts before MKCOL with zero cleanup
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        await expect(
+            client.uploadFileChunked(
+                "Large/Video.bin",
+                twoChunkBytes,
+                1728928291000,
+                undefined,
+                preAborted.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        // 2. Abort between chunk PUTs invokes cleanupTransferDir (DELETE) without forwarding aborted signal
+        const betweenChunksController: AbortController = new AbortController();
+        const methodsBetween: string[] = [];
+        const progressEvents: Array<[number, number]> = [];
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const method: string = param.method ?? "GET";
+                methodsBetween.push(method);
+                if (method === "MKCOL") {
+                    return createMockResponse(201);
+                }
+                if (method === "PUT") {
+                    return createMockResponse(201);
+                }
+                if (method === "DELETE") {
+                    return createMockResponse(204);
+                }
+                return createMockResponse(500);
+            }
+        );
+        await expect(
+            client.uploadFileChunked(
+                "Large/Video.bin",
+                twoChunkBytes,
+                1728928291000,
+                (completed: number, total: number): void => {
+                    progressEvents.push([completed, total]);
+                    betweenChunksController.abort();
+                },
+                betweenChunksController.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(methodsBetween).toEqual(["MKCOL", "PUT", "DELETE"]);
+        expect(progressEvents).toEqual([[1, 2]]);
+
+        // 3. Abort after final chunk PUT (before MOVE) skips MOVE and runs staging DELETE cleanup
+        const preMoveController: AbortController = new AbortController();
+        const methodsPreMove: string[] = [];
+        let putCount: number = 0;
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const method: string = param.method ?? "GET";
+                methodsPreMove.push(method);
+                if (method === "MKCOL") {
+                    return createMockResponse(201);
+                }
+                if (method === "PUT") {
+                    putCount += 1;
+                    if (putCount === 2) {
+                        preMoveController.abort();
+                    }
+                    return createMockResponse(201);
+                }
+                if (method === "DELETE") {
+                    return createMockResponse(204);
+                }
+                return createMockResponse(500);
+            }
+        );
+        await expect(
+            client.uploadFileChunked(
+                "Large/Video.bin",
+                twoChunkBytes,
+                1728928291000,
+                undefined,
+                preMoveController.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(methodsPreMove).toEqual(["MKCOL", "PUT", "PUT", "DELETE"]);
+
+        // 4. Abort inside MOVE (when MOVE hits retryable 503) skips cleanupTransferDir to avoid breaking server assembly
+        vi.useFakeTimers();
+        try {
+            const inMoveController: AbortController = new AbortController();
+            const methodsInMove: string[] = [];
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    const method: string = param.method ?? "GET";
+                    methodsInMove.push(method);
+                    if (method === "MKCOL" || method === "PUT") {
+                        return createMockResponse(201);
+                    }
+                    if (method === "MOVE") {
+                        inMoveController.abort();
+                        return createMockResponse(503);
+                    }
+                    return createMockResponse(204);
+                }
+            );
+            await expect(
+                client.uploadFileChunked(
+                    "Large/Video.bin",
+                    twoChunkBytes,
+                    1728928291000,
+                    undefined,
+                    inMoveController.signal
+                )
+            ).rejects.toThrow(SyncCancelledError);
+            expect(methodsInMove).toEqual(["MKCOL", "PUT", "PUT", "MOVE"]);
+        } finally {
+            vi.useRealTimers();
+        }
+
+        // 5. Abort during MOVE that still succeeds (201 without ETag) skips fallbackStat and preserves committed metadata
+        const postMoveController: AbortController = new AbortController();
+        const methodsPostMove: string[] = [];
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const method: string = param.method ?? "GET";
+                methodsPostMove.push(method);
+                if (method === "MKCOL" || method === "PUT") {
+                    return createMockResponse(201);
+                }
+                if (method === "MOVE") {
+                    postMoveController.abort();
+                    return createMockResponse(201, "", {});
+                }
+                return createMockResponse(500);
+            }
+        );
+        const assembled: RemoteItem = await client.uploadFileChunked(
+            "Large/Video.bin",
+            twoChunkBytes,
+            1728928291000,
+            undefined,
+            postMoveController.signal
+        );
+        expect(methodsPostMove).toEqual(["MKCOL", "PUT", "PUT", "MOVE"]);
+        expect(assembled.etag).toBe("");
+        expect(assembled.size).toBe(twoChunkBytes.byteLength);
+        expect(assembled.path).toBe("Large/Video.bin");
+    });
+
+    it("aborts downloadFileChunked() on entry and between range chunks without partial buffers or late onProgress", async () => {
+        const chunkSettings: WebDavClientConfig = {
+            ...DEFAULT_TEST_SETTINGS,
+            chunkSizeMB: 1,
+            chunkingThresholdMB: 1
+        };
+        const client: WebDavClient = new WebDavClient(chunkSettings, 1);
+        const totalSize: number = 3 * 1024 * 1024;
+        const chunkPayload: ArrayBuffer = new Uint8Array(1024 * 1024).buffer;
+
+        // 1. Pre-aborted signal aborts on entry before sending any GET
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        await expect(
+            client.downloadFileChunked(
+                "Large/Archive.bin",
+                totalSize,
+                undefined,
+                "etag-1",
+                preAborted.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        // 2. Abort mid-download stops queued range chunks and suppresses late onProgress
+        const midController: AbortController = new AbortController();
+        const totalSixChunks: number = 6 * 1024 * 1024;
+        const rangesRequested: string[] = [];
+        const progressCalls: Array<[number, number]> = [];
+        const pendingResolvers: Array<() => void> = [];
+        let resolveAllFourStarted!: () => void;
+        const allFourStarted: Promise<void> = new Promise<void>((resolve) => {
+            resolveAllFourStarted = resolve;
+        });
+
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const rangeHeader: string = param.headers?.["Range"] ?? "";
+                rangesRequested.push(rangeHeader);
+                if (rangeHeader === "bytes=0-1048575") {
+                    return createMockResponse(
+                        206,
+                        "",
+                        {
+                            "Content-Range": `bytes 0-1048575/${totalSixChunks}`,
+                            ETag: '"etag-1"'
+                        },
+                        chunkPayload
+                    );
+                }
+                const rangeBounds: string = rangeHeader.replace("bytes=", "");
+                const deferred: Promise<RequestUrlResponse> =
+                    new Promise<RequestUrlResponse>((resolve) => {
+                        pendingResolvers.push((): void => {
+                            resolve({
+                                arrayBuffer: chunkPayload,
+                                headers: {
+                                    "Content-Range": `bytes ${rangeBounds}/${totalSixChunks}`,
+                                    ETag: '"etag-1"'
+                                },
+                                json: {},
+                                status: 206,
+                                text: ""
+                            });
+                        });
+                        if (pendingResolvers.length === 4) {
+                            resolveAllFourStarted();
+                        }
+                    });
+                return Object.assign(deferred, {
+                    arrayBuffer: deferred.then((r) => r.arrayBuffer),
+                    json: deferred.then((r) => r.json),
+                    text: deferred.then((r) => r.text)
+                });
+            }
+        );
+
+        const dlPromise: Promise<ArrayBuffer> = client.downloadFileChunked(
+            "Large/Archive.bin",
+            totalSixChunks,
+            (completed: number, total: number): void => {
+                progressCalls.push([completed, total]);
+            },
+            "etag-1",
+            midController.signal
+        );
+        await allFourStarted;
+        // Chunk 0 finished and 4 concurrent workers started chunks 1..4; chunk 5 is queued
+        expect(pendingResolvers.length).toBe(4);
+        midController.abort();
+        for (const release of pendingResolvers) {
+            release();
+        }
+        await expect(dlPromise).rejects.toThrow(SyncCancelledError);
+        // Only chunk 0 completed before abort; queued chunk 5 was never requested and late onProgress was suppressed
+        expect(progressCalls).toEqual([[1, 6]]);
+        expect(rangesRequested.includes("bytes=5242880-6291455")).toBe(false);
+    });
+
+    it("aborts walkRemote() between BFS batches and inside concurrent subdirectory PROPFIND waves via RemoteWalkOptions.signal", async () => {
+        const rootXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"root-etag"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/DirA/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/DirB/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        const dirXml = (dir: string, childDir: string): string => `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/${dir}/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/${dir}/${childDir}/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 1);
+
+        // 1. Pre-aborted signal aborts before sending root PROPFIND
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        await expect(
+            client.walkRemote({ signal: preAborted.signal })
+        ).rejects.toThrow(SyncCancelledError);
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        // 2. Abort after root PROPFIND stops before descending into DirA/DirB BFS batch
+        const batchController: AbortController = new AbortController();
+        const batchUrls: string[] = [];
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                batchUrls.push(param.url);
+                batchController.abort();
+                return createMockResponse(207, rootXml);
+            }
+        );
+        await expect(
+            client.walkRemote({ signal: batchController.signal })
+        ).rejects.toThrow(SyncCancelledError);
+        expect(batchUrls).toEqual([
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/"
+        ]);
+
+        // 3. Abort inside concurrent subdirectory PROPFIND wave prevents descending to nested children
+        const waveController: AbortController = new AbortController();
+        const waveUrls: string[] = [];
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                waveUrls.push(param.url);
+                if (param.url.endsWith("/SubVault/")) {
+                    return createMockResponse(207, rootXml);
+                }
+                if (param.url.endsWith("/DirA/")) {
+                    waveController.abort();
+                    return createMockResponse(207, dirXml("DirA", "SubA"));
+                }
+                if (param.url.endsWith("/DirB/")) {
+                    return createMockResponse(207, dirXml("DirB", "SubB"));
+                }
+                return createMockResponse(207, dirXml("Sub", "Leaf"));
+            }
+        );
+        await expect(
+            client.walkRemote({ signal: waveController.signal })
+        ).rejects.toThrow(SyncCancelledError);
+        expect(waveUrls.some((u: string) => u.includes("SubA"))).toBe(false);
+        expect(waveUrls.some((u: string) => u.includes("SubB"))).toBe(false);
     });
 });
 

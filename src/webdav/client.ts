@@ -1,12 +1,13 @@
 import { type RequestUrlParam, type RequestUrlResponse, requestUrl } from "obsidian";
 import { log } from "../log";
-import type {
-    DownloadedFile,
-    MultiStatusResult,
-    RemoteItem,
-    RemoteWalkOptions,
-    WebDavClientConfig,
-    WebDavRequestOptions
+import {
+    type DownloadedFile,
+    isSyncCancelledError,
+    type MultiStatusResult,
+    type RemoteItem,
+    type RemoteWalkOptions,
+    type WebDavClientConfig,
+    type WebDavRequestOptions
 } from "../types";
 import { util } from "../utilities";
 import {
@@ -147,9 +148,13 @@ export class WebDavClient {
         return rawUrl;
     }
 
-    public async checkConnection(): Promise<boolean> {
-        await this.ensureRemoteBaseDir();
-        const rootStat: RemoteItem | null = await this.statRemote("", true);
+    public async checkConnection(signal?: AbortSignal): Promise<boolean> {
+        await this.ensureRemoteBaseDir(signal);
+        const rootStat: RemoteItem | null = await this.statRemote(
+            "",
+            true,
+            signal
+        );
         return rootStat !== null && rootStat.isDirectory;
     }
 
@@ -201,12 +206,16 @@ export class WebDavClient {
             : jitteredDelay;
     }
 
-    public async createDirectory(path: string): Promise<void> {
+    public async createDirectory(
+        path: string,
+        signal?: AbortSignal
+    ): Promise<void> {
         const normalizedPath: string = this.resolveScopedPath(path, false, "MKCOL");
         const response: RequestUrlResponse = await this.requestWithRetry(
             {
                 method: "MKCOL",
-                path: normalizedPath
+                path: normalizedPath,
+                signal
             },
             true
         );
@@ -216,7 +225,11 @@ export class WebDavClient {
         throw this.formatStatusError("MKCOL", normalizedPath, response.status);
     }
 
-    public async deleteItem(path: string, isDirectory: boolean): Promise<void> {
+    public async deleteItem(
+        path: string,
+        isDirectory: boolean,
+        signal?: AbortSignal
+    ): Promise<void> {
         const normalizedPath: string = this.resolveScopedPath(
             path,
             false,
@@ -229,7 +242,8 @@ export class WebDavClient {
                     contentType: XML_CONTENT_TYPE,
                     depth: "1",
                     method: "PROPFIND",
-                    path: normalizedPath
+                    path: normalizedPath,
+                    signal
                 },
                 true
             );
@@ -258,7 +272,8 @@ export class WebDavClient {
         const response: RequestUrlResponse = await this.requestWithRetry(
             {
                 method: "DELETE",
-                path: normalizedPath
+                path: normalizedPath,
+                signal
             },
             isDirectory
         );
@@ -272,9 +287,12 @@ export class WebDavClient {
         throw this.formatStatusError("DELETE", normalizedPath, response.status);
     }
 
-    public async downloadFile(path: string): Promise<ArrayBuffer> {
+    public async downloadFile(
+        path: string,
+        signal?: AbortSignal
+    ): Promise<ArrayBuffer> {
         const downloaded: DownloadedFile =
-            await this.downloadFileWithMetadata(path);
+            await this.downloadFileWithMetadata(path, signal);
         return downloaded.content;
     }
 
@@ -282,8 +300,10 @@ export class WebDavClient {
         path: string,
         totalSize: number,
         onProgress?: (completedChunks: number, totalChunks: number) => void,
-        expectedEtag?: string
+        expectedEtag?: string,
+        signal?: AbortSignal
     ): Promise<ArrayBuffer> {
+        util.throwIfAborted(signal);
         const normalizedPath: string = this.resolveScopedPath(path, false, "GET");
         if (!Number.isFinite(totalSize) || totalSize < 0) {
             throw new Error(`Invalid file size for chunked download: ${totalSize}`);
@@ -317,6 +337,7 @@ export class WebDavClient {
         };
 
         const downloadChunk = async (chunkIndex: number): Promise<void> => {
+            util.throwIfAborted(signal);
             if (state.failed || state.fullBodyReceived) {
                 return;
             }
@@ -335,10 +356,12 @@ export class WebDavClient {
                         },
                         method: "GET",
                         path: normalizedPath,
+                        signal,
                         timeoutMs: TRANSFER_TIMEOUT_MS
                     },
                     false
                 );
+                util.throwIfAborted(signal);
                 if (state.failed || state.fullBodyReceived) {
                     return;
                 }
@@ -406,7 +429,9 @@ export class WebDavClient {
                     ) {
                         state.directResult = rawBuffer;
                         state.completedChunks = 1;
-                        onProgress?.(state.completedChunks, totalChunks);
+                        if (!signal?.aborted) {
+                            onProgress?.(state.completedChunks, totalChunks);
+                        }
                         return;
                     }
                     if (state.assembled === null) {
@@ -414,7 +439,9 @@ export class WebDavClient {
                     }
                     state.assembled.set(new Uint8Array(rawBuffer), start);
                     state.completedChunks += 1;
-                    onProgress?.(state.completedChunks, totalChunks);
+                    if (!signal?.aborted) {
+                        onProgress?.(state.completedChunks, totalChunks);
+                    }
                 } else {
                     if (rawBuffer.byteLength !== safeTotalSize) {
                         throw new Error(
@@ -428,7 +455,9 @@ export class WebDavClient {
                     }
                     state.fullBodyReceived = true;
                     state.completedChunks = totalChunks;
-                    onProgress?.(state.completedChunks, totalChunks);
+                    if (!signal?.aborted) {
+                        onProgress?.(state.completedChunks, totalChunks);
+                    }
                 }
             } catch (err: unknown) {
                 state.failed = true;
@@ -437,6 +466,7 @@ export class WebDavClient {
         };
 
         await downloadChunk(0);
+        util.throwIfAborted(signal);
         if (state.directResult !== null) {
             return state.directResult;
         }
@@ -448,19 +478,26 @@ export class WebDavClient {
                     await downloadChunk(index);
                 });
             }
-            await util.runConcurrent(remainingTasks, CHUNK_DOWNLOAD_CONCURRENCY);
+            await util.runConcurrent(
+                remainingTasks,
+                CHUNK_DOWNLOAD_CONCURRENCY,
+                signal
+            );
         }
+        util.throwIfAborted(signal);
         return state.assembled !== null ? state.assembled.buffer : new ArrayBuffer(0);
     }
 
     public async downloadFileWithMetadata(
-        path: string
+        path: string,
+        signal?: AbortSignal
     ): Promise<DownloadedFile> {
         const normalizedPath: string = this.resolveScopedPath(path, false, "GET");
         const response: RequestUrlResponse = await this.requestWithRetry(
             {
                 method: "GET",
                 path: normalizedPath,
+                signal,
                 timeoutMs: TRANSFER_TIMEOUT_MS
             },
             false
@@ -495,11 +532,13 @@ export class WebDavClient {
         throw this.formatStatusError("GET", normalizedPath, response.status);
     }
 
-    public async ensureRemoteBaseDir(): Promise<void> {
+    public async ensureRemoteBaseDir(signal?: AbortSignal): Promise<void> {
+        util.throwIfAborted(signal);
         const normalizedBaseDir: string = this.assertValidRemoteBaseDir();
         const levels: string[] = util.getFolderLevels(normalizedBaseDir, true);
 
         for (const levelPath of levels) {
+            util.throwIfAborted(signal);
             const encodedLevel: string = util.encodeWebDavPath(levelPath);
             const targetUrl: string = `${this.userRootUrl}/${encodedLevel}/`;
 
@@ -509,7 +548,8 @@ export class WebDavClient {
                     contentType: XML_CONTENT_TYPE,
                     depth: "0",
                     method: "PROPFIND",
-                    path: levelPath
+                    path: levelPath,
+                    signal
                 },
                 true,
                 targetUrl
@@ -535,7 +575,8 @@ export class WebDavClient {
                 const mkcolResp: RequestUrlResponse = await this.requestWithRetry(
                     {
                         method: "MKCOL",
-                        path: levelPath
+                        path: levelPath,
+                        signal
                     },
                     true,
                     targetUrl
@@ -774,14 +815,20 @@ export class WebDavClient {
         }
     }
 
-    public async listDirectory(dirPath: string): Promise<RemoteItem[]> {
-        const result: MultiStatusResult =
-            await this.listDirectoryWithSelf(dirPath);
+    public async listDirectory(
+        dirPath: string,
+        signal?: AbortSignal
+    ): Promise<RemoteItem[]> {
+        const result: MultiStatusResult = await this.listDirectoryWithSelf(
+            dirPath,
+            signal
+        );
         return result.items;
     }
 
     private async listDirectoryWithSelf(
-        dirPath: string
+        dirPath: string,
+        signal?: AbortSignal
     ): Promise<MultiStatusResult> {
         const normalizedDir: string = this.resolveScopedPath(
             dirPath,
@@ -794,7 +841,8 @@ export class WebDavClient {
                 contentType: XML_CONTENT_TYPE,
                 depth: "1",
                 method: "PROPFIND",
-                path: normalizedDir
+                path: normalizedDir,
+                signal
             },
             true
         );
@@ -946,6 +994,7 @@ export class WebDavClient {
                 : DEFAULT_REQUEST_TIMEOUT_MS;
 
         for (let attempt: number = 0; attempt <= DEFAULT_MAX_RETRIES; attempt += 1) {
+            util.throwIfAborted(options.signal);
             try {
                 const response: RequestUrlResponse = await this.executeRequest(
                     param,
@@ -953,23 +1002,29 @@ export class WebDavClient {
                     options.path,
                     effectiveTimeoutMs
                 );
-                if (
+                const isRetryableStatus: boolean =
                     RETRYABLE_STATUS_CODES.has(response.status) &&
-                    !(response.status === 504 && options.retryOnTimeout === false) &&
-                    attempt < DEFAULT_MAX_RETRIES
-                ) {
-                    const waitMs: number = this.computeRetryDelayMs(
-                        attempt,
-                        response.headers
-                    );
-                    log.debug(
-                        `Retrying ${options.method} ${options.path} after HTTP ${response.status} (${waitMs}ms)`
-                    );
-                    await util.delay(waitMs);
-                    continue;
+                    !(response.status === 504 && options.retryOnTimeout === false);
+                if (isRetryableStatus) {
+                    util.throwIfAborted(options.signal);
+                    if (attempt < DEFAULT_MAX_RETRIES) {
+                        const waitMs: number = this.computeRetryDelayMs(
+                            attempt,
+                            response.headers
+                        );
+                        log.debug(
+                            `Retrying ${options.method} ${options.path} after HTTP ${response.status} (${waitMs}ms)`
+                        );
+                        await util.delay(waitMs, options.signal);
+                        continue;
+                    }
                 }
                 return response;
             } catch (err: unknown) {
+                if (isSyncCancelledError(err)) {
+                    throw err;
+                }
+                util.throwIfAborted(options.signal);
                 const isMockError: boolean =
                     err instanceof Error &&
                     err.message.includes("requestUrl must be mocked");
@@ -984,7 +1039,7 @@ export class WebDavClient {
                     log.debug(
                         `Retrying ${options.method} ${options.path} after request error (${waitMs}ms)`
                     );
-                    await util.delay(waitMs);
+                    await util.delay(waitMs, options.signal);
                     continue;
                 }
                 throw err;
@@ -1019,7 +1074,8 @@ export class WebDavClient {
 
     public async statRemote(
         path: string,
-        isDirectory: boolean = false
+        isDirectory: boolean = false,
+        signal?: AbortSignal
     ): Promise<RemoteItem | null> {
         const normalizedPath: string = this.resolveScopedPath(
             path,
@@ -1032,7 +1088,8 @@ export class WebDavClient {
                 contentType: XML_CONTENT_TYPE,
                 depth: "0",
                 method: "PROPFIND",
-                path: normalizedPath
+                path: normalizedPath,
+                signal
             },
             isDirectory
         );
@@ -1059,7 +1116,8 @@ export class WebDavClient {
     public async uploadFile(
         path: string,
         content: ArrayBuffer,
-        localMtime: number
+        localMtime: number,
+        signal?: AbortSignal
     ): Promise<RemoteItem> {
         const normalizedPath: string = this.resolveScopedPath(path, false, "PUT");
         const maxSingleUploadBytes: number = this.getChunkingThresholdBytes();
@@ -1085,6 +1143,7 @@ export class WebDavClient {
                 },
                 method: "PUT",
                 path: normalizedPath,
+                signal,
                 timeoutMs: TRANSFER_TIMEOUT_MS
             },
             false
@@ -1110,10 +1169,20 @@ export class WebDavClient {
             };
         }
 
-        const fallbackStat: RemoteItem | null = await this.statRemote(
-            normalizedPath,
-            false
-        );
+        let fallbackStat: RemoteItem | null = null;
+        if (signal?.aborted !== true) {
+            try {
+                fallbackStat = await this.statRemote(
+                    normalizedPath,
+                    false,
+                    signal
+                );
+            } catch (err: unknown) {
+                if (!isSyncCancelledError(err)) {
+                    throw err;
+                }
+            }
+        }
         if (fallbackStat !== null && !fallbackStat.isDirectory) {
             return {
                 ...fallbackStat,
@@ -1139,7 +1208,8 @@ export class WebDavClient {
         path: string,
         content: ArrayBuffer,
         localMtime: number,
-        onProgress?: (completedChunks: number, totalChunks: number) => void
+        onProgress?: (completedChunks: number, totalChunks: number) => void,
+        signal?: AbortSignal
     ): Promise<RemoteItem> {
         const normalizedPath: string = this.resolveScopedPath(path, false, "PUT");
         const totalBytes: number = content.byteLength;
@@ -1159,6 +1229,7 @@ export class WebDavClient {
             "OC-Total-Length": totalLengthHeader
         };
 
+        util.throwIfAborted(signal);
         const transferId: string = this.generateTransferId();
         const transferDirUrl: string = `${this.uploadsRootUrl}/${transferId}`;
 
@@ -1167,6 +1238,7 @@ export class WebDavClient {
                 headers: totalLengthHeaders,
                 method: "MKCOL",
                 path: normalizedPath,
+                signal,
                 timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS
             },
             true,
@@ -1189,6 +1261,7 @@ export class WebDavClient {
                 chunkIndex < totalChunks;
                 chunkIndex += 1
             ) {
+                util.throwIfAborted(signal);
                 const start: number = chunkIndex * chunkSizeBytes;
                 const end: number = Math.min(start + chunkSizeBytes, totalBytes);
                 const chunkBuffer: ArrayBuffer = content.slice(start, end);
@@ -1204,6 +1277,7 @@ export class WebDavClient {
                         headers: totalLengthHeaders,
                         method: "PUT",
                         path: normalizedPath,
+                        signal,
                         timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS
                     },
                     false,
@@ -1220,9 +1294,12 @@ export class WebDavClient {
                         putResp.status
                     );
                 }
-                onProgress?.(chunkIndex + 1, totalChunks);
+                if (!signal?.aborted) {
+                    onProgress?.(chunkIndex + 1, totalChunks);
+                }
             }
 
+            util.throwIfAborted(signal);
             const assembleUrl: string = `${transferDirUrl}/.file`;
             inMovePhase = true;
             moveResp = await this.requestWithRetry(
@@ -1236,6 +1313,7 @@ export class WebDavClient {
                     method: "MOVE",
                     path: normalizedPath,
                     retryOnTimeout: false,
+                    signal,
                     timeoutMs: CHUNK_ASSEMBLY_TIMEOUT_MS
                 },
                 false,
@@ -1259,7 +1337,9 @@ export class WebDavClient {
                     err instanceof Error &&
                     err.message.includes("timed out after")) ||
                 moveResp?.status === 504;
-            if (!isMoveTimeout) {
+            const skipCleanup: boolean =
+                isMoveTimeout || (inMovePhase && isSyncCancelledError(err));
+            if (!skipCleanup) {
                 await this.cleanupTransferDir(transferDirUrl, normalizedPath);
             }
             throw err;
@@ -1277,10 +1357,20 @@ export class WebDavClient {
             };
         }
 
-        const fallbackStat: RemoteItem | null = await this.statRemote(
-            normalizedPath,
-            false
-        );
+        let fallbackStat: RemoteItem | null = null;
+        if (signal?.aborted !== true) {
+            try {
+                fallbackStat = await this.statRemote(
+                    normalizedPath,
+                    false,
+                    signal
+                );
+            } catch (err: unknown) {
+                if (!isSyncCancelledError(err)) {
+                    throw err;
+                }
+            }
+        }
         if (fallbackStat !== null && !fallbackStat.isDirectory) {
             return {
                 ...fallbackStat,
@@ -1303,6 +1393,8 @@ export class WebDavClient {
     }
 
     public async walkRemote(options?: RemoteWalkOptions): Promise<RemoteItem[]> {
+        const signal: AbortSignal | undefined = options?.signal;
+        util.throwIfAborted(signal);
         const discovered: RemoteItem[] = [];
         const seenLowerPaths: Map<string, string> = new Map<string, string>();
         const visitedLowerDirs: Set<string> = new Set<string>([""]);
@@ -1313,13 +1405,15 @@ export class WebDavClient {
         let isRootBatch: boolean = true;
 
         while (currentQueue.length > 0) {
+            util.throwIfAborted(signal);
             const batch: string[] = currentQueue;
             currentQueue = [];
 
             let batchResults: RemoteItem[][] = [];
             if (isRootBatch && activePruneFn !== undefined) {
                 const rootResult: MultiStatusResult =
-                    await this.listDirectoryWithSelf("");
+                    await this.listDirectoryWithSelf("", signal);
+                util.throwIfAborted(signal);
                 if (
                     rootResult.self === null ||
                     util.normalizeEtag(rootResult.self.etag) === ""
@@ -1331,10 +1425,14 @@ export class WebDavClient {
             } else {
                 const tasks: Array<() => Promise<RemoteItem[]>> = batch.map(
                     (dirPath: string) => async (): Promise<RemoteItem[]> => {
-                        return await this.listDirectory(dirPath);
+                        return await this.listDirectory(dirPath, signal);
                     }
                 );
-                batchResults = await util.runConcurrent(tasks, WALK_CONCURRENCY);
+                batchResults = await util.runConcurrent(
+                    tasks,
+                    WALK_CONCURRENCY,
+                    signal
+                );
             }
             isRootBatch = false;
 

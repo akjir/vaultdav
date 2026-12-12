@@ -71,6 +71,7 @@ const VALID_RESOLUTIONS: ReadonlySet<string> = new Set<ConflictResolutionMode>([
     "newest_wins_remote"
 ]);
 const VALID_RUN_STATUSES: ReadonlySet<string> = new Set<SyncRunStatus>([
+    "cancelled",
     "failed",
     "partial",
     "success"
@@ -254,7 +255,8 @@ function getEventPriority(kind: unknown): number {
 
 export function isCriticalRun(run: SyncRunRecord): boolean {
     return (
-        run.status !== "success" ||
+        run.status === "failed" ||
+        run.status === "partial" ||
         run.summary.conflictsResolved > 0 ||
         run.summary.errors > 0 ||
         run.summary.warnings > 0

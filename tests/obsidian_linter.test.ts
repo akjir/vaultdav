@@ -432,6 +432,11 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain("Synchronize with Nextcloud");
         expect(extractedLiterals).toContain("Synchronize now");
         expect(extractedLiterals).toContain("Open sync log");
+        expect(extractedLiterals).toContain("Cancel synchronization");
+        expect(extractedLiterals).toContain(
+            "No synchronization is currently in progress."
+        );
+        expect(extractedLiterals).toContain("Sync cancelled.");
         expect(extractedLiterals).toContain("Sync log retention");
         expect(extractedLiterals).toContain(
             "Days to retain local sync history (1 to 365)."

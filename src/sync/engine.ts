@@ -1,20 +1,22 @@
 import type { DataWriteOptions, ListedFiles, Stat, Vault } from "obsidian";
 import { formatTransferProgress, log, redactSensitiveText } from "../log";
-import type {
-    ConflictOutcome,
-    DownloadedFile,
-    LocalItem,
-    ProgressReporter,
-    RemoteItem,
-    RemoteWalkOptions,
-    SyncAction,
-    SyncLogEvent,
-    SyncPlan,
-    SyncResult,
-    SyncRunSummary,
-    SyncStateData,
-    SyncStateRecord,
-    VaultDavSettings
+import {
+    type ConflictOutcome,
+    type DownloadedFile,
+    isSyncCancelledError,
+    type LocalItem,
+    type ProgressReporter,
+    type RemoteItem,
+    type RemoteWalkOptions,
+    type SyncAction,
+    SyncCancelledError,
+    type SyncLogEvent,
+    type SyncPlan,
+    type SyncResult,
+    type SyncRunSummary,
+    type SyncStateData,
+    type SyncStateRecord,
+    type VaultDavSettings
 } from "../types";
 import { util } from "../utilities";
 import type { WebDavClient } from "../webdav/client";
@@ -718,6 +720,10 @@ export function isRemoteModified(remote: RemoteItem, state: SyncStateRecord): bo
     );
 }
 
+function isSignalAborted(signal?: AbortSignal): boolean {
+    return signal?.aborted === true;
+}
+
 function markAncestorMismatchChain(
     ancestorCaseMismatchLower: Set<string>,
     path: string
@@ -1018,8 +1024,10 @@ export class SyncEngine {
         remoteSize: number,
         fileIndex: number,
         totalFiles: number,
-        remoteEtag?: string
+        remoteEtag?: string,
+        signal?: AbortSignal
     ): Promise<DownloadedFile> {
+        util.throwIfAborted(signal);
         if (
             Number.isFinite(remoteSize) &&
             remoteSize > MAX_CHUNKED_FILE_SIZE_BYTES
@@ -1037,7 +1045,7 @@ export class SyncEngine {
                     remoteDownloadPath,
                     remoteSize,
                     (chunkIndex: number, totalChunks: number): void => {
-                        if (this.progressReporter !== null) {
+                        if (this.progressReporter !== null && !signal?.aborted) {
                             this.progressReporter.reportProgress(
                                 formatTransferProgress(
                                     "Downloading",
@@ -1050,7 +1058,8 @@ export class SyncEngine {
                             );
                         }
                     },
-                    remoteEtag
+                    remoteEtag,
+                    signal
                 );
             if (chunkedBuffer.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
                 throw new Error(
@@ -1063,7 +1072,7 @@ export class SyncEngine {
                 mtime: 0
             };
         }
-        if (this.progressReporter !== null) {
+        if (this.progressReporter !== null && !signal?.aborted) {
             this.progressReporter.reportProgress(
                 formatTransferProgress(
                     "Downloading",
@@ -1075,9 +1084,15 @@ export class SyncEngine {
         }
         const downloaded: DownloadedFile =
             typeof this.client.downloadFileWithMetadata === "function"
-                ? await this.client.downloadFileWithMetadata(remoteDownloadPath)
+                ? await this.client.downloadFileWithMetadata(
+                      remoteDownloadPath,
+                      signal
+                  )
                 : {
-                      content: await this.client.downloadFile(remoteDownloadPath),
+                      content: await this.client.downloadFile(
+                          remoteDownloadPath,
+                          signal
+                      ),
                       etag: "",
                       mtime: 0
                   };
@@ -1099,7 +1114,8 @@ export class SyncEngine {
         totalFiles: number = 1,
         remoteDirCasingByLower?: ReadonlyMap<string, string>,
         localDirFsPathByLower?: ReadonlyMap<string, string>,
-        existingLowerPaths?: Set<string>
+        existingLowerPaths?: Set<string>,
+        signal?: AbortSignal
     ): Promise<ConflictOutcome | null> {
         const normalizedPath: string = util.normalizeVaultPath(action.path);
         if (normalizedPath === "" || util.isExcludedPath(normalizedPath, this.configDir)) {
@@ -1130,7 +1146,8 @@ export class SyncEngine {
                     fileIndex,
                     totalFiles,
                     remoteMap,
-                    remoteDirCasingByLower
+                    remoteDirCasingByLower,
+                    signal
                 );
                 return {
                     bytesDownloaded: 0,
@@ -1146,7 +1163,8 @@ export class SyncEngine {
                     fileIndex,
                     totalFiles,
                     localMap,
-                    localDirFsPathByLower
+                    localDirFsPathByLower,
+                    signal
                 );
                 return {
                     bytesDownloaded: downloadedSize,
@@ -1174,22 +1192,45 @@ export class SyncEngine {
             );
         }
 
+        util.throwIfAborted(signal);
         const localReadPath: string = resolveLocalFsPath(normalizedPath, local);
         const remoteDownloadPath: string =
             util.normalizeVaultPath(remote.path) || normalizedPath;
 
-        const [localBuffer, downloadedRemote]: [ArrayBuffer, DownloadedFile] =
-            await Promise.all([
-                this.vault.adapter.readBinary(localReadPath),
-                this.downloadContent(
-                    remoteDownloadPath,
-                    normalizedPath,
-                    remote.size,
-                    fileIndex,
-                    totalFiles,
-                    remote.etag
-                )
-            ]);
+        const [localResult, remoteResult]: [
+            PromiseSettledResult<ArrayBuffer>,
+            PromiseSettledResult<DownloadedFile>
+        ] = await Promise.allSettled([
+            this.vault.adapter.readBinary(localReadPath),
+            this.downloadContent(
+                remoteDownloadPath,
+                normalizedPath,
+                remote.size,
+                fileIndex,
+                totalFiles,
+                remote.etag,
+                signal
+            )
+        ]);
+        if (
+            signal?.aborted === true ||
+            (localResult.status === "rejected" &&
+                isSyncCancelledError(localResult.reason)) ||
+            (remoteResult.status === "rejected" &&
+                isSyncCancelledError(remoteResult.reason))
+        ) {
+            throw new SyncCancelledError();
+        }
+        if (localResult.status === "rejected") {
+            throw localResult.reason;
+        }
+        if (remoteResult.status === "rejected") {
+            throw remoteResult.reason;
+        }
+        const localBuffer: ArrayBuffer = localResult.value;
+        const downloadedRemote: DownloadedFile = remoteResult.value;
+        util.throwIfAborted(signal);
+
         const remoteBuffer: ArrayBuffer = downloadedRemote.content;
         const effectiveRemoteEtag: string =
             downloadedRemote.etag !== ""
@@ -1270,6 +1311,7 @@ export class SyncEngine {
                 localConflictWritePath
             );
             await this.createLocalDirectory(parentDir, parentFsDir);
+            util.throwIfAborted(signal);
         }
 
         const safeLocalMtime: number = util.toSecondPrecision(local.mtime);
@@ -1290,7 +1332,8 @@ export class SyncEngine {
             localBuffer,
             safeLocalMtime,
             fileIndex,
-            totalFiles
+            totalFiles,
+            signal
         );
         const conflictStat: Stat | null = await this.vault.adapter.stat(
             localConflictWritePath
@@ -1350,7 +1393,8 @@ export class SyncEngine {
         fileIndex: number = 1,
         totalFiles: number = 1,
         localMap?: ReadonlyMap<string, LocalItem>,
-        localDirFsPathByLower?: ReadonlyMap<string, string>
+        localDirFsPathByLower?: ReadonlyMap<string, string>,
+        signal?: AbortSignal
     ): Promise<number> {
         const normalizedPath: string = util.normalizeVaultPath(path);
         if (normalizedPath === "" || util.isExcludedPath(normalizedPath, this.configDir)) {
@@ -1360,6 +1404,7 @@ export class SyncEngine {
         if (remote?.isDirectory === true) {
             throw new Error(`Download refused on directory path: ${normalizedPath}`);
         }
+        util.throwIfAborted(signal);
         const remoteDownloadPath: string =
             remote !== undefined
                 ? util.normalizeVaultPath(remote.path) || normalizedPath
@@ -1372,8 +1417,10 @@ export class SyncEngine {
             remoteSize,
             fileIndex,
             totalFiles,
-            remote?.etag
+            remote?.etag,
+            signal
         );
+        util.throwIfAborted(signal);
         const content: ArrayBuffer = downloaded.content;
         const localWritePath: string = resolveLocalWritePath(
             normalizedPath,
@@ -1384,6 +1431,7 @@ export class SyncEngine {
         if (parentDir !== "") {
             const parentFsDir: string = getNormalizedParentPath(localWritePath);
             await this.createLocalDirectory(parentDir, parentFsDir);
+            util.throwIfAborted(signal);
         }
 
         const targetMtime: number =
@@ -1425,7 +1473,8 @@ export class SyncEngine {
         plan: SyncPlan,
         localItems: ReadonlyArray<LocalItem>,
         remoteItems: ReadonlyArray<RemoteItem>,
-        initialWarnings: ReadonlyArray<SyncLogEvent> = []
+        initialWarnings: ReadonlyArray<SyncLogEvent> = [],
+        signal?: AbortSignal
     ): Promise<SyncResult> {
         const now: number =
             Number.isFinite(plan.timestamp) && plan.timestamp > 0
@@ -1560,6 +1609,11 @@ export class SyncEngine {
             uploaded: 0
         };
 
+        if (isSignalAborted(signal)) {
+            result.cancelled = true;
+            return result;
+        }
+
         const protectedDeleteDirsLower: Set<string> = new Set<string>();
         const taintedDirsLower: Set<string> = new Set<string>();
         const deletedRemotePathsLower: Set<string> = new Set<string>();
@@ -1569,6 +1623,7 @@ export class SyncEngine {
             }
         };
 
+        let cancelled: boolean = false;
         let stateDirty: boolean = false;
         for (const action of plan.actions) {
             const normActionPath: string = util.normalizeVaultPath(action.path);
@@ -1623,6 +1678,9 @@ export class SyncEngine {
         if (stateDirty) {
             await this.stateStore.save();
         }
+        if (isSignalAborted(signal)) {
+            cancelled = true;
+        }
 
         const dirCreationsByDepth: Map<number, SyncAction[]> = new Map<
             number,
@@ -1648,11 +1706,16 @@ export class SyncEngine {
         );
 
         for (const level of dirDepthLevels) {
+            if (cancelled || isSignalAborted(signal)) {
+                cancelled = true;
+                break;
+            }
             const levelActions: SyncAction[] =
                 dirCreationsByDepth.get(level) ?? [];
             const tasks: Array<() => Promise<void>> = levelActions.map(
                 (action: SyncAction) => async (): Promise<void> => {
                     try {
+                        util.throwIfAborted(signal);
                         const normalizedDir: string = util.normalizeVaultPath(
                             action.path
                         );
@@ -1693,7 +1756,10 @@ export class SyncEngine {
                                 remoteMap,
                                 remoteDirCasingByLower
                             );
-                            await this.client.createDirectory(remoteDirPath);
+                            await this.client.createDirectory(
+                                remoteDirPath,
+                                signal
+                            );
                             addTaintedDirectoryChain(
                                 taintedDirsLower,
                                 normalizedDir,
@@ -1716,6 +1782,14 @@ export class SyncEngine {
                             size: 0
                         });
                     } catch (err: unknown) {
+                        if (isSyncCancelledError(err)) {
+                            addTaintedDirectoryChain(
+                                taintedDirsLower,
+                                action.path,
+                                true
+                            );
+                            throw err;
+                        }
                         addTaintedDirectoryChain(
                             taintedDirsLower,
                             action.path,
@@ -1736,7 +1810,19 @@ export class SyncEngine {
                     }
                 }
             );
-            await util.runConcurrent(tasks, TRANSFER_CONCURRENCY);
+            try {
+                await util.runConcurrent(tasks, TRANSFER_CONCURRENCY, signal);
+            } catch (err: unknown) {
+                if (isSyncCancelledError(err)) {
+                    cancelled = true;
+                    break;
+                }
+                throw err;
+            }
+            if (isSignalAborted(signal)) {
+                cancelled = true;
+                break;
+            }
             await this.stateStore.save();
         }
 
@@ -1749,6 +1835,7 @@ export class SyncEngine {
             (action: SyncAction) => async (): Promise<void> => {
                 const normalizedPath: string = util.normalizeVaultPath(action.path);
                 try {
+                    util.throwIfAborted(signal);
                     if (
                         normalizedPath === "" ||
                         util.isExcludedPath(normalizedPath, this.configDir)
@@ -1776,7 +1863,11 @@ export class SyncEngine {
                             remoteMap,
                             remoteDirCasingByLower
                         );
-                        await this.client.deleteItem(remoteDeletePath, false);
+                        await this.client.deleteItem(
+                            remoteDeletePath,
+                            false,
+                            signal
+                        );
                         addTaintedDirectoryChain(
                             taintedDirsLower,
                             normalizedPath,
@@ -1793,6 +1884,17 @@ export class SyncEngine {
                     }
                     this.stateStore.removeRecord(normalizedPath);
                 } catch (err: unknown) {
+                    if (isSyncCancelledError(err)) {
+                        if (normalizedPath !== "") {
+                            protectAncestors(normalizedPath);
+                        }
+                        addTaintedDirectoryChain(
+                            taintedDirsLower,
+                            normalizedPath || action.path,
+                            false
+                        );
+                        throw err;
+                    }
                     if (normalizedPath !== "") {
                         protectAncestors(normalizedPath);
                     }
@@ -1816,9 +1918,28 @@ export class SyncEngine {
                 }
             }
         );
-        if (fileDeleteTasks.length > 0) {
-            await util.runConcurrent(fileDeleteTasks, TRANSFER_CONCURRENCY);
-            await this.stateStore.save();
+        if (isSignalAborted(signal)) {
+            cancelled = true;
+        }
+        if (!cancelled && fileDeleteTasks.length > 0) {
+            try {
+                await util.runConcurrent(
+                    fileDeleteTasks,
+                    TRANSFER_CONCURRENCY,
+                    signal
+                );
+            } catch (err: unknown) {
+                if (isSyncCancelledError(err)) {
+                    cancelled = true;
+                } else {
+                    throw err;
+                }
+            }
+            if (!cancelled && !isSignalAborted(signal)) {
+                await this.stateStore.save();
+            } else {
+                cancelled = true;
+            }
         }
 
         const dirDeletionsByDepth: Map<number, SyncAction[]> = new Map<
@@ -1845,6 +1966,10 @@ export class SyncEngine {
         ).sort((a: number, b: number) => b - a);
 
         for (const level of deleteDepthLevels) {
+            if (cancelled || isSignalAborted(signal)) {
+                cancelled = true;
+                break;
+            }
             const levelActions: SyncAction[] =
                 dirDeletionsByDepth.get(level) ?? [];
             const tasks: Array<() => Promise<void>> = levelActions.map(
@@ -1853,6 +1978,7 @@ export class SyncEngine {
                         action.path
                     );
                     try {
+                        util.throwIfAborted(signal);
                         if (
                             normalizedDir === "" ||
                             util.isExcludedPath(normalizedDir, this.configDir)
@@ -1888,7 +2014,11 @@ export class SyncEngine {
                                 remoteMap,
                                 remoteDirCasingByLower
                             );
-                            await this.client.deleteItem(remoteDeleteDir, true);
+                            await this.client.deleteItem(
+                                remoteDeleteDir,
+                                true,
+                                signal
+                            );
                             addTaintedDirectoryChain(
                                 taintedDirsLower,
                                 normalizedDir,
@@ -1906,6 +2036,17 @@ export class SyncEngine {
                         }
                         this.stateStore.removeRecord(normalizedDir);
                     } catch (err: unknown) {
+                        if (isSyncCancelledError(err)) {
+                            if (normalizedDir !== "") {
+                                protectAncestors(normalizedDir);
+                            }
+                            addTaintedDirectoryChain(
+                                taintedDirsLower,
+                                normalizedDir || action.path,
+                                true
+                            );
+                            throw err;
+                        }
                         if (normalizedDir !== "") {
                             protectAncestors(normalizedDir);
                         }
@@ -1929,7 +2070,19 @@ export class SyncEngine {
                     }
                 }
             );
-            await util.runConcurrent(tasks, TRANSFER_CONCURRENCY);
+            try {
+                await util.runConcurrent(tasks, TRANSFER_CONCURRENCY, signal);
+            } catch (err: unknown) {
+                if (isSyncCancelledError(err)) {
+                    cancelled = true;
+                    break;
+                }
+                throw err;
+            }
+            if (isSignalAborted(signal)) {
+                cancelled = true;
+                break;
+            }
             await this.stateStore.save();
         }
 
@@ -1956,6 +2109,7 @@ export class SyncEngine {
             (action: SyncAction, index: number) => async (): Promise<void> => {
                 const fileIndex: number = index + 1;
                 try {
+                    util.throwIfAborted(signal);
                     const normalizedTransferPath: string =
                         util.normalizeVaultPath(action.path) || action.path;
                     if (action.type === "upload") {
@@ -1966,7 +2120,8 @@ export class SyncEngine {
                             fileIndex,
                             totalFiles,
                             remoteMap,
-                            remoteDirCasingByLower
+                            remoteDirCasingByLower,
+                            signal
                         );
                         addTaintedDirectoryChain(
                             taintedDirsLower,
@@ -1994,7 +2149,8 @@ export class SyncEngine {
                             fileIndex,
                             totalFiles,
                             localMap,
-                            localDirFsPathByLower
+                            localDirFsPathByLower,
+                            signal
                         );
                         result.downloaded += 1;
                         summary.downloaded += 1;
@@ -2021,7 +2177,8 @@ export class SyncEngine {
                                 totalFiles,
                                 remoteDirCasingByLower,
                                 localDirFsPathByLower,
-                                existingPathsLower
+                                existingPathsLower,
+                                signal
                             );
                         if (outcome !== null) {
                             if (
@@ -2080,6 +2237,14 @@ export class SyncEngine {
                         }
                     }
                 } catch (err: unknown) {
+                    if (isSyncCancelledError(err)) {
+                        addTaintedDirectoryChain(
+                            taintedDirsLower,
+                            util.normalizeVaultPath(action.path) || action.path,
+                            false
+                        );
+                        throw err;
+                    }
                     addTaintedDirectoryChain(
                         taintedDirsLower,
                         util.normalizeVaultPath(action.path) || action.path,
@@ -2100,9 +2265,48 @@ export class SyncEngine {
                 }
             }
         );
-        if (transferTasks.length > 0) {
-            await util.runConcurrent(transferTasks, TRANSFER_CONCURRENCY);
+        if (isSignalAborted(signal)) {
+            cancelled = true;
+        }
+        if (!cancelled && transferTasks.length > 0) {
+            try {
+                await util.runConcurrent(
+                    transferTasks,
+                    TRANSFER_CONCURRENCY,
+                    signal
+                );
+            } catch (err: unknown) {
+                if (isSyncCancelledError(err)) {
+                    cancelled = true;
+                } else {
+                    throw err;
+                }
+            }
+            if (!cancelled && !isSignalAborted(signal)) {
+                await this.stateStore.save();
+            } else {
+                cancelled = true;
+            }
+        }
+
+        if (cancelled || isSignalAborted(signal)) {
+            const currentRecords: Record<string, SyncStateRecord> =
+                this.stateStore.getAll();
+            for (const record of Object.values(currentRecords)) {
+                if (
+                    record.isDirectory &&
+                    taintedDirsLower.has(record.path.toLowerCase()) &&
+                    record.etag !== ""
+                ) {
+                    this.stateStore.upsertRecord({
+                        ...record,
+                        etag: ""
+                    });
+                }
+            }
             await this.stateStore.save();
+            result.cancelled = true;
+            return result;
         }
 
         await this.reconcileDirectoryEtags(
@@ -2123,7 +2327,8 @@ export class SyncEngine {
         fileIndex: number = 1,
         totalFiles: number = 1,
         remoteMap?: ReadonlyMap<string, RemoteItem>,
-        remoteDirCasingByLower?: ReadonlyMap<string, string>
+        remoteDirCasingByLower?: ReadonlyMap<string, string>,
+        signal?: AbortSignal
     ): Promise<number> {
         const normalizedPath: string = util.normalizeVaultPath(path);
         if (normalizedPath === "" || util.isExcludedPath(normalizedPath, this.configDir)) {
@@ -2142,12 +2347,15 @@ export class SyncEngine {
                 `Upload refused on oversized file (${local.size} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
             );
         }
+        util.throwIfAborted(signal);
         const localReadPath: string = resolveLocalFsPath(normalizedPath, local);
         const preReadStat: Stat | null =
             typeof this.vault.adapter.stat === "function"
                 ? await this.vault.adapter.stat(localReadPath)
                 : null;
+        util.throwIfAborted(signal);
         const content: ArrayBuffer = await this.vault.adapter.readBinary(localReadPath);
+        util.throwIfAborted(signal);
         const rawLocalMtime: number =
             preReadStat !== null &&
             Number.isFinite(preReadStat.mtime) &&
@@ -2165,7 +2373,8 @@ export class SyncEngine {
             content,
             localMtime,
             fileIndex,
-            totalFiles
+            totalFiles,
+            signal
         );
 
         this.stateStore.upsertRecord({
@@ -2327,10 +2536,13 @@ export class SyncEngine {
         }
     }
 
-    public async runSync(): Promise<SyncResult> {
-        await this.client.ensureRemoteBaseDir();
+    public async runSync(signal?: AbortSignal): Promise<SyncResult> {
+        util.throwIfAborted(signal);
+        await this.client.ensureRemoteBaseDir(signal);
+        util.throwIfAborted(signal);
         const walkWarnings: SyncLogEvent[] = [];
         const stateData: SyncStateData = await this.stateStore.load();
+        util.throwIfAborted(signal);
 
         const currentTarget: string =
             typeof this.client.getRemoteTarget === "function"
@@ -2351,25 +2563,52 @@ export class SyncEngine {
             stateData.syncsSinceFullWalk < FULL_WALK_CADENCE - 1;
 
         let fellBackToFullWalk: boolean = false;
-        const walkOptions: RemoteWalkOptions | undefined = shouldAttemptPruning
-            ? {
-                  canPruneDirectory: createDirectoryPruner(
-                      stateData.records,
-                      this.configDir
-                  ),
-                  onFullWalkFallback: (): void => {
-                      fellBackToFullWalk = true;
-                  }
-              }
-            : undefined;
+        let walkOptions: RemoteWalkOptions | undefined = undefined;
+        if (shouldAttemptPruning) {
+            walkOptions = {
+                canPruneDirectory: createDirectoryPruner(
+                    stateData.records,
+                    this.configDir
+                ),
+                onFullWalkFallback: (): void => {
+                    fellBackToFullWalk = true;
+                },
+                ...(signal !== undefined ? { signal } : {})
+            };
+        } else if (signal !== undefined) {
+            walkOptions = { signal };
+        }
 
-        const [remoteItems, localItems]: [RemoteItem[], LocalItem[]] =
-            await Promise.all([
-                walkOptions !== undefined
-                    ? this.client.walkRemote(walkOptions)
-                    : this.client.walkRemote(),
-                this.walkLocal(walkWarnings)
-            ]);
+        const remoteWalkPromise: Promise<RemoteItem[]> =
+            walkOptions !== undefined
+                ? this.client.walkRemote(walkOptions)
+                : this.client.walkRemote();
+        const localWalkPromise: Promise<LocalItem[]> = this.walkLocal(
+            walkWarnings,
+            signal
+        );
+        const [remoteResult, localResult]: [
+            PromiseSettledResult<RemoteItem[]>,
+            PromiseSettledResult<LocalItem[]>
+        ] = await Promise.allSettled([remoteWalkPromise, localWalkPromise]);
+        if (
+            signal?.aborted === true ||
+            (remoteResult.status === "rejected" &&
+                isSyncCancelledError(remoteResult.reason)) ||
+            (localResult.status === "rejected" &&
+                isSyncCancelledError(localResult.reason))
+        ) {
+            throw new SyncCancelledError();
+        }
+        if (remoteResult.status === "rejected") {
+            throw remoteResult.reason;
+        }
+        if (localResult.status === "rejected") {
+            throw localResult.reason;
+        }
+        const remoteItems: RemoteItem[] = remoteResult.value;
+        const localItems: LocalItem[] = localResult.value;
+        util.throwIfAborted(signal);
 
         let effectiveRecords: Record<string, SyncStateRecord> = stateData.records;
         let shouldPersistTarget: boolean = false;
@@ -2407,11 +2646,12 @@ export class SyncEngine {
             plan,
             localItems,
             remoteItems,
-            walkWarnings
+            walkWarnings,
+            signal
         );
 
         let shouldSaveFinalState: boolean = shouldPersistTarget;
-        if (currentTarget !== "") {
+        if (currentTarget !== "" && result.cancelled !== true) {
             const performedFullWalk: boolean =
                 !shouldAttemptPruning || fellBackToFullWalk;
             const previousCount: number | undefined =
@@ -2443,8 +2683,10 @@ export class SyncEngine {
         content: ArrayBuffer,
         localMtime: number,
         fileIndex: number,
-        totalFiles: number
+        totalFiles: number,
+        signal?: AbortSignal
     ): Promise<RemoteItem> {
+        util.throwIfAborted(signal);
         if (content.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
             throw new Error(
                 `Upload refused on oversized file (${content.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
@@ -2457,7 +2699,7 @@ export class SyncEngine {
                 content,
                 localMtime,
                 (chunkIndex: number, totalChunks: number): void => {
-                    if (this.progressReporter !== null) {
+                    if (this.progressReporter !== null && !signal?.aborted) {
                         this.progressReporter.reportProgress(
                             formatTransferProgress(
                                 "Uploading",
@@ -2469,10 +2711,11 @@ export class SyncEngine {
                             )
                         );
                     }
-                }
+                },
+                signal
             );
         }
-        if (this.progressReporter !== null) {
+        if (this.progressReporter !== null && !signal?.aborted) {
             this.progressReporter.reportProgress(
                 formatTransferProgress(
                     "Uploading",
@@ -2482,31 +2725,46 @@ export class SyncEngine {
                 )
             );
         }
-        return await this.client.uploadFile(normalizedPath, content, localMtime);
+        return await this.client.uploadFile(
+            normalizedPath,
+            content,
+            localMtime,
+            signal
+        );
     }
 
-    public async walkLocal(warnings?: SyncLogEvent[]): Promise<LocalItem[]> {
+    public async walkLocal(
+        warnings?: SyncLogEvent[],
+        signal?: AbortSignal
+    ): Promise<LocalItem[]> {
+        util.throwIfAborted(signal);
         const discovered: LocalItem[] = [];
         const seenLowerPaths: Map<string, string> = new Map<string, string>();
         const visitedLowerDirs: Set<string> = new Set<string>([""]);
         let queue: string[] = [""];
 
         while (queue.length > 0) {
+            util.throwIfAborted(signal);
             const currentBatch: string[] = queue;
             queue = [];
 
             const batchLists: ListedFiles[] = await util.runConcurrent(
                 currentBatch.map(
                     (dirPath: string) => async (): Promise<ListedFiles> => {
+                        util.throwIfAborted(signal);
                         try {
                             return await this.vault.adapter.list(dirPath);
                         } catch (err: unknown) {
+                            if (isSyncCancelledError(err)) {
+                                throw err;
+                            }
                             log.error(`Failed to list directory ${dirPath}`, err);
                             throw err;
                         }
                     }
                 ),
-                TRANSFER_CONCURRENCY
+                TRANSFER_CONCURRENCY,
+                signal
             );
 
             const candidates: WalkStatCandidate[] = [];
@@ -2607,6 +2865,7 @@ export class SyncEngine {
                 candidates.map(
                     (candidate: WalkStatCandidate) =>
                         async (): Promise<WalkStatResult> => {
+                            util.throwIfAborted(signal);
                             let stat: Stat | null = await this.vault.adapter.stat(
                                 candidate.normalizedPath
                             );
@@ -2615,6 +2874,7 @@ export class SyncEngine {
                                 stat === null &&
                                 candidate.rawPath !== candidate.normalizedPath
                             ) {
+                                util.throwIfAborted(signal);
                                 const rawStat: Stat | null =
                                     await this.vault.adapter.stat(
                                         candidate.rawPath
@@ -2627,7 +2887,8 @@ export class SyncEngine {
                             return { resolvedFsPath, stat };
                         }
                 ),
-                WALK_STAT_CONCURRENCY
+                WALK_STAT_CONCURRENCY,
+                signal
             );
 
             for (let i: number = 0; i < candidates.length; i += 1) {

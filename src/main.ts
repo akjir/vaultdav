@@ -26,15 +26,16 @@ import {
 import { SyncEngine } from "./sync/engine";
 import { createEmptyRunSummary, SyncHistoryStore } from "./sync/history";
 import { SyncStateStore } from "./sync/state";
-import type {
-    ConflictStrategy,
-    ProgressReporter,
-    SyncResult,
-    SyncRunRecord,
-    SyncRunSummary,
-    SyncRunTrigger,
-    VaultDavSettings,
-    WebDavClientConfig
+import {
+    type ConflictStrategy,
+    isSyncCancelledError,
+    type ProgressReporter,
+    type SyncResult,
+    type SyncRunRecord,
+    type SyncRunSummary,
+    type SyncRunTrigger,
+    type VaultDavSettings,
+    type WebDavClientConfig
 } from "./types";
 import { SYNC_LOG_VIEW_TYPE, SyncLogView } from "./ui/sync_log_view";
 import { util } from "./utilities";
@@ -57,6 +58,7 @@ function createFallbackSummary(result: SyncResult): SyncRunSummary {
 }
 
 export default class VaultDavPlugin extends Plugin implements ProgressReporter {
+    private activeSyncAbortController: AbortController | null = null;
     private activeSyncInterval: number = 0;
     private autoSyncComponent: Component | null = null;
     private historyStore: SyncHistoryStore | null = null;
@@ -68,6 +70,20 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private stateStore: SyncStateStore | null = null;
     private statusBarItem: HTMLElement | null = null;
     private syncIntervalId: number | null = null;
+
+    public cancelActiveSync(): void {
+        if (
+            this.activeSyncAbortController === null ||
+            this.activeSyncAbortController.signal.aborted
+        ) {
+            return;
+        }
+        this.activeSyncAbortController.abort();
+        if (!this.isUnloaded) {
+            this.reportProgress("Cancelling synchronization...");
+            this.refreshSyncLogViews(true);
+        }
+    }
 
     private clearAutoSyncTimer(): void {
         if (this.autoSyncComponent !== null) {
@@ -214,6 +230,13 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
 
     public hasSecretStorage(): boolean {
         return this.getSecretStorage() !== null;
+    }
+
+    public isCancellingSync(): boolean {
+        return (
+            this.activeSyncAbortController !== null &&
+            this.activeSyncAbortController.signal.aborted
+        );
     }
 
     public isConfigured(): boolean {
@@ -437,12 +460,25 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             name: "Open sync log"
         });
 
+        this.addCommand({
+            callback: () => {
+                if (!this.isSyncing) {
+                    log.notify("No synchronization is currently in progress.");
+                    return;
+                }
+                this.cancelActiveSync();
+            },
+            id: "cancel-sync",
+            name: "Cancel synchronization"
+        });
+
         this.addSettingTab(new VaultDavSettingTab(this.app, this));
         this.configureAutoSync();
     }
 
     public onunload(): void {
         this.isUnloaded = true;
+        this.cancelActiveSync();
         this.clearAutoSyncTimer();
         this.reportProgress("");
         this.statusBarItem = null;
@@ -714,6 +750,8 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
 
         const startedAt: number = Date.now();
         let hasErrorStatus: boolean = false;
+        const controller: AbortController = new AbortController();
+        this.activeSyncAbortController = controller;
         this.isSyncing = true;
         this.refreshSyncLogViews(true);
         try {
@@ -742,12 +780,51 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             );
 
             log.notify("Starting synchronization...");
-            const result: SyncResult = await engine.runSync();
+            const result: SyncResult = await engine.runSync(controller.signal);
             if (this.isUnloaded) {
                 return null;
             }
             const finishedAt: number = Date.now();
             const runSummary: SyncRunSummary = createFallbackSummary(result);
+            if (result.cancelled === true) {
+                const runRecord: SyncRunRecord = {
+                    collapsedCount: 1,
+                    detailsPruned: false,
+                    durationMs: Math.max(0, finishedAt - startedAt),
+                    events: Array.isArray(result.events) ? result.events : [],
+                    finishedAt,
+                    id: this.createRunId(finishedAt),
+                    omittedEvents: 0,
+                    startedAt,
+                    status: "cancelled",
+                    summary: runSummary,
+                    trigger
+                };
+                await this.recordSyncRunSafely(runRecord);
+                if (this.isUnloaded) {
+                    return null;
+                }
+                if (result.errors.length > 0) {
+                    log.notify(
+                        `Sync cancelled with ${result.errors.length} error(s) (up: ${result.uploaded}, down: ${result.downloaded}).`
+                    );
+                } else if (
+                    result.uploaded +
+                        result.downloaded +
+                        result.conflictsResolved +
+                        result.deletedLocal +
+                        result.deletedRemote >
+                    0
+                ) {
+                    log.notify(
+                        `Sync cancelled (up: ${result.uploaded}, down: ${result.downloaded}, conflicts: ${result.conflictsResolved}, del: ${result.deletedLocal + result.deletedRemote}).`
+                    );
+                } else {
+                    log.notify("Sync cancelled.");
+                }
+                return result;
+            }
+
             const runRecord: SyncRunRecord = {
                 collapsedCount: 1,
                 detailsPruned: false,
@@ -787,6 +864,27 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 return null;
             }
             const finishedAt: number = Date.now();
+            if (isSyncCancelledError(err)) {
+                const cancelledRun: SyncRunRecord = {
+                    collapsedCount: 1,
+                    detailsPruned: false,
+                    durationMs: Math.max(0, finishedAt - startedAt),
+                    events: [],
+                    finishedAt,
+                    id: this.createRunId(finishedAt),
+                    omittedEvents: 0,
+                    startedAt,
+                    status: "cancelled",
+                    summary: createEmptyRunSummary(),
+                    trigger
+                };
+                await this.recordSyncRunSafely(cancelledRun);
+                if (this.isUnloaded) {
+                    return null;
+                }
+                log.notify("Sync cancelled.");
+                return null;
+            }
             const msg: string = err instanceof Error ? err.message : String(err);
             const failedSummary: SyncRunSummary = createEmptyRunSummary();
             failedSummary.errors = 1;
@@ -818,6 +916,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             log.notify(`Sync failed: ${msg}`);
             return null;
         } finally {
+            if (this.activeSyncAbortController === controller) {
+                this.activeSyncAbortController = null;
+            }
             if (!hasErrorStatus && !this.isUnloaded) {
                 this.reportProgress("");
             }

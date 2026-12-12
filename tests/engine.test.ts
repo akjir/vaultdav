@@ -20,16 +20,18 @@ import {
     isRemoteModified
 } from "../src/sync/engine";
 import { SyncStateStore } from "../src/sync/state";
-import type {
-    LocalItem,
-    RemoteItem,
-    RemoteWalkOptions,
-    SyncAction,
-    SyncLogEvent,
-    SyncPlan,
-    SyncResult,
-    SyncStateRecord,
-    VaultDavSettings
+import {
+    type LocalItem,
+    type ProgressReporter,
+    type RemoteItem,
+    type RemoteWalkOptions,
+    type SyncAction,
+    SyncCancelledError,
+    type SyncLogEvent,
+    type SyncPlan,
+    type SyncResult,
+    type SyncStateRecord,
+    type VaultDavSettings
 } from "../src/types";
 import { util } from "../src/utilities";
 import { WebDavClient } from "../src/webdav/client";
@@ -4720,6 +4722,788 @@ describe("SyncEngine delta calculation and execution", () => {
             expect(e2eStore.getSyncsSinceFullWalk()).toBe(0);
         } finally {
             requestSpy.mockRestore();
+        }
+    });
+
+    it("aborts walkLocal() cooperatively across BFS list() and stat() batches", async () => {
+        const listedDirs: string[] = [];
+        const statPaths: string[] = [];
+        const controller: AbortController = new AbortController();
+
+        const adapter: Partial<DataAdapter> = {
+            list: async (path: string): Promise<ListedFiles> => {
+                listedDirs.push(path);
+                if (path === "") {
+                    return { files: ["Root.md"], folders: ["DirA", "DirB"] };
+                }
+                if (path === "DirA") {
+                    controller.abort();
+                    return { files: ["DirA/One.md"], folders: ["DirA/SubA"] };
+                }
+                return { files: ["DirB/Two.md"], folders: ["DirB/SubB"] };
+            },
+            stat: async (path: string): Promise<Stat | null> => {
+                statPaths.push(path);
+                return { ctime: 1000, mtime: 1000, size: 10, type: "file" };
+            }
+        };
+
+        const engine: SyncEngine = new SyncEngine(
+            {
+                adapter: adapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {} as WebDavClient,
+            new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            {
+                appPasswordSecret: "vaultdav-app-password",
+                chunkSizeMB: 10,
+                chunkingThresholdMB: 90,
+                conflictStrategy: "keep_both",
+                remoteBaseDir: "Vault",
+                syncInterval: 0,
+                syncLogRetentionDays: 30,
+                url: "https://cloud.example.com",
+                username: "alice"
+            }
+        );
+
+        // 1. Pre-aborted signal throws immediately without calling adapter.list
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        await expect(
+            engine.walkLocal(undefined, preAborted.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        expect(listedDirs).toEqual([]);
+
+        // 2. Abort during second BFS batch stops before stat() or descending into SubA/SubB
+        await expect(
+            engine.walkLocal(undefined, controller.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        expect(listedDirs.includes("DirA/SubA")).toBe(false);
+        expect(listedDirs.includes("DirB/SubB")).toBe(false);
+        expect(statPaths.includes("DirA/One.md")).toBe(false);
+
+        // 3. Abort mid-stat wave stops remaining queued stat() calls
+        const statController: AbortController = new AbortController();
+        const waveStats: string[] = [];
+        const statAdapter: Partial<DataAdapter> = {
+            list: async (): Promise<ListedFiles> => ({
+                files: [
+                    "f1.md",
+                    "f2.md",
+                    "f3.md",
+                    "f4.md",
+                    "f5.md",
+                    "f6.md",
+                    "f7.md"
+                ],
+                folders: []
+            }),
+            stat: async (path: string): Promise<Stat | null> => {
+                waveStats.push(path);
+                if (waveStats.length === 1) {
+                    statController.abort();
+                }
+                await Promise.resolve();
+                return { ctime: 1000, mtime: 1000, size: 10, type: "file" };
+            }
+        };
+        const statEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: statAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {} as WebDavClient,
+            new SyncStateStore(
+                statAdapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            {
+                appPasswordSecret: "vaultdav-app-password",
+                chunkSizeMB: 10,
+                chunkingThresholdMB: 90,
+                conflictStrategy: "keep_both",
+                remoteBaseDir: "Vault",
+                syncInterval: 0,
+                syncLogRetentionDays: 30,
+                url: "https://cloud.example.com",
+                username: "alice"
+            }
+        );
+        await expect(
+            statEngine.walkLocal(undefined, statController.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        expect(waveStats.length).toBeLessThan(7);
+    });
+
+    it("drains both walks via Promise.allSettled in runSync(), preserves no-options walkRemote(), avoids pre-plan state mutations, and preserves syncsSinceFullWalk on cancel", async () => {
+        const textFiles: Map<string, string> = new Map<string, string>();
+        let writeCount: number = 0;
+        let releaseLocalList!: () => void;
+        let resolveLocalListStarted!: () => void;
+        const localListStarted: Promise<void> = new Promise<void>((resolve) => {
+            resolveLocalListStarted = resolve;
+        });
+        let localListFinished: boolean = false;
+        let delayLocalList: boolean = false;
+
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> => textFiles.has(p),
+            list: async (): Promise<ListedFiles> => {
+                if (delayLocalList) {
+                    resolveLocalListStarted();
+                    await new Promise<void>((resolve) => {
+                        releaseLocalList = resolve;
+                    });
+                    localListFinished = true;
+                }
+                return { files: [], folders: [] };
+            },
+            mkdir: async (): Promise<void> => undefined,
+            read: async (p: string): Promise<string> => textFiles.get(p) ?? "{}",
+            stat: async (): Promise<Stat | null> => null,
+            write: async (p: string, data: string): Promise<void> => {
+                writeCount += 1;
+                textFiles.set(p, data);
+            }
+        };
+
+        const walkRemoteArgCounts: number[] = [];
+        const walkRemoteOptionsSeen: Array<RemoteWalkOptions | undefined> = [];
+        let failWalkRemoteWithCancel: boolean = false;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+
+        const mockClient: Partial<WebDavClient> = {
+            ensureRemoteBaseDir: async (signal?: AbortSignal): Promise<void> => {
+                util.throwIfAborted(signal);
+            },
+            getRemoteTarget: (): string => targetUrl,
+            walkRemote: async function (
+                options?: RemoteWalkOptions
+            ): Promise<RemoteItem[]> {
+                walkRemoteArgCounts.push(arguments.length);
+                walkRemoteOptionsSeen.push(options);
+                if (failWalkRemoteWithCancel) {
+                    throw new SyncCancelledError();
+                }
+                return [];
+            }
+        };
+
+        const baseSettings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+
+        // 1. Pre-plan abort waits for slower walkLocal via Promise.allSettled and does not mutate stateStore
+        const store1: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        textFiles.set(
+            TEST_STATE_PATH,
+            JSON.stringify({
+                records: {
+                    "Existing.md": makeState("Existing.md", 1000, 1000, 10, "e1")
+                },
+                remoteTarget: "https://old.example.com/remote.php/dav/files/alice/Vault",
+                syncsSinceFullWalk: 3,
+                version: 1
+            })
+        );
+        const engine1: SyncEngine = new SyncEngine(
+            {
+                adapter: adapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            mockClient as WebDavClient,
+            store1,
+            baseSettings
+        );
+        delayLocalList = true;
+        failWalkRemoteWithCancel = true;
+        const controller1: AbortController = new AbortController();
+        let runDone: boolean = false;
+        const syncPromise1: Promise<SyncResult> = engine1
+            .runSync(controller1.signal)
+            .finally(() => {
+                runDone = true;
+            });
+
+        await localListStarted;
+        await Promise.resolve();
+        // walkRemote already rejected with SyncCancelledError, but runSync must wait for walkLocal to drain
+        expect(runDone).toBe(false);
+        expect(localListFinished).toBe(false);
+        controller1.abort();
+        releaseLocalList();
+        await expect(syncPromise1).rejects.toThrow(SyncCancelledError);
+        expect(localListFinished).toBe(true);
+        // Must not reset target or write stateStore when cancelled pre-plan
+        expect(writeCount).toBe(0);
+        expect(store1.getRecord("Existing.md")).toBeDefined();
+        expect(store1.getRemoteTarget()).toBe(
+            "https://old.example.com/remote.php/dav/files/alice/Vault"
+        );
+        expect(walkRemoteArgCounts[0]).toBe(1);
+        expect(walkRemoteOptionsSeen[0]).toEqual({ signal: controller1.signal });
+
+        // 2. No signal & no pruning calls walkRemote() with 0 arguments
+        delayLocalList = false;
+        failWalkRemoteWithCancel = false;
+        walkRemoteArgCounts.length = 0;
+        walkRemoteOptionsSeen.length = 0;
+        textFiles.clear();
+        const store2: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const engine2: SyncEngine = new SyncEngine(
+            {
+                adapter: adapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            mockClient as WebDavClient,
+            store2,
+            baseSettings
+        );
+        await engine2.runSync();
+        expect(walkRemoteArgCounts[0]).toBe(0);
+        expect(walkRemoteOptionsSeen[0]).toBeUndefined();
+
+        // 3. Cancelled executePlan() leaves syncsSinceFullWalk unchanged (both on full-walk cadence and pruned-walk cadence)
+        for (const initialCadence of [FULL_WALK_CADENCE - 1, 2]) {
+            textFiles.set(
+                TEST_STATE_PATH,
+                JSON.stringify({
+                    records: {},
+                    remoteTarget: targetUrl,
+                    syncsSinceFullWalk: initialCadence,
+                    version: 1
+                })
+            );
+            const cadenceStore: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const cadenceEngine: SyncEngine = new SyncEngine(
+                {
+                    adapter: adapter as DataAdapter,
+                    configDir: TEST_CONFIG_DIR
+                } as Vault,
+                mockClient as WebDavClient,
+                cadenceStore,
+                baseSettings
+            );
+            const controller: AbortController = new AbortController();
+            vi.spyOn(cadenceEngine, "executePlan").mockResolvedValueOnce({
+                cancelled: true,
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: {
+                    bytesDownloaded: 0,
+                    bytesUploaded: 0,
+                    conflictsIdentical: 0,
+                    conflictsKeepBoth: 0,
+                    conflictsNewestWins: 0,
+                    conflictsResolved: 0,
+                    deletedLocal: 0,
+                    deletedLocalDirs: 0,
+                    deletedRemote: 0,
+                    deletedRemoteDirs: 0,
+                    dirsCreatedLocal: 0,
+                    dirsCreatedRemote: 0,
+                    downloaded: 0,
+                    errors: 0,
+                    uploaded: 0,
+                    warnings: 0
+                },
+                timestamp: 1000,
+                uploaded: 0
+            });
+            const res: SyncResult = await cadenceEngine.runSync(controller.signal);
+            expect(res.cancelled).toBe(true);
+            expect(cadenceStore.getSyncsSinceFullWalk()).toBe(initialCadence);
+        }
+    });
+
+    it("handles executePlan() pre-abort, mid-wave cancellation, state persistence, tainted ETag clearing, and post-abort write suppression", async () => {
+        const t0: number = Date.UTC(2026, 9, 14, 18, 0, 0);
+        const t1: number = Date.UTC(2026, 9, 14, 19, 0, 0);
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+
+        try {
+            const textFiles: Map<string, string> = new Map<string, string>();
+            const binaryFiles: Map<string, ArrayBuffer> = new Map<
+                string,
+                ArrayBuffer
+            >([
+                ["FolderA/File1.md", new TextEncoder().encode("one").buffer],
+                ["FolderA/File2.md", new TextEncoder().encode("two").buffer],
+                ["FolderA/File3.md", new TextEncoder().encode("three").buffer],
+                ["FolderA/File4.md", new TextEncoder().encode("four").buffer],
+                ["FolderA/File5.md", new TextEncoder().encode("five").buffer],
+                [
+                    "FolderA/Conflict.md",
+                    new TextEncoder().encode("local-edit").buffer
+                ]
+            ]);
+            const writtenBinaryPaths: string[] = [];
+            const mkdirPaths: string[] = [];
+            let stateSaveCalls: number = 0;
+
+            const adapter: Partial<DataAdapter> = {
+                exists: async (p: string): Promise<boolean> =>
+                    textFiles.has(p) || binaryFiles.has(p),
+                mkdir: async (p: string): Promise<void> => {
+                    mkdirPaths.push(p);
+                },
+                read: async (p: string): Promise<string> =>
+                    textFiles.get(p) ?? "{}",
+                readBinary: async (p: string): Promise<ArrayBuffer> => {
+                    const buf: ArrayBuffer | undefined = binaryFiles.get(p);
+                    if (buf === undefined) {
+                        throw new Error(`ENOENT: ${p}`);
+                    }
+                    return buf;
+                },
+                stat: async (p: string): Promise<Stat | null> => {
+                    const buf: ArrayBuffer | undefined = binaryFiles.get(p);
+                    if (buf === undefined) {
+                        return null;
+                    }
+                    return {
+                        ctime: t1,
+                        mtime: t1,
+                        size: buf.byteLength,
+                        type: "file"
+                    };
+                },
+                write: async (p: string, data: string): Promise<void> => {
+                    if (p === TEST_STATE_PATH) {
+                        stateSaveCalls += 1;
+                    }
+                    textFiles.set(p, data);
+                },
+                writeBinary: async (
+                    p: string,
+                    data: ArrayBuffer
+                ): Promise<void> => {
+                    writtenBinaryPaths.push(p);
+                    binaryFiles.set(p, data);
+                }
+            };
+
+            const progressMessages: string[] = [];
+            const reporter: ProgressReporter = {
+                reportProgress: (message: string): void => {
+                    progressMessages.push(message);
+                }
+            };
+
+            const baseSettings: VaultDavSettings = {
+                appPasswordSecret: "vaultdav-app-password",
+                chunkSizeMB: 10,
+                chunkingThresholdMB: 90,
+                conflictStrategy: "keep_both",
+                remoteBaseDir: "Vault",
+                syncInterval: 0,
+                syncLogRetentionDays: 30,
+                url: "https://cloud.example.com",
+                username: "alice"
+            };
+
+            // 1. Pre-aborted executePlan() returns cancelled: true with zero state mutations or saves
+            const storePre: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            storePre.upsertRecord(makeState("Stale.md", t0, t0, 5, "e-stale"));
+            const enginePre: SyncEngine = new SyncEngine(
+                {
+                    adapter: adapter as DataAdapter,
+                    configDir: TEST_CONFIG_DIR
+                } as Vault,
+                {} as WebDavClient,
+                storePre,
+                baseSettings,
+                reporter
+            );
+            const preController: AbortController = new AbortController();
+            preController.abort();
+            const preResult: SyncResult = await enginePre.executePlan(
+                {
+                    actions: [
+                        {
+                            depth: 1,
+                            isDirectory: false,
+                            path: "Stale.md",
+                            type: "prune_state"
+                        }
+                    ],
+                    timestamp: t1,
+                    warnings: [{ kind: "warning", message: "test warn" }]
+                },
+                [],
+                [],
+                [],
+                preController.signal
+            );
+            expect(preResult.cancelled).toBe(true);
+            expect(preResult.summary.warnings).toBe(1);
+            expect(storePre.getRecord("Stale.md")).toBeDefined();
+            expect(stateSaveCalls).toBe(0);
+
+            // 2. Mid-wave upload abort: persists completed upload, clears tainted FolderA ETag, does NOT commit FolderB new ETag, records zero errors
+            const storeMid: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            storeMid.upsertRecord(
+                makeState("FolderA", t0, t0, 0, "etag-folder-a-old", true)
+            );
+            storeMid.upsertRecord(
+                makeState("FolderB", t0, t0, 0, "etag-folder-b-old", true)
+            );
+            const midController: AbortController = new AbortController();
+            const uploadedPaths: string[] = [];
+            const midClient: Partial<WebDavClient> = {
+                uploadFile: async (
+                    p: string,
+                    content: ArrayBuffer,
+                    mtime: number,
+                    signal?: AbortSignal
+                ): Promise<RemoteItem> => {
+                    util.throwIfAborted(signal);
+                    uploadedPaths.push(p);
+                    if (p === "FolderA/File1.md") {
+                        midController.abort();
+                        return makeRemote(p, mtime, content.byteLength, "etag-f1");
+                    }
+                    util.throwIfAborted(signal);
+                    return makeRemote(p, mtime, content.byteLength, `etag-${p}`);
+                }
+            };
+            const engineMid: SyncEngine = new SyncEngine(
+                {
+                    adapter: adapter as DataAdapter,
+                    configDir: TEST_CONFIG_DIR
+                } as Vault,
+                midClient as WebDavClient,
+                storeMid,
+                baseSettings,
+                reporter
+            );
+            const midLocalItems: LocalItem[] = [
+                makeLocal("FolderA", t0, 0, true),
+                makeLocal("FolderB", t0, 0, true),
+                makeLocal("FolderA/File1.md", t1, 3),
+                makeLocal("FolderA/File2.md", t1, 3),
+                makeLocal("FolderA/File3.md", t1, 5),
+                makeLocal("FolderA/File4.md", t1, 4),
+                makeLocal("FolderA/File5.md", t1, 4)
+            ];
+            const midRemoteItems: RemoteItem[] = [
+                makeRemote("FolderA", t0, 0, "etag-folder-a-new", true),
+                makeRemote("FolderB", t0, 0, "etag-folder-b-new", true)
+            ];
+            const midPlan: SyncPlan = {
+                actions: [
+                    { depth: 2, isDirectory: false, path: "FolderA/File1.md", type: "upload" },
+                    { depth: 2, isDirectory: false, path: "FolderA/File2.md", type: "upload" },
+                    { depth: 2, isDirectory: false, path: "FolderA/File3.md", type: "upload" },
+                    { depth: 2, isDirectory: false, path: "FolderA/File4.md", type: "upload" },
+                    { depth: 2, isDirectory: false, path: "FolderA/File5.md", type: "upload" }
+                ],
+                timestamp: t1,
+                warnings: []
+            };
+            stateSaveCalls = 0;
+            const midResult: SyncResult = await engineMid.executePlan(
+                midPlan,
+                midLocalItems,
+                midRemoteItems,
+                [],
+                midController.signal
+            );
+            expect(midResult.cancelled).toBe(true);
+            expect(midResult.uploaded).toBe(1);
+            expect(midResult.errors).toEqual([]);
+            expect(midResult.summary.errors).toBe(0);
+            expect(
+                midResult.events.some((e: SyncLogEvent) => e.kind === "error")
+            ).toBe(false);
+            expect(errorSpy).not.toHaveBeenCalled();
+            expect(uploadedPaths.includes("FolderA/File5.md")).toBe(false);
+            // Completed upload persisted in stateStore
+            expect(storeMid.getRecord("FolderA/File1.md")?.etag).toBe("etag-f1");
+            // Tainted FolderA ETag cleared to "" so next sync re-walks it
+            expect(storeMid.getRecord("FolderA")?.etag).toBe("");
+            // FolderB ETag NOT upgraded to "etag-folder-b-new" (reconcileDirectoryEtags skipped on cancel)
+            expect(storeMid.getRecord("FolderB")?.etag).toBe("etag-folder-b-old");
+            expect(stateSaveCalls).toBeGreaterThanOrEqual(1);
+
+            // 3. executeDownload() suppresses local directory/file writes if aborted while download was in flight
+            writtenBinaryPaths.length = 0;
+            mkdirPaths.length = 0;
+            const dlController: AbortController = new AbortController();
+            const dlClient: Partial<WebDavClient> = {
+                downloadFileWithMetadata: async (): Promise<{
+                    content: ArrayBuffer;
+                    etag: string;
+                    mtime: number;
+                }> => {
+                    dlController.abort();
+                    return {
+                        content: new TextEncoder().encode("remote-bytes").buffer,
+                        etag: "etag-dl",
+                        mtime: t1
+                    };
+                }
+            };
+            const dlStore: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const dlEngine: SyncEngine = new SyncEngine(
+                {
+                    adapter: adapter as DataAdapter,
+                    configDir: TEST_CONFIG_DIR
+                } as Vault,
+                dlClient as WebDavClient,
+                dlStore,
+                baseSettings,
+                reporter
+            );
+            await expect(
+                dlEngine.executeDownload(
+                    "NewDir/RemoteOnly.md",
+                    new Map<string, RemoteItem>([
+                        [
+                            "NewDir/RemoteOnly.md",
+                            makeRemote("NewDir/RemoteOnly.md", t1, 12, "etag-dl")
+                        ]
+                    ]),
+                    t1,
+                    1,
+                    1,
+                    undefined,
+                    undefined,
+                    dlController.signal
+                )
+            ).rejects.toThrow(SyncCancelledError);
+            expect(writtenBinaryPaths).toEqual([]);
+            expect(mkdirPaths).toEqual([]);
+            expect(dlStore.getRecord("NewDir/RemoteOnly.md")).toBeUndefined();
+
+            // 4. executeConflict(keep_both) suppresses local conflict writes and state upserts when aborted during download
+            writtenBinaryPaths.length = 0;
+            const conflictController: AbortController = new AbortController();
+            const conflictClient: Partial<WebDavClient> = {
+                downloadFileWithMetadata: async (): Promise<{
+                    content: ArrayBuffer;
+                    etag: string;
+                    mtime: number;
+                }> => {
+                    conflictController.abort();
+                    return {
+                        content: new TextEncoder().encode("remote-edit").buffer,
+                        etag: "etag-conflict",
+                        mtime: t1
+                    };
+                }
+            };
+            const conflictStore: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const conflictEngine: SyncEngine = new SyncEngine(
+                {
+                    adapter: adapter as DataAdapter,
+                    configDir: TEST_CONFIG_DIR
+                } as Vault,
+                conflictClient as WebDavClient,
+                conflictStore,
+                baseSettings,
+                reporter
+            );
+            await expect(
+                conflictEngine.executeConflict(
+                    {
+                        depth: 2,
+                        isDirectory: false,
+                        path: "FolderA/Conflict.md",
+                        type: "conflict"
+                    },
+                    new Map<string, LocalItem>([
+                        ["FolderA/Conflict.md", makeLocal("FolderA/Conflict.md", t1, 10)]
+                    ]),
+                    new Map<string, RemoteItem>([
+                        [
+                            "FolderA/Conflict.md",
+                            makeRemote("FolderA/Conflict.md", t1, 11, "etag-conflict")
+                        ]
+                    ]),
+                    new Set<string>(["FolderA/Conflict.md"]),
+                    t1,
+                    1,
+                    1,
+                    undefined,
+                    undefined,
+                    undefined,
+                    conflictController.signal
+                )
+            ).rejects.toThrow(SyncCancelledError);
+            expect(writtenBinaryPaths).toEqual([]);
+            expect(conflictStore.getRecord("FolderA/Conflict.md")).toBeUndefined();
+
+            // 5. executePlan() stops between phases (abort in Phase 2 skips Phase 3 file deletions and Phase 5 transfers)
+            const phaseController: AbortController = new AbortController();
+            const phaseCalls: string[] = [];
+            const phaseStore: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const phaseClient: Partial<WebDavClient> = {
+                createDirectory: async (
+                    dirPath: string,
+                    signal?: AbortSignal
+                ): Promise<void> => {
+                    util.throwIfAborted(signal);
+                    phaseCalls.push(`mkdir:${dirPath}`);
+                    phaseController.abort();
+                    throw new SyncCancelledError();
+                },
+                deleteItem: async (p: string): Promise<void> => {
+                    phaseCalls.push(`delete:${p}`);
+                },
+                uploadFile: async (p: string): Promise<RemoteItem> => {
+                    phaseCalls.push(`upload:${p}`);
+                    return makeRemote(p, t1, 3, "e-up");
+                }
+            };
+            const phaseEngine: SyncEngine = new SyncEngine(
+                {
+                    adapter: adapter as DataAdapter,
+                    configDir: TEST_CONFIG_DIR
+                } as Vault,
+                phaseClient as WebDavClient,
+                phaseStore,
+                baseSettings,
+                reporter
+            );
+            const phaseResult: SyncResult = await phaseEngine.executePlan(
+                {
+                    actions: [
+                        { depth: 1, isDirectory: true, path: "NewDir", type: "create_remote_dir" },
+                        { depth: 1, isDirectory: false, path: "Old.md", type: "delete_remote" },
+                        { depth: 2, isDirectory: false, path: "FolderA/File1.md", type: "upload" }
+                    ],
+                    timestamp: t1,
+                    warnings: []
+                },
+                [makeLocal("FolderA/File1.md", t1, 3)],
+                [makeRemote("Old.md", t0, 5, "e-old")],
+                [],
+                phaseController.signal
+            );
+            expect(phaseResult.cancelled).toBe(true);
+            expect(phaseResult.errors).toEqual([]);
+            expect(phaseCalls).toEqual(["mkdir:NewDir"]);
+
+            // 6. executeConflict(keep_both) leaves original untouched if conflict copy upload aborts after writing local conflict copy
+            writtenBinaryPaths.length = 0;
+            const copyAbortController: AbortController = new AbortController();
+            const copyAbortClient: Partial<WebDavClient> = {
+                downloadFileWithMetadata: async (): Promise<{
+                    content: ArrayBuffer;
+                    etag: string;
+                    mtime: number;
+                }> => ({
+                    content: new TextEncoder().encode("remote-edit").buffer,
+                    etag: "etag-remote",
+                    mtime: t1
+                }),
+                uploadFile: async (): Promise<RemoteItem> => {
+                    copyAbortController.abort();
+                    throw new SyncCancelledError();
+                }
+            };
+            const copyAbortStore: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const copyAbortEngine: SyncEngine = new SyncEngine(
+                {
+                    adapter: adapter as DataAdapter,
+                    configDir: TEST_CONFIG_DIR
+                } as Vault,
+                copyAbortClient as WebDavClient,
+                copyAbortStore,
+                baseSettings,
+                reporter
+            );
+            await expect(
+                copyAbortEngine.executeConflict(
+                    {
+                        depth: 2,
+                        isDirectory: false,
+                        path: "FolderA/Conflict.md",
+                        type: "conflict"
+                    },
+                    new Map<string, LocalItem>([
+                        ["FolderA/Conflict.md", makeLocal("FolderA/Conflict.md", t1, 10)]
+                    ]),
+                    new Map<string, RemoteItem>([
+                        [
+                            "FolderA/Conflict.md",
+                            makeRemote("FolderA/Conflict.md", t1, 11, "etag-remote")
+                        ]
+                    ]),
+                    new Set<string>(["FolderA/Conflict.md"]),
+                    t1,
+                    1,
+                    1,
+                    undefined,
+                    undefined,
+                    undefined,
+                    copyAbortController.signal
+                )
+            ).rejects.toThrow(SyncCancelledError);
+            expect(writtenBinaryPaths.length).toBe(1);
+            expect(writtenBinaryPaths[0]).toContain(".conflict-");
+            expect(writtenBinaryPaths.includes("FolderA/Conflict.md")).toBe(false);
+        } finally {
+            errorSpy.mockRestore();
         }
     });
 });

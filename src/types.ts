@@ -58,6 +58,7 @@ export interface RemoteItem {
 export interface RemoteWalkOptions {
     canPruneDirectory?: (dir: RemoteItem) => RemoteItem[] | null;
     onFullWalkFallback?: () => void;
+    signal?: AbortSignal;
 }
 
 export interface SyncAction {
@@ -112,6 +113,7 @@ export interface SyncPlan {
 }
 
 export interface SyncResult {
+    cancelled?: boolean;
     conflictsResolved: number;
     deletedLocal: number;
     deletedRemote: number;
@@ -138,7 +140,7 @@ export interface SyncRunRecord {
     trigger: SyncRunTrigger;
 }
 
-export type SyncRunStatus = "failed" | "partial" | "success";
+export type SyncRunStatus = "cancelled" | "failed" | "partial" | "success";
 
 export interface SyncRunSummary {
     bytesDownloaded: number;
@@ -216,5 +218,21 @@ export interface WebDavRequestOptions {
     method: WebDavMethod;
     path: string;
     retryOnTimeout?: boolean;
+    signal?: AbortSignal;
     timeoutMs?: number;
+}
+
+export class SyncCancelledError extends Error {
+    public constructor(message: string = "Synchronization cancelled.") {
+        super(message);
+        this.name = "SyncCancelledError";
+        Object.setPrototypeOf(this, new.target.prototype);
+    }
+}
+
+export function isSyncCancelledError(err: unknown): err is SyncCancelledError {
+    return (
+        err instanceof SyncCancelledError ||
+        (err instanceof Error && err.name === "SyncCancelledError")
+    );
 }

@@ -41,6 +41,7 @@ Bidirectional Nextcloud WebDAV sync for Obsidian on Desktop, Android, and iOS. R
 - **Synchronize now**: Run a sync immediately (also available via the **Synchronize with Nextcloud** ribbon icon).
 - **Test Nextcloud WebDAV connection**: Verify credentials and remote folder access.
 - **Open sync log**: Open the sync log pane with run history, transfer byte totals, file events, active conflict copies, and Markdown export (also available via the ribbon icon).
+- **Cancel synchronization**: Cancel an active sync gracefully (also available via the **Cancel sync** button in the sync log toolbar).
 
 On desktop, the status bar displays live transfer progress and stays clickable when a sync finishes with errors or fails.
 
@@ -50,6 +51,7 @@ On desktop, the status bar displays live transfer progress and stays clickable w
 - Tracks modification times and ETags locally to sync additions, edits, and deletions. Changing the server, username, or remote base directory resets local sync state automatically so existing files are not deleted.
 - Transfers files as binary data, using Nextcloud chunked uploads above the configured threshold and parallel range downloads for files larger than 5 MB.
 - Resolves identical concurrent edits without creating copies. For differing edits, `Keep both` creates a `.conflict-*` copy and `Newest wins` keeps the newer file.
+- Supports graceful cancellation mid-sync or on plugin unload, preserving completed transfers in sync state, cleaning up incomplete chunked upload staging folders, and recording a `Cancelled` run in sync history.
 - Stores sync state and history per device under `<config-dir>/plugins/vaultdav/` (`sync-state.json` and `sync-history.json`). History is pruned automatically by age, run count, and a 1 MB size limit.
 
 ## Compatibility & Privacy

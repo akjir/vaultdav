@@ -1009,4 +1009,74 @@ describe("SyncHistoryStore and Hybrid Tiered Retention", () => {
         expect(legacyRun?.summary.bytesUploaded).toBe(200);
         expect(legacyRun?.summary.bytesDownloaded).toBe(350);
     });
+
+    it("persists and reloads status 'cancelled', never folds cancelled runs into no-ops, and marks cancelled runs critical only with issues", async () => {
+        const { adapter } = createMockHistoryAdapter();
+        const store: SyncHistoryStore = new SyncHistoryStore(
+            adapter,
+            historyPath,
+            ".obsidian"
+        );
+
+        const cleanCancelled: SyncRunRecord = makeRun({
+            finishedAt: baseNow - 4_000,
+            id: "cancelled-clean",
+            status: "cancelled"
+        });
+        const cancelledWithError: SyncRunRecord = makeRun({
+            events: [{ kind: "error", message: "HTTP 500", path: "A.md" }],
+            finishedAt: baseNow - 3_000,
+            id: "cancelled-error",
+            status: "cancelled",
+            summary: { ...createEmptyRunSummary(), errors: 1 }
+        });
+        const cancelledWithConflict: SyncRunRecord = makeRun({
+            finishedAt: baseNow - 2_000,
+            id: "cancelled-conflict",
+            status: "cancelled",
+            summary: { ...createEmptyRunSummary(), conflictsResolved: 1 }
+        });
+        const cancelledWithWarning: SyncRunRecord = makeRun({
+            finishedAt: baseNow - 1_000,
+            id: "cancelled-warning",
+            status: "cancelled",
+            summary: { ...createEmptyRunSummary(), warnings: 1 }
+        });
+
+        expect(isNoopRun(cleanCancelled)).toBe(false);
+        expect(isCriticalRun(cleanCancelled)).toBe(false);
+        expect(isCriticalRun(cancelledWithError)).toBe(true);
+        expect(isCriticalRun(cancelledWithConflict)).toBe(true);
+        expect(isCriticalRun(cancelledWithWarning)).toBe(true);
+
+        // Consecutive no-op before and after cleanCancelled must NOT fold across it
+        await store.recordRun(
+            makeRun({ finishedAt: baseNow - 5_000, id: "noop-before" }),
+            30,
+            baseNow - 5_000
+        );
+        await store.recordRun(cleanCancelled, 30, baseNow - 4_000);
+        await store.recordRun(cancelledWithError, 30, baseNow - 3_000);
+        await store.recordRun(
+            makeRun({ finishedAt: baseNow, id: "noop-after" }),
+            30,
+            baseNow
+        );
+
+        const reloadedStore: SyncHistoryStore = new SyncHistoryStore(
+            adapter,
+            historyPath,
+            ".obsidian"
+        );
+        const reloaded = await reloadedStore.load(30, baseNow);
+        expect(reloaded.runs.map((r: SyncRunRecord) => r.id)).toEqual([
+            "noop-after",
+            "cancelled-error",
+            "cancelled-clean",
+            "noop-before"
+        ]);
+        expect(reloaded.runs[1]?.status).toBe("cancelled");
+        expect(reloaded.runs[2]?.status).toBe("cancelled");
+        expect(reloaded.runs[2]?.collapsedCount).toBe(1);
+    });
 });

@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- Allow cancelling an active synchronization gracefully from the command palette, the sync log toolbar, or plugin unload while preserving completed sync state, cleaning up incomplete chunked uploads, and recording cancelled runs in sync history.
+
 ## [1.4.0] - 2026-12-09
 
 ### Changed

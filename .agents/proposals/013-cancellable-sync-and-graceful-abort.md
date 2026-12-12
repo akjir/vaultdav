@@ -1,6 +1,6 @@
 # Proposal 013: Cancellable Sync and Graceful Abort
 
-- **Status:** Draft
+- **Status:** Implemented
 - **Date:** 2026-12-09
 - **Scope:** `src/types.ts`, `src/utilities.ts`, `src/sync/history.ts`, `src/webdav/client.ts`, `src/sync/engine.ts`, `src/ui/sync_log_view.ts`, `src/main.ts`, `README.md`, `tests/utilities.test.ts`, `tests/history.test.ts`, `tests/client.test.ts`, `tests/engine.test.ts`, `tests/sync_log_view.test.ts`, `tests/main.test.ts`, `tests/obsidian_linter.test.ts`
 

@@ -1,4 +1,5 @@
 import { normalizePath } from "obsidian";
+import { isSyncCancelledError, SyncCancelledError } from "./types";
 
 export const MAX_FILE_SIZE_BYTES: number = 50 * 1024 * 1024;
 export const MAX_WALK_DEPTH: number = 64;
@@ -296,11 +297,41 @@ export function decodeWebDavHref(
     return normalizedRel === "" ? null : normalizedRel;
 }
 
-export function delay(ms: number): Promise<void> {
+export function delay(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted === true) {
+        return Promise.reject(new SyncCancelledError());
+    }
     const safeMs: number = Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : 0;
-    return new Promise<void>((resolve: () => void) => {
-        window.setTimeout(resolve, safeMs);
-    });
+    return new Promise<void>(
+        (resolve: () => void, reject: (reason?: unknown) => void) => {
+            let settled: boolean = false;
+            let timerId: number = 0;
+            const onAbort = (): void => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                window.clearTimeout(timerId);
+                signal?.removeEventListener("abort", onAbort);
+                reject(new SyncCancelledError());
+            };
+            timerId = window.setTimeout((): void => {
+                if (settled) {
+                    return;
+                }
+                settled = true;
+                signal?.removeEventListener("abort", onAbort);
+                resolve();
+            }, safeMs);
+            if (!settled && signal !== undefined) {
+                if (signal.aborted) {
+                    onAbort();
+                } else {
+                    signal.addEventListener("abort", onAbort, { once: true });
+                }
+            }
+        }
+    );
 }
 
 export function encodeBasicAuth(username: string, appPassword: string): string {
@@ -852,8 +883,10 @@ function parseServerUrl(rawUrl: string): URL {
 
 export async function runConcurrent<T>(
     tasks: ReadonlyArray<() => Promise<T>>,
-    concurrency: number = 4
+    concurrency: number = 4,
+    signal?: AbortSignal
 ): Promise<T[]> {
+    throwIfAborted(signal);
     const rawConcurrency: number = Number.isFinite(concurrency)
         ? Math.floor(concurrency)
         : 4;
@@ -865,7 +898,7 @@ export async function runConcurrent<T>(
     let nextIndex: number = 0;
 
     const worker = async (): Promise<void> => {
-        while (!aborted && nextIndex < tasks.length) {
+        while (!aborted && !(signal?.aborted ?? false) && nextIndex < tasks.length) {
             const currentIndex: number = nextIndex;
             nextIndex += 1;
             const task: (() => Promise<T>) | undefined = tasks[currentIndex];
@@ -890,10 +923,21 @@ export async function runConcurrent<T>(
         workers.push(worker());
     }
     await Promise.allSettled(workers);
+    if (signal?.aborted === true) {
+        throw isSyncCancelledError(firstError)
+            ? firstError
+            : new SyncCancelledError();
+    }
     if (hasError) {
         throw firstError;
     }
     return results;
+}
+
+export function throwIfAborted(signal?: AbortSignal): void {
+    if (signal?.aborted === true) {
+        throw new SyncCancelledError();
+    }
 }
 
 export function toSecondPrecision(ms: number): number {
@@ -931,5 +975,6 @@ export const util = {
     normalizeVaultPath,
     parseConflictCopyPath,
     runConcurrent,
+    throwIfAborted,
     toSecondPrecision
 };
