@@ -9,7 +9,7 @@ This directory serves as the collaborative feature roadmap and specification hub
 | ID | Title | Date | Status | Specification |
 | :--- | :--- | :--- | :--- | :--- |
 | `007` | Client-Side End-to-End Encryption | `2026-10-15` | `Draft` | [007-client-side-e2ee.md](007-client-side-e2ee.md) |
-| `009` | Mobile Network and Power State Detection | `2026-10-15` | `Draft` | [009-mobile-network-detection.md](009-mobile-network-detection.md) |
+| `009` | Mobile Network and Power State Detection | `2026-10-15` | `Approved` | [009-mobile-network-detection.md](009-mobile-network-detection.md) |
 | `014` | Quiet Auto-Sync Notifications and Discovery Progress | `2026-12-09` | `Draft` | [014-quiet-auto-sync-and-discovery-progress.md](014-quiet-auto-sync-and-discovery-progress.md) |
 | `015` | Non-Mutating Connection Test Probe | `2026-12-09` | `Draft` | [015-non-mutating-connection-probe.md](015-non-mutating-connection-probe.md) |
 | `016` | Native Obsidian Trash Preference and Skipped-Path Diagnostics | `2026-12-09` | `Draft` | [016-native-trash-and-skipped-path-diagnostics.md](016-native-trash-and-skipped-path-diagnostics.md) |
