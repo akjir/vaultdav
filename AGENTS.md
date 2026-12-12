@@ -56,6 +56,7 @@
 - Language Standards: Activate **`typescript-standards`** for `.ts`/`.mjs` work and **`css-standards`** for `styles.css` work.
 - Proposals: Use **`proposal-workflow`** to manage `.agents/proposals/`.
 - Proposal & Doc Verification Loop: Use **`proposal-verification-loop`** (`/verify-proposal <filepath>` or `/verify-spec <filepath>`) to run a bounded (max 5 iterations) non-oscillating audit on `Draft` proposals or docs.
+- End-to-End Proposal Pipeline: Use **`implement`** (`/implement <proposal> [push]`) to run the 3-phase isolated-context pipeline (Phase 1 verify/approve + commit, Phase 2 TDD implementation + commit, Phase 3 independent evidence-only review, test hardening, bug fixes, proposal reconciliation, final gate + commit, and final report).
 - Development & Build: Use **`vaultdav-dev-workflow`** to build, test, and develop, running `scripts/verify.sh` (`--fast` in inner TDD loops, full gate on completion).
 - Security Audit: Use **`red`** (`/red`, `/red <filename>`, or `/red all`) to audit and harden `src/` and `styles.css`.
 - Documentation: Use **`update-documentation`** to update `README.md`, `AGENTS.md`, `manifest.json`, and `versions.json`.

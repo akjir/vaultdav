@@ -37,6 +37,7 @@ List the unit tests and edge cases required in `tests/` to verify the change (in
 ## 3. Execution Lifecycle (Argon Alignment)
 - **Pre-Flight Check:** Read `AGENTS.md` and existing files in `src/` to verify technical constraints before drafting.
 - **Drafting:** Create the proposal with `Status: Draft`. Surface any ambiguous edge cases to the user immediately. Verify mechanical structure via `node scripts/check-rules.mjs`.
-- **Verification Loop:** Run `/verify-proposal <filepath>` (`proposal-verification-loop`) on `Draft` proposals to resolve coherence, defect, and completeness gaps before requesting approval. Never edit `Approved`, `Implemented`, or `Rejected` proposals in place.
+- **Verification Loop:** Run `/verify-proposal <filepath>` (`proposal-verification-loop`) on `Draft` proposals to resolve coherence, defect, and completeness gaps before requesting approval. Never edit `Implemented` or `Rejected` proposals in place; edit `Approved` proposals only during authorized Phase 3 reconciliation in `/implement`.
 - **Approval Gate:** Pause and wait for explicit user approval before writing application code. When approved, update `Status: Approved`.
+- **End-to-End Execution:** Run `/implement <filepath> [push]` (`implement`) to execute verification, approval, implementation, independent review/hardening, optional reconciliation, `Status: Implemented` finalization, and per-phase commits across isolated phase contexts.
 - **Completion:** After all implementation steps and tests pass via `vaultdav-dev-workflow` (`scripts/verify.sh`), update `Status: Implemented`.
