@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 - Improve sync log keyboard focus visibility, mobile touch target sizing, right-to-left layout alignment, numeric counter alignment, and screen-reader labels.
+- Harden log sanitization against malformed object prototypes and tighten compile-time type safety across sync, state, and log components.
 
 ## [1.4.0] - 2026-12-09
 

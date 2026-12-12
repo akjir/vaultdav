@@ -3,6 +3,15 @@ import type { ProgressReporter } from "./types";
 
 export type { ProgressReporter };
 
+export interface Logger {
+    debug: (message: string, ...args: unknown[]) => void;
+    debugEnabled: boolean;
+    error: (message: string, ...args: unknown[]) => void;
+    info: (message: string, ...args: unknown[]) => void;
+    notify: (message: string, duration?: number) => void;
+    warn: (message: string, ...args: unknown[]) => void;
+}
+
 const BASIC_AUTH_REDACT_REGEX: RegExp = /Basic\s+[A-Za-z0-9+/=]+/gi;
 const DEFAULT_NOTICE_DURATION_MS: number = 4000;
 const LOG_PREFIX: string = "[VaultDAV]";
@@ -21,13 +30,17 @@ const SENSITIVE_LOG_KEYS_LOWER: ReadonlySet<string> = new Set<string>([
 ]);
 const WHITESPACE_CHAR_REGEX: RegExp = /\s/;
 
-export interface Logger {
-    debug: (message: string, ...args: unknown[]) => void;
-    debugEnabled: boolean;
-    error: (message: string, ...args: unknown[]) => void;
-    info: (message: string, ...args: unknown[]) => void;
-    notify: (message: string, duration?: number) => void;
-    warn: (message: string, ...args: unknown[]) => void;
+function defineSafeOwnProperty(
+    target: object,
+    key: string,
+    value: unknown
+): void {
+    Object.defineProperty(target, key, {
+        configurable: true,
+        enumerable: true,
+        value,
+        writable: true
+    });
 }
 
 export function formatTransferProgress(
@@ -219,13 +232,13 @@ function sanitizeLogValue(
                 const lowerKey: string = key.toLowerCase();
                 if (SENSITIVE_LOG_KEYS_LOWER.has(lowerKey)) {
                     changed = true;
-                    sanitizedHeaders[lowerKey] = "[REDACTED]";
+                    defineSafeOwnProperty(sanitizedHeaders, lowerKey, "[REDACTED]");
                 } else {
                     const redactedVal: string = redactSensitiveText(val);
                     if (redactedVal !== val) {
                         changed = true;
                     }
-                    sanitizedHeaders[lowerKey] = redactedVal;
+                    defineSafeOwnProperty(sanitizedHeaders, lowerKey, redactedVal);
                 }
             });
             return { changed, value: changed ? sanitizedHeaders : arg };
@@ -311,9 +324,7 @@ function sanitizeLogValue(
             if (!changed) {
                 return { changed: false, value: arg };
             }
-            const sanitizedError: Error & Record<string, unknown> = new Error(
-                redactedMessage
-            ) as Error & Record<string, unknown>;
+            const sanitizedError: Error = new Error(redactedMessage);
             sanitizedError.name = arg.name;
             if (redactedStack !== undefined) {
                 sanitizedError.stack = redactedStack;
@@ -322,7 +333,7 @@ function sanitizeLogValue(
                 sanitizedError.cause = sanitizedCause.value;
             }
             for (const [key, val] of sanitizedEntries) {
-                sanitizedError[key] = val;
+                defineSafeOwnProperty(sanitizedError, key, val);
             }
             return { changed: true, value: sanitizedError };
         }
@@ -346,14 +357,14 @@ function sanitizeLogValue(
         for (const [key, val] of Object.entries(arg)) {
             if (SENSITIVE_LOG_KEYS_LOWER.has(key.toLowerCase())) {
                 changed = true;
-                sanitizedRecord[key] = "[REDACTED]";
+                defineSafeOwnProperty(sanitizedRecord, key, "[REDACTED]");
             } else {
                 const entry: { changed: boolean; value: unknown } =
                     sanitizeLogValue(val, seen, depth + 1);
                 if (entry.changed) {
                     changed = true;
                 }
-                sanitizedRecord[key] = entry.value;
+                defineSafeOwnProperty(sanitizedRecord, key, entry.value);
             }
         }
         return { changed, value: changed ? sanitizedRecord : arg };

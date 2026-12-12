@@ -9,7 +9,7 @@
 - **Version Control:** NEVER commit changes unless the user explicitly instructs you to do so.
 - **Language & Tone:** Write all responses, code, comments, documentation, tests, skills, and commits in English. Follow ASD-STE100 (80%). Be concise and precise. Do not use emojis.
 - **Style & Language Standards:** Indent with 4 spaces, LF line endings, single trailing EOF newline, zero trailing spaces. Sort functions and methods alphabetically. Avoid globals. Initialize all variables explicitly (no implicit `undefined`). Prohibit `any`. Define static `Set`, `Map`, and `RegExp` instances at module top-level (`UPPER_SNAKE_CASE`), never inside per-file or per-request functions. Activate **`.agents/skills/typescript-standards/SKILL.md`** for all `.ts`/`.mjs` work and **`.agents/skills/css-standards/SKILL.md`** for `styles.css` and UI class work.
-- **Reqs:** TypeScript 5.x (`strict: true`, `noImplicitAny: true`, `strictNullChecks: true`), ESBuild, Obsidian API (`>=1.13.2`). Keep `AGENTS.md` well below `24,000` bytes.
+- **Reqs:** TypeScript 5.x (`strict`, `noImplicitAny`, `strictNullChecks`, `isolatedModules`, `verbatimModuleSyntax`, `noUncheckedIndexedAccess`, `noUnusedLocals`, `noUnusedParameters`, `noImplicitReturns`, `noFallthroughCasesInSwitch`), ESBuild, Obsidian API (`>=1.13.2`). Keep `AGENTS.md` well below `24,000` bytes.
 - **Testing (TDD):** Write comprehensive tests in `tests/` for every new feature, logic branch, XML parser routine, sync state transition, or bug fix.
 - **Docs & Metadata:** Keep `README.md`, `manifest.json`, and `versions.json` in sync with code changes per **`update-documentation`**.
 - **Changelog:** Follow **`vaultdav-dev-workflow`** rules for `CHANGELOG.md`.
@@ -29,7 +29,7 @@
 - `src/sync/engine.ts`: Bidirectional delta calculation, targeted single-path sync (`runTargetedSync` with atomic `MOVE`/fallback and `onLocalMutation` echo callback), cooperative `AbortSignal` cancellation, incremental folder ETag pruning and post-execution ETag reconciliation, conflict resolution (`keep_both` or `newest_wins`), threshold-based chunked transfer routing, structured sync event capture, and rate-limited execution queue.
 - `src/sync/watcher.ts`: Zero-dependency `VaultWatcher` for opt-in real-time sync with `Vault#configDir` exclusion, TTL-bounded local mutation echo suppression, deterministic case-insensitive event coalescing, 100-event overflow fallback, and `window.`-prefixed debouncer.
 - `src/ui/sync_log_view.ts` & `styles.css`: Dockable Obsidian `ItemView` displaying live active `.conflict-*` files, toolbar sync/cancel controls, date-grouped paginated run history with status/search filters and cumulative upload/download byte totals, in-place run details with inline summary pills and event category/path filters, copyable Markdown summary, and two-step clear history.
-- `scripts/verify.sh` & `scripts/check-rules.mjs`: Unified verification gate runner (`--fast` inner loop, default full gate, `--eslint` isolated zero-warning `eslint-plugin-obsidianmd` scan) and Node built-in mechanical hygiene, dependency-boundary, acyclic-import, CSS-scoping, and proposal-structure/board checker.
+- `scripts/verify.sh`, `scripts/check-rules.mjs`, & `scripts/rules/*.mjs`: Unified verification gate runner (`--fast` inner loop, default full gate, `--eslint` isolated zero-warning `eslint-plugin-obsidianmd` scan) and modular Node built-in mechanical hygiene, dependency-boundary, acyclic-import (`src/*.ts` and `scripts/*.mjs`), CSS-scoping, and proposal-structure/board checker.
 
 ## Technical Constraints
 - **Network & CORS:** Execute all HTTP/WebDAV requests exclusively via Obsidian `requestUrl`. Do not use `fetch`, `XMLHttpRequest`, or external HTTP libraries.
@@ -56,7 +56,7 @@
 ## Workflows
 - Language Standards: Activate **`typescript-standards`** for `.ts`/`.mjs` work and **`css-standards`** for `styles.css` and UI class work.
 - Proposals: Use **`proposal-workflow`** to manage `.agents/proposals/` (read `.agents/proposals/BOARD.md` first).
-- Proposal & Doc Verification Loop: Use **`proposal-verification-loop`** (`/verify-proposal <filepath>` or `/verify-spec <filepath>`) to run a bounded (max 5 iterations) non-oscillating audit on `Draft` proposals or docs.
+- Proposal & Doc Verification Loop: Use **`proposal-verification-loop`** (`/verify-proposal <filepath>` or `/verify-spec <filepath>`) to run a bounded (max 5 iterations) non-oscillating audit on `Draft` proposals, docs, or shared rules (`AGENTS.md` and `.agents/skills/*/SKILL.md`).
 - End-to-End Proposal Pipeline: Use **`implement`** (`/implement <proposal> [push]`) to run the 3-phase isolated-context pipeline (Phase 1 verify/approve + commit, Phase 2 TDD implementation + commit, Phase 3 independent evidence-only review, test hardening, bug fixes, proposal reconciliation, final gate + commit, and final report).
 - Development & Build: Use **`vaultdav-dev-workflow`** to build, test, and develop, running `scripts/verify.sh` (`--fast` in inner TDD loops, full gate on completion).
 - Security Audit: Use **`red`** (`/red`, `/red <filename>`, or `/red all`) to audit and harden `src/` and `styles.css`.

@@ -51,7 +51,7 @@ function attachDomHelpers<T extends HTMLElement>(el: T): T {
         };
     }
     if (typeof target.createEl !== "function") {
-        target.createEl = <K extends keyof HTMLElementTagNameMap>(
+        const createElImpl = <K extends keyof HTMLElementTagNameMap>(
             tag: K,
             opts?: DomElementOptions | string
         ): HTMLElementTagNameMap[K] => {
@@ -77,15 +77,17 @@ function attachDomHelpers<T extends HTMLElement>(el: T): T {
             target.appendChild(child);
             return child;
         };
+        target.createEl = createElImpl;
     }
+    const createElFn = target.createEl;
     if (typeof target.createDiv !== "function") {
         target.createDiv = (opts?: DomElementOptions | string): HTMLDivElement =>
-            target.createEl!("div", opts);
+            createElFn("div", opts);
     }
     if (typeof target.createSpan !== "function") {
         target.createSpan = (
             opts?: DomElementOptions | string
-        ): HTMLSpanElement => target.createEl!("span", opts);
+        ): HTMLSpanElement => createElFn("span", opts);
     }
     return el;
 }
@@ -216,13 +218,14 @@ export class WorkspaceLeaf {
     }
 }
 
-export abstract class ItemView {
+export abstract class ItemView extends Component {
     public app: unknown;
     public containerEl: HTMLElement;
     public contentEl: HTMLElement;
     public leaf: WorkspaceLeaf;
 
     public constructor(leaf: WorkspaceLeaf) {
+        super();
         this.leaf = leaf;
         this.app = leaf.app;
         this.containerEl = attachDomHelpers(document.createElement("div"));

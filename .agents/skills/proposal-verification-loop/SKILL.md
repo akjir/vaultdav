@@ -5,7 +5,7 @@ description: Bounded (max 5 iterations), single-agent, non-oscillating verificat
 
 # Bounded Proposal and Documentation Verification Loop
 
-Run on any VaultDAV proposal (`.agents/proposals/NNN-<slug>.md`, editable only while `Status: Draft`; read-only audit on `Approved`, `Implemented`, or `Rejected` proposals) or project documentation (`AGENTS.md`, `README.md`, `SECURITY.md`, `CONTRIBUTING.md`).
+Run on any VaultDAV proposal (`.agents/proposals/NNN-<slug>.md`, editable only while `Status: Draft`; read-only audit on `Approved`, `Implemented`, or `Rejected` proposals) or project documentation and shared standards (`AGENTS.md`, `.agents/skills/*/SKILL.md`, `README.md`, `SECURITY.md`, `CONTRIBUTING.md`).
 
 ## 1. Hard Invariants
 1. **Cap (`MAX_ITERATIONS = 5`):** Max 4 resolution passes + Audit Pass 5 (`defect_count > 0` on Pass 5 -> `ERR_CONVERGENCE_FAILED`). No background polling.

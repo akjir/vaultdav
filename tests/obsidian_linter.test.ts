@@ -28,10 +28,21 @@ const ALLOWED_CAPITALIZED_WORDS: ReadonlySet<string> = new Set<string>([
     "VaultDAV",
     "WebDAV"
 ]);
+const ARIA_LABEL_SET_REGEX: RegExp =
+    /\.setAttribute\(\s*["']aria-label["']\s*,/g;
 const ASCII_PRINTABLE_REGEX: RegExp = /^[\x20-\x7e]+$/;
 const BARE_TIMER_CALL_REGEX: RegExp =
     /(?:^|[^.\w])(?:setTimeout|clearTimeout|setInterval|clearInterval)\s*\(/;
-const CONTROL_CHAR_REGEX_LITERAL: RegExp = /\/[^\n/]*\\x00[^\n/]*\//;
+const CLICK_LISTENER_VAR_REGEX: RegExp =
+    /\b([A-Za-z_$][A-Za-z0-9_$]*)\.addEventListener\(\s*["']click["']/g;
+const CONTROL_CHAR_REGEX_LITERAL: RegExp =
+    /\/[^\n/]*(?:\\x(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])|\\u00(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])|\\c[A-Za-z])[^\n/]*\//;
+const CREATE_INPUT_EL_REGEX: RegExp = /\.createEl\(\s*["']input["']/g;
+const CREATE_LABEL_EL_REGEX: RegExp = /\.createEl\(\s*["']label["']/g;
+const CREATE_NON_BUTTON_CHAIN_CLICK_REGEX: RegExp =
+    /\.(?:createDiv|createSpan|createEl\(\s*["'](?:div|span)["'])\b[^;]*\.addEventListener\(\s*["']click["']/;
+const CREATE_NON_BUTTON_VAR_REGEX: RegExp =
+    /\b(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=]+)?\s*=\s*[^;]*\.(?:createDiv\s*\(|createSpan\s*\(|createEl\(\s*["'](?:div|span)["'])/g;
 const CSS_BLOCK_COMMENT_REGEX: RegExp = /\/\*[\s\S]*?\*\//g;
 const CSS_BOX_SHADOW_NONE_REGEX: RegExp = /\bbox-shadow\s*:\s*none\b/i;
 const CSS_CLASS_TOKEN_REGEX: RegExp = /\.(vaultdav-[a-z0-9-]+)\b/g;
@@ -40,7 +51,8 @@ const CSS_FOCUS_VISIBLE_CLASS_REGEX: RegExp =
 const CSS_RULE_BLOCK_REGEX: RegExp = /([^{}@]+)\{([^{}]+)\}/g;
 const DIRECT_CALL_SET_HEADING_REGEX: RegExp =
     /(?:(?:^|[;={(\n])\s*|\breturn\s+)[A-Za-z_$][A-Za-z0-9_$]*\([^)]*\)\s*\.\s*setHeading\s*\(/;
-const EXPLICIT_ANY_REGEX: RegExp = /(:\s*any\b|\bas\s+any\b|<any>)/;
+const EXPLICIT_ANY_REGEX: RegExp =
+    /(:\s*any\b|\bas\s+any\b|<any\b|,\s*any\b|\bany\s*\[\])/;
 const FORBIDDEN_CONSOLE_REGEX: RegExp = /\bconsole\.(log|info)\s*\(/;
 const FORBIDDEN_DOM_HTML_REGEX: RegExp = /\.(innerHTML|outerHTML|insertAdjacentHTML)\b/;
 const FORBIDDEN_GLOBAL_NETWORK_REGEX: RegExp = /\b(fetch\s*\(|XMLHttpRequest\b)/;
@@ -66,7 +78,8 @@ const SET_PLACEHOLDER_REGEX: RegExp = /\.setPlaceholder\(\s*["']([^"']+)["']\s*\
 const SETTING_DEF_DESC_REGEX: RegExp = /\bdesc:\s*["']([^"']+)["']/g;
 const SETTING_DEF_HEADING_REGEX: RegExp = /\bheading:\s*["']([^"']+)["']/g;
 const SETTING_DEF_NAME_REGEX: RegExp = /\bname:\s*["']([^"']+)["']/g;
-const TS_IGNORE_REGEX: RegExp = /@ts-ignore\b/;
+const SUPPRESSION_DIRECTIVE_REGEX: RegExp =
+    /(?:@ts-(?:ignore|expect-error|nocheck)\b|\beslint-disable\b)/;
 const WHILE_TRUE_REGEX: RegExp = /\bwhile\s*\(\s*true\s*\)/;
 const WHITESPACE_SPLIT_REGEX: RegExp = /\s+/;
 
@@ -91,6 +104,44 @@ function collectSourceFiles(
         }
     }
     return collected;
+}
+
+function countRegexMatches(text: string, regex: RegExp): number {
+    let count: number = 0;
+    regex.lastIndex = 0;
+    while (regex.exec(text) !== null) {
+        count += 1;
+    }
+    return count;
+}
+
+function findClickableNonButtonTargets(source: string): string[] {
+    const violations: string[] = [];
+    if (CREATE_NON_BUTTON_CHAIN_CLICK_REGEX.test(source)) {
+        violations.push("chained div/span click listener");
+    }
+    const nonButtonVars: Set<string> = new Set<string>();
+    CREATE_NON_BUTTON_VAR_REGEX.lastIndex = 0;
+    let varMatch: RegExpExecArray | null =
+        CREATE_NON_BUTTON_VAR_REGEX.exec(source);
+    while (varMatch !== null) {
+        const varName: string = varMatch[1] ?? "";
+        if (varName !== "") {
+            nonButtonVars.add(varName);
+        }
+        varMatch = CREATE_NON_BUTTON_VAR_REGEX.exec(source);
+    }
+    CLICK_LISTENER_VAR_REGEX.lastIndex = 0;
+    let clickMatch: RegExpExecArray | null =
+        CLICK_LISTENER_VAR_REGEX.exec(source);
+    while (clickMatch !== null) {
+        const targetVar: string = clickMatch[1] ?? "";
+        if (nonButtonVars.has(targetVar)) {
+            violations.push(targetVar);
+        }
+        clickMatch = CLICK_LISTENER_VAR_REGEX.exec(source);
+    }
+    return violations;
 }
 
 function isSentenceCase(label: string): boolean {
@@ -138,7 +189,13 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
     });
 
     it("loads all TypeScript source files from src/", () => {
-        expect(sourceFiles.length).toBeGreaterThanOrEqual(9);
+        expect(sourceFiles.length).toBeGreaterThanOrEqual(13);
+        expect(
+            sourceFiles.some(
+                (file: SourceFileEntry): boolean =>
+                    file.relativePath === "src/sync/storage.ts"
+            )
+        ).toBe(true);
         expect(
             sourceFiles.some(
                 (file: SourceFileEntry): boolean =>
@@ -273,6 +330,47 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 focusVisibleClasses.has(className),
                 `styles.css resets box-shadow on '.${className}' without a matching :focus-visible rule`
             ).toBe(true);
+        }
+    });
+
+    it("enforces accessible labels on UI inputs and native button click handlers in src/ui/", () => {
+        expect(
+            findClickableNonButtonTargets(
+                'const row = el.createDiv({ cls: "vaultdav-x" });\nrow.addEventListener("click", fn);'
+            )
+        ).toEqual(["row"]);
+        expect(
+            findClickableNonButtonTargets(
+                'el.createSpan({ cls: "vaultdav-x" }).addEventListener("click", fn);'
+            )
+        ).toEqual(["chained div/span click listener"]);
+        expect(
+            findClickableNonButtonTargets(
+                'const btn = el.createEl("button", { cls: "vaultdav-x" });\nbtn.addEventListener("click", fn);'
+            )
+        ).toEqual([]);
+
+        const uiFiles: SourceFileEntry[] = sourceFiles.filter(
+            (file: SourceFileEntry): boolean =>
+                file.relativePath.startsWith("src/ui/")
+        );
+        expect(uiFiles.length).toBeGreaterThanOrEqual(1);
+        for (const file of uiFiles) {
+            const inputCount: number = countRegexMatches(
+                file.content,
+                CREATE_INPUT_EL_REGEX
+            );
+            const labelCount: number =
+                countRegexMatches(file.content, ARIA_LABEL_SET_REGEX) +
+                countRegexMatches(file.content, CREATE_LABEL_EL_REGEX);
+            expect(
+                labelCount,
+                `${file.relativePath} creates ${inputCount} input(s) but only ${labelCount} aria-label/label element(s)`
+            ).toBeGreaterThanOrEqual(inputCount);
+            expect(
+                findClickableNonButtonTargets(file.content),
+                `${file.relativePath} must attach click listeners to native <button> elements rather than div/span`
+            ).toEqual([]);
         }
     });
 
@@ -445,15 +543,15 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         }
     });
 
-    it("prohibits explicit any types and @ts-ignore directives in src/", () => {
+    it("prohibits explicit any types and suppression directives in src/", () => {
         for (const file of sourceFiles) {
             expect(
                 EXPLICIT_ANY_REGEX.test(file.content),
                 `${file.relativePath} must not use explicit any`
             ).toBe(false);
             expect(
-                TS_IGNORE_REGEX.test(file.content),
-                `${file.relativePath} must not use @ts-ignore`
+                SUPPRESSION_DIRECTIVE_REGEX.test(file.content),
+                `${file.relativePath} must not use TypeScript or ESLint suppression directives`
             ).toBe(false);
         }
     });

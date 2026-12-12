@@ -27,17 +27,63 @@ function cloneRecord(record: SyncStateRecord): SyncStateRecord {
 }
 
 function cloneRecordMap(
-    source: Record<string, SyncStateRecord>
+    source: ReadonlyMap<string, SyncStateRecord>
 ): Record<string, SyncStateRecord> {
     const copy: Record<string, SyncStateRecord> = {};
-    for (const [key, record] of Object.entries(source)) {
+    for (const [key, record] of source.entries()) {
         copy[key] = cloneRecord(record);
     }
     return copy;
 }
 
-function createRecordMap(): Record<string, SyncStateRecord> {
-    return Object.create(null) as Record<string, SyncStateRecord>;
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseStateRecords(
+    rawRecords: Readonly<Record<string, unknown>>,
+    configDir: string
+): {
+    lowerKeyMap: Map<string, string>;
+    records: Map<string, SyncStateRecord>;
+} {
+    const records: Map<string, SyncStateRecord> = new Map<
+        string,
+        SyncStateRecord
+    >();
+    const lowerKeyMap: Map<string, string> = new Map<string, string>();
+
+    for (const [key, val] of Object.entries(rawRecords)) {
+        if (!isPlainRecord(val)) {
+            continue;
+        }
+        const normalizedKey: string = util.normalizeVaultPath(key);
+        if (
+            normalizedKey === "" ||
+            util.isExcludedPath(normalizedKey, configDir)
+        ) {
+            continue;
+        }
+        const lowerKey: string = normalizedKey.toLowerCase();
+        const existingKey: string | undefined = lowerKeyMap.get(lowerKey);
+        if (existingKey !== undefined && existingKey !== normalizedKey) {
+            records.delete(existingKey);
+        }
+        lowerKeyMap.set(lowerKey, normalizedKey);
+        records.set(normalizedKey, {
+            etag: util.normalizeEtag(
+                typeof val.etag === "string" ? val.etag : ""
+            ),
+            isDirectory: Boolean(val.isDirectory),
+            lastSyncTime: sanitizePositiveTimestamp(val.lastSyncTime),
+            localMtime: sanitizePositiveTimestamp(val.localMtime),
+            path: normalizedKey,
+            remoteMtime: sanitizePositiveTimestamp(val.remoteMtime),
+            size: sanitizeRecordSize(val.size)
+        });
+    }
+
+    return { lowerKeyMap, records };
 }
 
 function sanitizeRecordSize(value: unknown): number {
@@ -100,7 +146,10 @@ export class SyncStateStore {
     private ensureParentDirPromise: Promise<void> | null = null;
     private isParentDirEnsured: boolean = false;
     private lowerKeyMap: Map<string, string> = new Map<string, string>();
-    private records: Record<string, SyncStateRecord>;
+    private records: Map<string, SyncStateRecord> = new Map<
+        string,
+        SyncStateRecord
+    >();
     private remoteTarget: string = "";
     private savePromise: Promise<void> = Promise.resolve();
     private readonly stateFilePath: string;
@@ -121,11 +170,10 @@ export class SyncStateStore {
         );
         this.configDir =
             configDir !== "" ? util.normalizeVaultPath(configDir) : "";
-        this.records = createRecordMap();
     }
 
     public async clear(): Promise<void> {
-        this.records = createRecordMap();
+        this.records.clear();
         this.lowerKeyMap.clear();
         this.remoteTarget = "";
         this.syncsSinceFullWalk = undefined;
@@ -164,17 +212,16 @@ export class SyncStateStore {
         if (normalized === "" || util.isExcludedPath(normalized, this.configDir)) {
             return undefined;
         }
-        if (Object.prototype.hasOwnProperty.call(this.records, normalized)) {
-            const direct: SyncStateRecord | undefined =
-                this.records[normalized];
-            return direct !== undefined ? cloneRecord(direct) : undefined;
+        const direct: SyncStateRecord | undefined = this.records.get(normalized);
+        if (direct !== undefined) {
+            return cloneRecord(direct);
         }
         const matchedKey: string | undefined = this.lowerKeyMap.get(
             normalized.toLowerCase()
         );
         if (matchedKey !== undefined) {
             const matched: SyncStateRecord | undefined =
-                this.records[matchedKey];
+                this.records.get(matchedKey);
             return matched !== undefined ? cloneRecord(matched) : undefined;
         }
         return undefined;
@@ -192,14 +239,7 @@ export class SyncStateStore {
         await this.savePromise;
         const exists: boolean = await this.adapter.exists(this.stateFilePath);
         if (!exists) {
-            this.records = createRecordMap();
-            this.lowerKeyMap.clear();
-            this.remoteTarget = "";
-            this.syncsSinceFullWalk = undefined;
-            return {
-                records: {},
-                version: CURRENT_STATE_VERSION
-            };
+            return this.resetInMemoryState();
         }
 
         if (typeof this.adapter.stat === "function") {
@@ -214,14 +254,7 @@ export class SyncStateStore {
                 log.warn(
                     "Sync state file exceeds maximum allowed size; resetting state."
                 );
-                this.records = createRecordMap();
-                this.lowerKeyMap.clear();
-                this.remoteTarget = "";
-                this.syncsSinceFullWalk = undefined;
-                return {
-                    records: {},
-                    version: CURRENT_STATE_VERSION
-                };
+                return this.resetInMemoryState();
             }
         }
 
@@ -236,91 +269,28 @@ export class SyncStateStore {
             log.warn(
                 "Sync state file exceeds maximum allowed size; resetting state."
             );
-            this.records = createRecordMap();
-            this.lowerKeyMap.clear();
-            this.remoteTarget = "";
-            this.syncsSinceFullWalk = undefined;
-            return {
-                records: {},
-                version: CURRENT_STATE_VERSION
-            };
+            return this.resetInMemoryState();
         }
 
         try {
             const sanitizedRaw: string = stripNullPadding(raw).trim();
             const parsed: unknown = JSON.parse(sanitizedRaw);
             if (
-                typeof parsed === "object" &&
-                parsed !== null &&
-                !Array.isArray(parsed) &&
-                "records" in parsed &&
-                typeof parsed.records === "object" &&
-                parsed.records !== null &&
-                !Array.isArray(parsed.records)
+                isPlainRecord(parsed) &&
+                Object.hasOwn(parsed, "records") &&
+                isPlainRecord(parsed.records)
             ) {
-                const parsedObj: Record<string, unknown> = parsed;
-                const rawRecords: Record<string, unknown> =
-                    parsedObj.records as Record<string, unknown>;
                 const validatedTarget: string = sanitizeRemoteTarget(
-                    parsedObj.remoteTarget
+                    parsed.remoteTarget
                 );
                 const validatedSyncsSinceFullWalk: number | undefined =
-                    sanitizeSyncsSinceFullWalk(parsedObj.syncsSinceFullWalk);
-                const validated: Record<string, SyncStateRecord> =
-                    createRecordMap();
-                const lowerKeyMap: Map<string, string> = new Map<
-                    string,
-                    string
-                >();
-
-                for (const [key, val] of Object.entries(rawRecords)) {
-                    if (
-                        typeof val === "object" &&
-                        val !== null &&
-                        !Array.isArray(val)
-                    ) {
-                        const normalizedKey: string =
-                            util.normalizeVaultPath(key);
-                        const candidate: Partial<SyncStateRecord> = val;
-                        if (
-                            normalizedKey !== "" &&
-                            !util.isExcludedPath(normalizedKey, this.configDir)
-                        ) {
-                            const lowerKey: string =
-                                normalizedKey.toLowerCase();
-                            const existingKey: string | undefined =
-                                lowerKeyMap.get(lowerKey);
-                            if (
-                                existingKey !== undefined &&
-                                existingKey !== normalizedKey
-                            ) {
-                                delete validated[existingKey];
-                            }
-                            lowerKeyMap.set(lowerKey, normalizedKey);
-                            validated[normalizedKey] = {
-                                etag: util.normalizeEtag(
-                                    typeof candidate.etag === "string"
-                                        ? candidate.etag
-                                        : ""
-                                ),
-                                isDirectory: Boolean(candidate.isDirectory),
-                                lastSyncTime: sanitizePositiveTimestamp(
-                                    candidate.lastSyncTime
-                                ),
-                                localMtime: sanitizePositiveTimestamp(
-                                    candidate.localMtime
-                                ),
-                                path: normalizedKey,
-                                remoteMtime: sanitizePositiveTimestamp(
-                                    candidate.remoteMtime
-                                ),
-                                size: sanitizeRecordSize(candidate.size)
-                            };
-                        }
-                    }
-                }
-                this.records = validated;
-                this.lowerKeyMap = lowerKeyMap;
+                    sanitizeSyncsSinceFullWalk(parsed.syncsSinceFullWalk);
+                const parsedState = parseStateRecords(
+                    parsed.records,
+                    this.configDir
+                );
+                this.records = parsedState.records;
+                this.lowerKeyMap = parsedState.lowerKeyMap;
                 this.remoteTarget = validatedTarget;
                 this.syncsSinceFullWalk = validatedSyncsSinceFullWalk;
                 const result: SyncStateData = {
@@ -339,7 +309,32 @@ export class SyncStateStore {
             log.warn("Failed to parse sync state file; resetting state.", err);
         }
 
-        this.records = createRecordMap();
+        return this.resetInMemoryState();
+    }
+
+    public removeRecord(path: string): void {
+        const normalized: string = util.normalizeVaultPath(path);
+        if (normalized === "") {
+            return;
+        }
+        this.records.delete(normalized);
+        const lower: string = normalized.toLowerCase();
+        const existingKey: string | undefined = this.lowerKeyMap.get(lower);
+        if (existingKey !== undefined) {
+            this.records.delete(existingKey);
+            this.lowerKeyMap.delete(lower);
+        }
+    }
+
+    public resetForRemoteTarget(target: string): void {
+        this.records.clear();
+        this.lowerKeyMap.clear();
+        this.remoteTarget = sanitizeRemoteTarget(target);
+        this.syncsSinceFullWalk = undefined;
+    }
+
+    private resetInMemoryState(): SyncStateData {
+        this.records.clear();
         this.lowerKeyMap.clear();
         this.remoteTarget = "";
         this.syncsSinceFullWalk = undefined;
@@ -349,34 +344,11 @@ export class SyncStateStore {
         };
     }
 
-    public removeRecord(path: string): void {
-        const normalized: string = util.normalizeVaultPath(path);
-        if (normalized === "") {
-            return;
-        }
-        if (Object.prototype.hasOwnProperty.call(this.records, normalized)) {
-            delete this.records[normalized];
-        }
-        const lower: string = normalized.toLowerCase();
-        const existingKey: string | undefined = this.lowerKeyMap.get(lower);
-        if (existingKey !== undefined) {
-            delete this.records[existingKey];
-            this.lowerKeyMap.delete(lower);
-        }
-    }
-
-    public resetForRemoteTarget(target: string): void {
-        this.records = createRecordMap();
-        this.lowerKeyMap.clear();
-        this.remoteTarget = sanitizeRemoteTarget(target);
-        this.syncsSinceFullWalk = undefined;
-    }
-
     public save(): Promise<void> {
         const writeTask = async (): Promise<void> => {
             await this.ensureParentDirectory();
             const payload: SyncStateData = {
-                records: this.records,
+                records: cloneRecordMap(this.records),
                 version: CURRENT_STATE_VERSION
             };
             if (this.remoteTarget !== "") {
@@ -420,10 +392,10 @@ export class SyncStateStore {
         const lower: string = normalized.toLowerCase();
         const existingKey: string | undefined = this.lowerKeyMap.get(lower);
         if (existingKey !== undefined && existingKey !== normalized) {
-            delete this.records[existingKey];
+            this.records.delete(existingKey);
         }
         this.lowerKeyMap.set(lower, normalized);
-        this.records[normalized] = {
+        this.records.set(normalized, {
             etag: util.normalizeEtag(
                 typeof record.etag === "string" ? record.etag : ""
             ),
@@ -433,6 +405,6 @@ export class SyncStateStore {
             path: normalized,
             remoteMtime: sanitizePositiveTimestamp(record.remoteMtime),
             size: sanitizeRecordSize(record.size)
-        };
+        });
     }
 }

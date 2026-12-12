@@ -1,5 +1,6 @@
 {
     "compilerOptions": {
+        "forceConsistentCasingInFileNames": true,
         "isolatedModules": true,
         "lib": [
             "DOM",
@@ -8,13 +9,19 @@
         "module": "ESNext",
         "moduleResolution": "bundler",
         "noEmit": true,
+        "noFallthroughCasesInSwitch": true,
         "noImplicitAny": true,
+        "noImplicitReturns": true,
+        "noUncheckedIndexedAccess": true,
+        "noUnusedLocals": true,
+        "noUnusedParameters": true,
         "resolveJsonModule": true,
         "skipLibCheck": true,
         "strict": true,
         "strictNullChecks": true,
         "target": "ES2022",
-        "types": []
+        "types": [],
+        "verbatimModuleSyntax": true
     },
     "include": [
         "src/**/*.ts",

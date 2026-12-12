@@ -64,32 +64,39 @@ export class VaultWatcher {
             });
             return;
         }
-        if (existing.type === "delete") {
-            this.setPendingEvent(key, {
-                isDirectory,
-                path,
-                timestamp,
-                type: "modify"
-            });
-            return;
+        switch (existing.type) {
+            case "delete":
+                this.setPendingEvent(key, {
+                    isDirectory,
+                    path,
+                    timestamp,
+                    type: "modify"
+                });
+                return;
+            case "create":
+            case "modify":
+                this.setPendingEvent(key, {
+                    isDirectory,
+                    path,
+                    timestamp,
+                    type: existing.type
+                });
+                return;
+            case "rename":
+                this.setPendingEvent(key, {
+                    hasLocalModification: true,
+                    isDirectory,
+                    oldPath: existing.oldPath,
+                    path,
+                    timestamp,
+                    type: "rename"
+                });
+                return;
+            default: {
+                const exhaustive: never = existing.type;
+                return exhaustive;
+            }
         }
-        if (existing.type === "create" || existing.type === "modify") {
-            this.setPendingEvent(key, {
-                isDirectory,
-                path,
-                timestamp,
-                type: existing.type
-            });
-            return;
-        }
-        this.setPendingEvent(key, {
-            hasLocalModification: true,
-            isDirectory,
-            oldPath: existing.oldPath,
-            path,
-            timestamp,
-            type: "rename"
-        });
     }
 
     private applyDelete(
@@ -109,23 +116,31 @@ export class VaultWatcher {
             });
             return;
         }
-        if (existing.type === "create") {
-            this.pendingEvents.delete(key);
-            return;
-        }
-        if (existing.type === "modify" || existing.type === "delete") {
-            this.setPendingEvent(key, {
-                isDirectory,
-                path,
-                timestamp,
-                type: "delete"
-            });
-            return;
-        }
-        this.pendingEvents.delete(key);
-        const origPath: string | undefined = existing.oldPath;
-        if (origPath !== undefined) {
-            this.applyDelete(origPath, existing.isDirectory, timestamp);
+        switch (existing.type) {
+            case "create":
+                this.pendingEvents.delete(key);
+                return;
+            case "modify":
+            case "delete":
+                this.setPendingEvent(key, {
+                    isDirectory,
+                    path,
+                    timestamp,
+                    type: "delete"
+                });
+                return;
+            case "rename": {
+                this.pendingEvents.delete(key);
+                const origPath: string | undefined = existing.oldPath;
+                if (origPath !== undefined) {
+                    this.applyDelete(origPath, existing.isDirectory, timestamp);
+                }
+                return;
+            }
+            default: {
+                const exhaustive: never = existing.type;
+                return exhaustive;
+            }
         }
     }
 
@@ -142,32 +157,39 @@ export class VaultWatcher {
             });
             return;
         }
-        if (existing.type === "create" || existing.type === "modify") {
-            this.setPendingEvent(key, {
-                isDirectory: existing.isDirectory,
-                path,
-                timestamp,
-                type: existing.type
-            });
-            return;
+        switch (existing.type) {
+            case "create":
+            case "modify":
+                this.setPendingEvent(key, {
+                    isDirectory: existing.isDirectory,
+                    path,
+                    timestamp,
+                    type: existing.type
+                });
+                return;
+            case "delete":
+                this.setPendingEvent(key, {
+                    isDirectory: false,
+                    path,
+                    timestamp,
+                    type: "modify"
+                });
+                return;
+            case "rename":
+                this.setPendingEvent(key, {
+                    hasLocalModification: true,
+                    isDirectory: existing.isDirectory,
+                    oldPath: existing.oldPath,
+                    path,
+                    timestamp,
+                    type: "rename"
+                });
+                return;
+            default: {
+                const exhaustive: never = existing.type;
+                return exhaustive;
+            }
         }
-        if (existing.type === "delete") {
-            this.setPendingEvent(key, {
-                isDirectory: false,
-                path,
-                timestamp,
-                type: "modify"
-            });
-            return;
-        }
-        this.setPendingEvent(key, {
-            hasLocalModification: true,
-            isDirectory: existing.isDirectory,
-            oldPath: existing.oldPath,
-            path,
-            timestamp,
-            type: "rename"
-        });
     }
 
     private applyRename(
@@ -434,12 +456,20 @@ export class VaultWatcher {
             this.scheduleFlush();
             return;
         }
-        if (type === "create") {
-            this.applyCreate(normalizedPath, isDirectory, safeNow);
-        } else if (type === "modify") {
-            this.applyModify(normalizedPath, safeNow);
-        } else {
-            this.applyDelete(normalizedPath, isDirectory, safeNow);
+        switch (type) {
+            case "create":
+                this.applyCreate(normalizedPath, isDirectory, safeNow);
+                break;
+            case "modify":
+                this.applyModify(normalizedPath, safeNow);
+                break;
+            case "delete":
+                this.applyDelete(normalizedPath, isDirectory, safeNow);
+                break;
+            default: {
+                const exhaustive: never = type;
+                return exhaustive;
+            }
         }
         this.updateTimerAfterMutation();
     }

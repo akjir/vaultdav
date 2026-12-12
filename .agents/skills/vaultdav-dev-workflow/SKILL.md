@@ -10,6 +10,7 @@ Execute this closed-loop workflow for all code changes in `src/`, `styles.css`, 
 ## 1. Pre-Flight Check
 1. Verify all target files against `AGENTS.md`, `typescript-standards`, and `css-standards`.
 2. If the task changes architecture or adds complex logic, check `.agents/proposals/BOARD.md` for an approved proposal (run `/verify-proposal <filepath>` on `Draft` proposals before requesting approval).
+3. Whenever introducing or expanding an engineering standard in `.agents/skills/`, pair every automatable rule with a mechanical check and negative fixture test in `scripts/check-rules.mjs` (`scripts/rules/`) or `tests/obsidian_linter.test.ts`, and sweep existing target files in the same change.
 
 ## 2. Test-Driven Development (TDD) Loop
 Execute changes autonomously in this strict sequence until all checks pass with zero regressions:

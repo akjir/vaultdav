@@ -1,8 +1,8 @@
 import {
     ItemView,
+    type TAbstractFile,
     TFile,
     TFolder,
-    type TAbstractFile,
     type WorkspaceLeaf
 } from "obsidian";
 import { log, redactSensitiveText } from "../log";
@@ -29,12 +29,10 @@ export type SyncLogFilter =
 
 export type SyncRunFilter = "all" | "changes" | "issues";
 
-export const CONFLICT_PAGE_SIZE: number = 10;
-export const EVENT_PAGE_SIZE: number = 50;
-export const MAX_MARKDOWN_CONFLICTS: number = 500;
-export const MAX_MARKDOWN_EVENTS: number = 500;
-export const RUN_PAGE_SIZE: number = 20;
-export const SYNC_LOG_VIEW_TYPE: string = "vaultdav-sync-log";
+export interface TransferByteTotals {
+    downloaded: number;
+    uploaded: number;
+}
 
 interface FilterChipSpec {
     id: SyncLogFilter;
@@ -51,46 +49,45 @@ interface SummaryPillSpec {
     label: string;
 }
 
-export interface TransferByteTotals {
-    downloaded: number;
-    uploaded: number;
-}
+export const CONFLICT_PAGE_SIZE: number = 10;
+export const EVENT_PAGE_SIZE: number = 50;
+export const MAX_MARKDOWN_CONFLICTS: number = 500;
+export const MAX_MARKDOWN_EVENTS: number = 500;
+export const RUN_PAGE_SIZE: number = 20;
+export const SYNC_LOG_VIEW_TYPE: string = "vaultdav-sync-log";
 
-const CONFLICT_RESOLUTION_LABELS: ReadonlyMap<ConflictResolutionMode, string> =
-    new Map<ConflictResolutionMode, string>([
-        ["identical", "Local and remote contents matched (no copy created)"],
-        ["keep_both", "Conflict copy created"],
-        ["newest_wins_local", "Local version overwrote remote"],
-        ["newest_wins_remote", "Remote version overwrote local"]
-    ]);
-const EVENT_KIND_BADGE_CLASSES: ReadonlyMap<SyncEventKind, string> = new Map<
-    SyncEventKind,
-    string
->([
-    ["conflict", "vaultdav-log-badge-warning"],
-    ["create_local_dir", "vaultdav-log-badge-muted"],
-    ["create_remote_dir", "vaultdav-log-badge-muted"],
-    ["delete_local", "vaultdav-log-badge-danger"],
-    ["delete_remote", "vaultdav-log-badge-danger"],
-    ["download", "vaultdav-log-badge-info"],
-    ["error", "vaultdav-log-badge-danger"],
-    ["upload", "vaultdav-log-badge-success"],
-    ["warning", "vaultdav-log-badge-warning"]
-]);
-const EVENT_KIND_LABELS: ReadonlyMap<SyncEventKind, string> = new Map<
-    SyncEventKind,
-    string
->([
-    ["conflict", "Conflict"],
-    ["create_local_dir", "Local folder"],
-    ["create_remote_dir", "Remote folder"],
-    ["delete_local", "Deleted locally"],
-    ["delete_remote", "Deleted remotely"],
-    ["download", "Downloaded"],
-    ["error", "Error"],
-    ["upload", "Uploaded"],
-    ["warning", "Warning"]
-]);
+const CONFLICT_RESOLUTION_LABELS: Readonly<
+    Record<ConflictResolutionMode, string>
+> = Object.freeze({
+    identical: "Local and remote contents matched (no copy created)",
+    keep_both: "Conflict copy created",
+    newest_wins_local: "Local version overwrote remote",
+    newest_wins_remote: "Remote version overwrote local"
+});
+const EVENT_KIND_BADGE_CLASSES: Readonly<Record<SyncEventKind, string>> =
+    Object.freeze({
+        conflict: "vaultdav-log-badge-warning",
+        create_local_dir: "vaultdav-log-badge-muted",
+        create_remote_dir: "vaultdav-log-badge-muted",
+        delete_local: "vaultdav-log-badge-danger",
+        delete_remote: "vaultdav-log-badge-danger",
+        download: "vaultdav-log-badge-info",
+        error: "vaultdav-log-badge-danger",
+        upload: "vaultdav-log-badge-success",
+        warning: "vaultdav-log-badge-warning"
+    });
+const EVENT_KIND_LABELS: Readonly<Record<SyncEventKind, string>> =
+    Object.freeze({
+        conflict: "Conflict",
+        create_local_dir: "Local folder",
+        create_remote_dir: "Remote folder",
+        delete_local: "Deleted locally",
+        delete_remote: "Deleted remotely",
+        download: "Downloaded",
+        error: "Error",
+        upload: "Uploaded",
+        warning: "Warning"
+    });
 const FILTER_CHIPS: ReadonlyArray<FilterChipSpec> = Object.freeze([
     { id: "all", label: "All" },
     { id: "conflicts", label: "Conflicts" },
@@ -414,29 +411,39 @@ export function formatRunSummaryMarkdown(
     if (run === null) {
         lines.push("", "No sync runs recorded yet.");
     } else {
-        const s: SyncRunSummary = run.summary;
+        const summary: SyncRunSummary = run.summary;
         const bytes: TransferByteTotals = resolveRunTransferBytes(run);
         const statusLabel: string = getRunStatusMeta(run).label;
-        const uploadedCount: number = toSafeCount(s.uploaded);
-        const downloadedCount: number = toSafeCount(s.downloaded);
-        const conflictsResolved: number = toSafeCount(s.conflictsResolved);
-        const conflictsKeepBoth: number = toSafeCount(s.conflictsKeepBoth);
-        const conflictsNewestWins: number = toSafeCount(s.conflictsNewestWins);
-        const conflictsIdentical: number = toSafeCount(s.conflictsIdentical);
-        const deletedLocal: number = toSafeCount(s.deletedLocal);
-        const deletedLocalDirs: number = toSafeCount(s.deletedLocalDirs);
-        const deletedRemote: number = toSafeCount(s.deletedRemote);
-        const deletedRemoteDirs: number = toSafeCount(s.deletedRemoteDirs);
+        const uploadedCount: number = toSafeCount(summary.uploaded);
+        const downloadedCount: number = toSafeCount(summary.downloaded);
+        const conflictsResolved: number = toSafeCount(
+            summary.conflictsResolved
+        );
+        const conflictsKeepBoth: number = toSafeCount(
+            summary.conflictsKeepBoth
+        );
+        const conflictsNewestWins: number = toSafeCount(
+            summary.conflictsNewestWins
+        );
+        const conflictsIdentical: number = toSafeCount(
+            summary.conflictsIdentical
+        );
+        const deletedLocal: number = toSafeCount(summary.deletedLocal);
+        const deletedLocalDirs: number = toSafeCount(summary.deletedLocalDirs);
+        const deletedRemote: number = toSafeCount(summary.deletedRemote);
+        const deletedRemoteDirs: number = toSafeCount(
+            summary.deletedRemoteDirs
+        );
         const totalDeleted: number = addSafeBytes(
             addSafeBytes(deletedLocal, deletedLocalDirs),
             addSafeBytes(deletedRemote, deletedRemoteDirs)
         );
         const totalDirsCreated: number = addSafeBytes(
-            s.dirsCreatedLocal,
-            s.dirsCreatedRemote
+            summary.dirsCreatedLocal,
+            summary.dirsCreatedRemote
         );
-        const warningsCount: number = toSafeCount(s.warnings);
-        const errorsCount: number = toSafeCount(s.errors);
+        const warningsCount: number = toSafeCount(summary.warnings);
+        const errorsCount: number = toSafeCount(summary.errors);
         const collapsedCount: number = toSafeCount(run.collapsedCount);
         const safeTrigger: string = sanitizeMarkdownInline(String(run.trigger));
 
@@ -612,14 +619,14 @@ function getCompactRunSummaryText(run: SyncRunRecord): string {
             ? `No changes (${collapsedCount} checks)`
             : "No changes";
     }
-    const s: SyncRunSummary = run.summary;
+    const summary: SyncRunSummary = run.summary;
     const bytes: TransferByteTotals = resolveRunTransferBytes(run);
     const parts: string[] = [];
-    const uploadedCount: number = toSafeCount(s.uploaded);
-    const downloadedCount: number = toSafeCount(s.downloaded);
-    const conflictsCount: number = toSafeCount(s.conflictsResolved);
-    const warningsCount: number = toSafeCount(s.warnings);
-    const errorsCount: number = toSafeCount(s.errors);
+    const uploadedCount: number = toSafeCount(summary.uploaded);
+    const downloadedCount: number = toSafeCount(summary.downloaded);
+    const conflictsCount: number = toSafeCount(summary.conflictsResolved);
+    const warningsCount: number = toSafeCount(summary.warnings);
+    const errorsCount: number = toSafeCount(summary.errors);
 
     if (uploadedCount > 0) {
         parts.push(
@@ -643,15 +650,15 @@ function getCompactRunSummaryText(run: SyncRunRecord): string {
         );
     }
     const deletedTotal: number = addSafeBytes(
-        addSafeBytes(s.deletedLocal, s.deletedLocalDirs),
-        addSafeBytes(s.deletedRemote, s.deletedRemoteDirs)
+        addSafeBytes(summary.deletedLocal, summary.deletedLocalDirs),
+        addSafeBytes(summary.deletedRemote, summary.deletedRemoteDirs)
     );
     if (deletedTotal > 0) {
         parts.push(`${deletedTotal} deleted`);
     }
     const dirsCreated: number = addSafeBytes(
-        s.dirsCreatedLocal,
-        s.dirsCreatedRemote
+        summary.dirsCreatedLocal,
+        summary.dirsCreatedRemote
     );
     if (dirsCreated > 0) {
         parts.push(
@@ -681,15 +688,21 @@ function getCompactRunSummaryText(run: SyncRunRecord): string {
 function getConflictResolutionLabel(
     resolution: ConflictResolutionMode
 ): string | null {
-    return CONFLICT_RESOLUTION_LABELS.get(resolution) ?? null;
+    return Object.hasOwn(CONFLICT_RESOLUTION_LABELS, resolution)
+        ? CONFLICT_RESOLUTION_LABELS[resolution]
+        : null;
 }
 
 function getEventKindBadgeClass(kind: SyncEventKind): string {
-    return EVENT_KIND_BADGE_CLASSES.get(kind) ?? "vaultdav-log-badge-muted";
+    return Object.hasOwn(EVENT_KIND_BADGE_CLASSES, kind)
+        ? EVENT_KIND_BADGE_CLASSES[kind]
+        : "vaultdav-log-badge-muted";
 }
 
 function getEventKindLabel(kind: SyncEventKind): string {
-    return EVENT_KIND_LABELS.get(kind) ?? "Unknown";
+    return Object.hasOwn(EVENT_KIND_LABELS, kind)
+        ? EVENT_KIND_LABELS[kind]
+        : "Unknown";
 }
 
 function getRunStatusMeta(run: SyncRunRecord): {
@@ -755,35 +768,49 @@ export function matchesEventFilter(
     filter: SyncLogFilter,
     queryLower: string
 ): boolean {
-    if (filter === "conflicts" && event.kind !== "conflict") {
-        return false;
-    }
-    if (
-        filter === "issues" &&
-        event.kind !== "error" &&
-        event.kind !== "warning"
-    ) {
-        return false;
-    }
-    if (filter === "uploads" && event.kind !== "upload") {
-        return false;
-    }
-    if (filter === "downloads" && event.kind !== "download") {
-        return false;
-    }
-    if (
-        filter === "deletions" &&
-        event.kind !== "delete_local" &&
-        event.kind !== "delete_remote"
-    ) {
-        return false;
-    }
-    if (
-        filter === "folders" &&
-        event.kind !== "create_local_dir" &&
-        event.kind !== "create_remote_dir"
-    ) {
-        return false;
+    switch (filter) {
+        case "all":
+            break;
+        case "conflicts":
+            if (event.kind !== "conflict") {
+                return false;
+            }
+            break;
+        case "issues":
+            if (event.kind !== "error" && event.kind !== "warning") {
+                return false;
+            }
+            break;
+        case "uploads":
+            if (event.kind !== "upload") {
+                return false;
+            }
+            break;
+        case "downloads":
+            if (event.kind !== "download") {
+                return false;
+            }
+            break;
+        case "deletions":
+            if (
+                event.kind !== "delete_local" &&
+                event.kind !== "delete_remote"
+            ) {
+                return false;
+            }
+            break;
+        case "folders":
+            if (
+                event.kind !== "create_local_dir" &&
+                event.kind !== "create_remote_dir"
+            ) {
+                return false;
+            }
+            break;
+        default: {
+            const exhaustive: never = filter;
+            return exhaustive;
+        }
     }
     if (queryLower === "") {
         return true;
@@ -805,11 +832,23 @@ export function matchesRunFilter(
     filter: SyncRunFilter,
     queryLower: string
 ): boolean {
-    if (filter === "changes" && isNoopRun(run)) {
-        return false;
-    }
-    if (filter === "issues" && !isCriticalRun(run)) {
-        return false;
+    switch (filter) {
+        case "all":
+            break;
+        case "changes":
+            if (isNoopRun(run)) {
+                return false;
+            }
+            break;
+        case "issues":
+            if (!isCriticalRun(run)) {
+                return false;
+            }
+            break;
+        default: {
+            const exhaustive: never = filter;
+            return exhaustive;
+        }
     }
     if (queryLower === "") {
         return true;
@@ -944,6 +983,17 @@ function toSafeCount(value: number): number {
     return Math.min(Number.MAX_SAFE_INTEGER, Math.floor(value));
 }
 
+function updateChipButtonStates(
+    chipButtons: ReadonlyArray<{ btn: HTMLButtonElement; id: SyncLogFilter }>,
+    activeId: SyncLogFilter
+): void {
+    for (const item of chipButtons) {
+        const active: boolean = item.id === activeId;
+        item.btn.classList.toggle("is-active", active);
+        item.btn.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+}
+
 export class SyncLogView extends ItemView {
     private activeConflictsCache: ActiveConflictItem[] = [];
     private activeEventFilter: SyncLogFilter = "all";
@@ -966,8 +1016,8 @@ export class SyncLogView extends ItemView {
     private runFilterBarEl: HTMLElement | null = null;
     private runFooterEl: HTMLElement | null = null;
     private runListEl: HTMLElement | null = null;
-    private runSearchQuery: string = "";
     private runsCache: SyncRunRecord[] = [];
+    private runSearchQuery: string = "";
     private selectedRunId: string | null = null;
     private toolbarEl: HTMLElement | null = null;
     private totalsBarEl: HTMLElement | null = null;
@@ -1743,14 +1793,7 @@ export class SyncLogView extends ItemView {
             entry.btn.addEventListener("click", (): void => {
                 this.activeEventFilter = entry.id;
                 this.visibleEventLimit = EVENT_PAGE_SIZE;
-                for (const item of chipButtons) {
-                    const active: boolean = item.id === this.activeEventFilter;
-                    item.btn.classList.toggle("is-active", active);
-                    item.btn.setAttribute(
-                        "aria-pressed",
-                        active ? "true" : "false"
-                    );
-                }
+                updateChipButtonStates(chipButtons, this.activeEventFilter);
                 populateEvents();
             });
         }

@@ -1,4 +1,4 @@
-import { type RequestUrlParam, type RequestUrlResponse, requestUrl } from "obsidian";
+import { requestUrl, type RequestUrlParam, type RequestUrlResponse } from "obsidian";
 import { log } from "../log";
 import {
     type DownloadedFile,
@@ -18,8 +18,8 @@ import {
 } from "./xml_parser";
 
 interface SanitizedClientSettings {
-    chunkSizeMB: number;
     chunkingThresholdMB: number;
+    chunkSizeMB: number;
     remoteBaseDir: string;
     username: string;
 }
@@ -33,22 +33,17 @@ const CHUNK_DOWNLOAD_CONCURRENCY: number = 4;
 const CHUNK_INDEX_PAD_LENGTH: number = 16;
 const CHUNK_UPLOAD_TIMEOUT_MS: number = 60000;
 const CONTENT_RANGE_REGEX: RegExp = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
-const DEFAULT_CHUNK_SIZE_MB: number = 10;
 const DEFAULT_CHUNKING_THRESHOLD_MB: number = 90;
+const DEFAULT_CHUNK_SIZE_MB: number = 10;
 const DEFAULT_MAX_RETRIES: number = 3;
 const DEFAULT_REQUEST_TIMEOUT_MS: number = 30000;
 const DEFAULT_RETRY_BASE_MS: number = 500;
 const FILES_DAV_MARKER: string = "/remote.php/dav/files/";
-const MAX_CHUNK_SIZE_MB: number = 512;
 const MAX_CHUNKING_THRESHOLD_MB: number = 512;
+const MAX_CHUNK_SIZE_MB: number = 512;
 const MAX_RETRY_AFTER_HEADER_LENGTH: number = 128;
 const MAX_RETRY_AFTER_MS: number = 60000;
 const OCTET_STREAM_CONTENT_TYPE: string = "application/octet-stream";
-const RETRY_AFTER_HTTP_DATE_REGEX: RegExp =
-    /^(?:[A-Za-z]{3,9}, +\d{1,2}[- ][A-Za-z]{3}[- ]\d{2,4} +\d{2}:\d{2}:\d{2} +(?:GMT|UTC)|[A-Za-z]{3} +[A-Za-z]{3} +\d{1,2} +\d{2}:\d{2}:\d{2} +\d{4})$/i;
-const RETRY_AFTER_SECONDS_REGEX: RegExp = /^\d+$/;
-const RETRY_JITTER_MIN: number = 0.75;
-const RETRY_JITTER_SPAN: number = 0.5;
 const RETRYABLE_STATUS_CODES: ReadonlySet<number> = new Set<number>([
     423,
     425,
@@ -57,6 +52,11 @@ const RETRYABLE_STATUS_CODES: ReadonlySet<number> = new Set<number>([
     503,
     504
 ]);
+const RETRY_AFTER_HTTP_DATE_REGEX: RegExp =
+    /^(?:[A-Za-z]{3,9}, +\d{1,2}[- ][A-Za-z]{3}[- ]\d{2,4} +\d{2}:\d{2}:\d{2} +(?:GMT|UTC)|[A-Za-z]{3} +[A-Za-z]{3} +\d{1,2} +\d{2}:\d{2}:\d{2} +\d{4})$/i;
+const RETRY_AFTER_SECONDS_REGEX: RegExp = /^\d+$/;
+const RETRY_JITTER_MIN: number = 0.75;
+const RETRY_JITTER_SPAN: number = 0.5;
 const TRANSFER_TIMEOUT_MS: number = 60000;
 const UPLOADS_DAV_MARKER: string = "/remote.php/dav/uploads/";
 const WALK_CONCURRENCY: number = 4;
@@ -726,15 +726,6 @@ export class WebDavClient {
         return `${Date.now()}-${randomSuffix}`;
     }
 
-    private getChunkSizeBytes(): number {
-        const mb: number = this.settings.chunkSizeMB;
-        if (Number.isFinite(mb) && mb > 0) {
-            const clampedMb: number = Math.min(mb, MAX_CHUNK_SIZE_MB);
-            return Math.max(1, Math.floor(clampedMb * BYTES_PER_MB));
-        }
-        return DEFAULT_CHUNK_SIZE_MB * BYTES_PER_MB;
-    }
-
     private getChunkingThresholdBytes(): number {
         const mb: number = this.settings.chunkingThresholdMB;
         if (Number.isFinite(mb) && mb >= 1) {
@@ -745,6 +736,15 @@ export class WebDavClient {
             return clampedMb * BYTES_PER_MB;
         }
         return DEFAULT_CHUNKING_THRESHOLD_MB * BYTES_PER_MB;
+    }
+
+    private getChunkSizeBytes(): number {
+        const mb: number = this.settings.chunkSizeMB;
+        if (Number.isFinite(mb) && mb > 0) {
+            const clampedMb: number = Math.min(mb, MAX_CHUNK_SIZE_MB);
+            return Math.max(1, Math.floor(clampedMb * BYTES_PER_MB));
+        }
+        return DEFAULT_CHUNK_SIZE_MB * BYTES_PER_MB;
     }
 
     public getRemoteTarget(): string {

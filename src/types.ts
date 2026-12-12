@@ -1,11 +1,3 @@
-export type ConflictResolutionMode =
-    | "identical"
-    | "keep_both"
-    | "newest_wins_local"
-    | "newest_wins_remote";
-
-export type ConflictStrategy = "keep_both" | "newest_wins";
-
 export interface ActiveConflictItem {
     conflictPath: string;
     mtime: number;
@@ -21,6 +13,14 @@ export interface ConflictOutcome {
     resolution: ConflictResolutionMode;
     size: number;
 }
+
+export type ConflictResolutionMode =
+    | "identical"
+    | "keep_both"
+    | "newest_wins_local"
+    | "newest_wins_remote";
+
+export type ConflictStrategy = "keep_both" | "newest_wins";
 
 export interface DownloadedFile {
     content: ArrayBuffer;
@@ -191,8 +191,8 @@ export interface SyncStateRecord {
 
 export interface VaultDavSettings {
     appPasswordSecret: string;
-    chunkSizeMB: number;
     chunkingThresholdMB: number;
+    chunkSizeMB: number;
     conflictStrategy: ConflictStrategy;
     enableRealtimeSync: boolean;
     realtimeDebounceSeconds: number;
@@ -207,8 +207,8 @@ export type WatcherEventType = "create" | "delete" | "modify" | "rename";
 
 export interface WebDavClientConfig {
     appPassword: string;
-    chunkSizeMB: number;
     chunkingThresholdMB: number;
+    chunkSizeMB: number;
     remoteBaseDir: string;
     url: string;
     username: string;

@@ -1,9 +1,10 @@
 import esbuild from "esbuild";
 
-const zeroExternalDependenciesPlugin = {
+const ALL_IMPORTS_REGEX = /.*/;
+const ZERO_EXTERNAL_DEPENDENCIES_PLUGIN = Object.freeze({
     name: "zero-external-dependencies",
     setup(build) {
-        build.onResolve({ filter: /.*/ }, (args) => {
+        build.onResolve({ filter: ALL_IMPORTS_REGEX }, (args) => {
             if (args.kind === "entry-point") {
                 return null;
             }
@@ -22,7 +23,7 @@ const zeroExternalDependenciesPlugin = {
             };
         });
     }
-};
+});
 
 async function runBuild() {
     const isProduction = process.argv[2] === "production";
@@ -35,7 +36,7 @@ async function runBuild() {
         minify: isProduction,
         outfile: "main.js",
         platform: "browser",
-        plugins: [zeroExternalDependenciesPlugin],
+        plugins: [ZERO_EXTERNAL_DEPENDENCIES_PLUGIN],
         sourcemap: isProduction ? false : "inline",
         target: "es2022",
         treeShaking: true
@@ -49,4 +50,7 @@ async function runBuild() {
     }
 }
 
-runBuild();
+runBuild().catch((error) => {
+    console.error(error);
+    process.exit(1);
+});

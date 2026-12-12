@@ -170,6 +170,45 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
         expect(result.stderr).toContain("circular import");
     });
 
+    it("checks scripts/*.mjs for size advisories, barrel exports, suppressions, and circular imports", () => {
+        const oversizedBody: string = Array.from(
+            { length: 905 },
+            (_unused: unknown, index: number): string =>
+                `export const LINE_${index} = ${index};`
+        ).join("\n") + "\n";
+        const advisoryRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "scripts/large.mjs": oversizedBody,
+            "styles.css": VALID_CSS
+        });
+
+        const advisoryResult: ChildProcessResult = runCheckRules([
+            "--root",
+            advisoryRoot,
+            "--show-advisories"
+        ]);
+        expect(advisoryResult.status, advisoryResult.stderr).toBe(0);
+        expect(advisoryResult.stdout).toContain("scripts/large.mjs: 905 lines (> 900)");
+
+        const badScriptsRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "scripts/a.mjs":
+                'import { B } from "./b.mjs";\nexport * from "./b.mjs";\nexport const A = B;\n',
+            "scripts/b.mjs":
+                'import { A } from "./a.mjs";\n// eslint-disable-next-line\nexport const B = A;\n',
+            "styles.css": VALID_CSS
+        });
+
+        const badScriptsResult: ChildProcessResult = runCheckRules([
+            "--root",
+            badScriptsRoot
+        ]);
+        expect(badScriptsResult.status).toBe(1);
+        expect(badScriptsResult.stderr).toContain("Script module circular import");
+        expect(badScriptsResult.stderr).toContain("forbidden barrel export");
+        expect(badScriptsResult.stderr).toContain("forbidden eslint-disable directive");
+    });
+
     it("rejects external imports, barrel exports, suppressions, and forbidden sinks in src/", () => {
         const root: string = createFixtureWorkspace({
             "AGENTS.md": VALID_AGENTS_MD,
@@ -307,6 +346,7 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
                 "    el.style.setProperty('--x', '1');",
                 "    el.setAttribute('style', 'margin: 0');",
                 "    el.setCssStyles({ display: 'none' });",
+                "    el.createEl('div', { attr: { style: 'color: red' } });",
                 "}",
                 ""
             ].join("\n"),
@@ -316,6 +356,72 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
         const result: ChildProcessResult = runCheckRules(["--root", root]);
         expect(result.status).toBe(1);
         expect(result.stderr).toContain("forbidden inline style mutation");
+    });
+
+    it("rejects bare timers, control-char regexes, var, delete, for...in, hasOwnProperty, debugger, and unsafe .mjs tooling", () => {
+        const root: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "esbuild.config.mjs": [
+                "// @ts-ignore bypass",
+                "var badGlobal = 1;",
+                "eval('1');",
+                ""
+            ].join("\n"),
+            "src/bad_idioms.ts": [
+                "export function bad(obj: Record<string, unknown>, list: any[]): void {",
+                "    var count = 0;",
+                "    const ctrl = /\\x00/;",
+                "    setTimeout(() => undefined, 10);",
+                "    if (Object.prototype.hasOwnProperty.call(obj, 'a')) {",
+                "        delete obj.a;",
+                "    }",
+                "    for (const key in obj) {",
+                "        count += key.length;",
+                "    }",
+                "    debugger;",
+                "    void ctrl;",
+                "    void count;",
+                "    void list;",
+                "}",
+                ""
+            ].join("\n"),
+            "styles.css": VALID_CSS
+        });
+
+        const result: ChildProcessResult = runCheckRules(["--root", root]);
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("forbidden explicit any type");
+        expect(result.stderr).toContain("forbidden var declaration");
+        expect(result.stderr).toContain("forbidden control-character regex literal");
+        expect(result.stderr).toContain("forbidden bare timer call");
+        expect(result.stderr).toContain("legacy Object.prototype.hasOwnProperty");
+        expect(result.stderr).toContain("forbidden delete operator");
+        expect(result.stderr).toContain("forbidden for...in loop");
+        expect(result.stderr).toContain("forbidden debugger statement");
+        expect(result.stderr).toContain("esbuild.config.mjs:1: forbidden TypeScript suppression");
+        expect(result.stderr).toContain("esbuild.config.mjs:2: forbidden var declaration");
+        expect(result.stderr).toContain("esbuild.config.mjs:3: forbidden dynamic code execution");
+    });
+
+    it("does not trigger false positives on syntax keywords inside string literals or property names", () => {
+        const root: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "src/safe_strings.ts": [
+                "export function buildMessages(map: Map<string, string>): string[] {",
+                "    map.delete('key');",
+                "    return [",
+                '        "Failed to delete item in remote folder",',
+                '        "Use var or debugger only in error messages: setTimeout(x)",',
+                '        "for (const key in obj) documentation text"',
+                "    ];",
+                "}",
+                ""
+            ].join("\n"),
+            "styles.css": VALID_CSS
+        });
+
+        const result: ChildProcessResult = runCheckRules(["--root", root]);
+        expect(result.status, result.stderr).toBe(0);
     });
 
     it("rejects CRLF, missing EOF newline, trailing whitespace, and oversized AGENTS.md", () => {

@@ -46,7 +46,7 @@ Phase 1 Handoff:
 
 Skills:
 - Read `.agents/skills/vaultdav-dev-workflow/SKILL.md` and `.agents/skills/typescript-standards/SKILL.md`.
-- Read `.agents/skills/css-standards/SKILL.md` ONLY if `styles.css` or `.vaultdav-*` classes are in scope.
+- Read `.agents/skills/css-standards/SKILL.md` whenever `styles.css`, `src/ui/`, `src/settings.ts`, or UI DOM markup/classes in `src/main.ts` are in scope.
 - Read `.agents/skills/update-documentation/SKILL.md` if settings, commands, architecture, file names, or metadata change.
 
 Rules:
@@ -81,7 +81,7 @@ Locked Decisions (Phase 1/2):
 Phase 2 Handoff (untrusted hints — verify directly against git diff and files):
 <PASTE COMPACT PHASE 2 HANDOFF>
 
-Standards: Enforce `AGENTS.md`, `.agents/skills/typescript-standards/SKILL.md` (plus `css-standards/SKILL.md` if CSS changed), `.agents/skills/red/SKILL.md` (apply Section 1 attack vectors and Section 2 anti-hallucination bar; remediate confirmed defects autonomously via TDD without pausing for `red/SKILL.md`'s standalone approval gate), and `.agents/skills/update-documentation/SKILL.md`.
+Standards: Enforce `AGENTS.md`, `.agents/skills/typescript-standards/SKILL.md` (plus `.agents/skills/css-standards/SKILL.md` whenever `styles.css`, `src/ui/`, `src/settings.ts`, or UI DOM markup/classes in `src/main.ts` changed), `.agents/skills/red/SKILL.md` (apply Section 1 attack vectors and Section 2 anti-hallucination bar; remediate confirmed defects autonomously via TDD without pausing for `red/SKILL.md`'s standalone approval gate), and `.agents/skills/update-documentation/SKILL.md`.
 
 Tool & Git Boundaries: Execute directly — NEVER call `invoke_subagent`, `update_steps`, or `ask_question`. Use read-only git only (`status`, `diff`, `log`, `show`, `ls-files`); never run mutating git commands or leave scratch files in the workspace.
 
@@ -90,7 +90,7 @@ Execution Sequence (max 2 review rounds):
 2. **Phase 3 Audit Plan (Before Any Edit):** Build a concrete Audit & Remediation Plan across all 6 checks:
     - **(A) Spec Compliance & Deviations:** Verify every requirement in `<PROPOSAL_PATH>` and every `Locked Decision`. Independently evaluate Phase 2's `deviations_from_proposal` and any unreported drift: unjustified shortcuts are defects to fix in code; only proven runtime/platform constraints justify proposal reconciliation.
     - **(B) Logic, Async & Lifecycle Bugs:** Audit error paths, partial failures, races, unhandled promises, timer/event/`AbortSignal` cleanup (`registerInterval`, `registerEvent`, `registerDomEvent`, no `detachLeavesOfType` in `onunload`), and every post-`await` / post-abort / post-unload mutation (`adapter.write*`, `mkdir`, `remove`, `trash*`, `state.save`, `history.append`, UI renders).
-    - **(C) Security, Performance & Mobile Invariants:** Verify `AGENTS.md` / `typescript-standards` / `red` vectors: dynamic `Vault#configDir`, `/` boundaries, `.`/`..`/`\0` traversal, root-deletion guards, prototype pollution, `MAX_*` bounds, secret redaction, `Number.isFinite()`, `requestUrl` + `ArrayBuffer`, `isDesktopOnly: false` (no lookbehinds, no `navigator.platform`/`userAgent`, `window.*` timers), `ui/sentence-case`, zero inline `.style.*` (and CSS scoping/tokens if changed), and zero hot-path allocations.
+    - **(C) Security, Performance & Mobile Invariants:** Verify `AGENTS.md` / `typescript-standards` / `red` vectors: dynamic `Vault#configDir`, `/` boundaries, `.`/`..`/`\0` traversal, root-deletion guards, prototype pollution, `MAX_*` bounds, secret redaction, `Number.isFinite()`, `requestUrl` + `ArrayBuffer`, `isDesktopOnly: false` (no lookbehinds, no `navigator.platform`/`userAgent`, `window.*` timers), `ui/sentence-case`, zero inline `.style.*` (plus `css-standards` scoping, theme tokens, focus rings, touch targets, and ARIA labels when CSS or UI markup changed), and zero hot-path allocations.
     - **(D) Standards Outside `check-rules.mjs` (Changed/Added Code Only):** Check 4-space continuation indent, 5-part module layout, alphabetical sorting (imports, types, constants, properties, methods, functions), `<= 3` indent depth, and zero dead code. Never churn untouched pre-existing code.
     - **(E) Test Strength & Coverage Gaps:** Inspect changed test diffs directly; reject vacuous assertions (loops over `mock.calls` without `toHaveBeenCalledTimes`, assertion-free tests, over-mocked paths), prevent `Date.now()`/timer flakiness, cover missing negative/boundary/error/abort/mobile cases from `## 3. Verification Plan`, and verify `tests/obsidian_linter.test.ts` and `tests/setup.test.ts` coverage.
     - **(F) Docs & Changelog Sync:** Verify `AGENTS.md` (< 24,000 bytes), `README.md`, `manifest.json`/`versions.json` (if affected), and `CHANGELOG.md` (`## [Unreleased]`, high-level outcomes, no internal symbol/file minutiae, ASD-STE100) match final behavior.

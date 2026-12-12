@@ -29,8 +29,8 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
         url: "",
         username: ""
     });
-export const MAX_CHUNK_SIZE_MB: number = 512;
 export const MAX_CHUNKING_THRESHOLD_MB: number = 512;
+export const MAX_CHUNK_SIZE_MB: number = 512;
 export const MAX_REALTIME_DEBOUNCE_SECONDS: number = 300;
 export const MAX_SECRET_ID_LENGTH: number = 64;
 export const MAX_SYNC_INTERVAL_MINUTES: number = 10080;
@@ -227,17 +227,6 @@ export function sanitizeAppPassword(value: string): string {
     return value.trim();
 }
 
-export function sanitizeChunkSizeMB(value: unknown): number {
-    if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= 1
-    ) {
-        return Math.min(MAX_CHUNK_SIZE_MB, Math.floor(value));
-    }
-    return DEFAULT_SETTINGS.chunkSizeMB;
-}
-
 export function sanitizeChunkingThresholdMB(value: unknown): number {
     if (
         typeof value === "number" &&
@@ -247,6 +236,17 @@ export function sanitizeChunkingThresholdMB(value: unknown): number {
         return Math.min(MAX_CHUNKING_THRESHOLD_MB, Math.floor(value));
     }
     return DEFAULT_SETTINGS.chunkingThresholdMB;
+}
+
+export function sanitizeChunkSizeMB(value: unknown): number {
+    if (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        value >= 1
+    ) {
+        return Math.min(MAX_CHUNK_SIZE_MB, Math.floor(value));
+    }
+    return DEFAULT_SETTINGS.chunkSizeMB;
 }
 
 export function sanitizeEnableRealtimeSync(value: unknown): boolean {

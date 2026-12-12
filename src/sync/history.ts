@@ -21,28 +21,25 @@ import {
 
 export const CURRENT_HISTORY_VERSION: number = 1;
 export const DEFAULT_HISTORY_RETENTION_DAYS: number = 30;
-export const MAX_EVENT_MESSAGE_LENGTH: number = 500;
 export const MAX_EVENTS_PER_RUN: number = 500;
+export const MAX_EVENT_MESSAGE_LENGTH: number = 500;
 export const MAX_HISTORY_BYTES: number = 1024 * 1024;
 export const MAX_HISTORY_FILE_BYTES: number = MAX_HISTORY_BYTES * 4;
 export const MAX_HISTORY_RETENTION_DAYS: number = 365;
 export const MAX_HISTORY_RUNS: number = 100;
 export const MIN_HISTORY_RETENTION_DAYS: number = 1;
 
-const EVENT_PRIORITY_MAP: ReadonlyMap<SyncEventKind, number> = new Map<
-    SyncEventKind,
-    number
->([
-    ["conflict", 1],
-    ["create_local_dir", 5],
-    ["create_remote_dir", 5],
-    ["delete_local", 3],
-    ["delete_remote", 3],
-    ["download", 4],
-    ["error", 1],
-    ["upload", 4],
-    ["warning", 2]
-]);
+const EVENT_PRIORITIES: Readonly<Record<SyncEventKind, number>> = Object.freeze({
+    conflict: 1,
+    create_local_dir: 5,
+    create_remote_dir: 5,
+    delete_local: 3,
+    delete_remote: 3,
+    download: 4,
+    error: 1,
+    upload: 4,
+    warning: 2
+});
 const MAX_EVENT_PRIORITY: number = 5;
 const MAX_RAW_EVENT_MESSAGE_LENGTH: number = 16_384;
 const MS_PER_DAY: number = 86_400_000;
@@ -81,6 +78,20 @@ const VALID_RUN_TRIGGERS: ReadonlySet<string> = new Set<SyncRunTrigger>([
     "manual"
 ]);
 const WHITESPACE_CHAR_REGEX: RegExp = /\s/;
+
+function appendBucketItems(
+    target: SyncLogEvent[],
+    bucket: ReadonlyArray<SyncLogEvent>,
+    limit: number
+): void {
+    const count: number = Math.min(bucket.length, limit);
+    for (let i: number = 0; i < count; i += 1) {
+        const item: SyncLogEvent | undefined = bucket[i];
+        if (item !== undefined) {
+            target.push(item);
+        }
+    }
+}
 
 export function capRunEvents(
     events: ReadonlyArray<SyncLogEvent>,
@@ -229,17 +240,8 @@ function drainPriorityBuckets(
         if (remaining <= 0) {
             break;
         }
-        if (bucket.length <= remaining) {
-            for (const item of bucket) {
-                kept.push(item);
-            }
-        } else {
-            for (let i: number = 0; i < remaining; i += 1) {
-                const item: SyncLogEvent | undefined = bucket[i];
-                if (item !== undefined) {
-                    kept.push(item);
-                }
-            }
+        appendBucketItems(kept, bucket, remaining);
+        if (bucket.length > remaining) {
             break;
         }
     }
@@ -247,10 +249,16 @@ function drainPriorityBuckets(
 }
 
 function getEventPriority(kind: unknown): number {
-    if (typeof kind !== "string") {
+    if (!isSyncEventKind(kind)) {
         return MAX_EVENT_PRIORITY;
     }
-    return EVENT_PRIORITY_MAP.get(kind as SyncEventKind) ?? MAX_EVENT_PRIORITY;
+    return EVENT_PRIORITIES[kind];
+}
+
+function isConflictResolutionMode(
+    value: unknown
+): value is ConflictResolutionMode {
+    return typeof value === "string" && VALID_RESOLUTIONS.has(value);
 }
 
 export function isCriticalRun(run: SyncRunRecord): boolean {
@@ -264,25 +272,41 @@ export function isCriticalRun(run: SyncRunRecord): boolean {
 }
 
 export function isNoopRun(run: SyncRunRecord): boolean {
-    const s: SyncRunSummary = run.summary;
+    const summary: SyncRunSummary = run.summary;
     return (
         run.status === "success" &&
-        s.bytesDownloaded === 0 &&
-        s.bytesUploaded === 0 &&
-        s.uploaded === 0 &&
-        s.downloaded === 0 &&
-        s.conflictsResolved === 0 &&
-        s.deletedLocal === 0 &&
-        s.deletedLocalDirs === 0 &&
-        s.deletedRemote === 0 &&
-        s.deletedRemoteDirs === 0 &&
-        s.dirsCreatedLocal === 0 &&
-        s.dirsCreatedRemote === 0 &&
-        s.errors === 0 &&
-        s.warnings === 0 &&
+        summary.bytesDownloaded === 0 &&
+        summary.bytesUploaded === 0 &&
+        summary.uploaded === 0 &&
+        summary.downloaded === 0 &&
+        summary.conflictsResolved === 0 &&
+        summary.deletedLocal === 0 &&
+        summary.deletedLocalDirs === 0 &&
+        summary.deletedRemote === 0 &&
+        summary.deletedRemoteDirs === 0 &&
+        summary.dirsCreatedLocal === 0 &&
+        summary.dirsCreatedRemote === 0 &&
+        summary.errors === 0 &&
+        summary.warnings === 0 &&
         run.events.length === 0 &&
         run.omittedEvents === 0
     );
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isSyncEventKind(value: unknown): value is SyncEventKind {
+    return typeof value === "string" && VALID_EVENT_KINDS.has(value);
+}
+
+function isSyncRunStatus(value: unknown): value is SyncRunStatus {
+    return typeof value === "string" && VALID_RUN_STATUSES.has(value);
+}
+
+function isSyncRunTrigger(value: unknown): value is SyncRunTrigger {
+    return typeof value === "string" && VALID_RUN_TRIGGERS.has(value);
 }
 
 function measureRunBytes(run: SyncRunRecord): number {
@@ -488,6 +512,23 @@ export function pruneHistoryRuns(
     return working;
 }
 
+function promoteEventsToPriorityBuckets(
+    orderedEvents: ReadonlyArray<SyncLogEvent>
+): SyncLogEvent[][] {
+    const buckets: SyncLogEvent[][] = [[], [], [], [], []];
+    for (const existing of orderedEvents) {
+        const existingBucket: SyncLogEvent[] | undefined =
+            buckets[getEventPriority(existing.kind) - 1];
+        if (
+            existingBucket !== undefined &&
+            existingBucket.length < MAX_EVENTS_PER_RUN
+        ) {
+            existingBucket.push(existing);
+        }
+    }
+    return buckets;
+}
+
 function redactTruncatedUrlAuthority(text: string): string {
     const lastSchemeSep: number = text.lastIndexOf("://");
     if (lastSchemeSep === -1) {
@@ -533,50 +574,46 @@ function sanitizeEventMessage(raw: unknown): string | undefined {
 }
 
 function sanitizeLogEvent(raw: unknown): SyncLogEvent | null {
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    if (!isPlainRecord(raw)) {
         return null;
     }
-    const record: Record<string, unknown> = raw as Record<string, unknown>;
-    if (typeof record.kind !== "string" || !VALID_EVENT_KINDS.has(record.kind)) {
+    if (!isSyncEventKind(raw.kind)) {
         return null;
     }
     const event: SyncLogEvent = {
-        kind: record.kind as SyncEventKind
+        kind: raw.kind
     };
-    if (typeof record.path === "string") {
-        const normPath: string = util.normalizeVaultPath(record.path);
+    if (typeof raw.path === "string") {
+        const normPath: string = util.normalizeVaultPath(raw.path);
         if (normPath !== "") {
             event.path = normPath;
         }
     }
-    if (typeof record.conflictCopyPath === "string") {
+    if (typeof raw.conflictCopyPath === "string") {
         const normConflictPath: string = util.normalizeVaultPath(
-            record.conflictCopyPath
+            raw.conflictCopyPath
         );
         if (normConflictPath !== "") {
             event.conflictCopyPath = normConflictPath;
         }
     }
-    if (typeof record.isDirectory === "boolean") {
-        event.isDirectory = record.isDirectory;
+    if (typeof raw.isDirectory === "boolean") {
+        event.isDirectory = raw.isDirectory;
     }
-    const safeMessage: string | undefined = sanitizeEventMessage(record.message);
+    const safeMessage: string | undefined = sanitizeEventMessage(raw.message);
     if (safeMessage !== undefined) {
         event.message = safeMessage;
     }
-    if (
-        typeof record.resolution === "string" &&
-        VALID_RESOLUTIONS.has(record.resolution)
-    ) {
-        event.resolution = record.resolution as ConflictResolutionMode;
+    if (isConflictResolutionMode(raw.resolution)) {
+        event.resolution = raw.resolution;
     }
     if (
-        typeof record.size === "number" &&
-        Number.isFinite(record.size) &&
-        record.size >= 0 &&
-        record.size <= Number.MAX_SAFE_INTEGER
+        typeof raw.size === "number" &&
+        Number.isFinite(raw.size) &&
+        raw.size >= 0 &&
+        raw.size <= Number.MAX_SAFE_INTEGER
     ) {
-        event.size = Math.floor(record.size);
+        event.size = Math.floor(raw.size);
     }
     return event;
 }
@@ -605,44 +642,34 @@ function sanitizeRetentionDays(value: unknown): number {
 }
 
 function sanitizeRunRecord(raw: unknown): SyncRunRecord | null {
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    if (!isPlainRecord(raw)) {
         return null;
     }
-    const candidate: Record<string, unknown> = raw as Record<string, unknown>;
-    const rawId: string =
-        typeof candidate.id === "string" ? candidate.id.trim() : "";
-    const startedAt: number = sanitizePositiveTimestamp(candidate.startedAt);
-    const finishedAt: number = sanitizePositiveTimestamp(candidate.finishedAt);
+    const rawId: string = typeof raw.id === "string" ? raw.id.trim() : "";
+    const startedAt: number = sanitizePositiveTimestamp(raw.startedAt);
+    const finishedAt: number = sanitizePositiveTimestamp(raw.finishedAt);
     if (rawId === "" || util.hasControlChars(rawId) || finishedAt === 0) {
         return null;
     }
     const safeStartedAt: number = startedAt > 0 ? startedAt : finishedAt;
-    const status: SyncRunStatus =
-        typeof candidate.status === "string" &&
-        VALID_RUN_STATUSES.has(candidate.status)
-            ? (candidate.status as SyncRunStatus)
-            : "success";
-    const trigger: SyncRunTrigger =
-        typeof candidate.trigger === "string" &&
-        VALID_RUN_TRIGGERS.has(candidate.trigger)
-            ? (candidate.trigger as SyncRunTrigger)
-            : "manual";
-    const rawSummaryObj: Record<string, unknown> | null =
-        typeof candidate.summary === "object" &&
-        candidate.summary !== null &&
-        !Array.isArray(candidate.summary)
-            ? (candidate.summary as Record<string, unknown>)
-            : null;
+    const status: SyncRunStatus = isSyncRunStatus(raw.status)
+        ? raw.status
+        : "success";
+    const trigger: SyncRunTrigger = isSyncRunTrigger(raw.trigger)
+        ? raw.trigger
+        : "manual";
+    const rawSummaryObj: Record<string, unknown> | null = isPlainRecord(
+        raw.summary
+    )
+        ? raw.summary
+        : null;
     const hasExplicitBytesUploaded: boolean =
-        rawSummaryObj !== null &&
-        Object.prototype.hasOwnProperty.call(rawSummaryObj, "bytesUploaded");
+        rawSummaryObj !== null && Object.hasOwn(rawSummaryObj, "bytesUploaded");
     const hasExplicitBytesDownloaded: boolean =
         rawSummaryObj !== null &&
-        Object.prototype.hasOwnProperty.call(rawSummaryObj, "bytesDownloaded");
-    const summary: SyncRunSummary = sanitizeRunSummary(candidate.summary);
-    const rawEvents: unknown[] = Array.isArray(candidate.events)
-        ? candidate.events
-        : [];
+        Object.hasOwn(rawSummaryObj, "bytesDownloaded");
+    const summary: SyncRunSummary = sanitizeRunSummary(raw.summary);
+    const rawEvents: unknown[] = Array.isArray(raw.events) ? raw.events : [];
     let orderedEvents: SyncLogEvent[] = [];
     let buckets: SyncLogEvent[][] | null = null;
     let validEventCount: number = 0;
@@ -650,23 +677,13 @@ function sanitizeRunRecord(raw: unknown): SyncRunRecord | null {
     let legacyBytesDownloaded: number = 0;
 
     for (const item of rawEvents) {
-        if (typeof item !== "object" || item === null || Array.isArray(item)) {
+        if (!isPlainRecord(item) || !isSyncEventKind(item.kind)) {
             continue;
         }
-        const itemRecord: Record<string, unknown> = item as Record<
-            string,
-            unknown
-        >;
-        const rawKind: unknown = itemRecord.kind;
-        if (typeof rawKind !== "string" || !VALID_EVENT_KINDS.has(rawKind)) {
-            continue;
-        }
+        const rawKind: SyncEventKind = item.kind;
         validEventCount += 1;
         if (!hasExplicitBytesUploaded || !hasExplicitBytesDownloaded) {
-            const eventBytes: number = sanitizeNonNegativeInt(
-                itemRecord.size,
-                0
-            );
+            const eventBytes: number = sanitizeNonNegativeInt(item.size, 0);
             if (eventBytes > 0) {
                 if (rawKind === "upload") {
                     legacyBytesUploaded = clampSafeNonNegativeAdd(
@@ -679,7 +696,7 @@ function sanitizeRunRecord(raw: unknown): SyncRunRecord | null {
                         eventBytes
                     );
                 } else if (rawKind === "conflict") {
-                    const rawRes: unknown = itemRecord.resolution;
+                    const rawRes: unknown = item.resolution;
                     if (
                         rawRes === "keep_both" ||
                         rawRes === "newest_wins_local"
@@ -709,17 +726,7 @@ function sanitizeRunRecord(raw: unknown): SyncRunRecord | null {
                 }
                 continue;
             }
-            buckets = [[], [], [], [], []];
-            for (const existing of orderedEvents) {
-                const existingBucket: SyncLogEvent[] | undefined =
-                    buckets[getEventPriority(existing.kind) - 1];
-                if (
-                    existingBucket !== undefined &&
-                    existingBucket.length < MAX_EVENTS_PER_RUN
-                ) {
-                    existingBucket.push(existing);
-                }
-            }
+            buckets = promoteEventsToPriorityBuckets(orderedEvents);
             orderedEvents = [];
         }
         const priority: number = getEventPriority(rawKind);
@@ -751,20 +758,20 @@ function sanitizeRunRecord(raw: unknown): SyncRunRecord | null {
         validEventCount - keptEvents.length
     );
     const existingOmitted: number = sanitizeNonNegativeInt(
-        candidate.omittedEvents,
+        raw.omittedEvents,
         0
     );
     const collapsedCount: number = Math.max(
         1,
-        sanitizeNonNegativeInt(candidate.collapsedCount, 1)
+        sanitizeNonNegativeInt(raw.collapsedCount, 1)
     );
     const durationMs: number = sanitizeNonNegativeInt(
-        candidate.durationMs,
+        raw.durationMs,
         Math.max(0, finishedAt - safeStartedAt)
     );
     const run: SyncRunRecord = {
         collapsedCount,
-        detailsPruned: Boolean(candidate.detailsPruned),
+        detailsPruned: Boolean(raw.detailsPruned),
         durationMs,
         events: keptEvents,
         finishedAt,
@@ -776,7 +783,7 @@ function sanitizeRunRecord(raw: unknown): SyncRunRecord | null {
         trigger
     };
     const firstCollapsedAt: number = sanitizePositiveTimestamp(
-        candidate.firstCollapsedAt
+        raw.firstCollapsedAt
     );
     if (collapsedCount > 1 && firstCollapsedAt > 0) {
         run.firstCollapsedAt = firstCollapsedAt;
@@ -785,27 +792,26 @@ function sanitizeRunRecord(raw: unknown): SyncRunRecord | null {
 }
 
 function sanitizeRunSummary(raw: unknown): SyncRunSummary {
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    if (!isPlainRecord(raw)) {
         return createEmptyRunSummary();
     }
-    const candidate: Record<string, unknown> = raw as Record<string, unknown>;
     return {
-        bytesDownloaded: sanitizeNonNegativeInt(candidate.bytesDownloaded),
-        bytesUploaded: sanitizeNonNegativeInt(candidate.bytesUploaded),
-        conflictsIdentical: sanitizeNonNegativeInt(candidate.conflictsIdentical),
-        conflictsKeepBoth: sanitizeNonNegativeInt(candidate.conflictsKeepBoth),
-        conflictsNewestWins: sanitizeNonNegativeInt(candidate.conflictsNewestWins),
-        conflictsResolved: sanitizeNonNegativeInt(candidate.conflictsResolved),
-        deletedLocal: sanitizeNonNegativeInt(candidate.deletedLocal),
-        deletedLocalDirs: sanitizeNonNegativeInt(candidate.deletedLocalDirs),
-        deletedRemote: sanitizeNonNegativeInt(candidate.deletedRemote),
-        deletedRemoteDirs: sanitizeNonNegativeInt(candidate.deletedRemoteDirs),
-        dirsCreatedLocal: sanitizeNonNegativeInt(candidate.dirsCreatedLocal),
-        dirsCreatedRemote: sanitizeNonNegativeInt(candidate.dirsCreatedRemote),
-        downloaded: sanitizeNonNegativeInt(candidate.downloaded),
-        errors: sanitizeNonNegativeInt(candidate.errors),
-        uploaded: sanitizeNonNegativeInt(candidate.uploaded),
-        warnings: sanitizeNonNegativeInt(candidate.warnings)
+        bytesDownloaded: sanitizeNonNegativeInt(raw.bytesDownloaded),
+        bytesUploaded: sanitizeNonNegativeInt(raw.bytesUploaded),
+        conflictsIdentical: sanitizeNonNegativeInt(raw.conflictsIdentical),
+        conflictsKeepBoth: sanitizeNonNegativeInt(raw.conflictsKeepBoth),
+        conflictsNewestWins: sanitizeNonNegativeInt(raw.conflictsNewestWins),
+        conflictsResolved: sanitizeNonNegativeInt(raw.conflictsResolved),
+        deletedLocal: sanitizeNonNegativeInt(raw.deletedLocal),
+        deletedLocalDirs: sanitizeNonNegativeInt(raw.deletedLocalDirs),
+        deletedRemote: sanitizeNonNegativeInt(raw.deletedRemote),
+        deletedRemoteDirs: sanitizeNonNegativeInt(raw.deletedRemoteDirs),
+        dirsCreatedLocal: sanitizeNonNegativeInt(raw.dirsCreatedLocal),
+        dirsCreatedRemote: sanitizeNonNegativeInt(raw.dirsCreatedRemote),
+        downloaded: sanitizeNonNegativeInt(raw.downloaded),
+        errors: sanitizeNonNegativeInt(raw.errors),
+        uploaded: sanitizeNonNegativeInt(raw.uploaded),
+        warnings: sanitizeNonNegativeInt(raw.warnings)
     };
 }
 
@@ -957,15 +963,8 @@ export class SyncHistoryStore {
         try {
             const sanitizedRaw: string = stripNullPadding(raw).trim();
             const parsed: unknown = JSON.parse(sanitizedRaw);
-            if (
-                typeof parsed === "object" &&
-                parsed !== null &&
-                !Array.isArray(parsed) &&
-                Object.prototype.hasOwnProperty.call(parsed, "runs")
-            ) {
-                const parsedRuns: unknown = (
-                    parsed as Record<string, unknown>
-                ).runs;
+            if (isPlainRecord(parsed) && Object.hasOwn(parsed, "runs")) {
+                const parsedRuns: unknown = parsed.runs;
                 if (Array.isArray(parsedRuns)) {
                     const validated: SyncRunRecord[] = [];
                     for (const item of parsedRuns) {

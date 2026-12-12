@@ -14,10 +14,9 @@ import {
     hasServerUrlQueryOrHash,
     MAX_SYNC_INTERVAL_MINUTES,
     resolveRemoteBaseDir,
-    VaultDavSettingTab,
     sanitizeAppPassword,
-    sanitizeChunkSizeMB,
     sanitizeChunkingThresholdMB,
+    sanitizeChunkSizeMB,
     sanitizeEnableRealtimeSync,
     sanitizeRealtimeDebounceSeconds,
     sanitizeRemoteBaseDir,
@@ -25,7 +24,8 @@ import {
     sanitizeServerUrl,
     sanitizeSyncInterval,
     sanitizeSyncLogRetentionDays,
-    sanitizeUsername
+    sanitizeUsername,
+    VaultDavSettingTab
 } from "./settings";
 import { SyncEngine } from "./sync/engine";
 import { createEmptyRunSummary, SyncHistoryStore } from "./sync/history";
@@ -399,8 +399,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 ? sanitizeUsername(record.username)
                 : DEFAULT_SETTINGS.username;
 
-        const hasLegacyPasswordField: boolean =
-            Object.prototype.hasOwnProperty.call(record, "appPassword");
+        const hasLegacyPasswordField: boolean = Object.hasOwn(
+            record,
+            "appPassword"
+        );
         const legacyAppPassword: string =
             typeof record.appPassword === "string"
                 ? sanitizeAppPassword(record.appPassword)

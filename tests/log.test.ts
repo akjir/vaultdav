@@ -272,4 +272,43 @@ describe("log", () => {
         expect(loggedSet.has("Basic [REDACTED]")).toBe(true);
         expect(loggedSet.has("https://[REDACTED]@cloud.example.com/dav")).toBe(true);
     });
+
+    it("preserves prototypes when sanitizing untrusted objects and Errors containing __proto__ keys", () => {
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+        const untrustedPayload: unknown = JSON.parse(
+            '{"__proto__":{"polluted":true},"password":"secret","safe":"ok"}'
+        );
+        const untrustedError: Error = new Error("Failure");
+        Object.defineProperty(untrustedError, "__proto__", {
+            configurable: true,
+            enumerable: true,
+            value: { polluted: true },
+            writable: true
+        });
+        Object.defineProperty(untrustedError, "password", {
+            configurable: true,
+            enumerable: true,
+            value: "secret-err-pw",
+            writable: true
+        });
+
+        log.error("Prototype check", untrustedPayload, untrustedError);
+
+        const loggedPayload: unknown = errorSpy.mock.calls[0]?.[1];
+        expect(typeof loggedPayload).toBe("object");
+        expect(loggedPayload).not.toBeNull();
+        expect(Object.getPrototypeOf(loggedPayload)).toBe(Object.prototype);
+        expect((loggedPayload as { polluted?: unknown }).polluted).toBeUndefined();
+        expect((loggedPayload as Record<string, unknown>).password).toBe("[REDACTED]");
+        expect((loggedPayload as Record<string, unknown>).safe).toBe("ok");
+
+        const loggedError: unknown = errorSpy.mock.calls[0]?.[2];
+        expect(loggedError).toBeInstanceOf(Error);
+        expect(Object.getPrototypeOf(loggedError)).toBe(Error.prototype);
+        expect((loggedError as { polluted?: unknown }).polluted).toBeUndefined();
+        expect(
+            (loggedError as unknown as Record<string, unknown>).password
+        ).toBe("[REDACTED]");
+    });
 });

@@ -24,19 +24,6 @@ import type { WebDavClient } from "../webdav/client";
 import { createEmptyRunSummary } from "./history";
 import type { SyncStateStore } from "./state";
 
-export const FULL_WALK_CADENCE: number = 10;
-export const MAX_FILE_SIZE_BYTES: number = util.MAX_FILE_SIZE_BYTES;
-
-const BYTES_PER_MB: number = 1024 * 1024;
-const DEFAULT_CHUNKING_THRESHOLD_MB: number = 90;
-const MAX_CHUNKED_FILE_SIZE_BYTES: number = 1024 * 1024 * 1024;
-const MAX_CHUNKING_THRESHOLD_MB: number = 512;
-const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: number = 5 * 1024 * 1024;
-const STATE_CHECKPOINT_INTERVAL: number = 25;
-const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
-const TRANSFER_CONCURRENCY: number = 4;
-const WALK_STAT_CONCURRENCY: number = 5;
-
 interface MovedDirPrefix {
     newPrefix: string;
     oldPathLower: string;
@@ -68,6 +55,19 @@ interface WalkStatResult {
     resolvedFsPath: string;
     stat: Stat | null;
 }
+
+export const FULL_WALK_CADENCE: number = 10;
+export const MAX_FILE_SIZE_BYTES: number = util.MAX_FILE_SIZE_BYTES;
+
+const BYTES_PER_MB: number = 1024 * 1024;
+const DEFAULT_CHUNKING_THRESHOLD_MB: number = 90;
+const MAX_CHUNKED_FILE_SIZE_BYTES: number = 1024 * 1024 * 1024;
+const MAX_CHUNKING_THRESHOLD_MB: number = 512;
+const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: number = 5 * 1024 * 1024;
+const STATE_CHECKPOINT_INTERVAL: number = 25;
+const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
+const TRANSFER_CONCURRENCY: number = 4;
+const WALK_STAT_CONCURRENCY: number = 5;
 
 function addGraphEdge(
     from: number,
@@ -282,9 +282,9 @@ export function buildSyncPlan(
     const depthByPath: Map<string, number> = new Map<string, number>();
     const existingPaths: Set<string> = new Set<string>(allPathsSet);
     const existingPathsLower: Set<string> = new Set<string>();
-    for (const p of allPathsSet) {
-        depthByPath.set(p, countNormalizedPathDepth(p));
-        existingPathsLower.add(p.toLowerCase());
+    for (const candidatePath of allPathsSet) {
+        depthByPath.set(candidatePath, countNormalizedPathDepth(candidatePath));
+        existingPathsLower.add(candidatePath.toLowerCase());
     }
 
     const sortedPaths: string[] = Array.from(allPathsSet).sort(
@@ -1931,8 +1931,8 @@ export class SyncEngine {
             ...remoteMap.keys()
         ]);
         const existingPathsLower: Set<string> = new Set<string>();
-        for (const p of existingPaths) {
-            existingPathsLower.add(p.toLowerCase());
+        for (const existingPath of existingPaths) {
+            existingPathsLower.add(existingPath.toLowerCase());
         }
         for (const action of plan.actions) {
             if (action.conflictCopyPath !== undefined) {
@@ -2578,12 +2578,23 @@ export class SyncEngine {
                                 summary.bytesDownloaded,
                                 outcome.bytesDownloaded
                             );
-                            if (outcome.resolution === "keep_both") {
-                                summary.conflictsKeepBoth += 1;
-                            } else if (outcome.resolution === "identical") {
-                                summary.conflictsIdentical += 1;
-                            } else {
-                                summary.conflictsNewestWins += 1;
+                            switch (outcome.resolution) {
+                                case "keep_both":
+                                    summary.conflictsKeepBoth += 1;
+                                    break;
+                                case "identical":
+                                    summary.conflictsIdentical += 1;
+                                    break;
+                                case "newest_wins_local":
+                                case "newest_wins_remote":
+                                    summary.conflictsNewestWins += 1;
+                                    break;
+                                default: {
+                                    const exhaustive: never = outcome.resolution;
+                                    throw new Error(
+                                        `Unhandled conflict resolution: ${String(exhaustive)}`
+                                    );
+                                }
                             }
                             const conflictEvent: SyncLogEvent = {
                                 isDirectory: false,
@@ -2777,12 +2788,23 @@ export class SyncEngine {
             ctx.result.summary.bytesDownloaded,
             outcome.bytesDownloaded
         );
-        if (outcome.resolution === "keep_both") {
-            ctx.result.summary.conflictsKeepBoth += 1;
-        } else if (outcome.resolution === "identical") {
-            ctx.result.summary.conflictsIdentical += 1;
-        } else {
-            ctx.result.summary.conflictsNewestWins += 1;
+        switch (outcome.resolution) {
+            case "keep_both":
+                ctx.result.summary.conflictsKeepBoth += 1;
+                break;
+            case "identical":
+                ctx.result.summary.conflictsIdentical += 1;
+                break;
+            case "newest_wins_local":
+            case "newest_wins_remote":
+                ctx.result.summary.conflictsNewestWins += 1;
+                break;
+            default: {
+                const exhaustive: never = outcome.resolution;
+                throw new Error(
+                    `Unhandled conflict resolution: ${String(exhaustive)}`
+                );
+            }
         }
         const conflictEvent: SyncLogEvent = {
             isDirectory: false,
@@ -3885,7 +3907,7 @@ export class SyncEngine {
             return result;
         }
 
-        let stateData: SyncStateData;
+        let stateData: SyncStateData = { records: {}, version: 1 };
         try {
             await this.client.ensureRemoteBaseDir(signal);
             util.throwIfAborted(signal);
