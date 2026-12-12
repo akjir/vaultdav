@@ -37,17 +37,20 @@ interface MovedDirPrefix {
 }
 
 interface TargetedSyncContext {
+    allowMassDeletion: boolean;
     batchPaths: Set<string>;
     customMatchers: ReadonlyArray<CompiledIgnoreRule>;
     ensuredRemoteDirPromisesLower: Map<string, Promise<void>>;
     fallbackDeleteDirs: Set<string>;
     movedDirPrefixes: MovedDirPrefix[];
     now: number;
+    plannedFileDeletePathsLower: Set<string>;
     remoteDirCasingByLower: Map<string, string>;
     result: SyncResult;
     signal?: AbortSignal;
     taintedDirsLower: Set<string>;
     totalFiles: number;
+    totalTrackedFiles: number;
 }
 
 interface WalkStatCandidate {
@@ -743,22 +746,6 @@ export function evaluateMassDeletionRisk(
         Number.isFinite(totalTrackedFiles) && totalTrackedFiles > 0
             ? Math.floor(totalTrackedFiles)
             : 0;
-    const fileThreshold: number =
-        Number.isFinite(settings.massDeleteFileThreshold) &&
-        settings.massDeleteFileThreshold >= 0
-            ? Math.min(
-                  MAX_MASS_DELETE_FILE_THRESHOLD,
-                  Math.floor(settings.massDeleteFileThreshold)
-              )
-            : DEFAULT_MASS_DELETE_FILE_THRESHOLD;
-    const percentThreshold: number =
-        Number.isFinite(settings.massDeletePercentThreshold) &&
-        settings.massDeletePercentThreshold >= 0
-            ? Math.min(
-                  MAX_MASS_DELETE_PERCENT_THRESHOLD,
-                  Math.floor(settings.massDeletePercentThreshold)
-              )
-            : DEFAULT_MASS_DELETE_PERCENT_THRESHOLD;
 
     let deleteLocalCount: number = 0;
     let deleteRemoteCount: number = 0;
@@ -798,17 +785,13 @@ export function evaluateMassDeletionRisk(
     }
     const deletionPercentage: number =
         safeTrackedFiles > 0 ? (totalDeletions * 100) / safeTrackedFiles : 0;
-    const exceedsFileThreshold: boolean =
-        fileThreshold > 0 && totalDeletions >= fileThreshold;
-    const meetsPercentRatio: boolean =
-        safeTrackedFiles <= MAX_SAFE_PERCENT_TRACKED_FILES
-            ? totalDeletions * 100 >= percentThreshold * safeTrackedFiles
-            : deletionPercentage >= percentThreshold;
-    const exceedsPercentThreshold: boolean =
-        percentThreshold > 0 &&
-        safeTrackedFiles >= MIN_TRACKED_FILES_FOR_PERCENT_GUARD &&
-        meetsPercentRatio;
-    if (!exceedsFileThreshold && !exceedsPercentThreshold) {
+    if (
+        !exceedsMassDeletionThresholds(
+            totalDeletions,
+            safeTrackedFiles,
+            settings
+        )
+    ) {
         return null;
     }
 
@@ -823,6 +806,53 @@ export function evaluateMassDeletionRisk(
         totalDeletions,
         totalTrackedFiles: safeTrackedFiles
     };
+}
+
+function exceedsMassDeletionThresholds(
+    totalDeletions: number,
+    totalTrackedFiles: number,
+    settings: Pick<
+        VaultDavSettings,
+        "massDeleteFileThreshold" | "massDeletePercentThreshold"
+    >
+): boolean {
+    if (!Number.isFinite(totalDeletions) || totalDeletions <= 0) {
+        return false;
+    }
+    const safeDeletions: number = Math.floor(totalDeletions);
+    const safeTrackedFiles: number =
+        Number.isFinite(totalTrackedFiles) && totalTrackedFiles > 0
+            ? Math.floor(totalTrackedFiles)
+            : 0;
+    const fileThreshold: number =
+        Number.isFinite(settings.massDeleteFileThreshold) &&
+        settings.massDeleteFileThreshold >= 0
+            ? Math.min(
+                  MAX_MASS_DELETE_FILE_THRESHOLD,
+                  Math.floor(settings.massDeleteFileThreshold)
+              )
+            : DEFAULT_MASS_DELETE_FILE_THRESHOLD;
+    const percentThreshold: number =
+        Number.isFinite(settings.massDeletePercentThreshold) &&
+        settings.massDeletePercentThreshold >= 0
+            ? Math.min(
+                  MAX_MASS_DELETE_PERCENT_THRESHOLD,
+                  Math.floor(settings.massDeletePercentThreshold)
+              )
+            : DEFAULT_MASS_DELETE_PERCENT_THRESHOLD;
+    const exceedsFileThreshold: boolean =
+        fileThreshold > 0 && safeDeletions >= fileThreshold;
+    const deletionPercentage: number =
+        safeTrackedFiles > 0 ? (safeDeletions * 100) / safeTrackedFiles : 0;
+    const meetsPercentRatio: boolean =
+        safeTrackedFiles <= MAX_SAFE_PERCENT_TRACKED_FILES
+            ? safeDeletions * 100 >= percentThreshold * safeTrackedFiles
+            : deletionPercentage >= percentThreshold;
+    const exceedsPercentThreshold: boolean =
+        percentThreshold > 0 &&
+        safeTrackedFiles >= MIN_TRACKED_FILES_FOR_PERCENT_GUARD &&
+        meetsPercentRatio;
+    return exceedsFileThreshold || exceedsPercentThreshold;
 }
 
 function extractDescendantSuffix(
@@ -964,6 +994,10 @@ export function isRemoteModified(remote: RemoteItem, state: SyncStateRecord): bo
         util.toSecondPrecision(remote.mtime) !==
         util.toSecondPrecision(state.remoteMtime)
     );
+}
+
+function isResultAborted(result: SyncResult): boolean {
+    return result.aborted === true;
 }
 
 function isSignalAborted(signal?: AbortSignal): boolean {
@@ -1272,6 +1306,17 @@ function resolveLocalWritePath(
     return normalizedPath;
 }
 
+function resolveMaxWalkItems(rawLimit?: number): number {
+    if (
+        rawLimit !== undefined &&
+        Number.isFinite(rawLimit) &&
+        rawLimit >= 1
+    ) {
+        return Math.min(util.MAX_WALK_ITEMS, Math.floor(rawLimit));
+    }
+    return util.MAX_WALK_ITEMS;
+}
+
 function resolveRemotePathCasing(
     normalizedPath: string,
     remoteMap?: ReadonlyMap<string, RemoteItem>,
@@ -1335,10 +1380,18 @@ export class SyncEngine {
         resolveConflictInteractive: ConflictResolutionHandler | null = null
     ) {
         this.vault = vault;
-        this.configDir =
-            typeof vault.configDir === "string"
-                ? util.normalizeVaultPath(vault.configDir)
-                : "";
+        const rawConfigDir: string =
+            typeof vault.configDir === "string" ? vault.configDir : "";
+        if (rawConfigDir !== "") {
+            const normalizedConfigDir: string =
+                util.normalizeVaultPath(rawConfigDir);
+            if (normalizedConfigDir === "") {
+                throw new Error(`Invalid Obsidian configDir: ${rawConfigDir}`);
+            }
+            this.configDir = normalizedConfigDir;
+        } else {
+            this.configDir = "";
+        }
         this.client = client;
         this.stateStore = stateStore;
         this.settings = settings;
@@ -1806,6 +1859,26 @@ export class SyncEngine {
 
         util.throwIfAborted(signal);
         const localReadPath: string = resolveLocalFsPath(normalizedPath, local);
+        if (typeof this.vault.adapter.stat === "function") {
+            const preReadStat: Stat | null =
+                await this.vault.adapter.stat(localReadPath);
+            util.throwIfAborted(signal);
+            if (preReadStat !== null) {
+                if (preReadStat.type === "folder") {
+                    throw new Error(
+                        `Conflict resolution refused on directory path: ${normalizedPath}`
+                    );
+                }
+                if (
+                    Number.isFinite(preReadStat.size) &&
+                    preReadStat.size > MAX_CHUNKED_FILE_SIZE_BYTES
+                ) {
+                    throw new Error(
+                        `Conflict resolution refused on oversized local file (${preReadStat.size} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
+                    );
+                }
+            }
+        }
         const remoteDownloadPath: string =
             util.normalizeVaultPath(remote.path) || normalizedPath;
 
@@ -2733,10 +2806,17 @@ export class SyncEngine {
                             remoteMap,
                             remoteDirCasingByLower
                         );
+                        const expectedDeleteEtag: string = util.normalizeEtag(
+                            remoteMap.get(normalizedPath)?.etag ??
+                                this.stateStore.getRecord(normalizedPath)?.etag
+                        );
                         await this.client.deleteItem(
                             remoteDeletePath,
                             false,
-                            signal
+                            signal,
+                            expectedDeleteEtag !== ""
+                                ? expectedDeleteEtag
+                                : undefined
                         );
                         addTaintedDirectoryChain(
                             taintedDirsLower,
@@ -3348,7 +3428,7 @@ export class SyncEngine {
         normalizedPath: string,
         fileIndex: number,
         ctx: TargetedSyncContext
-    ): Promise<void> {
+    ): Promise<boolean> {
         util.throwIfAborted(ctx.signal);
         if (
             util.isExcludedPath(
@@ -3357,13 +3437,13 @@ export class SyncEngine {
                 ctx.customMatchers
             )
         ) {
-            return;
+            return false;
         }
         const localStat: Stat | null =
             await this.vault.adapter.stat(normalizedPath);
         util.throwIfAborted(ctx.signal);
         if (localStat === null) {
-            return;
+            return false;
         }
         const isDir: boolean = localStat.type === "folder";
         const remoteProbePath: string = resolveRemotePathCasing(
@@ -3391,7 +3471,7 @@ export class SyncEngine {
             });
             ctx.result.summary.warnings += 1;
             addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, isDir);
-            return;
+            return false;
         }
 
         if (isDir) {
@@ -3433,7 +3513,7 @@ export class SyncEngine {
                 size: 0
             });
             addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, true);
-            return;
+            return true;
         }
 
         const localItem: LocalItem = buildLocalFileItemFromStat(
@@ -3460,7 +3540,7 @@ export class SyncEngine {
                         remoteMtime: util.toSecondPrecision(remoteItem.mtime),
                         size: remoteItem.size
                     });
-                    return;
+                    return true;
                 }
                 await this.executeTargetedConflict(
                     normalizedPath,
@@ -3469,12 +3549,12 @@ export class SyncEngine {
                     fileIndex,
                     ctx
                 );
-                return;
+                return true;
             }
             const localMod: boolean = isLocalModified(localItem, state);
             const remoteMod: boolean = isRemoteModified(remoteItem, state);
             if (!localMod && !remoteMod) {
-                return;
+                return true;
             }
             if (!localMod && remoteMod) {
                 await this.executeTargetedDownload(
@@ -3484,7 +3564,7 @@ export class SyncEngine {
                     fileIndex,
                     ctx
                 );
-                return;
+                return true;
             }
             if (localMod && remoteMod) {
                 await this.executeTargetedConflict(
@@ -3494,7 +3574,7 @@ export class SyncEngine {
                     fileIndex,
                     ctx
                 );
-                return;
+                return true;
             }
         }
 
@@ -3523,6 +3603,7 @@ export class SyncEngine {
             size: uploadedSize
         });
         addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, false);
+        return true;
     }
 
     private async executeTargetedDelete(
@@ -3619,7 +3700,15 @@ export class SyncEngine {
         }
         const targetRemoteFile: string =
             util.normalizeVaultPath(remoteItem.path) || remoteDeletePath;
-        await this.client.deleteItem(targetRemoteFile, false, ctx.signal);
+        const expectedDeleteEtag: string = util.normalizeEtag(
+            remoteItem.etag || state.etag
+        );
+        await this.client.deleteItem(
+            targetRemoteFile,
+            false,
+            ctx.signal,
+            expectedDeleteEtag !== "" ? expectedDeleteEtag : undefined
+        );
         this.stateStore.removeRecord(normalizedPath);
         ctx.result.deletedRemote += 1;
         ctx.result.summary.deletedRemote += 1;
@@ -3737,15 +3826,26 @@ export class SyncEngine {
         ctx: TargetedSyncContext
     ): Promise<void> {
         util.throwIfAborted(ctx.signal);
+        if (ctx.result.aborted === true) {
+            return;
+        }
         const localNewStat: Stat | null =
             await this.vault.adapter.stat(newPath);
         util.throwIfAborted(ctx.signal);
         const oldState: SyncStateRecord | undefined =
             this.stateStore.getRecord(oldPath);
         if (localNewStat === null) {
+            const deleteIsDir: boolean =
+                oldState?.isDirectory ?? eventIsDirectory;
+            if (
+                !deleteIsDir &&
+                !this.tryReserveDegradedFileDelete(oldPath, oldState, ctx)
+            ) {
+                return;
+            }
             await this.executeTargetedDelete(
                 oldPath,
-                oldState?.isDirectory ?? eventIsDirectory,
+                deleteIsDir,
                 fileIndex,
                 ctx
             );
@@ -3896,14 +3996,22 @@ export class SyncEngine {
         }
 
         if (isDir) {
-            await this.executeTargetedCreateOrModify(newPath, fileIndex, ctx);
-            if (oldPath.toLowerCase() !== newPath.toLowerCase()) {
+            const syncedDir: boolean = await this.executeTargetedCreateOrModify(
+                newPath,
+                fileIndex,
+                ctx
+            );
+            if (syncedDir && oldPath.toLowerCase() !== newPath.toLowerCase()) {
                 ctx.fallbackDeleteDirs.add(oldPath);
             }
             return;
         }
-        await this.executeTargetedCreateOrModify(newPath, fileIndex, ctx);
-        if (oldPath.toLowerCase() !== newPath.toLowerCase()) {
+        const syncedFile: boolean = await this.executeTargetedCreateOrModify(
+            newPath,
+            fileIndex,
+            ctx
+        );
+        if (syncedFile && oldPath.toLowerCase() !== newPath.toLowerCase()) {
             await this.executeTargetedDelete(oldPath, false, fileIndex, ctx);
         }
     }
@@ -3946,6 +4054,21 @@ export class SyncEngine {
                 ? await this.vault.adapter.stat(localReadPath)
                 : null;
         util.throwIfAborted(signal);
+        if (preReadStat !== null) {
+            if (preReadStat.type === "folder") {
+                throw new Error(
+                    `Upload refused on directory path: ${normalizedPath}`
+                );
+            }
+            if (
+                Number.isFinite(preReadStat.size) &&
+                preReadStat.size > MAX_CHUNKED_FILE_SIZE_BYTES
+            ) {
+                throw new Error(
+                    `Upload refused on oversized file (${preReadStat.size} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
+                );
+            }
+        }
         const content: ArrayBuffer = await this.vault.adapter.readBinary(localReadPath);
         util.throwIfAborted(signal);
         const rawLocalMtime: number =
@@ -4280,6 +4403,46 @@ export class SyncEngine {
         if (normalized !== "") {
             this.onLocalMutation(normalized);
         }
+    }
+
+    private async partitionDegradedFileRenames(
+        phase2FileEvents: ReadonlyArray<QueuedVaultEvent>,
+        phase3FileDeletes: ReadonlyArray<QueuedVaultEvent>,
+        signal?: AbortSignal
+    ): Promise<{
+        activePhase2FileEvents: QueuedVaultEvent[];
+        effectivePhase3FileDeletes: QueuedVaultEvent[];
+    }> {
+        if (typeof this.vault.adapter.exists !== "function") {
+            return {
+                activePhase2FileEvents: [...phase2FileEvents],
+                effectivePhase3FileDeletes: [...phase3FileDeletes]
+            };
+        }
+        const activePhase2FileEvents: QueuedVaultEvent[] = [];
+        const effectivePhase3FileDeletes: QueuedVaultEvent[] = [
+            ...phase3FileDeletes
+        ];
+        for (const fileEvent of phase2FileEvents) {
+            util.throwIfAborted(signal);
+            if (fileEvent.type === "rename" && fileEvent.oldPath !== undefined) {
+                const destExists: boolean = await this.vault.adapter.exists(
+                    fileEvent.path
+                );
+                util.throwIfAborted(signal);
+                if (!destExists) {
+                    effectivePhase3FileDeletes.push({
+                        isDirectory: false,
+                        path: fileEvent.oldPath,
+                        timestamp: fileEvent.timestamp,
+                        type: "delete"
+                    });
+                    continue;
+                }
+            }
+            activePhase2FileEvents.push(fileEvent);
+        }
+        return { activePhase2FileEvents, effectivePhase3FileDeletes };
     }
 
     private async promptInteractiveConflict(
@@ -4840,16 +5003,46 @@ export class SyncEngine {
             await this.stateStore.save();
         }
 
-        if (phase3FileDeletes.length > 0) {
-            const totalTrackedFiles: number = countTrackedFiles(
-                this.stateStore.getAll(),
-                this.configDir,
-                customMatchers
-            );
-            const targetedDeletePlan: SyncPlan = this.buildTargetedDeletePlan(
+        let activePhase2FileEvents: QueuedVaultEvent[] = phase2FileEvents;
+        let effectivePhase3FileDeletes: QueuedVaultEvent[] = phase3FileDeletes;
+        try {
+            const partitioned = await this.partitionDegradedFileRenames(
+                phase2FileEvents,
                 phase3FileDeletes,
+                signal
+            );
+            activePhase2FileEvents = partitioned.activePhase2FileEvents;
+            effectivePhase3FileDeletes = partitioned.effectivePhase3FileDeletes;
+        } catch (err: unknown) {
+            if (isSyncCancelledError(err) || isSignalAborted(signal)) {
+                result.cancelled = true;
+                return result;
+            }
+            throw err;
+        }
+
+        const totalTrackedFiles: number = countTrackedFiles(
+            this.stateStore.getAll(),
+            this.configDir,
+            customMatchers
+        );
+        const plannedFileDeletePathsLower: Set<string> = new Set<string>();
+        let allowMassDeletion: boolean = false;
+        if (effectivePhase3FileDeletes.length > 0) {
+            const targetedDeletePlan: SyncPlan = this.buildTargetedDeletePlan(
+                effectivePhase3FileDeletes,
                 now
             );
+            for (const deleteAction of targetedDeletePlan.actions) {
+                if (
+                    !deleteAction.isDirectory &&
+                    deleteAction.type === "delete_remote"
+                ) {
+                    plannedFileDeletePathsLower.add(
+                        deleteAction.path.toLowerCase()
+                    );
+                }
+            }
             const massDeletionRisk: MassDeletionSummary | null =
                 evaluateMassDeletionRisk(
                     targetedDeletePlan,
@@ -4868,6 +5061,7 @@ export class SyncEngine {
                 if (guardOutcome !== "allow") {
                     return result;
                 }
+                allowMassDeletion = true;
             }
         }
 
@@ -4892,17 +5086,20 @@ export class SyncEngine {
             orderPhase1DirectoryEvents(phase1DirEvents);
 
         const ctx: TargetedSyncContext = {
+            allowMassDeletion,
             batchPaths,
             customMatchers,
             ensuredRemoteDirPromisesLower: new Map<string, Promise<void>>(),
             fallbackDeleteDirs: new Set<string>(),
             movedDirPrefixes: [],
             now,
+            plannedFileDeletePathsLower,
             remoteDirCasingByLower,
             result,
             signal,
             taintedDirsLower: new Set<string>(),
-            totalFiles: Math.max(1, phase2FileEvents.length)
+            totalFiles: Math.max(1, activePhase2FileEvents.length),
+            totalTrackedFiles
         };
 
         let cancelled: boolean = isSignalAborted(signal);
@@ -4977,13 +5174,24 @@ export class SyncEngine {
         }
 
         // Phase 2: Dependency-ordered concurrent file renames, creates, and modifies
-        if (!cancelled && !isSignalAborted(signal) && phase2FileEvents.length > 0) {
+        if (
+            !cancelled &&
+            !isResultAborted(result) &&
+            !isSignalAborted(signal) &&
+            activePhase2FileEvents.length > 0
+        ) {
             const phase2Waves: QueuedVaultEvent[][] =
-                partitionPhase2FileWaves(phase2FileEvents);
+                partitionPhase2FileWaves(activePhase2FileEvents);
             let nextFileIndex: number = 1;
             for (const wave of phase2Waves) {
-                if (cancelled || isSignalAborted(signal)) {
-                    cancelled = true;
+                if (
+                    cancelled ||
+                    isResultAborted(result) ||
+                    isSignalAborted(signal)
+                ) {
+                    if (isSignalAborted(signal)) {
+                        cancelled = true;
+                    }
                     break;
                 }
                 const waveStartIndex: number = nextFileIndex;
@@ -5016,11 +5224,12 @@ export class SyncEngine {
         // Phase 3: Concurrent file deletes
         if (
             !cancelled &&
+            !isResultAborted(result) &&
             !isSignalAborted(signal) &&
-            phase3FileDeletes.length > 0
+            effectivePhase3FileDeletes.length > 0
         ) {
             const deleteTasks: Array<() => Promise<void>> =
-                phase3FileDeletes.map(
+                effectivePhase3FileDeletes.map(
                     (deleteEvent: QueuedVaultEvent, index: number) =>
                         async (): Promise<void> => {
                             try {
@@ -5065,7 +5274,7 @@ export class SyncEngine {
         }
 
         // Phase 4: Deepest-first sequential directory deletes (explicit + fallback rename old dirs)
-        if (!cancelled && !isSignalAborted(signal)) {
+        if (!cancelled && !isResultAborted(result) && !isSignalAborted(signal)) {
             const dedupedDirDeletes: Map<string, string> = new Map<
                 string,
                 string
@@ -5120,6 +5329,44 @@ export class SyncEngine {
             result.cancelled = true;
         }
         return result;
+    }
+
+    private tryReserveDegradedFileDelete(
+        oldPath: string,
+        oldState: SyncStateRecord | undefined,
+        ctx: TargetedSyncContext
+    ): boolean {
+        if (ctx.result.aborted === true) {
+            return false;
+        }
+        if (oldState === undefined || oldState.isDirectory || ctx.allowMassDeletion) {
+            return true;
+        }
+        const lowerOldPath: string = oldPath.toLowerCase();
+        if (ctx.plannedFileDeletePathsLower.has(lowerOldPath)) {
+            return true;
+        }
+        const projectedDeletions: number =
+            ctx.plannedFileDeletePathsLower.size + 1;
+        if (
+            exceedsMassDeletionThresholds(
+                projectedDeletions,
+                ctx.totalTrackedFiles,
+                this.settings
+            )
+        ) {
+            const message: string = "Mass deletion aborted by safety guard.";
+            ctx.result.aborted = true;
+            ctx.result.errors.push(message);
+            ctx.result.summary.errors += 1;
+            ctx.result.events.push({
+                kind: "error",
+                message
+            });
+            return false;
+        }
+        ctx.plannedFileDeletePathsLower.add(lowerOldPath);
+        return true;
     }
 
     private async uploadContent(
@@ -5180,9 +5427,11 @@ export class SyncEngine {
     public async walkLocal(
         warnings?: SyncLogEvent[],
         signal?: AbortSignal,
-        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+        maxItems?: number
     ): Promise<LocalItem[]> {
         util.throwIfAborted(signal);
+        const effectiveMaxItems: number = resolveMaxWalkItems(maxItems);
         const discovered: LocalItem[] = [];
         const seenLowerPaths: Map<string, string> = new Map<string, string>();
         const visitedLowerDirs: Set<string> = new Set<string>([""]);
@@ -5254,6 +5503,11 @@ export class SyncEngine {
                         }
                         continue;
                     }
+                    if (discovered.length + candidates.length >= effectiveMaxItems) {
+                        throw new Error(
+                            `Local walk aborted: discovered items exceeded maximum limit (${effectiveMaxItems})`
+                        );
+                    }
                     seenLowerPaths.set(lowerFolder, folderPath);
                     candidates.push({
                         depth,
@@ -5303,6 +5557,11 @@ export class SyncEngine {
                             });
                         }
                         continue;
+                    }
+                    if (discovered.length + candidates.length >= effectiveMaxItems) {
+                        throw new Error(
+                            `Local walk aborted: discovered items exceeded maximum limit (${effectiveMaxItems})`
+                        );
                     }
                     candidates.push({
                         depth,

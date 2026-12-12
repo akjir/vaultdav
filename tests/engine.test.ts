@@ -9408,7 +9408,8 @@ describe("Mass deletion safety guard (evaluateMassDeletionRisk, executePlan, run
             expect(fx.client.deleteItem).toHaveBeenCalledWith(
                 "note-2.md",
                 false,
-                undefined
+                undefined,
+                "etag-note-2.md"
             );
         }
     });
@@ -9710,7 +9711,8 @@ describe("Mass deletion safety guard (evaluateMassDeletionRisk, executePlan, run
             expect(fx.client.deleteItem).toHaveBeenCalledWith(
                 "note-1.md",
                 false,
-                undefined
+                undefined,
+                "etag-1"
             );
         }
 
@@ -10457,6 +10459,415 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             expect(fx.stateStore.getRecord("Dir/note.md")?.etag).toBe(
                 "base-etag"
             );
+        }
+    });
+
+    it("enforces Red Team hardening across targeted rename fallback, degraded rename mass-delete guard, walkLocal bounds, pre-read size checks, and configDir", async () => {
+        const t1: number = 1700000000000;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+        const baseSettings: VaultDavSettings = {
+            appPasswordSecret: "test-secret",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: true,
+            ignorePatterns: "",
+            massDeleteFileThreshold: 5,
+            massDeletePercentThreshold: 10,
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+
+        // 1. Finding 6: SyncEngine constructor throws on invalid non-empty vault.configDir
+        {
+            const dummyAdapter = {
+                exists: vi.fn(async (): Promise<boolean> => false),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (): Promise<string> => ""),
+                write: vi.fn(async (): Promise<void> => undefined)
+            };
+            const store: SyncStateStore = new SyncStateStore(
+                dummyAdapter as unknown as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            for (const badConfigDir of ["/", ".", "..", "../cfg", "cfg:bad", "cfg\0"]) {
+                expect(
+                    () =>
+                        new SyncEngine(
+                            {
+                                adapter: dummyAdapter,
+                                configDir: badConfigDir
+                            } as unknown as Vault,
+                            {} as unknown as WebDavClient,
+                            store,
+                            baseSettings
+                        ),
+                    `SyncEngine must reject invalid configDir "${badConfigDir}"`
+                ).toThrow(/Invalid Obsidian configDir/);
+            }
+        }
+
+        // 2. Finding 2: Targeted rename fallback MUST NOT delete oldPath when newPath hits a remote type conflict or disappears before upload
+        {
+            const stateJson: string = JSON.stringify({
+                records: {
+                    "important.md": {
+                        etag: "etag-imp",
+                        isDirectory: false,
+                        lastSyncTime: t1,
+                        localMtime: t1,
+                        path: "important.md",
+                        remoteMtime: t1,
+                        size: 12
+                    },
+                    "vanished.md": {
+                        etag: "etag-van",
+                        isDirectory: false,
+                        lastSyncTime: t1,
+                        localMtime: t1,
+                        path: "vanished.md",
+                        remoteMtime: t1,
+                        size: 12
+                    }
+                },
+                remoteTarget: targetUrl,
+                version: 1
+            });
+            let vanishedStatCount: number = 0;
+            const adapter = {
+                exists: vi.fn(async (path: string): Promise<boolean> =>
+                    path === TEST_STATE_PATH ||
+                    path === "Archive" ||
+                    path === "vanished-new.md"
+                ),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (): Promise<string> => stateJson),
+                readBinary: vi.fn(async (): Promise<ArrayBuffer> => new ArrayBuffer(12)),
+                stat: vi.fn(async (path: string): Promise<Stat | null> => {
+                    if (path === "Archive") {
+                        return { ctime: t1, mtime: t1, size: 12, type: "file" };
+                    }
+                    if (path === "vanished-new.md") {
+                        vanishedStatCount += 1;
+                        // Exists at executeTargetedRename entry, disappears before executeTargetedCreateOrModify
+                        return vanishedStatCount === 1
+                            ? { ctime: t1, mtime: t1, size: 12, type: "file" }
+                            : null;
+                    }
+                    return null;
+                }),
+                write: vi.fn(async (): Promise<void> => undefined)
+            };
+            const store: SyncStateStore = new SyncStateStore(
+                adapter as unknown as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const deleteSpy = vi.fn(async (): Promise<void> => undefined);
+            const client = {
+                createDirectory: vi.fn(async (): Promise<void> => undefined),
+                deleteItem: deleteSpy,
+                ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+                getRemoteTarget: (): string => targetUrl,
+                moveItem: vi.fn(async (): Promise<boolean> => false),
+                statRemote: vi.fn(async (path: string): Promise<RemoteItem | null> => {
+                    if (path === "important.md") {
+                        return makeRemote("important.md", t1, 12, "etag-imp");
+                    }
+                    if (path === "Archive") {
+                        return makeRemote("Archive", t1, 0, "dir-etag", true);
+                    }
+                    if (path === "vanished.md") {
+                        return makeRemote("vanished.md", t1, 12, "etag-van");
+                    }
+                    return null;
+                }),
+                uploadFile: vi.fn(async (): Promise<RemoteItem> =>
+                    makeRemote("unused", t1, 12, "e-new")
+                )
+            };
+            const engine: SyncEngine = new SyncEngine(
+                { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                client as unknown as WebDavClient,
+                store,
+                baseSettings
+            );
+
+            const result: SyncResult = await engine.runTargetedSync([
+                {
+                    isDirectory: false,
+                    oldPath: "important.md",
+                    path: "Archive",
+                    timestamp: t1 + 1000,
+                    type: "rename"
+                },
+                {
+                    isDirectory: false,
+                    oldPath: "vanished.md",
+                    path: "vanished-new.md",
+                    timestamp: t1 + 2000,
+                    type: "rename"
+                }
+            ]);
+
+            expect(deleteSpy).not.toHaveBeenCalled();
+            expect(result.deletedRemote).toBe(0);
+            expect(store.getRecord("important.md")?.etag).toBe("etag-imp");
+            expect(store.getRecord("vanished.md")?.etag).toBe("etag-van");
+        }
+
+        // 3. Finding 3: Targeted sync mass deletion guard catches degraded renames (pre-flight missing AND mid-flight vanishing)
+        {
+            const records: Record<string, SyncStateRecord> = {};
+            const renameEvents: QueuedVaultEvent[] = [];
+            for (let i: number = 1; i <= 6; i += 1) {
+                records[`doc-${i}.md`] = {
+                    etag: `etag-${i}`,
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: `doc-${i}.md`,
+                    remoteMtime: t1,
+                    size: 10
+                };
+                renameEvents.push({
+                    isDirectory: false,
+                    oldPath: `doc-${i}.md`,
+                    path: `moved-${i}.md`,
+                    timestamp: t1 + 1000,
+                    type: "rename"
+                });
+            }
+            const stateJson: string = JSON.stringify({
+                records,
+                remoteTarget: targetUrl,
+                version: 1
+            });
+
+            // 3a. Pre-flight: all 6 rename targets are missing locally -> fail-closed abort BEFORE any DELETE
+            const adapterPre = {
+                exists: vi.fn(async (path: string): Promise<boolean> => path === TEST_STATE_PATH),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (): Promise<string> => stateJson),
+                stat: vi.fn(async (): Promise<Stat | null> => null),
+                write: vi.fn(async (): Promise<void> => undefined)
+            };
+            const storePre: SyncStateStore = new SyncStateStore(
+                adapterPre as unknown as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const deleteSpyPre = vi.fn(async (): Promise<void> => undefined);
+            const clientPre = {
+                deleteItem: deleteSpyPre,
+                ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+                getRemoteTarget: (): string => targetUrl,
+                statRemote: vi.fn(async (path: string): Promise<RemoteItem | null> =>
+                    makeRemote(path, t1, 10, `etag-${path}`)
+                )
+            };
+            const enginePre: SyncEngine = new SyncEngine(
+                { adapter: adapterPre, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                clientPre as unknown as WebDavClient,
+                storePre,
+                baseSettings,
+                null,
+                null,
+                null
+            );
+
+            const preResult: SyncResult = await enginePre.runTargetedSync(renameEvents);
+            expect(preResult.aborted).toBe(true);
+            expect(preResult.deletedRemote).toBe(0);
+            expect(deleteSpyPre).not.toHaveBeenCalled();
+
+            // 3b. Mid-flight TOCTOU: targets exist at pre-flight exists() check, then vanish when Phase 2 calls stat()
+            const adapterMid = {
+                exists: vi.fn(async (path: string): Promise<boolean> =>
+                    path === TEST_STATE_PATH || path.startsWith("moved-")
+                ),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (): Promise<string> => stateJson),
+                stat: vi.fn(async (): Promise<Stat | null> => null),
+                write: vi.fn(async (): Promise<void> => undefined)
+            };
+            const storeMid: SyncStateStore = new SyncStateStore(
+                adapterMid as unknown as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const deleteSpyMid = vi.fn(async (): Promise<void> => undefined);
+            const clientMid = {
+                deleteItem: deleteSpyMid,
+                ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+                getRemoteTarget: (): string => targetUrl,
+                statRemote: vi.fn(async (path: string): Promise<RemoteItem | null> =>
+                    makeRemote(path, t1, 10, records[path]?.etag ?? "e")
+                )
+            };
+            const engineMid: SyncEngine = new SyncEngine(
+                { adapter: adapterMid, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                clientMid as unknown as WebDavClient,
+                storeMid,
+                baseSettings,
+                null,
+                null,
+                null
+            );
+
+            const midResult: SyncResult = await engineMid.runTargetedSync(renameEvents);
+            expect(midResult.aborted).toBe(true);
+            expect(deleteSpyMid.mock.calls.length).toBeLessThan(5);
+        }
+
+        // 4. Finding 4: walkLocal() aborts fail-closed on cyclic symlink expansion before OOM
+        {
+            let listCalls: number = 0;
+            const cyclicAdapter = {
+                exists: vi.fn(async (): Promise<boolean> => false),
+                list: vi.fn(async (dir: string): Promise<ListedFiles> => {
+                    listCalls += 1;
+                    if (listCalls > 200) {
+                        return { files: [], folders: [] };
+                    }
+                    const prefix: string = dir === "" ? "" : `${dir}/`;
+                    return {
+                        files: [],
+                        folders: [`${prefix}a`, `${prefix}b`]
+                    };
+                }),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (): Promise<string> => ""),
+                stat: vi.fn(async (): Promise<Stat> => ({
+                    ctime: t1,
+                    mtime: t1,
+                    size: 0,
+                    type: "folder"
+                })),
+                write: vi.fn(async (): Promise<void> => undefined)
+            };
+            const store: SyncStateStore = new SyncStateStore(
+                cyclicAdapter as unknown as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const engine: SyncEngine = new SyncEngine(
+                { adapter: cyclicAdapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                {} as unknown as WebDavClient,
+                store,
+                baseSettings
+            );
+
+            await expect(
+                engine.walkLocal([], undefined, undefined, 12)
+            ).rejects.toThrow(/exceeded maximum limit/i);
+            expect(listCalls).toBeLessThan(20);
+        }
+
+        // 5. Finding 5: Pre-read local stat size/type checks block readBinary() in executeUpload() and executeConflict(), and overflowing remote size blocks GET
+        {
+            const oversizedBytes: number = 1024 * 1024 * 1024 + 1;
+            const readBinarySpy = vi.fn(async (): Promise<ArrayBuffer> => new ArrayBuffer(10));
+            const downloadMetaSpy = vi.fn(async () => ({
+                content: new ArrayBuffer(0),
+                etag: "e",
+                mtime: t1
+            }));
+            const downloadChunkedSpy = vi.fn(async () => new ArrayBuffer(0));
+            const adapter = {
+                exists: vi.fn(async (): Promise<boolean> => false),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (): Promise<string> => ""),
+                readBinary: readBinarySpy,
+                stat: vi.fn(async (path: string): Promise<Stat | null> => {
+                    if (path === "grew.bin") {
+                        return {
+                            ctime: t1,
+                            mtime: t1,
+                            size: oversizedBytes,
+                            type: "file"
+                        };
+                    }
+                    if (path === "became-dir") {
+                        return { ctime: t1, mtime: t1, size: 0, type: "folder" };
+                    }
+                    return { ctime: t1, mtime: t1, size: 10, type: "file" };
+                }),
+                write: vi.fn(async (): Promise<void> => undefined)
+            };
+            const store: SyncStateStore = new SyncStateStore(
+                adapter as unknown as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const client = {
+                downloadFile: downloadChunkedSpy,
+                downloadFileChunked: downloadChunkedSpy,
+                downloadFileWithMetadata: downloadMetaSpy,
+                uploadFile: vi.fn(),
+                uploadFileChunked: vi.fn()
+            };
+            const engine: SyncEngine = new SyncEngine(
+                { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                client as unknown as WebDavClient,
+                store,
+                baseSettings
+            );
+
+            // 5a. executeUpload refuses when fresh preReadStat.size exceeds 1 GB even if localMap had small size
+            await expect(
+                engine.executeUpload(
+                    "grew.bin",
+                    new Map<string, LocalItem>([["grew.bin", makeLocal("grew.bin", t1, 10)]]),
+                    t1
+                )
+            ).rejects.toThrow(/oversized file/i);
+            expect(readBinarySpy).not.toHaveBeenCalled();
+
+            // 5b. executeUpload refuses when fresh preReadStat.type is folder
+            await expect(
+                engine.executeUpload(
+                    "became-dir",
+                    new Map<string, LocalItem>([["became-dir", makeLocal("became-dir", t1, 10)]]),
+                    t1
+                )
+            ).rejects.toThrow(/directory path/i);
+            expect(readBinarySpy).not.toHaveBeenCalled();
+
+            // 5c. executeConflict refuses when fresh preReadStat.size exceeds 1 GB without reading binary or downloading remote
+            await expect(
+                engine.executeConflict(
+                    { depth: 1, isDirectory: false, path: "grew.bin", type: "conflict" },
+                    new Map<string, LocalItem>([["grew.bin", makeLocal("grew.bin", t1, 10)]]),
+                    new Map<string, RemoteItem>([["grew.bin", makeRemote("grew.bin", t1, 10, "e1")]]),
+                    new Set<string>(),
+                    t1
+                )
+            ).rejects.toThrow(/oversized local file/i);
+            expect(readBinarySpy).not.toHaveBeenCalled();
+            expect(downloadMetaSpy).not.toHaveBeenCalled();
+
+            // 5d. executeDownload refuses clamped MAX_SAFE_INTEGER remote size without issuing GET
+            await expect(
+                engine.executeDownload(
+                    "bomb.bin",
+                    new Map<string, RemoteItem>([
+                        [
+                            "bomb.bin",
+                            makeRemote("bomb.bin", t1, Number.MAX_SAFE_INTEGER, "e-bomb")
+                        ]
+                    ]),
+                    t1
+                )
+            ).rejects.toThrow(/oversized file/i);
+            expect(downloadMetaSpy).not.toHaveBeenCalled();
+            expect(downloadChunkedSpy).not.toHaveBeenCalled();
         }
     });
 });

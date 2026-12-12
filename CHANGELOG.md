@@ -14,6 +14,9 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 - Improve sync log keyboard focus visibility, mobile touch target sizing, right-to-left layout alignment, numeric counter alignment, and screen-reader labels.
 - Harden log sanitization against malformed object prototypes and tighten compile-time type safety across sync, state, and log components.
+- Protect remote file deletions with conditional ETag preconditions and remote directory verification to prevent unintended directory wipes or concurrent edit loss.
+- Prevent real-time rename fallbacks from deleting remote files when the destination cannot be synced, and enforce mass deletion safety thresholds on degraded rename batches.
+- Bound local and remote directory scans against cyclic expansion, fail closed on overflowing remote file sizes and invalid configuration folders, and verify local file sizes before reading.
 
 ## [1.4.0] - 2026-12-09
 

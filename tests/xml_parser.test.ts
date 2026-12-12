@@ -553,7 +553,7 @@ describe("webdav xml_parser", () => {
         const unsafeItem: RemoteItem | undefined = items.find(
             (i: RemoteItem) => i.path === "UnsafeIntSize.bin"
         );
-        expect(unsafeItem?.size).toBe(0);
+        expect(unsafeItem?.size).toBe(Number.MAX_SAFE_INTEGER);
 
         const dirItem: RemoteItem | undefined = items.find(
             (i: RemoteItem) => i.path === "ShadowedDir"
@@ -811,6 +811,44 @@ describe("webdav xml_parser", () => {
         ).toThrow(
             "Invalid WebDAV XML response: no in-scope responses for queried directory"
         );
+    });
+
+    it("fails closed by clamping overflowing getcontentlength values to Number.MAX_SAFE_INTEGER instead of zero", () => {
+        const overflowXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/OverflowBomb.bin</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>999999999999999999999999999999</d:getcontentlength>
+                <d:getetag>"bomb-etag"</d:getetag>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/HugeDir/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>999999999999999999999999999999</d:getcontentlength>
+                <d:getetag>"dir-etag"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        const items: RemoteItem[] = parseMultiStatus(overflowXml, "alice", "Vault", "");
+        const bombFile: RemoteItem | undefined = items.find(
+            (item: RemoteItem) => item.path === "OverflowBomb.bin"
+        );
+        const hugeDir: RemoteItem | undefined = items.find(
+            (item: RemoteItem) => item.path === "HugeDir"
+        );
+        expect(bombFile?.size).toBe(Number.MAX_SAFE_INTEGER);
+        expect(hugeDir?.size).toBe(0);
     });
 });
 

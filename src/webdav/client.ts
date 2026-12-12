@@ -63,6 +63,30 @@ const UPLOADS_DAV_MARKER: string = "/remote.php/dav/uploads/";
 const WALK_CONCURRENCY: number = 4;
 const XML_CONTENT_TYPE: string = "application/xml; charset=utf-8";
 
+function resolveMaxWalkItems(rawLimit?: number): number {
+    if (
+        rawLimit !== undefined &&
+        Number.isFinite(rawLimit) &&
+        rawLimit >= 1
+    ) {
+        return Math.min(util.MAX_WALK_ITEMS, Math.floor(rawLimit));
+    }
+    return util.MAX_WALK_ITEMS;
+}
+
+function sanitizeIfMatchEtag(rawEtag?: string): string {
+    const normalized: string = util.normalizeEtag(rawEtag);
+    if (
+        normalized === "" ||
+        normalized === "*" ||
+        util.hasControlChars(normalized) ||
+        normalized.includes('"')
+    ) {
+        return "";
+    }
+    return normalized;
+}
+
 export class WebDavClient {
     private readonly authHeader: string;
     private readonly baseUrl: string;
@@ -96,8 +120,16 @@ export class WebDavClient {
             username: safeUsername
         });
         this.settings = frozenSettings;
-        this.configDir =
-            configDir !== "" ? util.normalizeVaultPath(configDir) : "";
+        if (configDir !== "") {
+            const normalizedConfigDir: string =
+                util.normalizeVaultPath(configDir);
+            if (normalizedConfigDir === "") {
+                throw new Error(`Invalid Obsidian configDir: ${configDir}`);
+            }
+            this.configDir = normalizedConfigDir;
+        } else {
+            this.configDir = "";
+        }
         this.retryBaseMs =
             Number.isFinite(retryBaseMs) && retryBaseMs >= 0
                 ? retryBaseMs
@@ -229,13 +261,16 @@ export class WebDavClient {
     public async deleteItem(
         path: string,
         isDirectory: boolean,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        expectedEtag?: string
     ): Promise<void> {
+        util.throwIfAborted(signal);
         const normalizedPath: string = this.resolveScopedPath(
             path,
             false,
             "DELETE"
         );
+        let ifMatchEtag: string = "";
         if (isDirectory) {
             const listResp: RequestUrlResponse = await this.requestWithRetry(
                 {
@@ -270,9 +305,35 @@ export class WebDavClient {
                     `ENOTEMPTY: Remote directory not empty: ${normalizedPath}`
                 );
             }
+        } else {
+            ifMatchEtag = sanitizeIfMatchEtag(expectedEtag);
+            if (ifMatchEtag === "") {
+                const remoteStat: RemoteItem | null = await this.statRemote(
+                    normalizedPath,
+                    false,
+                    signal
+                );
+                util.throwIfAborted(signal);
+                if (remoteStat === null) {
+                    return;
+                }
+                if (remoteStat.isDirectory) {
+                    throw new Error(
+                        `WebDAV DELETE refused because remote target is a directory: ${normalizedPath}`
+                    );
+                }
+                ifMatchEtag = sanitizeIfMatchEtag(remoteStat.etag);
+            }
         }
+        const deleteHeaders: Record<string, string> | undefined =
+            !isDirectory && ifMatchEtag !== ""
+                ? { "If-Match": `"${ifMatchEtag}"` }
+                : undefined;
         const response: RequestUrlResponse = await this.requestWithRetry(
             {
+                ...(deleteHeaders !== undefined
+                    ? { headers: deleteHeaders }
+                    : {}),
                 method: "DELETE",
                 path: normalizedPath,
                 signal
@@ -758,6 +819,7 @@ export class WebDavClient {
         discovered: RemoteItem[],
         seenLowerPaths: Map<string, string>,
         visitedLowerDirs: Set<string>,
+        maxItems: number,
         customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): void {
         const requiredPrefix: string = `${parentDirPath}/`;
@@ -794,6 +856,11 @@ export class WebDavClient {
                     );
                 }
                 continue;
+            }
+            if (discovered.length >= maxItems) {
+                throw new Error(
+                    `Remote walk aborted: discovered items exceeded maximum limit (${maxItems})`
+                );
             }
             seenLowerPaths.set(descLower, normDescPath);
             const isDescDir: boolean = Boolean(descendant.isDirectory);
@@ -991,6 +1058,7 @@ export class WebDavClient {
         visitedLowerDirs: Set<string>,
         nextQueue: string[],
         activePruneFn: ((dir: RemoteItem) => RemoteItem[] | null) | undefined,
+        maxItems: number,
         customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): void {
         for (const item of children) {
@@ -1016,6 +1084,11 @@ export class WebDavClient {
                 }
                 continue;
             }
+            if (discovered.length >= maxItems) {
+                throw new Error(
+                    `Remote walk aborted: discovered items exceeded maximum limit (${maxItems})`
+                );
+            }
             seenLowerPaths.set(lowerPath, item.path);
             discovered.push(item);
             if (
@@ -1039,6 +1112,7 @@ export class WebDavClient {
                         discovered,
                         seenLowerPaths,
                         visitedLowerDirs,
+                        maxItems,
                         customIgnoreMatchers
                     );
                     continue;
@@ -1485,6 +1559,7 @@ export class WebDavClient {
         const customIgnoreMatchers:
             | ReadonlyArray<CompiledIgnoreRule>
             | undefined = options?.customIgnoreMatchers;
+        const maxItems: number = resolveMaxWalkItems(options?.maxItems);
         util.throwIfAborted(signal);
         const discovered: RemoteItem[] = [];
         const seenLowerPaths: Map<string, string> = new Map<string, string>();
@@ -1535,6 +1610,7 @@ export class WebDavClient {
                     visitedLowerDirs,
                     currentQueue,
                     activePruneFn,
+                    maxItems,
                     customIgnoreMatchers
                 );
             }

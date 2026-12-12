@@ -115,6 +115,7 @@ export interface RemoteItem {
 export interface RemoteWalkOptions {
     canPruneDirectory?: (dir: RemoteItem) => RemoteItem[] | null;
     customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>;
+    maxItems?: number;
     onFullWalkFallback?: () => void;
     signal?: AbortSignal;
 }

@@ -11,6 +11,7 @@ export const MAX_IGNORE_FILE_BYTES: number = 64 * 1024;
 export const MAX_IGNORE_PATTERN_LENGTH: number = 256;
 export const MAX_IGNORE_PATTERNS: number = 500;
 export const MAX_WALK_DEPTH: number = 64;
+export const MAX_WALK_ITEMS: number = 100_000;
 export const PLUGIN_DATA_RELATIVE_PATH: string = "plugins/vaultdav/data.json";
 export const SYNC_HISTORY_RELATIVE_PATH: string = "plugins/vaultdav/sync-history.json";
 export const SYNC_STATE_RELATIVE_PATH: string = "plugins/vaultdav/sync-state.json";
@@ -1265,6 +1266,7 @@ export const util = {
     MAX_IGNORE_PATTERN_LENGTH,
     MAX_IGNORE_PATTERNS,
     MAX_WALK_DEPTH,
+    MAX_WALK_ITEMS,
     PLUGIN_DATA_RELATIVE_PATH,
     SYNC_HISTORY_RELATIVE_PATH,
     SYNC_STATE_RELATIVE_PATH,

@@ -3689,7 +3689,7 @@ describe("WebDavClient", () => {
             expect(delMethods).toEqual(["PROPFIND"]);
         }
 
-        // Committed DELETE 204 still resolves if aborted while DELETE is in flight
+        // Committed DELETE 204 still resolves if aborted while conditional DELETE is in flight
         const committedDelController: AbortController = new AbortController();
         requestSpy.mockImplementationOnce((): RequestUrlResponsePromise => {
             committedDelController.abort();
@@ -3699,7 +3699,8 @@ describe("WebDavClient", () => {
             multiLevelClient.deleteItem(
                 "Notes/Deleted.md",
                 false,
-                committedDelController.signal
+                committedDelController.signal,
+                "etag-deleted"
             )
         ).resolves.toBeUndefined();
 
@@ -4138,6 +4139,243 @@ describe("WebDavClient", () => {
         ]);
         expect(propfindUrls).toHaveLength(1);
         expect(requestSpy).toHaveBeenCalledTimes(3);
+    });
+
+    it("guards file deleteItem() with If-Match preconditions and pre-flight directory type checks", async () => {
+        const client: WebDavClient = new WebDavClient(
+            DEFAULT_TEST_SETTINGS,
+            0,
+            ".obsidian"
+        );
+
+        // 1. Direct file delete with valid expectedEtag sends If-Match and propagates 412 without silent success
+        const etagCalls: Array<{ headers?: Record<string, string>; method: string }> = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                etagCalls.push({
+                    headers: param.headers,
+                    method: param.method ?? "GET"
+                });
+                return createMockResponse(412);
+            }
+        );
+
+        await expect(
+            client.deleteItem("Notes/Doc.md", false, undefined, '"etag-v1"')
+        ).rejects.toThrow(/412 Precondition Failed/);
+        expect(etagCalls).toHaveLength(1);
+        expect(etagCalls[0]?.method).toBe("DELETE");
+        expect(etagCalls[0]?.headers?.["If-Match"]).toBe('"etag-v1"');
+
+        // 2. Without expectedEtag (or with wildcard/malformed ETag), pre-flight PROPFIND refuses deleting a remote directory
+        const dirStatXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/Projects/archive/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"dir-etag"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const dirCheckMethods: string[] = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                dirCheckMethods.push(param.method ?? "GET");
+                return createMockResponse(207, dirStatXml);
+            }
+        );
+
+        await expect(
+            client.deleteItem("Projects/archive", false)
+        ).rejects.toThrow(/remote target is a directory/i);
+        expect(dirCheckMethods).toEqual(["PROPFIND"]);
+
+        dirCheckMethods.length = 0;
+        await expect(
+            client.deleteItem("Projects/archive", false, undefined, "*")
+        ).rejects.toThrow(/remote target is a directory/i);
+        expect(dirCheckMethods).toEqual(["PROPFIND"]);
+
+        // 3. Without expectedEtag on an existing remote file, pre-flight PROPFIND verifies type and attaches fresh If-Match
+        const fileStatXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/Notes/File.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"fresh-etag-42"</d:getetag>
+                <d:getcontentlength>10</d:getcontentlength>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const fileDeleteCalls: Array<{ headers?: Record<string, string>; method: string }> = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                fileDeleteCalls.push({
+                    headers: param.headers,
+                    method: param.method ?? "GET"
+                });
+                if (param.method === "PROPFIND") {
+                    return createMockResponse(207, fileStatXml);
+                }
+                return createMockResponse(204);
+            }
+        );
+
+        await client.deleteItem("Notes/File.md", false);
+        expect(fileDeleteCalls.map((c) => c.method)).toEqual([
+            "PROPFIND",
+            "DELETE"
+        ]);
+        expect(fileDeleteCalls[1]?.headers?.["If-Match"]).toBe('"fresh-etag-42"');
+
+        // 4. Without expectedEtag on already-missing remote file (404), returns cleanly without DELETE
+        const missingMethods: string[] = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                missingMethods.push(param.method ?? "GET");
+                return createMockResponse(404);
+            }
+        );
+
+        await client.deleteItem("Notes/Gone.md", false);
+        expect(missingMethods).toEqual(["PROPFIND"]);
+
+        // 5. Mid-PROPFIND abort on deleteItem(file, false, signal) throws SyncCancelledError without DELETE
+        const controller: AbortController = new AbortController();
+        const abortMethods: string[] = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                abortMethods.push(param.method ?? "GET");
+                controller.abort();
+                return createMockResponse(207, fileStatXml);
+            }
+        );
+        await expect(
+            client.deleteItem("Notes/File.md", false, controller.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        expect(abortMethods).toEqual(["PROPFIND"]);
+    });
+
+    it("aborts walkRemote() fail-closed when a hostile tarpit server exceeds maxItems", async () => {
+        const client: WebDavClient = new WebDavClient(
+            DEFAULT_TEST_SETTINGS,
+            0,
+            ".obsidian"
+        );
+        const basePrefix: string = "/remote.php/dav/files/alice/Vault/SubVault";
+        let requestCount: number = 0;
+
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                requestCount += 1;
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const parsed: URL = new URL(param.url);
+                const dirHref: string = parsed.pathname.endsWith("/")
+                    ? parsed.pathname
+                    : `${parsed.pathname}/`;
+                const childrenXml: string =
+                    requestCount > 200
+                        ? ""
+                        : `    <d:response>
+        <d:href>${dirHref}a/</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>"etag-a-${requestCount}"</d:getetag><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>${dirHref}b/</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>"etag-b-${requestCount}"</d:getetag><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>`;
+                const xml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>${dirHref}</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>"etag-${requestCount}"</d:getetag><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+${childrenXml}
+</d:multistatus>`;
+                return createMockResponse(207, xml);
+            }
+        );
+
+        await expect(client.walkRemote({ maxItems: 12 })).rejects.toThrow(
+            /exceeded maximum limit/i
+        );
+        expect(requestCount).toBeLessThan(20);
+
+        // Also enforces maxItems when ingesting pruned descendants
+        const singleDirXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>${basePrefix}/</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>"root-etag"</d:getetag><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>${basePrefix}/BigDir/</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>"big-etag"</d:getetag><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (): RequestUrlResponsePromise => createMockResponse(207, singleDirXml)
+        );
+        const oversizedCache: RemoteItem[] = [];
+        for (let i: number = 0; i < 10; i += 1) {
+            oversizedCache.push({
+                etag: `e-${i}`,
+                href: "",
+                isDirectory: false,
+                mtime: 1000,
+                path: `BigDir/file-${i}.md`,
+                size: 5
+            });
+        }
+        await expect(
+            client.walkRemote({
+                canPruneDirectory: (): RemoteItem[] => oversizedCache,
+                maxItems: 5
+            })
+        ).rejects.toThrow(/exceeded maximum limit/i);
+    });
+
+    it("throws on invalid non-empty configDir instead of failing open to empty string", () => {
+        for (const badConfigDir of ["/", ".", "..", "../cfg", "cfg:bad", "cfg\0"]) {
+            expect(
+                () => new WebDavClient(DEFAULT_TEST_SETTINGS, 0, badConfigDir),
+                `WebDavClient must reject invalid configDir "${badConfigDir}"`
+            ).toThrow(/Invalid Obsidian configDir/);
+        }
     });
 });
 

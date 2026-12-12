@@ -786,4 +786,19 @@ describe("VaultWatcher event coalescing, suppression, and debounce", () => {
         vi.advanceTimersByTime(5000);
         expect(flushedBatches).toHaveLength(2);
     });
+
+    it("throws on invalid non-empty configDir instead of failing open to empty string", () => {
+        for (const badConfigDir of ["/", ".", "..", "../cfg", "cfg:bad", "cfg\0"]) {
+            expect(
+                () =>
+                    new VaultWatcher({
+                        configDir: badConfigDir,
+                        debounceSeconds: 2,
+                        isSyncing: (): boolean => false,
+                        onFlush: (): void => undefined
+                    }),
+                `VaultWatcher must reject invalid configDir "${badConfigDir}"`
+            ).toThrow(/Invalid Obsidian configDir/);
+        }
+    });
 });

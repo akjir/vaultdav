@@ -336,13 +336,17 @@ export function parseResponseElement(
         okPropEls,
         "getcontentlength"
     );
-    const parsedSize: number = DIGITS_ONLY_REGEX.test(rawSize)
+    const hasDigitsSize: boolean = DIGITS_ONLY_REGEX.test(rawSize);
+    const parsedSize: number = hasDigitsSize
         ? Number.parseInt(rawSize, 10)
         : 0;
-    const size: number =
-        isDirectory || !Number.isSafeInteger(parsedSize) || parsedSize < 0
-            ? 0
-            : parsedSize;
+    let size: number = 0;
+    if (!isDirectory && hasDigitsSize) {
+        size =
+            Number.isSafeInteger(parsedSize) && parsedSize >= 0
+                ? parsedSize
+                : Number.MAX_SAFE_INTEGER;
+    }
 
     return {
         etag,

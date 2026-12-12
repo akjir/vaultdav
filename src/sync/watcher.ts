@@ -43,10 +43,19 @@ export class VaultWatcher {
     private timerId: number | null = null;
 
     public constructor(options: VaultWatcherOptions) {
-        this.configDir =
-            options.configDir !== ""
-                ? util.normalizeVaultPath(options.configDir)
-                : "";
+        if (options.configDir !== "") {
+            const normalizedConfigDir: string = util.normalizeVaultPath(
+                options.configDir
+            );
+            if (normalizedConfigDir === "") {
+                throw new Error(
+                    `Invalid Obsidian configDir: ${options.configDir}`
+                );
+            }
+            this.configDir = normalizedConfigDir;
+        } else {
+            this.configDir = "";
+        }
         this.customIgnoreMatchers =
             options.customIgnoreMatchers !== undefined
                 ? [...options.customIgnoreMatchers]
