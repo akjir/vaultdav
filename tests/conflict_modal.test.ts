@@ -67,8 +67,14 @@ describe("ConflictResolutionModal and resolveConflictModal", () => {
     it("renders title via setTitle, metadata cards, unified diff rows, accessible merge editor, and action buttons with Keep both focused and Save merged as CTA", () => {
         const app: App = createMockApp();
         const context: ConflictModalContext = createTextContext({
-            path: "Notes/<script>alert(1)</script>.md"
+            localContent: encodeUtf8(
+                "shared\n<img src=x onerror=alert(1)>\nend"
+            ),
+            path: "Notes/<script>alert(1)</script>.md",
+            remoteContent: encodeUtf8("shared\n<svg onload=alert(1)>\nend")
         });
+        context.localSize = context.localContent.byteLength;
+        context.remoteSize = context.remoteContent.byteLength;
         const onResolve = vi.fn();
         const modal: ConflictResolutionModal = new ConflictResolutionModal(
             app,
@@ -93,6 +99,8 @@ describe("ConflictResolutionModal and resolveConflictModal", () => {
             modal.contentEl.querySelectorAll("h1, h2, h3, h4, h5, h6").length
         ).toBe(0);
         expect(modal.contentEl.querySelector("script")).toBeNull();
+        expect(modal.contentEl.querySelector("img")).toBeNull();
+        expect(modal.contentEl.querySelector("svg")).toBeNull();
         expect(modal.contentEl.querySelector("pre")).toBeNull();
 
         const pathEl: Element | null = modal.contentEl.querySelector(
@@ -150,7 +158,7 @@ describe("ConflictResolutionModal and resolveConflictModal", () => {
         ).toBe("-");
         expect(
             diffRows[1]?.querySelector(".vaultdav-conflict-line-text")?.textContent
-        ).toBe("local line");
+        ).toBe("<img src=x onerror=alert(1)>");
         const row1Nums: string[] = Array.from(
             diffRows[1]?.querySelectorAll(".vaultdav-conflict-line-num") ?? []
         ).map((el: Element): string => el.textContent ?? "");
@@ -163,7 +171,7 @@ describe("ConflictResolutionModal and resolveConflictModal", () => {
         ).toBe("+");
         expect(
             diffRows[2]?.querySelector(".vaultdav-conflict-line-text")?.textContent
-        ).toBe("remote line");
+        ).toBe("<svg onload=alert(1)>");
         const row2Nums: string[] = Array.from(
             diffRows[2]?.querySelectorAll(".vaultdav-conflict-line-num") ?? []
         ).map((el: Element): string => el.textContent ?? "");
@@ -178,9 +186,9 @@ describe("ConflictResolutionModal and resolveConflictModal", () => {
             [
                 "shared",
                 "<<<<<<< Local",
-                "local line",
+                "<img src=x onerror=alert(1)>",
                 "=======",
-                "remote line",
+                "<svg onload=alert(1)>",
                 ">>>>>>> Remote",
                 "end"
             ].join("\n")
@@ -386,6 +394,25 @@ describe("ConflictResolutionModal and resolveConflictModal", () => {
         expect(decodeUtf8(mergeDecision.mergedContent)).toBe(
             "shared\nmerged café 日本語\nend"
         );
+
+        // Save merged with empty text produces valid 0-byte ArrayBuffer
+        const emptyMergePromise: Promise<ConflictResolutionDecision> =
+            resolveConflictModal(app, createTextContext());
+        const emptyMergeModal: MockModal | undefined = MockModal.instances[4];
+        const emptyEditorEl: HTMLTextAreaElement | null =
+            emptyMergeModal?.contentEl.querySelector(
+                "textarea.vaultdav-conflict-editor"
+            ) ?? null;
+        expect(emptyEditorEl).not.toBeNull();
+        if (emptyEditorEl !== null) {
+            emptyEditorEl.value = "";
+        }
+        MockSetting.instances[4]?.buttons[3]?.buttonEl.click();
+        const emptyMergeDecision: ConflictResolutionDecision =
+            await emptyMergePromise;
+        expect(emptyMergeDecision.choice).toBe("merge");
+        expect(emptyMergeDecision.mergedContent).toBeInstanceOf(ArrayBuffer);
+        expect(emptyMergeDecision.mergedContent?.byteLength).toBe(0);
     });
 
     it("defaults to keep_both on external close and enforces single-settlement", async () => {

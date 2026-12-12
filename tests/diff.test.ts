@@ -70,6 +70,8 @@ describe("Zero-dependency line diff engine (src/sync/diff.ts)", () => {
         // Oversized buffer rejected against custom and default limits
         expect(decodeTextIfValid(encodeUtf8("abcdef"), 5)).toBeNull();
         expect(decodeTextIfValid(encodeUtf8("abcde"), 5)).toBe("abcde");
+        expect(decodeTextIfValid(new ArrayBuffer(0), 0)).toBe("");
+        expect(decodeTextIfValid(encodeUtf8("a"), 0)).toBeNull();
 
         // Non-finite or negative maxBytes falls back to MAX_DIFF_TEXT_BYTES
         expect(decodeTextIfValid(encodeUtf8("hello"), Number.NaN)).toBe("hello");
@@ -282,6 +284,39 @@ describe("Zero-dependency line diff engine (src/sync/diff.ts)", () => {
             text: "suffix-1",
             type: "context"
         });
+
+        // Exact MAX_DIFF_EDIT_DISTANCE (1500) succeeds via Myers trace and preserves shared inner anchor
+        const beforeCount: number = MAX_DIFF_EDIT_DISTANCE / 2 - 2;
+        const exactDistLocal: string = [
+            ...Array.from(
+                { length: beforeCount },
+                (_unused: unknown, i: number): string => `l-a-${i}`
+            ),
+            "shared-middle-anchor",
+            "l-b-0",
+            "l-b-1"
+        ].join("\n");
+        const exactDistRemote: string = [
+            ...Array.from(
+                { length: beforeCount },
+                (_unused: unknown, i: number): string => `r-a-${i}`
+            ),
+            "shared-middle-anchor",
+            "r-b-0",
+            "r-b-1"
+        ].join("\n");
+        const exactDistLines: DiffLine[] | null = computeLineDiff(
+            exactDistLocal,
+            exactDistRemote
+        );
+        expect(exactDistLines).not.toBeNull();
+        expect(
+            (exactDistLines ?? []).some(
+                (line: DiffLine): boolean =>
+                    line.type === "context" &&
+                    line.text === "shared-middle-anchor"
+            )
+        ).toBe(true);
     });
 
     it("computeLineDiff preserves exact local and remote line reconstruction across reordered and duplicated lines", () => {
@@ -291,7 +326,23 @@ describe("Zero-dependency line diff engine (src/sync/diff.ts)", () => {
             ["dup\ndup\nmid\ndup", "dup\nchanged\ndup\ndup\nend"],
             ["only-local", "only-remote"],
             ["a\nb\nc", "a\nx\nb\ny\nc\nz"],
-            ["line1\n", "line1\nline2\n"]
+            ["line1\n", "line1\nline2\n"],
+            [
+                "anchor",
+                Array.from(
+                    { length: 25 },
+                    (_unused: unknown, i: number): string =>
+                        i === 12 ? "anchor" : `remote-${i}`
+                ).join("\n")
+            ],
+            [
+                Array.from(
+                    { length: 25 },
+                    (_unused: unknown, i: number): string =>
+                        i === 12 ? "anchor" : `local-${i}`
+                ).join("\n"),
+                "anchor"
+            ]
         ];
         for (const [localText, remoteText] of cases) {
             const diff: DiffLine[] | null = computeLineDiff(

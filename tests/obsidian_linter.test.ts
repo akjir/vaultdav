@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import manifestJson from "../manifest.json";
+import { MAX_DIFF_LINES } from "../src/sync/diff";
 
 interface NodeFsModule {
     readdirSync: (path: string) => string[];
@@ -47,6 +48,8 @@ const CREATE_NON_BUTTON_VAR_REGEX: RegExp =
 const CSS_BLOCK_COMMENT_REGEX: RegExp = /\/\*[\s\S]*?\*\//g;
 const CSS_BOX_SHADOW_NONE_REGEX: RegExp = /\bbox-shadow\s*:\s*none\b/i;
 const CSS_CLASS_TOKEN_REGEX: RegExp = /\.(vaultdav-[a-z0-9-]+)\b/g;
+const CSS_CONFLICT_DIFF_GRID_REGEX: RegExp =
+    /\.vaultdav-conflict-diff-line\s*\{[^}]*grid-template-columns\s*:\s*([0-9.]+)ch\s+([0-9.]+)ch\b/;
 const CSS_FOCUS_VISIBLE_CLASS_REGEX: RegExp =
     /\.(vaultdav-[a-z0-9-]+)(?:[.:[\]a-zA-Z0-9_-]*):focus-visible\b/g;
 const CSS_RULE_BLOCK_REGEX: RegExp = /([^{}@]+)\{([^{}]+)\}/g;
@@ -375,6 +378,22 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 `styles.css resets box-shadow on '.${className}' without a matching :focus-visible rule`
             ).toBe(true);
         }
+
+        const minLineNumCh: number = String(MAX_DIFF_LINES).length;
+        const diffGridMatch: RegExpExecArray | null =
+            CSS_CONFLICT_DIFF_GRID_REGEX.exec(strippedCss);
+        expect(
+            diffGridMatch,
+            "styles.css must define .vaultdav-conflict-diff-line line-number ch columns"
+        ).not.toBeNull();
+        expect(
+            Number.parseFloat(diffGridMatch?.[1] ?? "0"),
+            `local line-number column must fit ${MAX_DIFF_LINES} (>= ${minLineNumCh}ch)`
+        ).toBeGreaterThanOrEqual(minLineNumCh);
+        expect(
+            Number.parseFloat(diffGridMatch?.[2] ?? "0"),
+            `remote line-number column must fit ${MAX_DIFF_LINES} (>= ${minLineNumCh}ch)`
+        ).toBeGreaterThanOrEqual(minLineNumCh);
     });
 
     it("enforces accessible labels on UI inputs and native button click handlers in src/ui/", () => {

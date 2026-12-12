@@ -10316,6 +10316,148 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             expect(res.events[0]?.resolution).toBe("interactive_remote");
             expect(fx.stateStore.getRecord("Dir")?.etag).toBe("dir-etag-old");
         }
+
+        {
+            const mergedBuf: ArrayBuffer = encode("targeted merged");
+            const fx = buildFixture(async () => ({
+                choice: "merge",
+                mergedContent: mergedBuf
+            }));
+            const res: SyncResult = await fx.engine.runTargetedSync([
+                {
+                    isDirectory: false,
+                    path: "Dir/note.md",
+                    timestamp: t2,
+                    type: "modify"
+                }
+            ]);
+            expect(res.summary.conflictsInteractive).toBe(1);
+            expect(res.events[0]?.resolution).toBe("interactive_merged");
+            expect(decode(fx.localFiles.get("Dir/note.md") as ArrayBuffer)).toBe(
+                "targeted merged"
+            );
+            expect(fx.mutatedPaths).toContain("Dir/note.md");
+            expect(fx.uploadedCalls).toEqual([
+                { content: "targeted merged", path: "Dir/note.md" }
+            ]);
+            expect(fx.stateStore.getRecord("Dir")?.etag).toBe("");
+        }
+
+        // 11. Deterministically queued prompt aborted before entering resolver + resolver rejection racing abort
+        {
+            const controller: AbortController = new AbortController();
+            const promptedPaths: string[] = [];
+            let firstEnteredResolve: () => void = (): void => undefined;
+            const firstEntered: Promise<void> = new Promise<void>((resolve) => {
+                firstEnteredResolve = resolve;
+            });
+            let releaseFirstPrompt: () => void = (): void => undefined;
+            const firstGate: Promise<void> = new Promise<void>((resolve) => {
+                releaseFirstPrompt = resolve;
+            });
+            let downloadsCompleted: number = 0;
+            let bothDownloadedResolve: () => void = (): void => undefined;
+            const bothDownloaded: Promise<void> = new Promise<void>((resolve) => {
+                bothDownloadedResolve = resolve;
+            });
+            const fx = buildFixture(
+                async (
+                    ctx: ConflictModalContext
+                ): Promise<ConflictResolutionDecision> => {
+                    promptedPaths.push(ctx.path);
+                    firstEnteredResolve();
+                    await firstGate;
+                    throw new Error("Modal closed during abort");
+                },
+                {
+                    localFiles: {
+                        "Dir/a.md": "local-a",
+                        "Dir/b.md": "local-b"
+                    },
+                    remoteFiles: {
+                        "Dir/a.md": "remote-a",
+                        "Dir/b.md": "remote-b"
+                    }
+                }
+            );
+            const origDownload = fx.client.downloadFileWithMetadata;
+            fx.client.downloadFileWithMetadata = vi.fn(async (path: string) => {
+                const downloaded = await origDownload(path);
+                downloadsCompleted += 1;
+                if (downloadsCompleted === 2) {
+                    bothDownloadedResolve();
+                }
+                return downloaded;
+            });
+
+            const planPromise: Promise<SyncResult> = fx.engine.executePlan(
+                fx.plan,
+                fx.localItems,
+                fx.remoteItems,
+                [],
+                controller.signal
+            );
+            await Promise.all([firstEntered, bothDownloaded]);
+            // Flush microtasks so the second conflict is parked on conflictPromptQueue
+            await Promise.resolve();
+            await Promise.resolve();
+            controller.abort();
+            releaseFirstPrompt();
+
+            const res: SyncResult = await planPromise;
+            expect(res.cancelled).toBe(true);
+            expect(res.errors).toHaveLength(0);
+            expect(promptedPaths).toEqual(["Dir/a.md"]);
+            expect(fx.mutatedPaths).toHaveLength(0);
+            expect(fx.uploadedCalls).toHaveLength(0);
+        }
+
+        // 12. Merge with plan.timestamp = 0 falls back to finite mtime and preserves local write when aborted before upload
+        {
+            const controller: AbortController = new AbortController();
+            const mergedBuf: ArrayBuffer = encode("merged before cancel");
+            const fx = buildFixture(async () => ({
+                choice: "merge",
+                mergedContent: mergedBuf
+            }));
+            const origWriteBinary = fx.adapter.writeBinary;
+            let capturedMtime: number | undefined = undefined;
+            fx.adapter.writeBinary = vi.fn(
+                async (
+                    path: string,
+                    content: ArrayBuffer,
+                    opts?: { mtime?: number }
+                ): Promise<void> => {
+                    capturedMtime = opts?.mtime;
+                    await origWriteBinary(path, content, opts);
+                    controller.abort();
+                }
+            );
+            const zeroTimestampPlan: SyncPlan = {
+                ...fx.plan,
+                timestamp: 0
+            };
+            const res: SyncResult = await fx.engine.executePlan(
+                zeroTimestampPlan,
+                fx.localItems,
+                fx.remoteItems,
+                [],
+                controller.signal
+            );
+            expect(res.cancelled).toBe(true);
+            expect(capturedMtime).toBeDefined();
+            expect(Number.isFinite(capturedMtime) && (capturedMtime ?? 0) > 0).toBe(
+                true
+            );
+            expect(decode(fx.localFiles.get("Dir/note.md") as ArrayBuffer)).toBe(
+                "merged before cancel"
+            );
+            expect(fx.mutatedPaths).toContain("Dir/note.md");
+            expect(fx.uploadedCalls).toHaveLength(0);
+            expect(fx.stateStore.getRecord("Dir/note.md")?.etag).toBe(
+                "base-etag"
+            );
+        }
     });
 });
 

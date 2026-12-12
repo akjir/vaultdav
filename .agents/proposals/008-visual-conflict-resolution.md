@@ -1,6 +1,6 @@
 # Proposal 008: Visual Conflict Resolution and Diff UI
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-10-15
 - **Scope:** `src/types.ts`, `src/settings.ts`, `src/sync/diff.ts`, `src/ui/conflict_modal.ts`, `src/sync/engine.ts`, `src/sync/history.ts`, `src/ui/sync_log_view.ts`, `src/main.ts`, `styles.css`, `README.md`, `AGENTS.md`, `tests/diff.test.ts`, `tests/conflict_modal.test.ts`, `tests/engine.test.ts`, `tests/settings.test.ts`, `tests/main.test.ts`, `tests/history.test.ts`, `tests/sync_log_view.test.ts`, `tests/obsidian_linter.test.ts`
 

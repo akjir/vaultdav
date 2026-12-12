@@ -565,7 +565,7 @@
 
 .vaultdav-conflict-diff-line {
     display: grid;
-    grid-template-columns: 3.5ch 3.5ch 2ch minmax(0, 1fr);
+    grid-template-columns: 4.5ch 4.5ch 2ch minmax(0, 1fr);
     gap: var(--size-4-1);
     align-items: start;
     min-width: 0;
