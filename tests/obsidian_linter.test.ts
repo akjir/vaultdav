@@ -37,7 +37,8 @@ const CLICK_LISTENER_VAR_REGEX: RegExp =
     /\b([A-Za-z_$][A-Za-z0-9_$]*)\.addEventListener\(\s*["']click["']/g;
 const CONTROL_CHAR_REGEX_LITERAL: RegExp =
     /\/[^\n/]*(?:\\x(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])|\\u00(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])|\\c[A-Za-z])[^\n/]*\//;
-const CREATE_INPUT_EL_REGEX: RegExp = /\.createEl\(\s*["']input["']/g;
+const CREATE_INPUT_EL_REGEX: RegExp =
+    /\.createEl\(\s*["'](?:input|textarea)["']/g;
 const CREATE_LABEL_EL_REGEX: RegExp = /\.createEl\(\s*["']label["']/g;
 const CREATE_NON_BUTTON_CHAIN_CLICK_REGEX: RegExp =
     /\.(?:createDiv|createSpan|createEl\(\s*["'](?:div|span)["'])\b[^;]*\.addEventListener\(\s*["']click["']/;
@@ -191,7 +192,13 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
     });
 
     it("loads all TypeScript source files from src/", () => {
-        expect(sourceFiles.length).toBeGreaterThanOrEqual(14);
+        expect(sourceFiles.length).toBeGreaterThanOrEqual(16);
+        expect(
+            sourceFiles.some(
+                (file: SourceFileEntry): boolean =>
+                    file.relativePath === "src/sync/diff.ts"
+            )
+        ).toBe(true);
         expect(
             sourceFiles.some(
                 (file: SourceFileEntry): boolean =>
@@ -202,6 +209,12 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             sourceFiles.some(
                 (file: SourceFileEntry): boolean =>
                     file.relativePath === "src/sync/watcher.ts"
+            )
+        ).toBe(true);
+        expect(
+            sourceFiles.some(
+                (file: SourceFileEntry): boolean =>
+                    file.relativePath === "src/ui/conflict_modal.ts"
             )
         ).toBe(true);
         expect(
@@ -291,7 +304,24 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             }
             classMatch = CSS_CLASS_TOKEN_REGEX.exec(strippedCss);
         }
-        expect(cssClasses.size).toBeGreaterThanOrEqual(51);
+        expect(cssClasses.size).toBeGreaterThanOrEqual(68);
+        expect(cssClasses.has("vaultdav-conflict-modal-shell")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-modal")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-meta")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-path")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-meta-grid")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-meta-card")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-meta-label")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-meta-detail")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-section-label")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-diff")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-diff-line")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-line-num")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-line-marker")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-line-text")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-editor")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-notice")).toBe(true);
+        expect(cssClasses.has("vaultdav-conflict-actions")).toBe(true);
         expect(cssClasses.has("vaultdav-safety-modal")).toBe(true);
         expect(cssClasses.has("vaultdav-safety-summary")).toBe(true);
         expect(cssClasses.has("vaultdav-safety-list")).toBe(true);
@@ -709,6 +739,14 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain("Confirm mass deletion");
         expect(extractedLiterals).toContain("Cancel");
         expect(extractedLiterals).toContain("Delete files");
+        expect(extractedLiterals).toContain("Resolve conflict");
+        expect(extractedLiterals).toContain("Keep local");
+        expect(extractedLiterals).toContain("Keep remote");
+        expect(extractedLiterals).toContain("Keep both");
+        expect(extractedLiterals).toContain("Save merged");
+        expect(extractedLiterals).toContain(
+            "Resolution mode for concurrent edits (keep both, newest wins, or visual diff)."
+        );
         expect(extractedLiterals).toContain(
             "Mass deletion blocked by safety guard; run a manual sync to review and confirm."
         );
@@ -716,6 +754,6 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             "Synchronization aborted by mass deletion safety guard."
         );
         expect(extractedLiterals).toContain("Enter username");
-        expect(extractedLiterals.length).toBeGreaterThanOrEqual(45);
+        expect(extractedLiterals.length).toBeGreaterThanOrEqual(50);
     });
 });

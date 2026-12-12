@@ -24,6 +24,9 @@ import {
 import { SyncStateStore } from "../src/sync/state";
 import {
     type CompiledIgnoreRule,
+    type ConflictModalContext,
+    type ConflictResolutionDecision,
+    type ConflictResolutionHandler,
     type LocalItem,
     type MassDeletionSummary,
     type ProgressReporter,
@@ -5215,6 +5218,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     bytesDownloaded: 0,
                     bytesUploaded: 0,
                     conflictsIdentical: 0,
+                    conflictsInteractive: 0,
                     conflictsKeepBoth: 0,
                     conflictsNewestWins: 0,
                     conflictsResolved: 0,
@@ -6354,6 +6358,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 bytesDownloaded: 0,
                 bytesUploaded: 0,
                 conflictsIdentical: 0,
+                conflictsInteractive: 0,
                 conflictsKeepBoth: 0,
                 conflictsNewestWins: 0,
                 conflictsResolved: 0,
@@ -9742,6 +9747,574 @@ describe("Mass deletion safety guard (evaluateMassDeletionRisk, executePlan, run
             expect(result.aborted).toBe(true);
             expect(fx.client.deleteItem).not.toHaveBeenCalled();
             expect(fx.saveSpy).not.toHaveBeenCalled();
+        }
+    });
+});
+
+describe("Interactive conflict resolution (SyncEngine)", () => {
+    it("routes interactive conflicts through serialized handler with keep_local, keep_remote, merge, keep_both, fallback, validation, tainting, and abort guards", async () => {
+        const t1: number = 1700000000000;
+        const t2: number = 1700000060000;
+        const encode = (text: string): ArrayBuffer => {
+            const bytes: Uint8Array = new TextEncoder().encode(text);
+            const buf: ArrayBuffer = new ArrayBuffer(bytes.byteLength);
+            new Uint8Array(buf).set(bytes);
+            return buf;
+        };
+        const decode = (buf: ArrayBuffer): string =>
+            new TextDecoder("utf-8").decode(new Uint8Array(buf));
+
+        const buildFixture = (
+            resolver: ConflictResolutionHandler | null,
+            options: {
+                localFiles?: Record<string, string>;
+                remoteFiles?: Record<string, string>;
+                uploadError?: Error;
+            } = {}
+        ) => {
+            const localFiles: Map<string, ArrayBuffer> = new Map<
+                string,
+                ArrayBuffer
+            >();
+            for (const [k, v] of Object.entries(
+                options.localFiles ?? { "Dir/note.md": "local text" }
+            )) {
+                localFiles.set(k, encode(v));
+            }
+            const remoteFiles: Map<string, ArrayBuffer> = new Map<
+                string,
+                ArrayBuffer
+            >();
+            for (const [k, v] of Object.entries(
+                options.remoteFiles ?? { "Dir/note.md": "remote text" }
+            )) {
+                remoteFiles.set(k, encode(v));
+            }
+            const mutatedPaths: string[] = [];
+            const uploadedCalls: Array<{ content: string; path: string }> = [];
+            const statMtimes: Map<string, number> = new Map<string, number>();
+            let storedStateJson: string = "";
+
+            const adapter: DataAdapter = {
+                exists: vi.fn(async (path: string): Promise<boolean> =>
+                    path === TEST_STATE_PATH
+                        ? storedStateJson !== ""
+                        : localFiles.has(path)
+                ),
+                list: vi.fn(async (): Promise<ListedFiles> => ({
+                    files: Array.from(localFiles.keys()),
+                    folders: ["Dir"]
+                })),
+                mkdir: vi.fn().mockResolvedValue(undefined),
+                read: vi.fn(async (path: string): Promise<string> =>
+                    path === TEST_STATE_PATH ? storedStateJson : "{}"
+                ),
+                readBinary: vi.fn(async (path: string): Promise<ArrayBuffer> => {
+                    const found: ArrayBuffer | undefined = localFiles.get(path);
+                    if (found === undefined) {
+                        throw new Error(`Missing local file: ${path}`);
+                    }
+                    return found;
+                }),
+                stat: vi.fn(async (path: string): Promise<Stat | null> => {
+                    const found: ArrayBuffer | undefined = localFiles.get(path);
+                    if (found === undefined) {
+                        return null;
+                    }
+                    return {
+                        ctime: t1,
+                        mtime: statMtimes.get(path) ?? t2,
+                        size: found.byteLength,
+                        type: "file"
+                    };
+                }),
+                write: vi.fn(async (path: string, data: string): Promise<void> => {
+                    if (path === TEST_STATE_PATH) {
+                        storedStateJson = data;
+                    }
+                }),
+                writeBinary: vi.fn(
+                    async (
+                        path: string,
+                        content: ArrayBuffer,
+                        opts?: { mtime?: number }
+                    ): Promise<void> => {
+                        localFiles.set(path, content);
+                        if (opts?.mtime !== undefined) {
+                            statMtimes.set(path, opts.mtime);
+                        }
+                    }
+                )
+            } as unknown as DataAdapter;
+
+            const vault: Vault = {
+                adapter,
+                configDir: TEST_CONFIG_DIR
+            } as unknown as Vault;
+            const stateStore: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            stateStore.upsertRecord({
+                etag: "dir-etag-old",
+                isDirectory: true,
+                lastSyncTime: t1,
+                localMtime: t1,
+                path: "Dir",
+                remoteMtime: t1,
+                size: 0
+            });
+            for (const path of localFiles.keys()) {
+                stateStore.upsertRecord({
+                    etag: "base-etag",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path,
+                    remoteMtime: t1,
+                    size: 4
+                });
+            }
+
+            stateStore.setRemoteTarget("https://c/dav/V");
+            storedStateJson = JSON.stringify({
+                records: stateStore.getAll(),
+                remoteTarget: "https://c/dav/V",
+                version: 1
+            });
+
+            const statRemoteSpy = vi.fn(
+                async (path: string): Promise<RemoteItem | null> => {
+                    if (path === "Dir") {
+                        return {
+                            etag: "dir-etag-fresh",
+                            href: "/remote.php/dav/files/u/V/Dir/",
+                            isDirectory: true,
+                            mtime: t2,
+                            path: "Dir",
+                            size: 0
+                        };
+                    }
+                    const buf: ArrayBuffer | undefined = remoteFiles.get(path);
+                    if (buf === undefined) {
+                        return null;
+                    }
+                    return {
+                        etag: "remote-etag",
+                        href: `/remote.php/dav/files/u/V/${path}`,
+                        isDirectory: false,
+                        mtime: t2,
+                        path,
+                        size: buf.byteLength
+                    };
+                }
+            );
+            const client: WebDavClient = {
+                downloadFileWithMetadata: vi.fn(
+                    async (path: string) => {
+                        const buf: ArrayBuffer | undefined =
+                            remoteFiles.get(path);
+                        if (buf === undefined) {
+                            throw new Error(`Missing remote file: ${path}`);
+                        }
+                        return {
+                            content: buf,
+                            etag: "remote-etag",
+                            mtime: t2
+                        };
+                    }
+                ),
+                ensureDirectoryPath: vi.fn().mockResolvedValue(undefined),
+                ensureRemoteBaseDir: vi.fn().mockResolvedValue(undefined),
+                getRemoteTarget: vi.fn().mockReturnValue("https://c/dav/V"),
+                getRemoteTargetKey: vi.fn().mockReturnValue("https://c/dav/V"),
+                statRemote: statRemoteSpy,
+                uploadFile: vi.fn(
+                    async (path: string, content: ArrayBuffer) => {
+                        if (options.uploadError !== undefined) {
+                            throw options.uploadError;
+                        }
+                        uploadedCalls.push({
+                            content: decode(content),
+                            path
+                        });
+                        remoteFiles.set(path, content);
+                        return {
+                            etag: "uploaded-etag",
+                            href: `/remote.php/dav/files/u/V/${path}`,
+                            isDirectory: false,
+                            mtime: t2 + 5000,
+                            path,
+                            size: content.byteLength
+                        };
+                    }
+                )
+            } as unknown as WebDavClient;
+
+            const settings: VaultDavSettings = {
+                appPasswordSecret: "s",
+                chunkSizeMB: 10,
+                chunkingThresholdMB: 90,
+                conflictStrategy: "interactive",
+                enableRealtimeSync: false,
+                ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
+                realtimeDebounceSeconds: 5,
+                remoteBaseDir: "V",
+                syncInterval: 0,
+                syncLogRetentionDays: 30,
+                url: "https://cloud.example.com",
+                username: "u"
+            };
+
+            const engine: SyncEngine = new SyncEngine(
+                vault,
+                client,
+                stateStore,
+                settings,
+                null,
+                (p: string): void => {
+                    mutatedPaths.push(p);
+                },
+                null,
+                resolver
+            );
+            const localItems: LocalItem[] = [
+                makeLocal("Dir", t1, 0, true),
+                ...Array.from(localFiles.entries()).map(
+                    ([path, buf]): LocalItem => makeLocal(path, t2, buf.byteLength)
+                )
+            ];
+            const remoteItems: RemoteItem[] = [
+                makeRemote("Dir", t1, 0, "dir-etag-new", true),
+                ...Array.from(remoteFiles.entries()).map(
+                    ([path, buf]): RemoteItem =>
+                        makeRemote(path, t2, buf.byteLength, "remote-etag")
+                )
+            ];
+            const plan: SyncPlan = {
+                actions: Array.from(localFiles.keys()).map(
+                    (path): SyncAction => ({
+                        depth: util.getPathDepth(path),
+                        isDirectory: false,
+                        path,
+                        type: "conflict"
+                    })
+                ),
+                timestamp: t2 + 1000,
+                warnings: []
+            };
+            return {
+                adapter,
+                client,
+                engine,
+                localFiles,
+                localItems,
+                mutatedPaths,
+                plan,
+                remoteFiles,
+                remoteItems,
+                statRemoteSpy,
+                stateStore,
+                uploadedCalls
+            };
+        };
+
+        // 1. Identical content skips interactive handler
+        {
+            const resolver = vi.fn(
+                async (): Promise<ConflictResolutionDecision> => ({
+                    choice: "keep_local"
+                })
+            );
+            const fx = buildFixture(resolver, {
+                localFiles: { "Dir/note.md": "same content" },
+                remoteFiles: { "Dir/note.md": "same content" }
+            });
+            const res: SyncResult = await fx.engine.executePlan(
+                fx.plan,
+                fx.localItems,
+                fx.remoteItems
+            );
+            expect(resolver).not.toHaveBeenCalled();
+            expect(res.summary.conflictsIdentical).toBe(1);
+            expect(res.summary.conflictsInteractive).toBe(0);
+        }
+
+        // 2. Null handler falls back losslessly to keep_both
+        {
+            const fx = buildFixture(null);
+            const res: SyncResult = await fx.engine.executePlan(
+                fx.plan,
+                fx.localItems,
+                fx.remoteItems
+            );
+            expect(res.summary.conflictsKeepBoth).toBe(1);
+            expect(res.summary.conflictsInteractive).toBe(0);
+            expect(res.events[0]?.resolution).toBe("keep_both");
+            expect(res.events[0]?.conflictCopyPath).toBeDefined();
+        }
+
+        // 3. keep_local uploads local, updates state, taints Dir, increments conflictsInteractive
+        {
+            const resolver = vi.fn(
+                async (
+                    ctx: ConflictModalContext
+                ): Promise<ConflictResolutionDecision> => {
+                    expect(ctx.path).toBe("Dir/note.md");
+                    expect(decode(ctx.localContent)).toBe("local text");
+                    expect(decode(ctx.remoteContent)).toBe("remote text");
+                    return { choice: "keep_local" };
+                }
+            );
+            const fx = buildFixture(resolver);
+            const res: SyncResult = await fx.engine.executePlan(
+                fx.plan,
+                fx.localItems,
+                fx.remoteItems
+            );
+            expect(resolver).toHaveBeenCalledTimes(1);
+            expect(res.summary.conflictsInteractive).toBe(1);
+            expect(res.events[0]?.resolution).toBe("interactive_local");
+            expect(fx.uploadedCalls).toEqual([
+                { content: "local text", path: "Dir/note.md" }
+            ]);
+            expect(fx.stateStore.getRecord("Dir/note.md")?.etag).toBe(
+                "uploaded-etag"
+            );
+            // Dir was tainted -> stored folder ETag cleared for next walk refresh
+            expect(fx.stateStore.getRecord("Dir")?.etag).toBe("");
+        }
+
+        // 4. keep_remote writes remote locally, notifies echo suppression, does NOT taint Dir
+        {
+            const fx = buildFixture(async () => ({ choice: "keep_remote" }));
+            const res: SyncResult = await fx.engine.executePlan(
+                fx.plan,
+                fx.localItems,
+                fx.remoteItems
+            );
+            expect(res.summary.conflictsInteractive).toBe(1);
+            expect(res.summary.bytesUploaded).toBe(0);
+            expect(res.events[0]?.resolution).toBe("interactive_remote");
+            expect(decode(fx.localFiles.get("Dir/note.md") as ArrayBuffer)).toBe(
+                "remote text"
+            );
+            expect(fx.mutatedPaths).toContain("Dir/note.md");
+            expect(fx.uploadedCalls).toHaveLength(0);
+            expect(fx.stateStore.getRecord("Dir")?.etag).toBe("dir-etag-new");
+        }
+
+        // 5. merge writes locally FIRST, notifies echo suppression, uploads merged, taints Dir
+        {
+            const mergedBuf: ArrayBuffer = encode("merged final content");
+            const fx = buildFixture(async () => ({
+                choice: "merge",
+                mergedContent: mergedBuf
+            }));
+            const res: SyncResult = await fx.engine.executePlan(
+                fx.plan,
+                fx.localItems,
+                fx.remoteItems
+            );
+            expect(res.summary.conflictsInteractive).toBe(1);
+            expect(res.events[0]?.resolution).toBe("interactive_merged");
+            expect(decode(fx.localFiles.get("Dir/note.md") as ArrayBuffer)).toBe(
+                "merged final content"
+            );
+            expect(fx.mutatedPaths).toContain("Dir/note.md");
+            expect(fx.uploadedCalls).toEqual([
+                { content: "merged final content", path: "Dir/note.md" }
+            ]);
+            expect(fx.stateStore.getRecord("Dir")?.etag).toBe("");
+            expect(fx.stateStore.getRecord("Dir/note.md")?.size).toBe(
+                mergedBuf.byteLength
+            );
+        }
+
+        // 5b. merge preserves local merged file if upload fails
+        {
+            const mergedBuf: ArrayBuffer = encode("saved before upload fail");
+            const fx = buildFixture(
+                async () => ({ choice: "merge", mergedContent: mergedBuf }),
+                { uploadError: new Error("HTTP 503") }
+            );
+            const res: SyncResult = await fx.engine.executePlan(
+                fx.plan,
+                fx.localItems,
+                fx.remoteItems
+            );
+            expect(res.errors).toHaveLength(1);
+            expect(decode(fx.localFiles.get("Dir/note.md") as ArrayBuffer)).toBe(
+                "saved before upload fail"
+            );
+            expect(fx.mutatedPaths).toContain("Dir/note.md");
+        }
+
+        // 6. keep_both falls through to conflict copy flow
+        {
+            const fx = buildFixture(async () => ({ choice: "keep_both" }));
+            const res: SyncResult = await fx.engine.executePlan(
+                fx.plan,
+                fx.localItems,
+                fx.remoteItems
+            );
+            expect(res.summary.conflictsKeepBoth).toBe(1);
+            expect(res.summary.conflictsInteractive).toBe(0);
+            expect(res.events[0]?.resolution).toBe("keep_both");
+        }
+
+        // 7. Rejects missing/invalid mergedContent, oversized mergedContent, and malformed choice
+        {
+            const missingFx = buildFixture(async () => ({ choice: "merge" }));
+            const missingRes: SyncResult = await missingFx.engine.executePlan(
+                missingFx.plan,
+                missingFx.localItems,
+                missingFx.remoteItems
+            );
+            expect(missingRes.errors[0]).toContain("ArrayBuffer");
+
+            const hugeBuf: ArrayBuffer = new ArrayBuffer(1);
+            Object.defineProperty(hugeBuf, "byteLength", {
+                value: 1024 * 1024 * 1024 + 1
+            });
+            const hugeFx = buildFixture(async () => ({
+                choice: "merge",
+                mergedContent: hugeBuf
+            }));
+            const hugeRes: SyncResult = await hugeFx.engine.executePlan(
+                hugeFx.plan,
+                hugeFx.localItems,
+                hugeFx.remoteItems
+            );
+            expect(hugeRes.errors[0]).toContain("exceeds");
+
+            const badChoiceFx = buildFixture(
+                async () =>
+                    ({
+                        choice: "bogus"
+                    }) as unknown as ConflictResolutionDecision
+            );
+            const badChoiceRes: SyncResult = await badChoiceFx.engine.executePlan(
+                badChoiceFx.plan,
+                badChoiceFx.localItems,
+                badChoiceFx.remoteItems
+            );
+            expect(badChoiceRes.errors[0]).toContain("Unsupported");
+        }
+
+        // 8. Serializes concurrent prompts (max 1 active at once) and does not poison queue on error
+        {
+            let activePrompts: number = 0;
+            let maxActivePrompts: number = 0;
+            let callCount: number = 0;
+            const fx = buildFixture(
+                async (
+                    ctx: ConflictModalContext
+                ): Promise<ConflictResolutionDecision> => {
+                    activePrompts += 1;
+                    maxActivePrompts = Math.max(maxActivePrompts, activePrompts);
+                    callCount += 1;
+                    await new Promise<void>((resolve) =>
+                        window.setTimeout(resolve, 10)
+                    );
+                    activePrompts -= 1;
+                    if (ctx.path === "Dir/a.md") {
+                        throw new Error("Modal error");
+                    }
+                    return { choice: "keep_local" };
+                },
+                {
+                    localFiles: {
+                        "Dir/a.md": "local-a",
+                        "Dir/b.md": "local-b",
+                        "Dir/c.md": "local-c"
+                    },
+                    remoteFiles: {
+                        "Dir/a.md": "remote-a",
+                        "Dir/b.md": "remote-b",
+                        "Dir/c.md": "remote-c"
+                    }
+                }
+            );
+            const res: SyncResult = await fx.engine.executePlan(
+                fx.plan,
+                fx.localItems,
+                fx.remoteItems
+            );
+            expect(callCount).toBe(3);
+            expect(maxActivePrompts).toBe(1);
+            expect(res.errors).toHaveLength(1);
+            expect(res.summary.conflictsInteractive).toBe(2);
+        }
+
+        // 9. AbortSignal mid-prompt cancels cleanly without writing files or invoking queued prompts
+        {
+            const controller: AbortController = new AbortController();
+            const promptedPaths: string[] = [];
+            const fx = buildFixture(
+                async (
+                    ctx: ConflictModalContext
+                ): Promise<ConflictResolutionDecision> => {
+                    promptedPaths.push(ctx.path);
+                    controller.abort();
+                    return { choice: "keep_remote" };
+                },
+                {
+                    localFiles: {
+                        "Dir/a.md": "local-a",
+                        "Dir/b.md": "local-b"
+                    },
+                    remoteFiles: {
+                        "Dir/a.md": "remote-a",
+                        "Dir/b.md": "remote-b"
+                    }
+                }
+            );
+            const res: SyncResult = await fx.engine.executePlan(
+                fx.plan,
+                fx.localItems,
+                fx.remoteItems,
+                [],
+                controller.signal
+            );
+            expect(res.cancelled).toBe(true);
+            expect(promptedPaths).toHaveLength(1);
+            expect(fx.mutatedPaths).toHaveLength(0);
+            expect(fx.uploadedCalls).toHaveLength(0);
+        }
+
+        // 10. Targeted sync interactive conflict accounting and tainting
+        {
+            const fx = buildFixture(async () => ({ choice: "keep_local" }));
+            const res: SyncResult = await fx.engine.runTargetedSync([
+                {
+                    isDirectory: false,
+                    path: "Dir/note.md",
+                    timestamp: t2,
+                    type: "modify"
+                }
+            ]);
+            expect(res.summary.conflictsInteractive).toBe(1);
+            expect(res.events[0]?.resolution).toBe("interactive_local");
+            expect(fx.stateStore.getRecord("Dir")?.etag).toBe("");
+        }
+
+        {
+            const fx = buildFixture(async () => ({ choice: "keep_remote" }));
+            const res: SyncResult = await fx.engine.runTargetedSync([
+                {
+                    isDirectory: false,
+                    path: "Dir/note.md",
+                    timestamp: t2,
+                    type: "modify"
+                }
+            ]);
+            expect(res.summary.conflictsInteractive).toBe(1);
+            expect(res.events[0]?.resolution).toBe("interactive_remote");
+            expect(fx.stateStore.getRecord("Dir")?.etag).toBe("dir-etag-old");
         }
     });
 });

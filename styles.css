@@ -481,6 +481,193 @@
     margin-top: var(--size-4-1);
 }
 
+.vaultdav-conflict-modal-shell {
+    width: min(92vw, 820px);
+    max-width: 92vw;
+}
+
+.vaultdav-conflict-modal {
+    container-type: inline-size;
+    display: flex;
+    flex-direction: column;
+    gap: var(--size-4-2);
+    min-width: 0;
+}
+
+.vaultdav-conflict-meta {
+    display: flex;
+    flex-direction: column;
+    gap: var(--size-4-2);
+    min-width: 0;
+}
+
+.vaultdav-conflict-path {
+    font-family: var(--font-monospace);
+    font-size: var(--font-ui-smaller);
+    color: var(--text-normal);
+    text-align: start;
+    word-break: break-all;
+}
+
+.vaultdav-conflict-meta-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--size-4-2);
+    min-width: 0;
+}
+
+.vaultdav-conflict-meta-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--size-2-1);
+    min-width: 0;
+    padding: var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-secondary);
+}
+
+.vaultdav-conflict-meta-label {
+    font-size: var(--font-ui-smaller);
+    font-weight: var(--font-semibold);
+    color: var(--text-normal);
+    text-align: start;
+}
+
+.vaultdav-conflict-meta-detail {
+    font-size: var(--font-ui-smaller);
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    text-align: start;
+    overflow-wrap: break-word;
+}
+
+.vaultdav-conflict-section-label {
+    font-size: var(--font-ui-smaller);
+    font-weight: var(--font-semibold);
+    color: var(--text-normal);
+    text-align: start;
+}
+
+.vaultdav-conflict-diff {
+    display: flex;
+    flex-direction: column;
+    max-height: 240px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    min-width: 0;
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-primary);
+    font-family: var(--font-monospace);
+    font-size: var(--font-ui-smaller);
+}
+
+.vaultdav-conflict-diff-line {
+    display: grid;
+    grid-template-columns: 3.5ch 3.5ch 2ch minmax(0, 1fr);
+    gap: var(--size-4-1);
+    align-items: start;
+    min-width: 0;
+    padding: var(--size-2-1) var(--size-4-2);
+    border-inline-start: 3px solid transparent;
+    color: var(--text-normal);
+}
+
+.vaultdav-conflict-diff-line.is-add {
+    border-inline-start: 3px solid var(--text-success);
+    background-color: var(--background-secondary);
+}
+
+.vaultdav-conflict-diff-line.is-remove {
+    border-inline-start: 3px solid var(--text-error);
+    background-color: var(--background-secondary);
+}
+
+.vaultdav-conflict-diff-line.is-context {
+    border-inline-start: 3px solid transparent;
+}
+
+.vaultdav-conflict-line-num {
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    text-align: end;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+.vaultdav-conflict-line-marker {
+    color: var(--text-muted);
+    text-align: center;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+.vaultdav-conflict-diff-line.is-add .vaultdav-conflict-line-marker {
+    color: var(--text-success);
+}
+
+.vaultdav-conflict-diff-line.is-remove .vaultdav-conflict-line-marker {
+    color: var(--text-error);
+}
+
+.vaultdav-conflict-line-text {
+    min-width: 0;
+    text-align: start;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+}
+
+.vaultdav-conflict-editor {
+    width: 100%;
+    min-width: 0;
+    min-height: 160px;
+    max-height: 320px;
+    padding: var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-primary);
+    color: var(--text-normal);
+    font-family: var(--font-monospace);
+    font-size: var(--font-ui-smaller);
+    text-align: start;
+    resize: vertical;
+    overscroll-behavior: contain;
+}
+
+.vaultdav-conflict-notice {
+    margin: 0;
+    padding: var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-secondary);
+    font-size: var(--font-ui-smaller);
+    color: var(--text-muted);
+    text-align: start;
+    overflow-wrap: break-word;
+}
+
+.vaultdav-conflict-actions {
+    border-top: var(--border-width) solid var(--background-modifier-border);
+    padding-top: var(--size-4-3);
+    margin-top: var(--size-4-1);
+}
+
+.vaultdav-conflict-actions .setting-item-info {
+    display: none;
+}
+
+.vaultdav-conflict-actions .setting-item-control {
+    flex-wrap: wrap;
+    gap: var(--size-4-2);
+}
+
+@container (min-width: 480px) {
+    .vaultdav-conflict-meta-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
 @container (min-width: 680px) {
     .vaultdav-log-workspace-grid {
         grid-template-columns: minmax(250px, 320px) minmax(0, 1fr);
@@ -508,7 +695,8 @@
         padding-inline-start: calc(var(--size-4-2) - 3px + var(--border-width));
     }
 
-    .vaultdav-safety-actions button {
+    .vaultdav-safety-actions button,
+    .vaultdav-conflict-actions button {
         min-height: 36px;
     }
 }

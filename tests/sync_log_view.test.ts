@@ -1,4 +1,4 @@
-import type { App, TFile } from "obsidian";
+import type { App, TFile, WorkspaceLeaf } from "obsidian";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
 import type VaultDavPlugin from "../src/main";
@@ -1846,5 +1846,93 @@ describe("SyncLogView and formatting helpers", () => {
         expect(eventSearchEl?.getAttribute("aria-label")).toBe(
             "Filter by file path"
         );
+    });
+
+    it("renders interactive conflict labels, includes interactive count in Markdown summary, and computes legacy transfer bytes for interactive resolutions", async () => {
+        const interactiveRun: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "conflict",
+                    path: "Notes/Local.md",
+                    resolution: "interactive_local",
+                    size: 128
+                },
+                {
+                    isDirectory: false,
+                    kind: "conflict",
+                    path: "Notes/Merged.md",
+                    resolution: "interactive_merged",
+                    size: 256
+                },
+                {
+                    isDirectory: false,
+                    kind: "conflict",
+                    path: "Notes/Remote.md",
+                    resolution: "interactive_remote",
+                    size: 512
+                }
+            ],
+            id: "run-interactive",
+            summary: {
+                ...createEmptyRunSummary(),
+                conflictsInteractive: 3,
+                conflictsResolved: 3
+            }
+        });
+
+        const totals = calculateTotalTransferBytes([interactiveRun]);
+        expect(totals).toEqual({ downloaded: 512, uploaded: 384 });
+
+        const markdown: string = formatRunSummaryMarkdown(interactiveRun, []);
+        expect(markdown).toContain(
+            "- Conflicts: 3 (keep both: 0, newest wins: 0, interactive: 3, identical: 0)"
+        );
+        expect(markdown).toContain(
+            "- [Conflict] Notes/Local.md (Kept local version) [128 B]"
+        );
+        expect(markdown).toContain(
+            "- [Conflict] Notes/Merged.md (Saved merged version) [256 B]"
+        );
+        expect(markdown).toContain(
+            "- [Conflict] Notes/Remote.md (Kept remote version) [512 B]"
+        );
+
+        const plugin: VaultDavPlugin = {
+            app: {
+                vault: {
+                    adapter: {
+                        exists: vi.fn().mockResolvedValue(false)
+                    },
+                    configDir: ".obsidian",
+                    getAbstractFileByPath: vi.fn().mockReturnValue(null),
+                    getFiles: vi.fn().mockReturnValue([])
+                },
+                workspace: {
+                    getLeaf: vi.fn(),
+                    openLinkText: vi.fn().mockResolvedValue(undefined)
+                }
+            },
+            cancelActiveSync: vi.fn(),
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: vi.fn().mockReturnValue([interactiveRun]),
+            isCancellingSync: vi.fn().mockReturnValue(false),
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue([interactiveRun]),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const leaf: WorkspaceLeaf = new MockWorkspaceLeaf(
+            plugin.app
+        ) as unknown as WorkspaceLeaf;
+        const view: SyncLogView = new SyncLogView(leaf, plugin);
+        await view.onOpen();
+
+        const detailsText: string =
+            view.contentEl.querySelector(".vaultdav-log-details-section")
+                ?.textContent ?? "";
+        expect(detailsText).toContain("Kept local version");
+        expect(detailsText).toContain("Saved merged version");
+        expect(detailsText).toContain("Kept remote version");
     });
 });

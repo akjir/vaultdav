@@ -60,6 +60,9 @@ const CONFLICT_RESOLUTION_LABELS: Readonly<
     Record<ConflictResolutionMode, string>
 > = Object.freeze({
     identical: "Local and remote contents matched (no copy created)",
+    interactive_local: "Kept local version",
+    interactive_merged: "Saved merged version",
+    interactive_remote: "Kept remote version",
     keep_both: "Conflict copy created",
     newest_wins_local: "Local version overwrote remote",
     newest_wins_remote: "Remote version overwrote local"
@@ -428,6 +431,9 @@ export function formatRunSummaryMarkdown(
         const conflictsIdentical: number = toSafeCount(
             summary.conflictsIdentical
         );
+        const conflictsInteractive: number = toSafeCount(
+            summary.conflictsInteractive
+        );
         const deletedLocal: number = toSafeCount(summary.deletedLocal);
         const deletedLocalDirs: number = toSafeCount(summary.deletedLocalDirs);
         const deletedRemote: number = toSafeCount(summary.deletedRemote);
@@ -455,7 +461,7 @@ export function formatRunSummaryMarkdown(
             `- Duration: ${formatDuration(run.durationMs)}`,
             `- Uploaded: ${uploadedCount} (${util.formatByteSize(bytes.uploaded)})`,
             `- Downloaded: ${downloadedCount} (${util.formatByteSize(bytes.downloaded)})`,
-            `- Conflicts: ${conflictsResolved} (keep both: ${conflictsKeepBoth}, newest wins: ${conflictsNewestWins}, identical: ${conflictsIdentical})`,
+            `- Conflicts: ${conflictsResolved} (keep both: ${conflictsKeepBoth}, newest wins: ${conflictsNewestWins}, interactive: ${conflictsInteractive}, identical: ${conflictsIdentical})`,
             `- Deleted: ${totalDeleted} (local files: ${deletedLocal}, remote files: ${deletedRemote}, local folders: ${deletedLocalDirs}, remote folders: ${deletedRemoteDirs})`,
             `- Folders created: ${totalDirsCreated}`,
             `- Warnings: ${warningsCount}`,
@@ -901,12 +907,15 @@ function resolveRunTransferBytes(run: SyncRunRecord): TransferByteTotals {
                 fallbackDown = addSafeBytes(fallbackDown, event.size);
             } else if (event.kind === "conflict") {
                 if (
+                    event.resolution === "interactive_local" ||
+                    event.resolution === "interactive_merged" ||
                     event.resolution === "keep_both" ||
                     event.resolution === "newest_wins_local"
                 ) {
                     fallbackUp = addSafeBytes(fallbackUp, event.size);
                 } else if (
                     event.resolution === "identical" ||
+                    event.resolution === "interactive_remote" ||
                     event.resolution === "newest_wins_remote"
                 ) {
                     fallbackDown = addSafeBytes(fallbackDown, event.size);

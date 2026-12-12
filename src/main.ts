@@ -17,6 +17,7 @@ import {
     sanitizeAppPassword,
     sanitizeChunkingThresholdMB,
     sanitizeChunkSizeMB,
+    sanitizeConflictStrategy,
     sanitizeEnableRealtimeSync,
     sanitizeIgnorePatterns,
     sanitizeMassDeleteFileThreshold,
@@ -36,6 +37,9 @@ import { SyncStateStore } from "./sync/state";
 import { VaultWatcher } from "./sync/watcher";
 import {
     type CompiledIgnoreRule,
+    type ConflictModalContext,
+    type ConflictResolutionDecision,
+    type ConflictResolutionHandler,
     type ConflictStrategy,
     isSyncCancelledError,
     type MassDeletionConfirmHandler,
@@ -49,6 +53,7 @@ import {
     type VaultDavSettings,
     type WebDavClientConfig
 } from "./types";
+import { resolveConflictModal } from "./ui/conflict_modal";
 import { confirmMassDeletionModal } from "./ui/safety_modal";
 import { SYNC_LOG_VIEW_TYPE, SyncLogView } from "./ui/sync_log_view";
 import { util } from "./utilities";
@@ -323,6 +328,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         );
         return {
             ...this.settings,
+            conflictStrategy: sanitizeConflictStrategy(
+                this.settings.conflictStrategy
+            ),
             ignorePatterns: sanitizeIgnorePatterns(this.settings.ignorePatterns),
             massDeleteFileThreshold: sanitizeMassDeleteFileThreshold(
                 this.settings.massDeleteFileThreshold
@@ -388,11 +396,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         const chunkingThresholdMB: number = sanitizeChunkingThresholdMB(
             record.chunkingThresholdMB
         );
-        const conflictStrategy: ConflictStrategy =
-            record.conflictStrategy === "newest_wins" ||
-            record.conflictStrategy === "keep_both"
-                ? record.conflictStrategy
-                : DEFAULT_SETTINGS.conflictStrategy;
+        const conflictStrategy: ConflictStrategy = sanitizeConflictStrategy(
+            record.conflictStrategy
+        );
         const enableRealtimeSync: boolean = sanitizeEnableRealtimeSync(
             record.enableRealtimeSync
         );
@@ -684,7 +690,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             appPasswordSecret: sanitizeSecretId(this.settings.appPasswordSecret),
             chunkSizeMB: this.settings.chunkSizeMB,
             chunkingThresholdMB: this.settings.chunkingThresholdMB,
-            conflictStrategy: this.settings.conflictStrategy,
+            conflictStrategy: sanitizeConflictStrategy(
+                this.settings.conflictStrategy
+            ),
             enableRealtimeSync: this.settings.enableRealtimeSync,
             ignorePatterns: sanitizeIgnorePatterns(
                 this.settings.ignorePatterns
@@ -957,6 +965,14 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                       ): Promise<boolean> =>
                           confirmMassDeletionModal(this.app, summary, signal)
                     : null;
+            const resolveConflictInteractive: ConflictResolutionHandler | null =
+                trigger === "manual"
+                    ? (
+                          context: ConflictModalContext,
+                          signal?: AbortSignal
+                      ): Promise<ConflictResolutionDecision> =>
+                          resolveConflictModal(this.app, context, signal)
+                    : null;
             const engine: SyncEngine = new SyncEngine(
                 this.app.vault,
                 client,
@@ -966,7 +982,8 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 (mutatedPath: string): void => {
                     this.realtimeWatcher?.suppressLocalMutation(mutatedPath);
                 },
-                confirmMassDeletion
+                confirmMassDeletion,
+                resolveConflictInteractive
             );
 
             log.notify("Starting synchronization...");
@@ -1203,6 +1220,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 (mutatedPath: string): void => {
                     this.realtimeWatcher?.suppressLocalMutation(mutatedPath);
                 },
+                null,
                 null
             );
 

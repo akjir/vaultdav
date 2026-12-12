@@ -63,6 +63,9 @@ const VALID_EVENT_KINDS: ReadonlySet<string> = new Set<SyncEventKind>([
 ]);
 const VALID_RESOLUTIONS: ReadonlySet<string> = new Set<ConflictResolutionMode>([
     "identical",
+    "interactive_local",
+    "interactive_merged",
+    "interactive_remote",
     "keep_both",
     "newest_wins_local",
     "newest_wins_remote"
@@ -193,6 +196,7 @@ function cloneRunSummary(summary: SyncRunSummary): SyncRunSummary {
         bytesDownloaded: summary.bytesDownloaded,
         bytesUploaded: summary.bytesUploaded,
         conflictsIdentical: summary.conflictsIdentical,
+        conflictsInteractive: summary.conflictsInteractive,
         conflictsKeepBoth: summary.conflictsKeepBoth,
         conflictsNewestWins: summary.conflictsNewestWins,
         conflictsResolved: summary.conflictsResolved,
@@ -214,6 +218,7 @@ export function createEmptyRunSummary(): SyncRunSummary {
         bytesDownloaded: 0,
         bytesUploaded: 0,
         conflictsIdentical: 0,
+        conflictsInteractive: 0,
         conflictsKeepBoth: 0,
         conflictsNewestWins: 0,
         conflictsResolved: 0,
@@ -698,6 +703,8 @@ function sanitizeRunRecord(raw: unknown): SyncRunRecord | null {
                 } else if (rawKind === "conflict") {
                     const rawRes: unknown = item.resolution;
                     if (
+                        rawRes === "interactive_local" ||
+                        rawRes === "interactive_merged" ||
                         rawRes === "keep_both" ||
                         rawRes === "newest_wins_local"
                     ) {
@@ -707,6 +714,7 @@ function sanitizeRunRecord(raw: unknown): SyncRunRecord | null {
                         );
                     } else if (
                         rawRes === "identical" ||
+                        rawRes === "interactive_remote" ||
                         rawRes === "newest_wins_remote"
                     ) {
                         legacyBytesDownloaded = clampSafeNonNegativeAdd(
@@ -799,6 +807,7 @@ function sanitizeRunSummary(raw: unknown): SyncRunSummary {
         bytesDownloaded: sanitizeNonNegativeInt(raw.bytesDownloaded),
         bytesUploaded: sanitizeNonNegativeInt(raw.bytesUploaded),
         conflictsIdentical: sanitizeNonNegativeInt(raw.conflictsIdentical),
+        conflictsInteractive: sanitizeNonNegativeInt(raw.conflictsInteractive),
         conflictsKeepBoth: sanitizeNonNegativeInt(raw.conflictsKeepBoth),
         conflictsNewestWins: sanitizeNonNegativeInt(raw.conflictsNewestWins),
         conflictsResolved: sanitizeNonNegativeInt(raw.conflictsResolved),

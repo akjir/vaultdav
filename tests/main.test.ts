@@ -2564,4 +2564,350 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             );
         }
     });
+
+    it("persists interactive conflictStrategy and opens ConflictResolutionModal only on manual sync while auto and targeted syncs fall back to keep_both", async () => {
+        const t1: number = 1700000000000;
+        const t2: number = 1700000060000;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/ObsidianVault";
+        const encode = (text: string): ArrayBuffer => {
+            const bytes: Uint8Array = new TextEncoder().encode(text);
+            const buf: ArrayBuffer = new ArrayBuffer(bytes.byteLength);
+            new Uint8Array(buf).set(bytes);
+            return buf;
+        };
+        const decode = (buf: ArrayBuffer): string =>
+            new TextDecoder("utf-8").decode(new Uint8Array(buf));
+
+        // 1. loadSettings() and saveSettings() preserve "interactive" and sanitize invalid values
+        {
+            const { plugin } = createTestPlugin();
+            const saveDataSpy = vi
+                .spyOn(plugin, "saveData")
+                .mockResolvedValue(undefined);
+            vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+                conflictStrategy: "interactive"
+            });
+            await plugin.loadSettings();
+            expect(plugin.settings.conflictStrategy).toBe("interactive");
+            await plugin.saveSettings();
+            expect(saveDataSpy).toHaveBeenLastCalledWith(
+                expect.objectContaining({ conflictStrategy: "interactive" })
+            );
+
+            // Runtime corrupted value sanitized before saveData
+            (
+                plugin.settings as unknown as { conflictStrategy: string }
+            ).conflictStrategy = "corrupted_mode";
+            await plugin.saveSettings();
+            expect(saveDataSpy).toHaveBeenLastCalledWith(
+                expect.objectContaining({ conflictStrategy: "keep_both" })
+            );
+        }
+
+        const createConflictFixture = async () => {
+            const { app, plugin, secretStorage } = createTestPlugin();
+            secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+            const localFiles: Map<string, ArrayBuffer> = new Map<
+                string,
+                ArrayBuffer
+            >([["Notes/Doc.md", encode("shared\nlocal edit\nend")]]);
+            let stateJson: string = JSON.stringify({
+                records: {
+                    Notes: {
+                        etag: "dir-etag",
+                        isDirectory: true,
+                        lastSyncTime: t1,
+                        localMtime: t1,
+                        path: "Notes",
+                        remoteMtime: t1,
+                        size: 0
+                    },
+                    "Notes/Doc.md": {
+                        etag: "base-etag",
+                        isDirectory: false,
+                        lastSyncTime: t1,
+                        localMtime: t1,
+                        path: "Notes/Doc.md",
+                        remoteMtime: t1,
+                        size: 10
+                    }
+                },
+                remoteTarget: targetUrl,
+                version: 1
+            });
+            const adapter = app.vault.adapter as unknown as {
+                exists: (path: string) => Promise<boolean>;
+                list: (
+                    path: string
+                ) => Promise<{ files: string[]; folders: string[] }>;
+                mkdir: (path: string) => Promise<void>;
+                read: (path: string) => Promise<string>;
+                readBinary: (path: string) => Promise<ArrayBuffer>;
+                stat: (
+                    path: string
+                ) => Promise<{
+                    ctime: number;
+                    mtime: number;
+                    size: number;
+                    type: "file";
+                } | null>;
+                write: (path: string, data: string) => Promise<void>;
+                writeBinary: (
+                    path: string,
+                    content: ArrayBuffer
+                ) => Promise<void>;
+            };
+            adapter.exists = async (path: string): Promise<boolean> =>
+                path.endsWith("sync-state.json") || localFiles.has(path);
+            adapter.list = async (): Promise<{
+                files: string[];
+                folders: string[];
+            }> => ({
+                files: Array.from(localFiles.keys()),
+                folders: ["Notes"]
+            });
+            adapter.mkdir = async (): Promise<void> => undefined;
+            adapter.read = async (path: string): Promise<string> =>
+                path.endsWith("sync-state.json") ? stateJson : "{}";
+            adapter.readBinary = async (path: string): Promise<ArrayBuffer> => {
+                const found: ArrayBuffer | undefined = localFiles.get(path);
+                if (found === undefined) {
+                    throw new Error(`Missing local file: ${path}`);
+                }
+                return found;
+            };
+            adapter.stat = async (path: string) => {
+                const found: ArrayBuffer | undefined = localFiles.get(path);
+                if (found === undefined) {
+                    return null;
+                }
+                return {
+                    ctime: t1,
+                    mtime: t2,
+                    size: found.byteLength,
+                    type: "file"
+                };
+            };
+            adapter.write = async (path: string, data: string): Promise<void> => {
+                if (path.endsWith("sync-state.json")) {
+                    stateJson = data;
+                }
+            };
+            adapter.writeBinary = async (
+                path: string,
+                content: ArrayBuffer
+            ): Promise<void> => {
+                localFiles.set(path, content);
+            };
+            vi.spyOn(plugin, "loadData").mockResolvedValue(
+                createConfiguredSettings({
+                    conflictStrategy: "interactive",
+                    enableRealtimeSync: true
+                })
+            );
+            await plugin.onload();
+            return { localFiles, plugin };
+        };
+
+        const remoteBuf: ArrayBuffer = encode("shared\nremote edit\nend");
+        const remoteItems: RemoteItem[] = [
+            {
+                etag: "dir-etag",
+                href: "/remote.php/dav/files/alice/ObsidianVault/Notes/",
+                isDirectory: true,
+                mtime: t1,
+                path: "Notes",
+                size: 0
+            },
+            {
+                etag: "remote-etag",
+                href: "/remote.php/dav/files/alice/ObsidianVault/Notes/Doc.md",
+                isDirectory: false,
+                mtime: t2,
+                path: "Notes/Doc.md",
+                size: remoteBuf.byteLength
+            }
+        ];
+        const localItems: LocalItem[] = [
+            {
+                ctime: t1,
+                isDirectory: true,
+                mtime: t1,
+                path: "Notes",
+                size: 0
+            },
+            {
+                ctime: t1,
+                isDirectory: false,
+                mtime: t2,
+                path: "Notes/Doc.md",
+                size: encode("shared\nlocal edit\nend").byteLength
+            }
+        ];
+        const uploadedPaths: string[] = [];
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        vi.spyOn(WebDavClient.prototype, "createDirectory").mockResolvedValue(
+            undefined
+        );
+        vi.spyOn(WebDavClient.prototype, "ensureRemoteBaseDir").mockResolvedValue(
+            undefined
+        );
+        vi.spyOn(WebDavClient.prototype, "walkRemote").mockResolvedValue(
+            remoteItems
+        );
+        vi.spyOn(WebDavClient.prototype, "statRemote").mockImplementation(
+            async (path: string): Promise<RemoteItem | null> =>
+                remoteItems.find(
+                    (item: RemoteItem): boolean => item.path === path
+                ) ?? null
+        );
+        vi.spyOn(
+            WebDavClient.prototype,
+            "downloadFileWithMetadata"
+        ).mockResolvedValue({
+            content: remoteBuf,
+            etag: "remote-etag",
+            mtime: t2
+        });
+        vi.spyOn(WebDavClient.prototype, "uploadFile").mockImplementation(
+            async (path: string, content: ArrayBuffer): Promise<RemoteItem> => {
+                uploadedPaths.push(path);
+                return {
+                    etag: "uploaded-etag",
+                    href: `/remote.php/dav/files/alice/ObsidianVault/${path}`,
+                    isDirectory: false,
+                    mtime: t2 + 1000,
+                    path,
+                    size: content.byteLength
+                };
+            }
+        );
+        vi.spyOn(SyncEngine.prototype, "walkLocal").mockResolvedValue(
+            localItems
+        );
+        const recordedRuns: SyncRunRecord[] = [];
+        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockImplementation(
+            async (run: SyncRunRecord): Promise<SyncRunRecord[]> => {
+                recordedRuns.push(run);
+                return [...recordedRuns];
+            }
+        );
+
+        // 2. Manual sync opens ConflictResolutionModal and saves merged result
+        {
+            const { localFiles, plugin } = await createConflictFixture();
+            MockModal.instances.length = 0;
+            MockSetting.instances.length = 0;
+            uploadedPaths.length = 0;
+            recordedRuns.length = 0;
+
+            const syncPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("manual");
+            await vi.waitFor(() => {
+                expect(MockModal.instances.length).toBe(1);
+            });
+            const modal: MockModal | undefined = MockModal.instances[0];
+            expect(modal?.title).toBe("Resolve conflict");
+            const editorEl: HTMLTextAreaElement | null =
+                modal?.contentEl.querySelector(
+                    "textarea.vaultdav-conflict-editor"
+                ) ?? null;
+            expect(editorEl).not.toBeNull();
+            if (editorEl !== null) {
+                editorEl.value = "shared\nmerged cleanly\nend";
+            }
+            const saveMergedBtn = MockSetting.instances[0]?.buttons[3];
+            expect(saveMergedBtn?.buttonEl.textContent).toBe("Save merged");
+            saveMergedBtn?.buttonEl.click();
+
+            const result: SyncResult | null = await syncPromise;
+            expect(result?.summary.conflictsInteractive).toBe(1);
+            expect(result?.events[0]?.resolution).toBe("interactive_merged");
+            expect(
+                decode(localFiles.get("Notes/Doc.md") as ArrayBuffer)
+            ).toBe("shared\nmerged cleanly\nend");
+            expect(uploadedPaths).toEqual(["Notes/Doc.md"]);
+            expect(recordedRuns[0]?.summary.conflictsInteractive).toBe(1);
+            plugin.onunload();
+        }
+
+        // 3. cancelActiveSync() and onunload() close an open ConflictResolutionModal
+        {
+            const { plugin } = await createConflictFixture();
+            MockModal.instances.length = 0;
+            MockSetting.instances.length = 0;
+            uploadedPaths.length = 0;
+
+            const syncPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("manual");
+            await vi.waitFor(() => {
+                expect(MockModal.instances.length).toBe(1);
+            });
+            const modal: MockModal | undefined = MockModal.instances[0];
+            expect(modal?.isOpen).toBe(true);
+            plugin.cancelActiveSync();
+
+            const result: SyncResult | null = await syncPromise;
+            expect(modal?.isOpen).toBe(false);
+            expect(result?.cancelled).toBe(true);
+            expect(uploadedPaths).toHaveLength(0);
+            plugin.onunload();
+        }
+
+        {
+            const { plugin } = await createConflictFixture();
+            MockModal.instances.length = 0;
+            MockSetting.instances.length = 0;
+
+            const syncPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("manual");
+            await vi.waitFor(() => {
+                expect(MockModal.instances.length).toBe(1);
+            });
+            const modal: MockModal | undefined = MockModal.instances[0];
+            plugin.onunload();
+
+            const result: SyncResult | null = await syncPromise;
+            expect(modal?.isOpen).toBe(false);
+            expect(result).toBeNull();
+        }
+
+        // 4. Auto sync passes null handler and resolves via lossless keep_both without opening modal
+        {
+            const { plugin } = await createConflictFixture();
+            MockModal.instances.length = 0;
+            MockSetting.instances.length = 0;
+            uploadedPaths.length = 0;
+
+            const result: SyncResult | null = await plugin.triggerSync("auto");
+            expect(MockModal.instances.length).toBe(0);
+            expect(result?.summary.conflictsKeepBoth).toBe(1);
+            expect(result?.summary.conflictsInteractive).toBe(0);
+            expect(result?.events[0]?.resolution).toBe("keep_both");
+            plugin.onunload();
+        }
+
+        // 5. Targeted real-time sync passes null handler and resolves via lossless keep_both without opening modal
+        {
+            const { plugin } = await createConflictFixture();
+            MockModal.instances.length = 0;
+            MockSetting.instances.length = 0;
+            uploadedPaths.length = 0;
+
+            const result: SyncResult | null = await plugin.triggerTargetedSync([
+                {
+                    isDirectory: false,
+                    path: "Notes/Doc.md",
+                    timestamp: t2,
+                    type: "modify"
+                }
+            ]);
+            expect(MockModal.instances.length).toBe(0);
+            expect(result?.summary.conflictsKeepBoth).toBe(1);
+            expect(result?.summary.conflictsInteractive).toBe(0);
+            expect(result?.events[0]?.resolution).toBe("keep_both");
+            plugin.onunload();
+        }
+    });
 });

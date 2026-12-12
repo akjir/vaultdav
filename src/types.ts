@@ -11,6 +11,16 @@ export interface CompiledIgnoreRule {
     readonly segments: ReadonlyArray<string>;
 }
 
+export interface ConflictModalContext {
+    localContent: ArrayBuffer;
+    localMtime: number;
+    localSize: number;
+    path: string;
+    remoteContent: ArrayBuffer;
+    remoteMtime: number;
+    remoteSize: number;
+}
+
 export interface ConflictOutcome {
     bytesDownloaded: number;
     bytesUploaded: number;
@@ -19,13 +29,32 @@ export interface ConflictOutcome {
     size: number;
 }
 
+export type ConflictResolutionChoice =
+    | "keep_both"
+    | "keep_local"
+    | "keep_remote"
+    | "merge";
+
+export interface ConflictResolutionDecision {
+    choice: ConflictResolutionChoice;
+    mergedContent?: ArrayBuffer;
+}
+
+export type ConflictResolutionHandler = (
+    context: ConflictModalContext,
+    signal?: AbortSignal
+) => Promise<ConflictResolutionDecision>;
+
 export type ConflictResolutionMode =
     | "identical"
+    | "interactive_local"
+    | "interactive_merged"
+    | "interactive_remote"
     | "keep_both"
     | "newest_wins_local"
     | "newest_wins_remote";
 
-export type ConflictStrategy = "keep_both" | "newest_wins";
+export type ConflictStrategy = "interactive" | "keep_both" | "newest_wins";
 
 export interface DownloadedFile {
     content: ArrayBuffer;
@@ -176,6 +205,7 @@ export interface SyncRunSummary {
     bytesDownloaded: number;
     bytesUploaded: number;
     conflictsIdentical: number;
+    conflictsInteractive: number;
     conflictsKeepBoth: number;
     conflictsNewestWins: number;
     conflictsResolved: number;

@@ -2,7 +2,10 @@ import type { DataWriteOptions, ListedFiles, Stat, Vault } from "obsidian";
 import { formatTransferProgress, log, redactSensitiveText } from "../log";
 import {
     type CompiledIgnoreRule,
+    type ConflictModalContext,
     type ConflictOutcome,
+    type ConflictResolutionDecision,
+    type ConflictResolutionHandler,
     type DownloadedFile,
     isSyncCancelledError,
     type LocalItem,
@@ -1312,9 +1315,11 @@ export class SyncEngine {
     private readonly client: WebDavClient;
     private readonly configDir: string;
     private readonly confirmMassDeletion: MassDeletionConfirmHandler | null;
+    private conflictPromptQueue: Promise<void> = Promise.resolve();
     private readonly onLocalMutation: ((path: string) => void) | null;
     private readonly planReservedConflictPaths: Set<string> = new Set<string>();
     private readonly progressReporter: ProgressReporter | null;
+    private readonly resolveConflictInteractive: ConflictResolutionHandler | null;
     private readonly settings: VaultDavSettings;
     private readonly stateStore: SyncStateStore;
     private readonly vault: Vault;
@@ -1326,7 +1331,8 @@ export class SyncEngine {
         settings: VaultDavSettings,
         progressReporter: ProgressReporter | null = null,
         onLocalMutation: ((path: string) => void) | null = null,
-        confirmMassDeletion: MassDeletionConfirmHandler | null = null
+        confirmMassDeletion: MassDeletionConfirmHandler | null = null,
+        resolveConflictInteractive: ConflictResolutionHandler | null = null
     ) {
         this.vault = vault;
         this.configDir =
@@ -1339,6 +1345,7 @@ export class SyncEngine {
         this.progressReporter = progressReporter;
         this.onLocalMutation = onLocalMutation;
         this.confirmMassDeletion = confirmMassDeletion;
+        this.resolveConflictInteractive = resolveConflictInteractive;
     }
 
     private buildTargetedDeletePlan(
@@ -1876,6 +1883,47 @@ export class SyncEngine {
             };
         }
 
+        if (
+            this.settings.conflictStrategy === "interactive" &&
+            this.resolveConflictInteractive !== null
+        ) {
+            const safeLocalMtime: number = util.toSecondPrecision(local.mtime);
+            const decision: ConflictResolutionDecision =
+                await this.promptInteractiveConflict(
+                    this.resolveConflictInteractive,
+                    {
+                        localContent: localBuffer,
+                        localMtime: safeLocalMtime,
+                        localSize: localBuffer.byteLength,
+                        path: normalizedPath,
+                        remoteContent: remoteBuffer,
+                        remoteMtime: effectiveRemoteMtime,
+                        remoteSize: remoteBuffer.byteLength
+                    },
+                    signal
+                );
+            const interactiveOutcome: ConflictOutcome | null =
+                await this.executeInteractiveConflictChoice(
+                    decision,
+                    normalizedPath,
+                    localReadPath,
+                    localBuffer,
+                    safeLocalMtime,
+                    remoteBuffer,
+                    effectiveRemoteEtag,
+                    effectiveRemoteMtime,
+                    remoteMap,
+                    now,
+                    fileIndex,
+                    totalFiles,
+                    remoteDirCasingByLower,
+                    signal
+                );
+            if (interactiveOutcome !== null) {
+                return interactiveOutcome;
+            }
+        }
+
         existingPaths.add(normalizedPath);
         existingLowerPaths?.add(normalizedPath.toLowerCase());
         const normalizedPlannedConflict: string =
@@ -2089,6 +2137,160 @@ export class SyncEngine {
             size: content.byteLength
         });
         return content.byteLength;
+    }
+
+    private async executeInteractiveConflictChoice(
+        decision: ConflictResolutionDecision,
+        normalizedPath: string,
+        localReadPath: string,
+        localBuffer: ArrayBuffer,
+        safeLocalMtime: number,
+        remoteBuffer: ArrayBuffer,
+        effectiveRemoteEtag: string,
+        effectiveRemoteMtime: number,
+        remoteMap: ReadonlyMap<string, RemoteItem>,
+        now: number,
+        fileIndex: number,
+        totalFiles: number,
+        remoteDirCasingByLower?: ReadonlyMap<string, string>,
+        signal?: AbortSignal
+    ): Promise<ConflictOutcome | null> {
+        switch (decision.choice) {
+            case "keep_local": {
+                const remoteUploadPath: string = resolveRemotePathCasing(
+                    normalizedPath,
+                    remoteMap,
+                    remoteDirCasingByLower
+                );
+                const uploaded: RemoteItem = await this.uploadContent(
+                    remoteUploadPath,
+                    localBuffer,
+                    safeLocalMtime,
+                    fileIndex,
+                    totalFiles,
+                    signal
+                );
+                this.stateStore.upsertRecord({
+                    etag: util.normalizeEtag(uploaded.etag),
+                    isDirectory: false,
+                    lastSyncTime: now,
+                    localMtime: safeLocalMtime,
+                    path: normalizedPath,
+                    remoteMtime: util.toSecondPrecision(uploaded.mtime),
+                    size: localBuffer.byteLength
+                });
+                return {
+                    bytesDownloaded: remoteBuffer.byteLength,
+                    bytesUploaded: localBuffer.byteLength,
+                    resolution: "interactive_local",
+                    size: localBuffer.byteLength
+                };
+            }
+            case "keep_remote": {
+                const mainWriteOptions: DataWriteOptions | undefined =
+                    buildWriteOptions(effectiveRemoteMtime);
+                await this.vault.adapter.writeBinary(
+                    localReadPath,
+                    remoteBuffer,
+                    mainWriteOptions
+                );
+                this.notifyLocalMutation(normalizedPath);
+                const mainStat: Stat | null =
+                    await this.vault.adapter.stat(localReadPath);
+                const resolvedMainMtime: number =
+                    mainStat !== null &&
+                    Number.isFinite(mainStat.mtime) &&
+                    mainStat.mtime > 0
+                        ? util.toSecondPrecision(mainStat.mtime)
+                        : effectiveRemoteMtime;
+                this.stateStore.upsertRecord({
+                    etag: effectiveRemoteEtag,
+                    isDirectory: false,
+                    lastSyncTime: now,
+                    localMtime: resolvedMainMtime,
+                    path: normalizedPath,
+                    remoteMtime: effectiveRemoteMtime,
+                    size: remoteBuffer.byteLength
+                });
+                return {
+                    bytesDownloaded: remoteBuffer.byteLength,
+                    bytesUploaded: 0,
+                    resolution: "interactive_remote",
+                    size: remoteBuffer.byteLength
+                };
+            }
+            case "merge": {
+                if (!(decision.mergedContent instanceof ArrayBuffer)) {
+                    throw new Error(
+                        `Interactive merge resolution missing valid ArrayBuffer content: ${normalizedPath}`
+                    );
+                }
+                const mergedContent: ArrayBuffer = decision.mergedContent;
+                if (mergedContent.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
+                    throw new Error(
+                        `Interactive merge content exceeds maximum allowed size (${mergedContent.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
+                    );
+                }
+                util.throwIfAborted(signal);
+                const mergeMtime: number = util.toSecondPrecision(
+                    Number.isFinite(now) && now > 0 ? now : Date.now()
+                );
+                const mergeWriteOptions: DataWriteOptions | undefined =
+                    buildWriteOptions(mergeMtime);
+                await this.vault.adapter.writeBinary(
+                    localReadPath,
+                    mergedContent,
+                    mergeWriteOptions
+                );
+                this.notifyLocalMutation(normalizedPath);
+                const mergedStat: Stat | null =
+                    await this.vault.adapter.stat(localReadPath);
+                const resolvedMergedMtime: number =
+                    mergedStat !== null &&
+                    Number.isFinite(mergedStat.mtime) &&
+                    mergedStat.mtime > 0
+                        ? util.toSecondPrecision(mergedStat.mtime)
+                        : mergeMtime;
+                util.throwIfAborted(signal);
+                const remoteUploadPath: string = resolveRemotePathCasing(
+                    normalizedPath,
+                    remoteMap,
+                    remoteDirCasingByLower
+                );
+                const uploaded: RemoteItem = await this.uploadContent(
+                    remoteUploadPath,
+                    mergedContent,
+                    resolvedMergedMtime,
+                    fileIndex,
+                    totalFiles,
+                    signal
+                );
+                this.stateStore.upsertRecord({
+                    etag: util.normalizeEtag(uploaded.etag),
+                    isDirectory: false,
+                    lastSyncTime: now,
+                    localMtime: resolvedMergedMtime,
+                    path: normalizedPath,
+                    remoteMtime: util.toSecondPrecision(uploaded.mtime),
+                    size: mergedContent.byteLength
+                });
+                return {
+                    bytesDownloaded: remoteBuffer.byteLength,
+                    bytesUploaded: mergedContent.byteLength,
+                    resolution: "interactive_merged",
+                    size: mergedContent.byteLength
+                };
+            }
+            case "keep_both":
+                util.throwIfAborted(signal);
+                return null;
+            default: {
+                const exhaustive: never = decision.choice;
+                throw new Error(
+                    `Unsupported interactive conflict choice: ${String(exhaustive)}`
+                );
+            }
+        }
     }
 
     public async executePlan(
@@ -2859,6 +3061,8 @@ export class SyncEngine {
                             );
                         if (outcome !== null) {
                             if (
+                                outcome.resolution === "interactive_local" ||
+                                outcome.resolution === "interactive_merged" ||
                                 outcome.resolution === "keep_both" ||
                                 outcome.resolution === "newest_wins_local"
                             ) {
@@ -2886,11 +3090,16 @@ export class SyncEngine {
                                 outcome.bytesDownloaded
                             );
                             switch (outcome.resolution) {
-                                case "keep_both":
-                                    summary.conflictsKeepBoth += 1;
-                                    break;
                                 case "identical":
                                     summary.conflictsIdentical += 1;
+                                    break;
+                                case "interactive_local":
+                                case "interactive_merged":
+                                case "interactive_remote":
+                                    summary.conflictsInteractive += 1;
+                                    break;
+                                case "keep_both":
+                                    summary.conflictsKeepBoth += 1;
                                     break;
                                 case "newest_wins_local":
                                 case "newest_wins_remote":
@@ -3075,6 +3284,8 @@ export class SyncEngine {
             return;
         }
         if (
+            outcome.resolution === "interactive_local" ||
+            outcome.resolution === "interactive_merged" ||
             outcome.resolution === "keep_both" ||
             outcome.resolution === "newest_wins_local"
         ) {
@@ -3098,11 +3309,16 @@ export class SyncEngine {
             outcome.bytesDownloaded
         );
         switch (outcome.resolution) {
-            case "keep_both":
-                ctx.result.summary.conflictsKeepBoth += 1;
-                break;
             case "identical":
                 ctx.result.summary.conflictsIdentical += 1;
+                break;
+            case "interactive_local":
+            case "interactive_merged":
+            case "interactive_remote":
+                ctx.result.summary.conflictsInteractive += 1;
+                break;
+            case "keep_both":
+                ctx.result.summary.conflictsKeepBoth += 1;
                 break;
             case "newest_wins_local":
             case "newest_wins_remote":
@@ -4066,6 +4282,28 @@ export class SyncEngine {
         }
     }
 
+    private async promptInteractiveConflict(
+        resolver: ConflictResolutionHandler,
+        context: ConflictModalContext,
+        signal?: AbortSignal
+    ): Promise<ConflictResolutionDecision> {
+        try {
+            const decision: ConflictResolutionDecision =
+                await this.runSerializedConflictPrompt(
+                    (): Promise<ConflictResolutionDecision> =>
+                        resolver(context, signal),
+                    signal
+                );
+            util.throwIfAborted(signal);
+            return decision;
+        } catch (err: unknown) {
+            if (isSyncCancelledError(err) || isSignalAborted(signal)) {
+                throw new SyncCancelledError();
+            }
+            throw err;
+        }
+    }
+
     private async readVaultIgnoreFile(signal?: AbortSignal): Promise<string> {
         if (typeof this.vault.adapter.exists !== "function") {
             return "";
@@ -4295,6 +4533,30 @@ export class SyncEngine {
             message: safeMsg,
             path
         });
+    }
+
+    private async runSerializedConflictPrompt<T>(
+        task: () => Promise<T>,
+        signal?: AbortSignal
+    ): Promise<T> {
+        const previous: Promise<void> = this.conflictPromptQueue;
+        let release: () => void = (): void => undefined;
+        const current: Promise<void> = new Promise<void>(
+            (resolve: () => void): void => {
+                release = resolve;
+            }
+        );
+        this.conflictPromptQueue = previous.then(
+            () => current,
+            () => current
+        );
+        try {
+            await previous;
+            util.throwIfAborted(signal);
+            return await task();
+        } finally {
+            release();
+        }
     }
 
     public async runSync(signal?: AbortSignal): Promise<SyncResult> {

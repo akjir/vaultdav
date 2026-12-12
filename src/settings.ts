@@ -254,6 +254,17 @@ export function sanitizeChunkSizeMB(value: unknown): number {
     return DEFAULT_SETTINGS.chunkSizeMB;
 }
 
+export function sanitizeConflictStrategy(value: unknown): ConflictStrategy {
+    if (
+        value === "interactive" ||
+        value === "keep_both" ||
+        value === "newest_wins"
+    ) {
+        return value;
+    }
+    return DEFAULT_SETTINGS.conflictStrategy;
+}
+
 export function sanitizeEnableRealtimeSync(value: unknown): boolean {
     return value === true;
 }
@@ -647,12 +658,13 @@ export class VaultDavSettingTab extends PluginSettingTab {
                             defaultValue: DEFAULT_SETTINGS.conflictStrategy,
                             key: "conflictStrategy",
                             options: {
+                                interactive: "Ask me (visual diff)",
                                 keep_both: "Keep both (create conflict copy)",
                                 newest_wins: "Newest wins"
                             },
                             type: "dropdown"
                         },
-                        desc: "Resolution mode for concurrent edits (keep_both or newest_wins).",
+                        desc: "Resolution mode for concurrent edits (keep both, newest wins, or visual diff).",
                         name: "Conflict strategy"
                     }
                 ],
@@ -803,12 +815,10 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 this.pluginInstance.settings.chunkingThresholdMB =
                     sanitizeChunkingThresholdMB(parseNumericInput(value));
                 break;
-            case "conflictStrategy": {
-                const strategy: ConflictStrategy =
-                    value === "newest_wins" ? "newest_wins" : "keep_both";
-                this.pluginInstance.settings.conflictStrategy = strategy;
+            case "conflictStrategy":
+                this.pluginInstance.settings.conflictStrategy =
+                    sanitizeConflictStrategy(value);
                 break;
-            }
             case "enableRealtimeSync":
                 this.pluginInstance.settings.enableRealtimeSync =
                     sanitizeEnableRealtimeSync(value);

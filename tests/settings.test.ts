@@ -24,6 +24,7 @@ import {
     MIN_SYNC_LOG_RETENTION_DAYS,
     resolveRemoteBaseDir,
     resolveWebDavUrlPreview,
+    sanitizeConflictStrategy,
     sanitizeEnableRealtimeSync,
     sanitizeIgnorePatterns,
     sanitizeMassDeleteFileThreshold,
@@ -358,12 +359,13 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                 defaultValue: "keep_both",
                 key: "conflictStrategy",
                 options: {
+                    interactive: "Ask me (visual diff)",
                     keep_both: "Keep both (create conflict copy)",
                     newest_wins: "Newest wins"
                 },
                 type: "dropdown"
             },
-            desc: "Resolution mode for concurrent edits (keep_both or newest_wins).",
+            desc: "Resolution mode for concurrent edits (keep both, newest wins, or visual diff).",
             name: "Conflict strategy"
         });
 
@@ -520,6 +522,8 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         await tab.setControlValue("syncInterval", Number.NaN);
         expect(tab.getControlValue("syncInterval")).toBe(0);
 
+        await tab.setControlValue("conflictStrategy", "interactive");
+        expect(tab.getControlValue("conflictStrategy")).toBe("interactive");
         await tab.setControlValue("conflictStrategy", "newest_wins");
         expect(tab.getControlValue("conflictStrategy")).toBe("newest_wins");
         await tab.setControlValue("conflictStrategy", "invalid_value");
@@ -549,7 +553,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(tab.getControlValue("syncLogRetentionDays")).toBe(30);
 
         const saveCountBeforeUnknown: number = saveSpy.mock.calls.length;
-        expect(saveCountBeforeUnknown).toBe(22);
+        expect(saveCountBeforeUnknown).toBe(23);
         await tab.setControlValue("unknown", "ignored");
         await tab.setControlValue("__proto__", "polluted");
         expect(saveSpy.mock.calls.length).toBe(saveCountBeforeUnknown);
@@ -1179,5 +1183,17 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(plugin.settings.massDeletePercentThreshold).toBe(10);
 
         expect(saveSpy).toHaveBeenCalledTimes(12);
+    });
+
+    it("sanitizes conflictStrategy values across valid modes and untrusted inputs", () => {
+        expect(sanitizeConflictStrategy("interactive")).toBe("interactive");
+        expect(sanitizeConflictStrategy("keep_both")).toBe("keep_both");
+        expect(sanitizeConflictStrategy("newest_wins")).toBe("newest_wins");
+        expect(sanitizeConflictStrategy("invalid_mode")).toBe("keep_both");
+        expect(sanitizeConflictStrategy("")).toBe("keep_both");
+        expect(sanitizeConflictStrategy(null)).toBe("keep_both");
+        expect(sanitizeConflictStrategy(undefined)).toBe("keep_both");
+        expect(sanitizeConflictStrategy(123)).toBe("keep_both");
+        expect(sanitizeConflictStrategy("__proto__")).toBe("keep_both");
     });
 });

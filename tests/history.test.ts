@@ -1103,4 +1103,130 @@ describe("SyncHistoryStore and Hybrid Tiered Retention", () => {
             "cancelled-error"
         ]);
     });
+
+    it("round-trips interactive conflict resolutions and conflictsInteractive, deserializes legacy summaries safely, and recovers legacy transfer bytes", async () => {
+        const { adapter, files } = createMockHistoryAdapter();
+        const store: SyncHistoryStore = new SyncHistoryStore(
+            adapter,
+            historyPath,
+            ".obsidian"
+        );
+
+        const interactiveRun: SyncRunRecord = makeRun({
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "conflict",
+                    path: "Notes/Local.md",
+                    resolution: "interactive_local",
+                    size: 120
+                },
+                {
+                    isDirectory: false,
+                    kind: "conflict",
+                    path: "Notes/Merged.md",
+                    resolution: "interactive_merged",
+                    size: 230
+                },
+                {
+                    isDirectory: false,
+                    kind: "conflict",
+                    path: "Notes/Remote.md",
+                    resolution: "interactive_remote",
+                    size: 340
+                }
+            ],
+            finishedAt: baseNow,
+            id: "interactive-run",
+            summary: {
+                ...createEmptyRunSummary(),
+                bytesDownloaded: 690,
+                bytesUploaded: 350,
+                conflictsInteractive: 3,
+                conflictsResolved: 3
+            }
+        });
+        await store.recordRun(interactiveRun, 30, baseNow);
+
+        const reloadedStore: SyncHistoryStore = new SyncHistoryStore(
+            adapter,
+            historyPath,
+            ".obsidian"
+        );
+        const reloaded = await reloadedStore.load(30, baseNow);
+        expect(reloaded.runs).toHaveLength(1);
+        expect(reloaded.runs[0]?.summary.conflictsInteractive).toBe(3);
+        expect(reloaded.runs[0]?.events.map((e) => e.resolution)).toEqual([
+            "interactive_local",
+            "interactive_merged",
+            "interactive_remote"
+        ]);
+
+        // Legacy payload missing conflictsInteractive and explicit bytesUploaded/bytesDownloaded
+        files.set(
+            historyPath,
+            JSON.stringify({
+                runs: [
+                    {
+                        collapsedCount: 1,
+                        detailsPruned: false,
+                        durationMs: 50,
+                        events: [
+                            {
+                                kind: "conflict",
+                                path: "Notes/Local.md",
+                                resolution: "interactive_local",
+                                size: 100
+                            },
+                            {
+                                kind: "conflict",
+                                path: "Notes/Merged.md",
+                                resolution: "interactive_merged",
+                                size: 250
+                            },
+                            {
+                                kind: "conflict",
+                                path: "Notes/Remote.md",
+                                resolution: "interactive_remote",
+                                size: 400
+                            }
+                        ],
+                        finishedAt: baseNow,
+                        id: "legacy-interactive-run",
+                        omittedEvents: 0,
+                        startedAt: baseNow - 50,
+                        status: "success",
+                        summary: {
+                            conflictsIdentical: 0,
+                            conflictsKeepBoth: 0,
+                            conflictsNewestWins: 0,
+                            conflictsResolved: 3,
+                            deletedLocal: 0,
+                            deletedLocalDirs: 0,
+                            deletedRemote: 0,
+                            deletedRemoteDirs: 0,
+                            dirsCreatedLocal: 0,
+                            dirsCreatedRemote: 0,
+                            downloaded: 0,
+                            errors: 0,
+                            uploaded: 0,
+                            warnings: 0
+                        },
+                        trigger: "manual"
+                    }
+                ],
+                version: 1
+            })
+        );
+        const legacyStore: SyncHistoryStore = new SyncHistoryStore(
+            adapter,
+            historyPath,
+            ".obsidian"
+        );
+        const legacyLoaded = await legacyStore.load(30, baseNow);
+        expect(legacyLoaded.runs).toHaveLength(1);
+        expect(legacyLoaded.runs[0]?.summary.conflictsInteractive).toBe(0);
+        expect(legacyLoaded.runs[0]?.summary.bytesUploaded).toBe(350);
+        expect(legacyLoaded.runs[0]?.summary.bytesDownloaded).toBe(400);
+    });
 });

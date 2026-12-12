@@ -1,0 +1,506 @@
+import type { App } from "obsidian";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MAX_DIFF_LINES, MAX_DIFF_TEXT_BYTES } from "../src/sync/diff";
+import type {
+    ConflictModalContext,
+    ConflictResolutionDecision
+} from "../src/types";
+import {
+    ConflictResolutionModal,
+    resolveConflictModal
+} from "../src/ui/conflict_modal";
+import { Modal as MockModal, Setting as MockSetting } from "./obsidian_mock";
+
+function createMockApp(): App {
+    return {} as unknown as App;
+}
+
+function decodeUtf8(buffer: ArrayBuffer | undefined): string {
+    if (buffer === undefined) {
+        return "";
+    }
+    return new TextDecoder("utf-8").decode(new Uint8Array(buffer));
+}
+
+function encodeUtf8(text: string): ArrayBuffer {
+    const encoded: Uint8Array = new TextEncoder().encode(text);
+    const copy: ArrayBuffer = new ArrayBuffer(encoded.byteLength);
+    new Uint8Array(copy).set(encoded);
+    return copy;
+}
+
+function formatExpectedTimestamp(timestampMs: number): string {
+    const date: Date = new Date(Math.floor(timestampMs));
+    const yyyy: string = String(date.getFullYear()).padStart(4, "0");
+    const mm: string = String(date.getMonth() + 1).padStart(2, "0");
+    const dd: string = String(date.getDate()).padStart(2, "0");
+    const hh: string = String(date.getHours()).padStart(2, "0");
+    const min: string = String(date.getMinutes()).padStart(2, "0");
+    const ss: string = String(date.getSeconds()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd} ${hh}:${min}:${ss}`;
+}
+
+function createTextContext(
+    overrides: Partial<ConflictModalContext> = {}
+): ConflictModalContext {
+    const localContent: ArrayBuffer = encodeUtf8("shared\nlocal line\nend");
+    const remoteContent: ArrayBuffer = encodeUtf8("shared\nremote line\nend");
+    return {
+        localContent,
+        localMtime: 1700000000000,
+        localSize: localContent.byteLength,
+        path: "Notes/Daily.md",
+        remoteContent,
+        remoteMtime: 1700000060000,
+        remoteSize: remoteContent.byteLength,
+        ...overrides
+    };
+}
+
+describe("ConflictResolutionModal and resolveConflictModal", () => {
+    beforeEach(() => {
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        vi.restoreAllMocks();
+    });
+
+    it("renders title via setTitle, metadata cards, unified diff rows, accessible merge editor, and action buttons with Keep both focused and Save merged as CTA", () => {
+        const app: App = createMockApp();
+        const context: ConflictModalContext = createTextContext({
+            path: "Notes/<script>alert(1)</script>.md"
+        });
+        const onResolve = vi.fn();
+        const modal: ConflictResolutionModal = new ConflictResolutionModal(
+            app,
+            context,
+            onResolve
+        );
+
+        const focusSpy = vi.spyOn(HTMLElement.prototype, "focus");
+        modal.open();
+
+        const mockModal: MockModal | undefined = MockModal.instances[0];
+        expect(mockModal?.isOpen).toBe(true);
+        expect(mockModal?.title).toBe("Resolve conflict");
+        expect(modal.titleEl.textContent).toBe("Resolve conflict");
+        expect(
+            modal.modalEl.classList.contains("vaultdav-conflict-modal-shell")
+        ).toBe(true);
+        expect(
+            modal.contentEl.classList.contains("vaultdav-conflict-modal")
+        ).toBe(true);
+        expect(
+            modal.contentEl.querySelectorAll("h1, h2, h3, h4, h5, h6").length
+        ).toBe(0);
+        expect(modal.contentEl.querySelector("script")).toBeNull();
+        expect(modal.contentEl.querySelector("pre")).toBeNull();
+
+        const pathEl: Element | null = modal.contentEl.querySelector(
+            ".vaultdav-conflict-path"
+        );
+        expect(pathEl?.textContent).toBe("Notes/<script>alert(1)</script>.md");
+
+        const cards: NodeListOf<Element> = modal.contentEl.querySelectorAll(
+            ".vaultdav-conflict-meta-card"
+        );
+        expect(cards.length).toBe(2);
+        expect(
+            cards[0]?.querySelector(".vaultdav-conflict-meta-label")?.textContent
+        ).toBe("Local version");
+        expect(
+            cards[0]?.querySelector(".vaultdav-conflict-meta-detail")?.textContent
+        ).toBe(
+            `${formatExpectedTimestamp(context.localMtime)} · ${context.localSize} B`
+        );
+        expect(
+            cards[1]?.querySelector(".vaultdav-conflict-meta-label")?.textContent
+        ).toBe("Remote version");
+        expect(
+            cards[1]?.querySelector(".vaultdav-conflict-meta-detail")?.textContent
+        ).toBe(
+            `${formatExpectedTimestamp(context.remoteMtime)} · ${context.remoteSize} B`
+        );
+
+        const sectionLabels: string[] = Array.from(
+            modal.contentEl.querySelectorAll(".vaultdav-conflict-section-label")
+        ).map((el: Element): string => el.textContent ?? "");
+        expect(sectionLabels).toEqual(["Visual diff", "Merged result"]);
+
+        const diffRows: NodeListOf<Element> = modal.contentEl.querySelectorAll(
+            ".vaultdav-conflict-diff .vaultdav-conflict-diff-line"
+        );
+        expect(diffRows.length).toBe(4);
+        expect(diffRows[0]?.classList.contains("is-context")).toBe(true);
+        expect(
+            diffRows[0]?.querySelector(".vaultdav-conflict-line-marker")
+                ?.textContent
+        ).toBe(" ");
+        expect(
+            diffRows[0]?.querySelector(".vaultdav-conflict-line-text")?.textContent
+        ).toBe("shared");
+        const row0Nums: string[] = Array.from(
+            diffRows[0]?.querySelectorAll(".vaultdav-conflict-line-num") ?? []
+        ).map((el: Element): string => el.textContent ?? "");
+        expect(row0Nums).toEqual(["1", "1"]);
+
+        expect(diffRows[1]?.classList.contains("is-remove")).toBe(true);
+        expect(
+            diffRows[1]?.querySelector(".vaultdav-conflict-line-marker")
+                ?.textContent
+        ).toBe("-");
+        expect(
+            diffRows[1]?.querySelector(".vaultdav-conflict-line-text")?.textContent
+        ).toBe("local line");
+        const row1Nums: string[] = Array.from(
+            diffRows[1]?.querySelectorAll(".vaultdav-conflict-line-num") ?? []
+        ).map((el: Element): string => el.textContent ?? "");
+        expect(row1Nums).toEqual(["2", ""]);
+
+        expect(diffRows[2]?.classList.contains("is-add")).toBe(true);
+        expect(
+            diffRows[2]?.querySelector(".vaultdav-conflict-line-marker")
+                ?.textContent
+        ).toBe("+");
+        expect(
+            diffRows[2]?.querySelector(".vaultdav-conflict-line-text")?.textContent
+        ).toBe("remote line");
+        const row2Nums: string[] = Array.from(
+            diffRows[2]?.querySelectorAll(".vaultdav-conflict-line-num") ?? []
+        ).map((el: Element): string => el.textContent ?? "");
+        expect(row2Nums).toEqual(["", "2"]);
+
+        const editorEl: HTMLTextAreaElement | null =
+            modal.contentEl.querySelector("textarea.vaultdav-conflict-editor");
+        expect(editorEl).not.toBeNull();
+        expect(editorEl?.getAttribute("aria-label")).toBe("Merged result");
+        expect(editorEl?.spellcheck).toBe(false);
+        expect(editorEl?.value).toBe(
+            [
+                "shared",
+                "<<<<<<< Local",
+                "local line",
+                "=======",
+                "remote line",
+                ">>>>>>> Remote",
+                "end"
+            ].join("\n")
+        );
+
+        const actionsSetting: MockSetting | undefined = MockSetting.instances[0];
+        expect(
+            actionsSetting?.settingEl.classList.contains(
+                "vaultdav-conflict-actions"
+            )
+        ).toBe(true);
+        const buttonTexts: string[] = (actionsSetting?.buttons ?? []).map(
+            (btn): string => btn.buttonEl.textContent ?? ""
+        );
+        expect(buttonTexts).toEqual([
+            "Keep local",
+            "Keep remote",
+            "Keep both",
+            "Save merged"
+        ]);
+        expect(actionsSetting?.buttons[3]?.cta).toBe(true);
+        expect(
+            actionsSetting?.buttons[3]?.buttonEl.classList.contains("mod-cta")
+        ).toBe(true);
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(focusSpy.mock.instances[0]).toBe(
+            actionsSetting?.buttons[2]?.buttonEl
+        );
+
+        const allElements: NodeListOf<Element> =
+            modal.contentEl.querySelectorAll("*");
+        for (const el of Array.from(allElements)) {
+            expect(el.getAttribute("style")).toBeNull();
+        }
+    });
+
+    it("formats invalid, zero, negative, and out-of-range timestamps as Unknown time and sanitizes negative sizes", () => {
+        const app: App = createMockApp();
+        const modal: ConflictResolutionModal = new ConflictResolutionModal(
+            app,
+            createTextContext({
+                localMtime: Number.NaN,
+                localSize: -5,
+                remoteMtime: 0,
+                remoteSize: Number.POSITIVE_INFINITY
+            }),
+            vi.fn()
+        );
+        modal.open();
+
+        const details: string[] = Array.from(
+            modal.contentEl.querySelectorAll(".vaultdav-conflict-meta-detail")
+        ).map((el: Element): string => el.textContent ?? "");
+        expect(details).toEqual(["Unknown time · 0 B", "Unknown time · 0 B"]);
+
+        const outOfRangeModal: ConflictResolutionModal =
+            new ConflictResolutionModal(
+                app,
+                createTextContext({
+                    localMtime: 9_000_000_000_000_000,
+                    remoteMtime: -1000
+                }),
+                vi.fn()
+            );
+        outOfRangeModal.open();
+        const outOfRangeDetails: string[] = Array.from(
+            outOfRangeModal.contentEl.querySelectorAll(
+                ".vaultdav-conflict-meta-detail"
+            )
+        ).map((el: Element): string => el.textContent ?? "");
+        expect(outOfRangeDetails[0]).toMatch(/^Unknown time · /);
+        expect(outOfRangeDetails[1]).toMatch(/^Unknown time · /);
+    });
+
+    it("omits diff, editor, and Save merged button with exact Sentence case notices for binary, >1 MB, and >5000-line files", () => {
+        const app: App = createMockApp();
+
+        // 1. Binary file
+        const binaryContent: ArrayBuffer = new Uint8Array([0x89, 0x50, 0x00, 0x47])
+            .buffer;
+        const binaryModal: ConflictResolutionModal = new ConflictResolutionModal(
+            app,
+            createTextContext({
+                localContent: binaryContent,
+                localSize: binaryContent.byteLength
+            }),
+            vi.fn()
+        );
+        binaryModal.open();
+        expect(
+            binaryModal.contentEl.querySelector("p.vaultdav-conflict-notice")
+                ?.textContent
+        ).toBe("Binary file detected; visual diff is unavailable.");
+        expect(
+            binaryModal.contentEl.querySelector(".vaultdav-conflict-diff")
+        ).toBeNull();
+        expect(
+            binaryModal.contentEl.querySelector(".vaultdav-conflict-editor")
+        ).toBeNull();
+        expect(
+            MockSetting.instances[0]?.buttons.map((b) => b.buttonEl.textContent)
+        ).toEqual(["Keep local", "Keep remote", "Keep both"]);
+
+        // 2. Oversized (> 1 MB)
+        const largeBuffer: ArrayBuffer = new ArrayBuffer(
+            MAX_DIFF_TEXT_BYTES + 1
+        );
+        new Uint8Array(largeBuffer).fill(0x61);
+        const largeModal: ConflictResolutionModal = new ConflictResolutionModal(
+            app,
+            createTextContext({
+                remoteContent: largeBuffer,
+                remoteSize: largeBuffer.byteLength
+            }),
+            vi.fn()
+        );
+        largeModal.open();
+        expect(
+            largeModal.contentEl.querySelector("p.vaultdav-conflict-notice")
+                ?.textContent
+        ).toBe(
+            "File exceeds the 1 MB visual diff limit; compare file metadata to choose a version."
+        );
+        expect(
+            MockSetting.instances[1]?.buttons.map((b) => b.buttonEl.textContent)
+        ).toEqual(["Keep local", "Keep remote", "Keep both"]);
+
+        // 3. Too many lines (> 5000 lines)
+        const manyLinesBuf: ArrayBuffer = encodeUtf8(
+            Array.from(
+                { length: MAX_DIFF_LINES + 1 },
+                (_unused: unknown, i: number): string => `line-${i}`
+            ).join("\n")
+        );
+        const manyLinesModal: ConflictResolutionModal =
+            new ConflictResolutionModal(
+                app,
+                createTextContext({
+                    localContent: manyLinesBuf,
+                    localSize: manyLinesBuf.byteLength
+                }),
+                vi.fn()
+            );
+        manyLinesModal.open();
+        expect(
+            manyLinesModal.contentEl.querySelector("p.vaultdav-conflict-notice")
+                ?.textContent
+        ).toBe(
+            "File exceeds the 5000-line visual diff limit; compare file metadata to choose a version."
+        );
+        expect(
+            MockSetting.instances[2]?.buttons.map((b) => b.buttonEl.textContent)
+        ).toEqual(["Keep local", "Keep remote", "Keep both"]);
+    });
+
+    it("resolves keep_local, keep_remote, keep_both, and merge (with UTF-8 ArrayBuffer payload) and cleans up classes and DOM", async () => {
+        const app: App = createMockApp();
+
+        // Keep local
+        const localPromise: Promise<ConflictResolutionDecision> =
+            resolveConflictModal(app, createTextContext());
+        MockSetting.instances[0]?.buttons[0]?.buttonEl.click();
+        await expect(localPromise).resolves.toEqual({ choice: "keep_local" });
+        expect(
+            MockModal.instances[0]?.modalEl.classList.contains(
+                "vaultdav-conflict-modal-shell"
+            )
+        ).toBe(false);
+        expect(
+            MockModal.instances[0]?.contentEl.classList.contains(
+                "vaultdav-conflict-modal"
+            )
+        ).toBe(false);
+        expect(MockModal.instances[0]?.contentEl.childElementCount).toBe(0);
+
+        // Keep remote
+        const remotePromise: Promise<ConflictResolutionDecision> =
+            resolveConflictModal(app, createTextContext());
+        MockSetting.instances[1]?.buttons[1]?.buttonEl.click();
+        await expect(remotePromise).resolves.toEqual({ choice: "keep_remote" });
+
+        // Keep both
+        const bothPromise: Promise<ConflictResolutionDecision> =
+            resolveConflictModal(app, createTextContext());
+        MockSetting.instances[2]?.buttons[2]?.buttonEl.click();
+        await expect(bothPromise).resolves.toEqual({ choice: "keep_both" });
+
+        // Save merged with custom UTF-8 edit
+        const mergePromise: Promise<ConflictResolutionDecision> =
+            resolveConflictModal(app, createTextContext());
+        const mergeModal: MockModal | undefined = MockModal.instances[3];
+        const editorEl: HTMLTextAreaElement | null =
+            mergeModal?.contentEl.querySelector("textarea.vaultdav-conflict-editor") ??
+            null;
+        expect(editorEl).not.toBeNull();
+        if (editorEl !== null) {
+            editorEl.value = "shared\nmerged café 日本語\nend";
+        }
+        MockSetting.instances[3]?.buttons[3]?.buttonEl.click();
+        const mergeDecision: ConflictResolutionDecision = await mergePromise;
+        expect(mergeDecision.choice).toBe("merge");
+        expect(mergeDecision.mergedContent).toBeInstanceOf(ArrayBuffer);
+        expect(decodeUtf8(mergeDecision.mergedContent)).toBe(
+            "shared\nmerged café 日本語\nend"
+        );
+    });
+
+    it("defaults to keep_both on external close and enforces single-settlement", async () => {
+        const app: App = createMockApp();
+        const closePromise: Promise<ConflictResolutionDecision> =
+            resolveConflictModal(app, createTextContext());
+        const modal: MockModal | undefined = MockModal.instances[0];
+        expect(modal?.isOpen).toBe(true);
+        modal?.close();
+        await expect(closePromise).resolves.toEqual({ choice: "keep_both" });
+
+        // Direct instance single-settlement check
+        const onResolve = vi.fn();
+        const directModal: ConflictResolutionModal =
+            new ConflictResolutionModal(app, createTextContext(), onResolve);
+        directModal.open();
+        MockSetting.instances[1]?.buttons[0]?.buttonEl.click();
+        directModal.onClose();
+        directModal.close();
+        expect(onResolve).toHaveBeenCalledTimes(1);
+        expect(onResolve).toHaveBeenCalledWith({ choice: "keep_local" });
+    });
+
+    it("handles pre-aborted AbortSignal without opening, guards direct onOpen(), and closes cleanly on mid-open abort", async () => {
+        const app: App = createMockApp();
+
+        // 1. Pre-aborted signal via resolveConflictModal
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        const immediate: ConflictResolutionDecision = await resolveConflictModal(
+            app,
+            createTextContext(),
+            preAborted.signal
+        );
+        expect(immediate).toEqual({ choice: "keep_both" });
+        expect(MockModal.instances.length).toBe(0);
+
+        // 2. Direct onOpen() with pre-aborted signal and stale DOM check
+        const addListenerSpy = vi.spyOn(preAborted.signal, "addEventListener");
+        const directResolve = vi.fn();
+        const directAbortedModal: ConflictResolutionModal =
+            new ConflictResolutionModal(
+                app,
+                createTextContext(),
+                directResolve,
+                preAborted.signal
+            );
+        const closeSpy = vi.spyOn(directAbortedModal, "close");
+        directAbortedModal.onOpen();
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        expect(addListenerSpy).not.toHaveBeenCalled();
+        expect(directAbortedModal.contentEl.childElementCount).toBe(0);
+        expect(directResolve).toHaveBeenCalledTimes(1);
+        expect(directResolve).toHaveBeenCalledWith({ choice: "keep_both" });
+
+        const staleModal: ConflictResolutionModal = new ConflictResolutionModal(
+            app,
+            createTextContext(),
+            vi.fn()
+        );
+        staleModal.contentEl.createDiv({ cls: "stale-marker", text: "stale" });
+        staleModal.onOpen();
+        expect(staleModal.contentEl.querySelector(".stale-marker")).toBeNull();
+        expect(
+            staleModal.contentEl.querySelector(".vaultdav-conflict-meta")
+        ).not.toBeNull();
+
+        // 3. Abort while open
+        const liveController: AbortController = new AbortController();
+        const removeSpy = vi.spyOn(
+            liveController.signal,
+            "removeEventListener"
+        );
+        const openPromise: Promise<ConflictResolutionDecision> =
+            resolveConflictModal(app, createTextContext(), liveController.signal);
+        const liveModal: MockModal | undefined =
+            MockModal.instances[MockModal.instances.length - 1];
+        expect(liveModal?.isOpen).toBe(true);
+
+        liveController.abort();
+        await expect(openPromise).resolves.toEqual({ choice: "keep_both" });
+        expect(liveModal?.isOpen).toBe(false);
+        expect(
+            liveModal?.modalEl.classList.contains(
+                "vaultdav-conflict-modal-shell"
+            )
+        ).toBe(false);
+        expect(
+            liveModal?.contentEl.classList.contains("vaultdav-conflict-modal")
+        ).toBe(false);
+        expect(liveModal?.contentEl.childElementCount).toBe(0);
+        expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+
+        // 4. Normal close detaches abort listener so later aborts do not re-close
+        const normalController: AbortController = new AbortController();
+        const normalRemoveSpy = vi.spyOn(
+            normalController.signal,
+            "removeEventListener"
+        );
+        const normalPromise: Promise<ConflictResolutionDecision> =
+            resolveConflictModal(
+                app,
+                createTextContext(),
+                normalController.signal
+            );
+        const normalModal: MockModal | undefined =
+            MockModal.instances[MockModal.instances.length - 1];
+        const normalCloseSpy = vi.spyOn(normalModal as MockModal, "close");
+        const lastSetting: MockSetting | undefined =
+            MockSetting.instances[MockSetting.instances.length - 1];
+        lastSetting?.buttons[2]?.buttonEl.click();
+        await expect(normalPromise).resolves.toEqual({ choice: "keep_both" });
+        expect(normalRemoveSpy).toHaveBeenCalledTimes(1);
+        expect(normalCloseSpy).toHaveBeenCalledTimes(1);
+        normalController.abort();
+        expect(normalCloseSpy).toHaveBeenCalledTimes(1);
+    });
+});
