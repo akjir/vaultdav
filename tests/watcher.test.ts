@@ -658,48 +658,42 @@ describe("VaultWatcher event coalescing, suppression, and debounce", () => {
         vi.advanceTimersByTime(5000);
         expect(flushedBatches).toHaveLength(0);
 
-        // 2. Pending rename conversions & colliding create -> modify (both map insertion orders)
+        // 2. Pending rename conversions & colliding create -> modify (both Map insertion orders)
         watcher.setCustomIgnoreMatchers([]);
-        // Order A: create at target BEFORE rename from target -> soon-to-be-ignored
+        // create(orderA) + rename(orderA -> Ignored) coalesces to create(Ignored), then drops on rebuild
         watcher.enqueueEvent("create", "Notes/orderA.md", false, undefined, t0);
         watcher.enqueueEvent("rename", "Ignored/orderA-moved.md", false, "Notes/orderA.md", t0 + 10);
-        // Wait: in normal coalescing create(A) + rename(A -> Ignored) becomes create(Ignored)!
-        // Test the real collision case: rename(B -> Ignored) THEN create(B)
+        // rename(b -> Ignored) followed by create(b): rename key precedes create key in Map order
         watcher.enqueueEvent("rename", "Ignored/b-old.md", false, "Notes/b.md", t0 + 20);
         watcher.enqueueEvent("create", "Notes/b.md", false, undefined, t0 + 30);
-        // Also test opposite map order: create(C) exists first via unrelated path then rename(C -> Ignored)
-        // Construct by: create(C) -> pending has C; rename(D -> Ignored) + rename(Ignored/src -> E) + rename(Ignored/x -> Ignored/y)
+        // Standalone renames across boundaries and an unaffected modify
         watcher.enqueueEvent("rename", "Ignored/d-moved.md", false, "Notes/d.md", t0 + 40);
         watcher.enqueueEvent("rename", "Notes/e.md", false, "Ignored/e-src.md", t0 + 50);
         watcher.enqueueEvent("rename", "Ignored/y.md", false, "Ignored/x.md", t0 + 60);
         watcher.enqueueEvent("modify", "Notes/keep.md", false, undefined, t0 + 70);
-
-        // Seed reverse insertion order where create(Notes/c.md) appears BEFORE rename(Notes/c.md -> Ignored/c-old.md)
-        // Achieved via: delete(Notes/c.md) then rename(Notes/c.md -> Ignored/c-old.md)? No, create(Notes/c.md) in map first:
-        // rename(Notes/c.md -> Ignored/c-old.md) puts key "ignored/c-old.md", then create(Notes/c.md) puts key "notes/c.md".
-        // To put key "notes/c.md" BEFORE key "ignored/c-old.md" in Map insertion order:
-        // 1) enqueue create(Notes/c2.md) -> key "notes/c2.md" inserted first (value: create)
-        // 2) Wait: if we rename Notes/c2.md -> Ignored/c2-old.md while "notes/c2.md" is create, applyRenameDistinct deletes "notes/c2.md".
-        // Instead: enqueue delete(Notes/c2.md) -> rename(Notes/c2.md -> Ignored/c2-old.md) -> create(Notes/c2.md)?
-        // Better: verify direct Map insertion order with rename(Notes/swap.md -> Ignored/swap.md) AND rename(Ignored/in.md -> Notes/swap.md)!
+        // Chained rename Ignored/in -> Notes/swap -> Ignored/swap-out coalesces to both excluded
         watcher.enqueueEvent("rename", "Notes/swap.md", false, "Ignored/in.md", t0 + 80);
         watcher.enqueueEvent("rename", "Ignored/swap-out.md", false, "Notes/swap.md", t0 + 90);
-        // Note: swap.md had rename(Ignored/in -> Notes/swap), then rename(Notes/swap -> Ignored/swap-out) coalesced to rename(Ignored/in -> Ignored/swap-out) -> both excluded!
-        // Now test create(Notes/first.md) in map BEFORE rename(Notes/first.md -> Ignored/first.md) via a second watcher with separate keys:
-        // Wait: in Watcher, `Notes/b.md` (create) was inserted AFTER `Ignored/b-old.md` (rename), and BOTH keys exist simultaneously!
-        // Let's also verify `rename(Notes/f.md -> Ignored/f-old.md)` followed by `rename(Notes/g.md -> Notes/f.md)` (rename target collision).
+        // Rename target collision: f -> Ignored followed by g -> f keeps rename(g -> f)
         watcher.enqueueEvent("rename", "Ignored/f-old.md", false, "Notes/f.md", t0 + 100);
         watcher.enqueueEvent("rename", "Notes/f.md", false, "Notes/g.md", t0 + 110);
         // Reverse Map insertion order: create(Notes/rev.md) appears BEFORE rename(Notes/rev.md -> Ignored/rev-2.md)
         watcher.enqueueEvent("rename", "Ignored/rev-1.md", false, "Notes/rev.md", t0 + 120);
         watcher.enqueueEvent("create", "Notes/rev.md", false, undefined, t0 + 130);
         watcher.enqueueEvent("rename", "Ignored/rev-2.md", false, "Ignored/rev-1.md", t0 + 140);
+        // Directory replacement collisions in BOTH Map insertion orders must keep type "create" (never directory "modify")
+        watcher.enqueueEvent("rename", "Ignored/dirA-old", false, "Notes/dirA", t0 + 150);
+        watcher.enqueueEvent("create", "Notes/dirA", true, undefined, t0 + 160);
+        watcher.enqueueEvent("rename", "Ignored/dirB-1", false, "Notes/dirB", t0 + 170);
+        watcher.enqueueEvent("create", "Notes/dirB", true, undefined, t0 + 180);
+        watcher.enqueueEvent("rename", "Ignored/dirB-2", false, "Ignored/dirB-1", t0 + 190);
 
         watcher.setCustomIgnoreMatchers(
             util.compileIgnorePatterns(["Ignored/**"])
         );
         vi.advanceTimersByTime(2000);
         expect(flushedBatches).toHaveLength(1);
+        expect(flushedBatches[0]).toHaveLength(8);
 
         const byLower: Map<string, QueuedVaultEvent> = new Map<
             string,
@@ -713,15 +707,31 @@ describe("VaultWatcher event coalescing, suppression, and debounce", () => {
         // orderA became create(Ignored/orderA-moved.md) -> dropped
         expect(byLower.has("ignored/ordera-moved.md")).toBe(false);
         expect(byLower.has("notes/ordera.md")).toBe(false);
+        // Chained swap Ignored/in -> Notes/swap -> Ignored/swap-out -> dropped
+        expect(byLower.has("ignored/swap-out.md")).toBe(false);
+        expect(byLower.has("notes/swap.md")).toBe(false);
         // b.md: rename(Notes/b.md -> Ignored/b-old.md) + create(Notes/b.md) -> modify(Notes/b.md)
         expect(byLower.get("notes/b.md")).toMatchObject({
+            isDirectory: false,
             path: "Notes/b.md",
             type: "modify"
         });
         // rev.md (reverse Map order: create BEFORE rename -> Ignored) also upgrades to modify(Notes/rev.md)
         expect(byLower.get("notes/rev.md")).toMatchObject({
+            isDirectory: false,
             path: "Notes/rev.md",
             type: "modify"
+        });
+        // dirA and dirB (both Map orders): directory create collision preserves type "create"
+        expect(byLower.get("notes/dira")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/dirA",
+            type: "create"
+        });
+        expect(byLower.get("notes/dirb")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/dirB",
+            type: "create"
         });
         // d.md: rename(Notes/d.md -> Ignored/d-moved.md) -> delete(Notes/d.md)
         expect(byLower.get("notes/d.md")).toMatchObject({
@@ -755,5 +765,25 @@ describe("VaultWatcher event coalescing, suppression, and debounce", () => {
         watcher.setCustomIgnoreMatchers(util.compileIgnorePatterns(["Bulk/**"]));
         vi.advanceTimersByTime(2000);
         expect(onOverflow).toHaveBeenCalledTimes(1);
+
+        // 4. Direct delete + create of a directory keeps type "create" (never directory "modify")
+        watcher.setCustomIgnoreMatchers([]);
+        watcher.enqueueEvent("delete", "Notes/ReplacedDir", true, undefined, t0 + 500);
+        watcher.enqueueEvent("create", "Notes/ReplacedDir", true, undefined, t0 + 510);
+        vi.advanceTimersByTime(2000);
+        expect(flushedBatches).toHaveLength(2);
+        expect(flushedBatches[1]).toEqual([
+            expect.objectContaining({
+                isDirectory: true,
+                path: "Notes/ReplacedDir",
+                type: "create"
+            })
+        ]);
+
+        // 5. Disposed watcher ignores setCustomIgnoreMatchers() timer rescheduling
+        watcher.dispose();
+        watcher.setCustomIgnoreMatchers(util.compileIgnorePatterns(["*.pdf"]));
+        vi.advanceTimersByTime(5000);
+        expect(flushedBatches).toHaveLength(2);
     });
 });

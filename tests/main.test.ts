@@ -2015,4 +2015,70 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
 
         plugin.onunload();
     });
+
+    it("sanitizes ignorePatterns in getResolvedSettings() before constructing SyncEngine in triggerSync() and triggerTargetedSync()", async () => {
+        const { plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        plugin.settings = createConfiguredSettings({
+            enableRealtimeSync: true,
+            ignorePatterns: "Assets/**\rDrafts/**\x07"
+        });
+
+        const observedPatterns: string[] = [];
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockImplementation(async function (this: SyncEngine): Promise<SyncResult> {
+                const matchers = await this.loadCustomIgnoreMatchers();
+                observedPatterns.push(
+                    matchers
+                        .map((rule) => `${rule.anchored ? "A:" : "U:"}${rule.segments.join("/")}`)
+                        .join(",")
+                );
+                return {
+                    conflictsResolved: 0,
+                    deletedLocal: 0,
+                    deletedRemote: 0,
+                    downloaded: 0,
+                    errors: [],
+                    events: [],
+                    summary: createEmptyRunSummary(),
+                    timestamp: Date.now(),
+                    uploaded: 0
+                };
+            });
+        const targetedSpy = vi
+            .spyOn(SyncEngine.prototype, "runTargetedSync")
+            .mockImplementation(async function (this: SyncEngine): Promise<SyncResult> {
+                const matchers = await this.loadCustomIgnoreMatchers();
+                observedPatterns.push(
+                    matchers
+                        .map((rule) => `${rule.anchored ? "A:" : "U:"}${rule.segments.join("/")}`)
+                        .join(",")
+                );
+                return {
+                    conflictsResolved: 0,
+                    deletedLocal: 0,
+                    deletedRemote: 0,
+                    downloaded: 0,
+                    errors: [],
+                    events: [],
+                    summary: createEmptyRunSummary(),
+                    timestamp: Date.now(),
+                    uploaded: 0
+                };
+            });
+
+        await plugin.triggerSync("manual");
+        await plugin.triggerTargetedSync([
+            { isDirectory: false, path: "Notes/a.md", timestamp: 1000, type: "modify" }
+        ]);
+
+        expect(runSyncSpy).toHaveBeenCalledTimes(1);
+        expect(targetedSpy).toHaveBeenCalledTimes(1);
+        expect(observedPatterns).toEqual([
+            "A:assets,A:drafts",
+            "A:assets,A:drafts"
+        ]);
+        plugin.onunload();
+    });
 });

@@ -3978,9 +3978,9 @@ describe("WebDavClient", () => {
                         typeof request === "string" ? request : request.url;
                     propfindUrls.push(url);
                     if (url.endsWith("/Vault/SubVault/")) {
-                    return createMockResponse(
-                        207,
-                        `<?xml version="1.0" encoding="utf-8"?>
+                        return createMockResponse(
+                            207,
+                            `<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:">
     <d:response>
         <d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href>
@@ -4035,12 +4035,12 @@ describe("WebDavClient", () => {
         </d:propstat>
     </d:response>
 </d:multistatus>`
-                    );
-                }
+                        );
+                    }
                     if (url.endsWith("/Vault/SubVault/Docs/")) {
-                    return createMockResponse(
-                        207,
-                        `<?xml version="1.0" encoding="utf-8"?>
+                        return createMockResponse(
+                            207,
+                            `<?xml version="1.0" encoding="utf-8"?>
 <d:multistatus xmlns:d="DAV:">
     <d:response>
         <d:href>/remote.php/dav/files/alice/Vault/SubVault/Docs/</d:href>
@@ -4075,8 +4075,8 @@ describe("WebDavClient", () => {
         </d:propstat>
     </d:response>
 </d:multistatus>`
-                    );
-                }
+                        );
+                    }
                     throw new Error(`Unexpected PROPFIND URL: ${url}`);
                 }
             );
@@ -4098,6 +4098,7 @@ describe("WebDavClient", () => {
             "Docs/keep.md",
             "note.md"
         ]);
+        expect(propfindUrls).toHaveLength(2);
         expect(propfindUrls.some((url: string) => url.includes("/Assets/"))).toBe(
             false
         );
@@ -4136,7 +4137,7 @@ describe("WebDavClient", () => {
             "note.md"
         ]);
         expect(propfindUrls).toHaveLength(1);
-        expect(requestSpy).toHaveBeenCalled();
+        expect(requestSpy).toHaveBeenCalledTimes(3);
     });
 });
 

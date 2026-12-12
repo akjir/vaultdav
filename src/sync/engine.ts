@@ -3709,68 +3709,7 @@ export class SyncEngine {
         signal?: AbortSignal
     ): Promise<ReadonlyArray<CompiledIgnoreRule>> {
         util.throwIfAborted(signal);
-        let ignoreFileContent: string = "";
-        if (typeof this.vault.adapter.exists === "function") {
-            const exists: boolean = await this.vault.adapter.exists(
-                util.VAULTDAV_IGNORE_FILE_PATH
-            );
-            util.throwIfAborted(signal);
-            if (exists) {
-                if (typeof this.vault.adapter.stat === "function") {
-                    const ignoreStat: Stat | null =
-                        await this.vault.adapter.stat(
-                            util.VAULTDAV_IGNORE_FILE_PATH
-                        );
-                    util.throwIfAborted(signal);
-                    if (ignoreStat !== null && ignoreStat.type === "folder") {
-                        throw new Error(
-                            `Cannot read ${util.VAULTDAV_IGNORE_FILE_PATH}: path is a directory.`
-                        );
-                    }
-                    if (
-                        ignoreStat !== null &&
-                        Number.isFinite(ignoreStat.size) &&
-                        ignoreStat.size > util.MAX_IGNORE_FILE_BYTES
-                    ) {
-                        throw new Error(
-                            `${util.VAULTDAV_IGNORE_FILE_PATH} exceeds maximum allowed size of ${util.MAX_IGNORE_FILE_BYTES} bytes.`
-                        );
-                    }
-                }
-                try {
-                    ignoreFileContent = await this.vault.adapter.read(
-                        util.VAULTDAV_IGNORE_FILE_PATH
-                    );
-                } catch (err: unknown) {
-                    if (isSyncCancelledError(err) || isSignalAborted(signal)) {
-                        throw isSyncCancelledError(err)
-                            ? err
-                            : new SyncCancelledError();
-                    }
-                    const stillExists: boolean =
-                        await this.vault.adapter.exists(
-                            util.VAULTDAV_IGNORE_FILE_PATH
-                        );
-                    util.throwIfAborted(signal);
-                    if (!stillExists) {
-                        ignoreFileContent = "";
-                    } else {
-                        throw err;
-                    }
-                }
-                util.throwIfAborted(signal);
-                if (
-                    ignoreFileContent.length > util.MAX_IGNORE_FILE_BYTES ||
-                    (ignoreFileContent !== "" &&
-                        UTF8_ENCODER.encode(ignoreFileContent).byteLength >
-                            util.MAX_IGNORE_FILE_BYTES)
-                ) {
-                    throw new Error(
-                        `${util.VAULTDAV_IGNORE_FILE_PATH} exceeds maximum allowed size of ${util.MAX_IGNORE_FILE_BYTES} bytes.`
-                    );
-                }
-            }
-        }
+        const ignoreFileContent: string = await this.readVaultIgnoreFile(signal);
         const compilerWarnings: string[] = [];
         const compiled: ReadonlyArray<CompiledIgnoreRule> =
             util.compileIgnorePatterns(
@@ -3880,6 +3819,69 @@ export class SyncEngine {
         if (normalized !== "") {
             this.onLocalMutation(normalized);
         }
+    }
+
+    private async readVaultIgnoreFile(signal?: AbortSignal): Promise<string> {
+        if (typeof this.vault.adapter.exists !== "function") {
+            return "";
+        }
+        const exists: boolean = await this.vault.adapter.exists(
+            util.VAULTDAV_IGNORE_FILE_PATH
+        );
+        util.throwIfAborted(signal);
+        if (!exists) {
+            return "";
+        }
+        if (typeof this.vault.adapter.stat === "function") {
+            const ignoreStat: Stat | null = await this.vault.adapter.stat(
+                util.VAULTDAV_IGNORE_FILE_PATH
+            );
+            util.throwIfAborted(signal);
+            if (ignoreStat !== null && ignoreStat.type === "folder") {
+                throw new Error(
+                    `Cannot read ${util.VAULTDAV_IGNORE_FILE_PATH}: path is a directory.`
+                );
+            }
+            if (
+                ignoreStat !== null &&
+                Number.isFinite(ignoreStat.size) &&
+                ignoreStat.size > util.MAX_IGNORE_FILE_BYTES
+            ) {
+                throw new Error(
+                    `${util.VAULTDAV_IGNORE_FILE_PATH} exceeds maximum allowed size of ${util.MAX_IGNORE_FILE_BYTES} bytes.`
+                );
+            }
+        }
+        let content: string = "";
+        try {
+            content = await this.vault.adapter.read(
+                util.VAULTDAV_IGNORE_FILE_PATH
+            );
+        } catch (err: unknown) {
+            if (isSyncCancelledError(err) || isSignalAborted(signal)) {
+                throw isSyncCancelledError(err) ? err : new SyncCancelledError();
+            }
+            const stillExists: boolean = await this.vault.adapter.exists(
+                util.VAULTDAV_IGNORE_FILE_PATH
+            );
+            util.throwIfAborted(signal);
+            if (!stillExists) {
+                return "";
+            }
+            throw err;
+        }
+        util.throwIfAborted(signal);
+        if (
+            content.length > util.MAX_IGNORE_FILE_BYTES ||
+            (content !== "" &&
+                UTF8_ENCODER.encode(content).byteLength >
+                    util.MAX_IGNORE_FILE_BYTES)
+        ) {
+            throw new Error(
+                `${util.VAULTDAV_IGNORE_FILE_PATH} exceeds maximum allowed size of ${util.MAX_IGNORE_FILE_BYTES} bytes.`
+            );
+        }
+        return content;
     }
 
     private async reconcileDirectoryEtags(

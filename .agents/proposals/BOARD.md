@@ -8,7 +8,6 @@ This directory serves as the collaborative feature roadmap and specification hub
 
 | ID | Title | Date | Status | Specification |
 | :--- | :--- | :--- | :--- | :--- |
-| `005` | Selective Sync and `.vaultdavignore` | `2026-10-15` | `Approved` | [005-selective-sync-and-vaultdavignore.md](005-selective-sync-and-vaultdavignore.md) |
 | `006` | Mass Deletion Safety Guard | `2026-10-15` | `Draft` | [006-mass-deletion-safety-guard.md](006-mass-deletion-safety-guard.md) |
 | `007` | Client-Side End-to-End Encryption | `2026-10-15` | `Draft` | [007-client-side-e2ee.md](007-client-side-e2ee.md) |
 | `008` | Visual Conflict Resolution and Diff UI | `2026-10-15` | `Draft` | [008-visual-conflict-resolution.md](008-visual-conflict-resolution.md) |
@@ -26,6 +25,7 @@ This directory serves as the collaborative feature roadmap and specification hub
 | `002` | Security Audit and Hardening | `2026-10-14` | `Implemented` | [002-security-audit-and-hardening.md](002-security-audit-and-hardening.md) |
 | `003` | Large File Handling & Chunked Transfers | `2026-10-15` | `Implemented` | [003-large-file-chunking.md](003-large-file-chunking.md) |
 | `004` | Event-Based Real-Time Synchronization | `2026-10-15` | `Implemented` | [004-event-based-realtime-sync.md](004-event-based-realtime-sync.md) |
+| `005` | Selective Sync and `.vaultdavignore` | `2026-10-15` | `Implemented` | [005-selective-sync-and-vaultdavignore.md](005-selective-sync-and-vaultdavignore.md) |
 | `010` | Sync History Log, Activity Overview, and Retention Strategy | `2026-11-24` | `Implemented` | [010-sync-history-log-and-overview.md](010-sync-history-log-and-overview.md) |
 | `011` | WebDAV Retry Jitter, Retry-After, 502 Handling, and OC-Total-Length | `2026-12-09` | `Implemented` | [011-webdav-retry-jitter-and-oc-total-length.md](011-webdav-retry-jitter-and-oc-total-length.md) |
 | `012` | Incremental Folder ETag Pruning for Remote Discovery | `2026-12-09` | `Implemented` | [012-incremental-folder-etag-pruning.md](012-incremental-folder-etag-pruning.md) |

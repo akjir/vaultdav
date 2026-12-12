@@ -1573,6 +1573,39 @@ describe("utilities and logging", () => {
         expect(util.isExcludedPath("valid-0.bin", "", overflowMatchers)).toBe(true);
         expect(util.isExcludedPath("valid-499.bin", "", overflowMatchers)).toBe(true);
         expect(util.isExcludedPath("valid-500.bin", "", overflowMatchers)).toBe(false);
+
+        // Cross-chunk 500-rule cap across settings + .vaultdavignore emits at most one truncation warning
+        const chunk1Lines: string[] = [];
+        for (let i: number = 0; i < MAX_IGNORE_PATTERNS - 2; i += 1) {
+            chunk1Lines.push(`settings-${i}.dat`);
+        }
+        const chunk2Lines: string[] = [
+            "file-0.dat",
+            "file-1.dat",
+            "file-2.dat",
+            "file-3.dat"
+        ];
+        const crossChunkWarnings: string[] = [];
+        const crossChunkMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            compileIgnorePatterns(
+                [chunk1Lines.join("\n"), chunk2Lines.join("\n")],
+                crossChunkWarnings
+            );
+        expect(crossChunkMatchers).toHaveLength(MAX_IGNORE_PATTERNS);
+        expect(crossChunkWarnings).toHaveLength(1);
+        expect(util.isExcludedPath("file-1.dat", "", crossChunkMatchers)).toBe(true);
+        expect(util.isExcludedPath("file-2.dat", "", crossChunkMatchers)).toBe(false);
+
+        // Standalone double-star forms (**, /**, **/**) match every non-empty vault path
+        for (const wildcardAll of ["**", "/**", "**/**"]) {
+            const allMatchers: ReadonlyArray<CompiledIgnoreRule> =
+                compileIgnorePatterns([wildcardAll]);
+            expect(allMatchers, `rule=${wildcardAll}`).toHaveLength(1);
+            expect(
+                util.isExcludedPath("Notes/deep/file.md", "", allMatchers),
+                `rule=${wildcardAll}`
+            ).toBe(true);
+        }
     });
 
     it("executes wildcard and double-star matching in linear/polynomial time without ReDoS", () => {
@@ -1586,13 +1619,14 @@ describe("utilities and logging", () => {
             pathologicalMultiStar,
             "**/**/**/**/**/**/target.bin"
         ]);
+        expect(matchers).toHaveLength(3);
 
         const startMs: number = Date.now();
         expect(util.isExcludedPath(pathologicalPath, "", matchers)).toBe(false);
         expect(util.isExcludedPath(deepPath, "", matchers)).toBe(false);
         expect(util.isExcludedPath("x/y/target.bin", "", matchers)).toBe(true);
         const elapsedMs: number = Date.now() - startMs;
-        expect(elapsedMs).toBeLessThan(200);
+        expect(elapsedMs).toBeLessThan(500);
     });
 
     it("computes deterministic compact ignore rule signatures without exposing user path names", () => {

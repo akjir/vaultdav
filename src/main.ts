@@ -318,6 +318,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         );
         return {
             ...this.settings,
+            ignorePatterns: sanitizeIgnorePatterns(this.settings.ignorePatterns),
             remoteBaseDir: fallbackBaseDir
         };
     }

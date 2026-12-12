@@ -8561,6 +8561,154 @@ describe("SyncEngine delta calculation and execution", () => {
         expect(stateStore.getRecord("DestDir/keep.md")?.etag).toBe("etag-k");
         expect(stateStore.getRecord("SrcDir/skip.bin")).toBeUndefined();
         expect(stateStore.getRecord("DestDir/skip.bin")).toBeUndefined();
+
+        // 3. Fail-closed .vaultdavignore error and mid-flight AbortSignal in runTargetedSync() before ensureRemoteBaseDir()
+        networkOps.length = 0;
+        textFiles.set(
+            util.VAULTDAV_IGNORE_FILE_PATH,
+            "a".repeat(util.MAX_IGNORE_FILE_BYTES + 10)
+        );
+        await expect(
+            engine.runTargetedSync([
+                { isDirectory: false, path: "Notes/a.md", timestamp: t1, type: "create" }
+            ])
+        ).rejects.toThrow(/size/i);
+        expect(networkOps).toEqual([]);
+
+        const midAbort: AbortController = new AbortController();
+        textFiles.set(util.VAULTDAV_IGNORE_FILE_PATH, "*.pdf\n");
+        const originalExists = adapter.exists;
+        adapter.exists = async (path: string): Promise<boolean> => {
+            const found: boolean = await originalExists!(path);
+            if (path === util.VAULTDAV_IGNORE_FILE_PATH) {
+                midAbort.abort();
+            }
+            return found;
+        };
+        const abortedTargeted: SyncResult = await engine.runTargetedSync(
+            [{ isDirectory: false, path: "Notes/a.md", timestamp: t1, type: "create" }],
+            midAbort.signal
+        );
+        adapter.exists = originalExists;
+        expect(abortedTargeted.cancelled).toBe(true);
+        expect(networkOps).toEqual([]);
+    });
+
+    it("does not advance ignoreRulesSignature when a full walk finishes with transfer errors, forcing full walk retry on the next run", async () => {
+        const t1: number = 1728928291000;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+        const textFiles: Map<string, string> = new Map<string, string>();
+        let failPdfDownload: boolean = true;
+        const walkOptionsLog: Array<RemoteWalkOptions | undefined> = [];
+
+        const adapter: Partial<DataAdapter> = {
+            exists: async (path: string): Promise<boolean> => textFiles.has(path),
+            list: async (path: string): Promise<ListedFiles> => {
+                if (path === "") {
+                    return { files: [], folders: ["Docs"] };
+                }
+                if (path === "Docs") {
+                    return { files: ["Docs/keep.md"], folders: [] };
+                }
+                return { files: [], folders: [] };
+            },
+            mkdir: async (): Promise<void> => undefined,
+            read: async (path: string): Promise<string> => textFiles.get(path) ?? "",
+            readBinary: async (): Promise<ArrayBuffer> =>
+                new TextEncoder().encode("keep").buffer,
+            stat: async (path: string): Promise<Stat | null> => {
+                if (path === "Docs") {
+                    return { ctime: t1, mtime: t1, size: 0, type: "folder" };
+                }
+                if (path === "Docs/keep.md") {
+                    return { ctime: t1, mtime: t1, size: 4, type: "file" };
+                }
+                return null;
+            },
+            write: async (path: string, data: string): Promise<void> => {
+                textFiles.set(path, data);
+            },
+            writeBinary: async (): Promise<void> => undefined
+        };
+
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const initialSig: string = util.computeIgnoreRulesSignature(
+            util.compileIgnorePatterns(["*.pdf"])
+        );
+        stateStore.setRemoteTarget(targetUrl);
+        stateStore.setSyncsSinceFullWalk(0);
+        stateStore.setIgnoreRulesSignature(initialSig);
+        stateStore.upsertRecord(makeState("Docs", t1, t1, 0, "etag-docs", true));
+        stateStore.upsertRecord(makeState("Docs/keep.md", t1, t1, 4, "etag-keep"));
+        await stateStore.save();
+
+        const settings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: false,
+            ignorePatterns: "",
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+
+        const engine: SyncEngine = new SyncEngine(
+            { adapter: adapter as DataAdapter, configDir: TEST_CONFIG_DIR } as Vault,
+            {
+                downloadFileWithMetadata: async (): Promise<{
+                    content: ArrayBuffer;
+                    etag: string;
+                    mtime: number;
+                }> => {
+                    if (failPdfDownload) {
+                        throw new Error("HTTP 503 temporary outage");
+                    }
+                    return {
+                        content: new TextEncoder().encode("pdf-ok").buffer,
+                        etag: "etag-pdf",
+                        mtime: t1
+                    };
+                },
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string => targetUrl,
+                walkRemote: async (
+                    options?: RemoteWalkOptions
+                ): Promise<RemoteItem[]> => {
+                    walkOptionsLog.push(options);
+                    return [
+                        makeRemote("Docs", t1, 0, "etag-docs", true),
+                        makeRemote("Docs/keep.md", t1, 4, "etag-keep"),
+                        makeRemote("Docs/report.pdf", t1, 6, "etag-pdf")
+                    ];
+                }
+            } as unknown as WebDavClient,
+            stateStore,
+            settings
+        );
+
+        // Run 1: un-ignoring *.pdf forces full walk, but Docs/report.pdf fails -> signature MUST remain initialSig
+        const failedRun: SyncResult = await engine.runSync();
+        expect(failedRun.errors).toHaveLength(1);
+        expect(walkOptionsLog[0]?.canPruneDirectory).toBeUndefined();
+        expect(stateStore.getIgnoreRulesSignature()).toBe(initialSig);
+
+        // Run 2: stale signature forces another full walk, succeeds, and updates signature to ""
+        failPdfDownload = false;
+        const retryRun: SyncResult = await engine.runSync();
+        expect(retryRun.errors).toEqual([]);
+        expect(retryRun.downloaded).toBe(1);
+        expect(walkOptionsLog[1]?.canPruneDirectory).toBeUndefined();
+        expect(stateStore.getIgnoreRulesSignature()).toBe("");
     });
 });
 

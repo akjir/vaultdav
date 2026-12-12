@@ -1,6 +1,6 @@
 # Proposal 005: Selective Sync and .vaultdavignore
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-10-15
 - **Scope:** `src/types.ts`, `src/utilities.ts`, `src/settings.ts`, `src/sync/state.ts`, `src/webdav/client.ts`, `src/sync/watcher.ts`, `src/sync/engine.ts`, `src/main.ts`, `README.md`, `AGENTS.md`, `tests/utilities.test.ts`, `tests/settings.test.ts`, `tests/state.test.ts`, `tests/client.test.ts`, `tests/watcher.test.ts`, `tests/engine.test.ts`, `tests/main.test.ts`, `tests/obsidian_linter.test.ts`
 

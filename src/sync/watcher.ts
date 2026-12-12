@@ -80,7 +80,7 @@ export class VaultWatcher {
                     isDirectory,
                     path,
                     timestamp,
-                    type: "modify"
+                    type: isDirectory ? "create" : "modify"
                 });
                 return;
             case "create":
@@ -224,7 +224,7 @@ export class VaultWatcher {
                 isDirectory: existing.isDirectory,
                 path: existing.path,
                 timestamp: Math.max(existing.timestamp, timestamp),
-                type: "modify"
+                type: existing.isDirectory ? "create" : "modify"
             });
         }
     }
