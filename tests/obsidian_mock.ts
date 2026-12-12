@@ -375,10 +375,12 @@ export class Plugin extends Component {
 export interface MockButtonComponent {
     buttonEl: HTMLButtonElement;
     cta: boolean;
+    destructive: boolean;
     disabled: boolean;
     onClick: (handler: () => unknown) => MockButtonComponent;
     setButtonText: (text: string) => MockButtonComponent;
     setCta: () => MockButtonComponent;
+    setDestructive: () => MockButtonComponent;
     setDisabled: (disabled: boolean) => MockButtonComponent;
     setWarning: () => MockButtonComponent;
     warning: boolean;
@@ -535,6 +537,7 @@ export class Setting {
         const buttonObj: MockButtonComponent = {
             buttonEl,
             cta: false,
+            destructive: false,
             disabled: false,
             onClick: (handler: () => unknown): MockButtonComponent => {
                 clickHandler = handler;
@@ -548,6 +551,11 @@ export class Setting {
             setCta: (): MockButtonComponent => {
                 buttonObj.cta = true;
                 buttonEl.classList.add("mod-cta");
+                return buttonObj;
+            },
+            setDestructive: (): MockButtonComponent => {
+                buttonObj.destructive = true;
+                buttonEl.classList.add("mod-destructive");
                 return buttonObj;
             },
             setDisabled: (disabled: boolean): MockButtonComponent => {

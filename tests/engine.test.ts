@@ -9016,6 +9016,94 @@ describe("Mass deletion safety guard (evaluateMassDeletionRisk, executePlan, run
         expect(corruptedThresholdsRisk?.totalDeletions).toBe(50);
         expect(corruptedThresholdsRisk?.totalTrackedFiles).toBe(0);
         expect(corruptedThresholdsRisk?.deletionPercentage).toBe(0);
+
+        // File threshold boundary: 49 < 50 -> null, 50 >= 50 -> triggers; Infinity fails closed to default 50
+        expect(
+            evaluateMassDeletionRisk(
+                makeDeletePlan(fiftyDeletes.slice(0, 49)),
+                1000,
+                createGuardSettings({
+                    massDeleteFileThreshold: Number.POSITIVE_INFINITY,
+                    massDeletePercentThreshold: 0
+                })
+            )
+        ).toBeNull();
+        expect(
+            evaluateMassDeletionRisk(
+                makeDeletePlan(fiftyDeletes),
+                1000,
+                createGuardSettings({
+                    massDeleteFileThreshold: Number.POSITIVE_INFINITY,
+                    massDeletePercentThreshold: 0
+                })
+            )?.totalDeletions
+        ).toBe(50);
+
+        // Exact integer percentage boundaries must not be bypassed by IEEE-754 double rounding
+        // (for example (29 / 100) * 100 === 28.999999999999996 < 29)
+        const makeNDeletes = (count: number): SyncAction[] =>
+            Array.from(
+                { length: count },
+                (_unused: unknown, index: number): SyncAction => ({
+                    depth: 1,
+                    isDirectory: false,
+                    path: `pct-${index}.md`,
+                    type: "delete_remote"
+                })
+            );
+        const exact29Risk: MassDeletionSummary | null = evaluateMassDeletionRisk(
+            makeDeletePlan(makeNDeletes(29)),
+            100,
+            createGuardSettings({
+                massDeleteFileThreshold: 0,
+                massDeletePercentThreshold: 29
+            })
+        );
+        expect(exact29Risk).not.toBeNull();
+        expect(exact29Risk?.deletionPercentage).toBe(29);
+
+        const exact57Risk: MassDeletionSummary | null = evaluateMassDeletionRisk(
+            makeDeletePlan(makeNDeletes(57)),
+            100,
+            createGuardSettings({
+                massDeleteFileThreshold: 0,
+                massDeletePercentThreshold: 57
+            })
+        );
+        expect(exact57Risk).not.toBeNull();
+        expect(exact57Risk?.deletionPercentage).toBe(57);
+
+        const exact58Risk: MassDeletionSummary | null = evaluateMassDeletionRisk(
+            makeDeletePlan(makeNDeletes(29)),
+            50,
+            createGuardSettings({
+                massDeleteFileThreshold: 0,
+                massDeletePercentThreshold: 58
+            })
+        );
+        expect(exact58Risk).not.toBeNull();
+        expect(exact58Risk?.deletionPercentage).toBe(58);
+
+        expect(
+            evaluateMassDeletionRisk(
+                makeDeletePlan(makeNDeletes(28)),
+                100,
+                createGuardSettings({
+                    massDeleteFileThreshold: 0,
+                    massDeletePercentThreshold: 29
+                })
+            )
+        ).toBeNull();
+        expect(
+            evaluateMassDeletionRisk(
+                makeDeletePlan(makeNDeletes(1)),
+                Number.MAX_SAFE_INTEGER,
+                createGuardSettings({
+                    massDeleteFileThreshold: 0,
+                    massDeletePercentThreshold: 1
+                })
+            )
+        ).toBeNull();
     });
 
     it("aborts executePlan before any state, local, or remote mutation when confirmMassDeletion is null, declined, throws, or signal aborts", async () => {
@@ -9148,8 +9236,10 @@ describe("Mass deletion safety guard (evaluateMassDeletionRisk, executePlan, run
             expect(fx.saveSpy).not.toHaveBeenCalled();
             expect(fx.adapter.mkdir).not.toHaveBeenCalled();
             expect(fx.adapter.trashLocal).not.toHaveBeenCalled();
+            expect(fx.client.createDirectory).not.toHaveBeenCalled();
             expect(fx.client.deleteItem).not.toHaveBeenCalled();
             expect(fx.client.statRemote).not.toHaveBeenCalled();
+            expect(fx.client.uploadFile).not.toHaveBeenCalled();
         }
 
         // 2. User declines confirmation modal (resolves false)
@@ -9604,10 +9694,12 @@ describe("Mass deletion safety guard (evaluateMassDeletionRisk, executePlan, run
 
         // 5. Confirmed callback -> proceeds through targeted sync normally
         {
-            const fx = buildTargetedSetup(async (): Promise<boolean> => true);
+            const confirmSpy = vi.fn(async (): Promise<boolean> => true);
+            const fx = buildTargetedSetup(confirmSpy);
             const result: SyncResult = await fx.engine.runTargetedSync([
                 { isDirectory: false, path: "note-1.md", timestamp: t1, type: "delete" }
             ]);
+            expect(confirmSpy).toHaveBeenCalledTimes(1);
             expect(result.aborted).toBeUndefined();
             expect(result.deletedRemote).toBe(1);
             expect(fx.client.deleteItem).toHaveBeenCalledWith(
@@ -9615,6 +9707,41 @@ describe("Mass deletion safety guard (evaluateMassDeletionRisk, executePlan, run
                 false,
                 undefined
             );
+        }
+
+        // 6. Below threshold -> deletes without invoking confirmation callback
+        {
+            const confirmSpy = vi.fn(async (): Promise<boolean> => false);
+            const fx = buildTargetedSetup(confirmSpy, {
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 20
+            });
+            const result: SyncResult = await fx.engine.runTargetedSync([
+                { isDirectory: false, path: "note-1.md", timestamp: t1, type: "delete" }
+            ]);
+            expect(confirmSpy).not.toHaveBeenCalled();
+            expect(result.aborted).toBeUndefined();
+            expect(result.deletedRemote).toBe(1);
+            expect(fx.client.deleteItem).toHaveBeenCalledTimes(1);
+        }
+
+        // 7. Renaming tracked files into an ignored folder routes to phase3FileDeletes and triggers guard
+        {
+            const fx = buildTargetedSetup(null, {
+                ignorePatterns: "Ignored/**"
+            });
+            const result: SyncResult = await fx.engine.runTargetedSync([
+                {
+                    isDirectory: false,
+                    oldPath: "note-1.md",
+                    path: "Ignored/note-1.md",
+                    timestamp: t1,
+                    type: "rename"
+                }
+            ]);
+            expect(result.aborted).toBe(true);
+            expect(fx.client.deleteItem).not.toHaveBeenCalled();
+            expect(fx.saveSpy).not.toHaveBeenCalled();
         }
     });
 });

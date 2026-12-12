@@ -72,6 +72,9 @@ const MAX_CHUNKED_FILE_SIZE_BYTES: number = 1024 * 1024 * 1024;
 const MAX_CHUNKING_THRESHOLD_MB: number = 512;
 const MAX_MASS_DELETE_FILE_THRESHOLD: number = 10000;
 const MAX_MASS_DELETE_PERCENT_THRESHOLD: number = 100;
+const MAX_SAFE_PERCENT_TRACKED_FILES: number = Math.floor(
+    Number.MAX_SAFE_INTEGER / MAX_MASS_DELETE_PERCENT_THRESHOLD
+);
 const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: number = 5 * 1024 * 1024;
 const STATE_CHECKPOINT_INTERVAL: number = 25;
 const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
@@ -791,13 +794,17 @@ export function evaluateMassDeletionRisk(
         return null;
     }
     const deletionPercentage: number =
-        safeTrackedFiles > 0 ? (totalDeletions / safeTrackedFiles) * 100 : 0;
+        safeTrackedFiles > 0 ? (totalDeletions * 100) / safeTrackedFiles : 0;
     const exceedsFileThreshold: boolean =
         fileThreshold > 0 && totalDeletions >= fileThreshold;
+    const meetsPercentRatio: boolean =
+        safeTrackedFiles <= MAX_SAFE_PERCENT_TRACKED_FILES
+            ? totalDeletions * 100 >= percentThreshold * safeTrackedFiles
+            : deletionPercentage >= percentThreshold;
     const exceedsPercentThreshold: boolean =
         percentThreshold > 0 &&
         safeTrackedFiles >= MIN_TRACKED_FILES_FOR_PERCENT_GUARD &&
-        deletionPercentage >= percentThreshold;
+        meetsPercentRatio;
     if (!exceedsFileThreshold && !exceedsPercentThreshold) {
         return null;
     }

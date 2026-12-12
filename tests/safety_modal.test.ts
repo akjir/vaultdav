@@ -37,7 +37,7 @@ describe("MassDeletionModal and confirmMassDeletionModal", () => {
         expect(MAX_PREVIEW_PATHS).toBe(20);
     });
 
-    it("renders title via setTitle, summary prose, escaped path list, focus on Cancel, and mod-warning on Delete files without inline styles or headings", () => {
+    it("renders title via setTitle, summary prose, escaped path list, focus on Cancel, and mod-destructive on Delete files without inline styles or headings", () => {
         const app: App = createMockApp();
         const summary: MassDeletionSummary = createSummary({
             affectedPaths: [
@@ -102,11 +102,17 @@ describe("MassDeletionModal and confirmMassDeletionModal", () => {
         const cancelBtn = actionsSetting?.buttons[0];
         const deleteBtn = actionsSetting?.buttons[1];
         expect(cancelBtn?.buttonEl.textContent).toBe("Cancel");
+        expect(cancelBtn?.destructive).toBe(false);
         expect(cancelBtn?.warning).toBe(false);
-        expect(cancelBtn?.buttonEl.classList.contains("mod-warning")).toBe(false);
+        expect(cancelBtn?.buttonEl.classList.contains("mod-destructive")).toBe(
+            false
+        );
         expect(deleteBtn?.buttonEl.textContent).toBe("Delete files");
-        expect(deleteBtn?.warning).toBe(true);
-        expect(deleteBtn?.buttonEl.classList.contains("mod-warning")).toBe(true);
+        expect(deleteBtn?.destructive).toBe(true);
+        expect(deleteBtn?.warning).toBe(false);
+        expect(deleteBtn?.buttonEl.classList.contains("mod-destructive")).toBe(
+            true
+        );
         expect(focusSpy).toHaveBeenCalledTimes(1);
         expect(focusSpy.mock.instances[0]).toBe(cancelBtn?.buttonEl);
 
@@ -210,6 +216,38 @@ describe("MassDeletionModal and confirmMassDeletionModal", () => {
             truncatedModal.contentEl.querySelector("p.vaultdav-safety-more")
                 ?.textContent
         ).toBe("And 5 more...");
+
+        // Exact boundary (MAX_PREVIEW_PATHS === 20) renders no overflow text, and 99.96% rounds to 100%
+        const exactTwentyPaths: string[] = twentyFivePaths.slice(
+            0,
+            MAX_PREVIEW_PATHS
+        );
+        const exactBoundaryModal: MassDeletionModal = new MassDeletionModal(
+            app,
+            createSummary({
+                affectedPaths: exactTwentyPaths,
+                deleteLocalCount: -3,
+                deleteRemoteCount: Number.POSITIVE_INFINITY,
+                deletionPercentage: 99.96,
+                totalDeletions: 20,
+                totalTrackedFiles: 20
+            }),
+            vi.fn()
+        );
+        exactBoundaryModal.open();
+        expect(
+            exactBoundaryModal.contentEl.querySelectorAll("li.vaultdav-safety-path")
+                .length
+        ).toBe(MAX_PREVIEW_PATHS);
+        expect(
+            exactBoundaryModal.contentEl.querySelector("p.vaultdav-safety-more")
+        ).toBeNull();
+        expect(
+            exactBoundaryModal.contentEl.querySelector(".vaultdav-safety-summary")
+                ?.textContent
+        ).toBe(
+            "Synchronization plans to delete 20 files (0 local, 0 on Nextcloud, 100% of tracked files). Do you want to proceed?"
+        );
     });
 
     it("resolves true when Delete files is clicked, cleans up DOM and classes, and settles only once", async () => {

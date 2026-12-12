@@ -49,6 +49,7 @@ const CSS_CLASS_TOKEN_REGEX: RegExp = /\.(vaultdav-[a-z0-9-]+)\b/g;
 const CSS_FOCUS_VISIBLE_CLASS_REGEX: RegExp =
     /\.(vaultdav-[a-z0-9-]+)(?:[.:[\]a-zA-Z0-9_-]*):focus-visible\b/g;
 const CSS_RULE_BLOCK_REGEX: RegExp = /([^{}@]+)\{([^{}]+)\}/g;
+const DEPRECATED_BUTTON_SET_WARNING_REGEX: RegExp = /\.setWarning\(\s*\)/;
 const DIRECT_CALL_SET_HEADING_REGEX: RegExp =
     /(?:(?:^|[;={(\n])\s*|\breturn\s+)[A-Za-z_$][A-Za-z0-9_$]*\([^)]*\)\s*\.\s*setHeading\s*\(/;
 const EXPLICIT_ANY_REGEX: RegExp =
@@ -534,6 +535,22 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         const settingsInterfaceBody: string = settingsInterfaceMatch?.[1] ?? "";
         expect(settingsInterfaceBody).toContain("appPasswordSecret: string;");
         expect(settingsInterfaceBody).not.toMatch(/\bappPassword\s*:/);
+
+        expect(
+            DEPRECATED_BUTTON_SET_WARNING_REGEX.test("button.setWarning()")
+        ).toBe(true);
+        expect(
+            DEPRECATED_BUTTON_SET_WARNING_REGEX.test("menuItem.setWarning(true)")
+        ).toBe(false);
+        expect(
+            DEPRECATED_BUTTON_SET_WARNING_REGEX.test("button.setDestructive()")
+        ).toBe(false);
+        for (const file of sourceFiles) {
+            expect(
+                DEPRECATED_BUTTON_SET_WARNING_REGEX.test(file.content),
+                `${file.relativePath} must use setDestructive() instead of deprecated ButtonComponent.setWarning()`
+            ).toBe(false);
+        }
     });
 
     it("enforces command ID, command name, and no-default-hotkeys rules (commands/*)", () => {

@@ -141,7 +141,7 @@ export class MassDeletionModal extends Modal {
         actionsSetting.addButton((button) =>
             button
                 .setButtonText("Delete files")
-                .setWarning()
+                .setDestructive()
                 .onClick((): void => {
                     this.settle(true);
                     this.close();

@@ -1,6 +1,6 @@
 # Proposal 006: Mass Deletion Safety Guard
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-10-15
 - **Scope:** `src/types.ts`, `src/settings.ts`, `src/ui/safety_modal.ts`, `src/sync/engine.ts`, `src/main.ts`, `styles.css`, `README.md`, `AGENTS.md`, `tests/obsidian_mock.ts`, `tests/settings.test.ts`, `tests/safety_modal.test.ts`, `tests/engine.test.ts`, `tests/main.test.ts`, `tests/obsidian_linter.test.ts`
 
@@ -75,10 +75,10 @@ export function evaluateMassDeletionRisk(
   - Normalize `action.path` via `util.normalizeVaultPath(action.path)`. Skip empty paths (`""`) and excluded paths (`util.isExcludedPath(normalizedPath, configDir, customMatchers)`).
   - Deduplicate case-insensitively (`seenLower: Set<string>`) so duplicate or case-colliding entries never double-count.
   - Accumulate `deleteLocalCount`, `deleteRemoteCount`, and `affectedPaths` sorted lexicographically (`a < b ? -1 : a > b ? 1 : 0`) for deterministic modal display and test assertions.
-- Compute `totalDeletions = deleteLocalCount + deleteRemoteCount` and `deletionPercentage = safeTrackedFiles > 0 ? (totalDeletions / safeTrackedFiles) * 100 : 0`.
+- Compute `totalDeletions = deleteLocalCount + deleteRemoteCount` and `deletionPercentage = safeTrackedFiles > 0 ? (totalDeletions * 100) / safeTrackedFiles : 0`.
 - Return a `MassDeletionSummary` (with `totalTrackedFiles: safeTrackedFiles`) when `totalDeletions > 0` and either:
   1. `fileThreshold > 0 && totalDeletions >= fileThreshold`, or
-  2. `percentThreshold > 0 && safeTrackedFiles >= MIN_TRACKED_FILES_FOR_PERCENT_GUARD && deletionPercentage >= percentThreshold`.
+  2. `percentThreshold > 0 && safeTrackedFiles >= MIN_TRACKED_FILES_FOR_PERCENT_GUARD` and the percentage threshold is met using overflow-safe exact integer comparison (`safeTrackedFiles <= Math.floor(Number.MAX_SAFE_INTEGER / MAX_MASS_DELETE_PERCENT_THRESHOLD) ? totalDeletions * 100 >= percentThreshold * safeTrackedFiles : deletionPercentage >= percentThreshold`), avoiding IEEE-754 double-rounding bypasses on exact ratios (such as `29 / 100` at `29%`).
   Otherwise return `null`.
 - Define `countTrackedFiles(records, configDir, customMatchers)` to count entries in `Object.values(this.stateStore.getAll())` where `!record.isDirectory && !util.isExcludedPath(record.path, configDir, customMatchers)`.
 - For `runTargetedSync()`, collect distinct case-insensitive paths from `phase3FileDeletes` whose `this.stateStore.getRecord(event.path)` exists and has `!record.isDirectory`, map them into synthetic `{ depth: 0, isDirectory: false, path, type: "delete_remote" }` actions on a `SyncPlan`, and evaluate them through the same `evaluateMassDeletionRisk()` helper so full sync and real-time sync share identical threshold logic.
@@ -115,7 +115,7 @@ export function confirmMassDeletionModal(
 - Buttons, focus, single-settlement, and `AbortSignal` lifecycle:
   - Render actions via `new Setting(this.contentEl)` (adding class `"vaultdav-safety-actions"` to `settingEl`):
     - `"Cancel"` button: settles with `false`, calls `this.close()`, and receives default focus in `onOpen()` (when `typeof cancelBtn.buttonEl.focus === "function"`).
-    - `"Delete files"` button: calls `.setWarning()`, settles with `true`, and calls `this.close()`.
+    - `"Delete files"` button: calls `.setDestructive()` (Obsidian `>=1.13.0`, replacing deprecated `.setWarning()`), settles with `true`, and calls `this.close()`.
   - Guard resolution with `private settled: boolean = false` so button clicks, `Escape`, backdrop clicks, `close()`, and `AbortSignal` aborts resolve the promise at most once.
   - `MassDeletionModal.onOpen()` and `confirmMassDeletionModal(app, summary, signal?)`:
     - If `signal?.aborted === true`, `confirmMassDeletionModal` resolves `false` immediately without opening a modal; direct `MassDeletionModal.onOpen()` also checks `if (this.signal?.aborted === true) { this.close(); return; }` before rendering DOM or attaching listeners.
@@ -180,13 +180,13 @@ export function confirmMassDeletionModal(
 ## 3. Verification Plan
 - `tests/obsidian_mock.ts`:
   - Add `Modal` mock (`app`, `containerEl`, `modalEl`, `titleEl`, `contentEl` with DOM helpers, `static instances`, `isOpen`, `title`, `setTitle`, `open`, `close`, `onOpen`, `onClose`).
-  - Extend `MockButtonComponent` with `warning: boolean` and `setWarning()` (adding `"mod-warning"`), wire real DOM `"click"` events to `onClick` handlers, and record all buttons added to a `Setting` (`buttons: MockButtonComponent[]`).
+  - Extend `MockButtonComponent` with `destructive: boolean` / `setDestructive()` (adding `"mod-destructive"`) alongside `warning: boolean` / `setWarning()` (adding `"mod-warning"`), wire real DOM `"click"` events to `onClick` handlers, and record all buttons added to a `Setting` (`buttons: MockButtonComponent[]`).
 - `tests/settings.test.ts`:
   - Verify `DEFAULT_SETTINGS` includes `massDeleteFileThreshold: 50` and `massDeletePercentThreshold: 10`.
   - Verify declarative `getSettingDefinitions()` includes `"Mass deletion file threshold"` and `"Mass deletion percentage threshold"` under `"Advanced sync"` with exact min/max/step/placeholder/name/desc metadata.
   - Verify `sanitizeMassDeleteFileThreshold`, `sanitizeMassDeletePercentThreshold`, `getControlValue`, and `setControlValue` handle `0` (disable), valid integers, fractional truncation, clamping (`> 10000` -> `10000`, `> 100` -> `100`), and negative/`NaN`/`Infinity`/non-numeric fallback to defaults.
 - `tests/safety_modal.test.ts`:
-  - Verify `MassDeletionModal` sets title via `setTitle("Confirm mass deletion")`, renders singular/plural summary text, rounds `deletionPercentage` cleanly, omits percentage clause when `totalTrackedFiles === 0`, renders up to 20 paths and `"And <N> more..."` when truncated, focuses `"Cancel"` by default, styles `"Delete files"` with `mod-warning`, and emits all `.vaultdav-safety-*` classes without `innerHTML` or inline styles.
+  - Verify `MassDeletionModal` sets title via `setTitle("Confirm mass deletion")`, renders singular/plural summary text, rounds `deletionPercentage` cleanly, omits percentage clause when `totalTrackedFiles === 0`, renders up to 20 paths and `"And <N> more..."` when truncated, focuses `"Cancel"` by default, styles `"Delete files"` with `mod-destructive`, and emits all `.vaultdav-safety-*` classes without `innerHTML` or inline styles.
   - Verify `confirmMassDeletionModal()` resolves `true` on `"Delete files"`, resolves `false` on `"Cancel"` or `close()` (Escape/backdrop), resolves only once (single-settlement), resolves `false` immediately when `signal` is already aborted without opening, and closes + resolves `false` + cleans up listeners when `signal` aborts while open.
 - `tests/engine.test.ts`:
   - Update existing `VaultDavSettings` fixtures with `massDeleteFileThreshold` and `massDeletePercentThreshold`.
@@ -200,10 +200,10 @@ export function confirmMassDeletionModal(
   - Verify `cancelActiveSync()` / `onunload()` closes an open `MassDeletionModal` and settles the run as `"cancelled"`.
 - `tests/obsidian_linter.test.ts`:
   - Add `SET_TITLE_REGEX` (`\.setTitle\(`) to the `ui/sentence-case` literal scan and assert all new setting names/descriptions, modal title/button labels, and notice strings pass `ui/sentence-case`.
-  - Verify `src/ui/safety_modal.ts` is loaded and passes `no-inner-html`, `no-static-styles-assignment`, and manual-heading bans, and all `.vaultdav-safety-*` classes in `styles.css` stay synchronized with `src/`.
+  - Verify `src/ui/safety_modal.ts` is loaded and passes `no-inner-html`, `no-static-styles-assignment`, manual-heading bans, and deprecated zero-argument `ButtonComponent.setWarning()` bans, and all `.vaultdav-safety-*` classes in `styles.css` stay synchronized with `src/`.
 
 ## 4. Implementation Steps
-1. Extend `src/types.ts` with `MassDeletionConfirmHandler`, `MassDeletionSummary`, `SyncResult.aborted`, and `VaultDavSettings` threshold fields, and add `Modal` and `setWarning`/multi-button mocks to `tests/obsidian_mock.ts`.
+1. Extend `src/types.ts` with `MassDeletionConfirmHandler`, `MassDeletionSummary`, `SyncResult.aborted`, and `VaultDavSettings` threshold fields, and add `Modal` and `setDestructive`/`setWarning`/multi-button mocks to `tests/obsidian_mock.ts`.
 2. Add constants, sanitizers, `DEFAULT_SETTINGS`, declarative `"Advanced sync"` definitions, and control handlers in `src/settings.ts`, and wire settings loading/persistence in `src/main.ts`.
 3. Implement `MassDeletionModal` and `confirmMassDeletionModal()` in `src/ui/safety_modal.ts` along with scoped mobile-safe `.vaultdav-safety-*` rules in `styles.css`.
 4. Implement `MIN_TRACKED_FILES_FOR_PERCENT_GUARD`, `evaluateMassDeletionRisk()`, `countTrackedFiles()`, `enforceMassDeletionGuard()`, and pre-mutation gates across `executePlan()`, `runSync()`, and `runTargetedSync()` in `src/sync/engine.ts`.
