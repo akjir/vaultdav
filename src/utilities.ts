@@ -1361,7 +1361,7 @@ function readNavigatorConnection(
     try {
         const connection: unknown = nav.connection;
         if (typeof connection === "object" && connection !== null) {
-            return connection as NetworkInformationLike;
+            return connection;
         }
         return undefined;
     } catch {

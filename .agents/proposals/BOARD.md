@@ -9,7 +9,6 @@ This directory serves as the collaborative feature roadmap and specification hub
 | ID | Title | Date | Status | Specification |
 | :--- | :--- | :--- | :--- | :--- |
 | `007` | Client-Side End-to-End Encryption | `2026-10-15` | `Draft` | [007-client-side-e2ee.md](007-client-side-e2ee.md) |
-| `009` | Mobile Network and Power State Detection | `2026-10-15` | `Approved` | [009-mobile-network-detection.md](009-mobile-network-detection.md) |
 | `014` | Quiet Auto-Sync Notifications and Discovery Progress | `2026-12-09` | `Draft` | [014-quiet-auto-sync-and-discovery-progress.md](014-quiet-auto-sync-and-discovery-progress.md) |
 | `015` | Non-Mutating Connection Test Probe | `2026-12-09` | `Draft` | [015-non-mutating-connection-probe.md](015-non-mutating-connection-probe.md) |
 | `016` | Native Obsidian Trash Preference and Skipped-Path Diagnostics | `2026-12-09` | `Draft` | [016-native-trash-and-skipped-path-diagnostics.md](016-native-trash-and-skipped-path-diagnostics.md) |
@@ -26,6 +25,7 @@ This directory serves as the collaborative feature roadmap and specification hub
 | `005` | Selective Sync and `.vaultdavignore` | `2026-10-15` | `Implemented` | [005-selective-sync-and-vaultdavignore.md](005-selective-sync-and-vaultdavignore.md) |
 | `006` | Mass Deletion Safety Guard | `2026-10-15` | `Implemented` | [006-mass-deletion-safety-guard.md](006-mass-deletion-safety-guard.md) |
 | `008` | Visual Conflict Resolution and Diff UI | `2026-10-15` | `Implemented` | [008-visual-conflict-resolution.md](008-visual-conflict-resolution.md) |
+| `009` | Mobile Network and Power State Detection | `2026-10-15` | `Implemented` | [009-mobile-network-detection.md](009-mobile-network-detection.md) |
 | `010` | Sync History Log, Activity Overview, and Retention Strategy | `2026-11-24` | `Implemented` | [010-sync-history-log-and-overview.md](010-sync-history-log-and-overview.md) |
 | `011` | WebDAV Retry Jitter, Retry-After, 502 Handling, and OC-Total-Length | `2026-12-09` | `Implemented` | [011-webdav-retry-jitter-and-oc-total-length.md](011-webdav-retry-jitter-and-oc-total-length.md) |
 | `012` | Incremental Folder ETag Pruning for Remote Discovery | `2026-12-09` | `Implemented` | [012-incremental-folder-etag-pruning.md](012-incremental-folder-etag-pruning.md) |

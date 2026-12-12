@@ -2052,7 +2052,91 @@ describe("auto-sync network and battery eligibility probes", () => {
             })
         ).toEqual({ allowed: true, reason: "" });
 
-        // Timeout bounds hung getBattery probes and absorbs late rejections without unhandled rejections
+        const throwingBatteryLevel: Record<string, unknown> = {
+            charging: false
+        };
+        Object.defineProperty(throwingBatteryLevel, "level", {
+            get(): number {
+                throw new Error("level blocked");
+            }
+        });
+        expect(
+            await checkAutoSyncEligibility(bothSettings, {
+                getBattery: async (): Promise<BatteryManagerLike> =>
+                    throwingBatteryLevel as unknown as BatteryManagerLike,
+                onLine: true
+            })
+        ).toEqual({ allowed: true, reason: "" });
+
+        // Malformed primitive navigator properties fail open safely
+        const malformedNav: NavigatorEnvironmentLike = {
+            connection: "cellular" as unknown as NavigatorEnvironmentLike["connection"],
+            getBattery: "not-a-function" as unknown as NavigatorEnvironmentLike["getBattery"],
+            onLine: "false" as unknown as boolean
+        };
+        expect(checkAutoSyncEligibilitySync(bothSettings, malformedNav)).toEqual({
+            allowed: true,
+            reason: ""
+        });
+
+        // Combined toggles: metered cellular short-circuits synchronously without invoking getBattery;
+        // Wi-Fi with prototype-inherited WebIDL getters defers to async battery probe
+        const skippedBatterySpy = vi.fn(
+            async (): Promise<BatteryManagerLike> => ({
+                charging: false,
+                level: 0.05
+            })
+        );
+        expect(
+            await checkAutoSyncEligibility(bothSettings, {
+                connection: { type: "cellular" },
+                getBattery: skippedBatterySpy,
+                onLine: true
+            })
+        ).toEqual({
+            allowed: false,
+            reason: "Network connection is cellular"
+        });
+        expect(skippedBatterySpy).not.toHaveBeenCalled();
+
+        const webIdlConnectionProto: object = Object.defineProperties(
+            {},
+            {
+                saveData: { get: (): boolean => false },
+                type: { get: (): string => "wifi" }
+            }
+        );
+        const webIdlBatteryProto: object = Object.defineProperties(
+            {},
+            {
+                charging: { get: (): boolean => false },
+                level: { get: (): number => 0.1 }
+            }
+        );
+        const webIdlNavProto: object = Object.defineProperties(
+            {},
+            {
+                connection: {
+                    get: (): unknown => Object.create(webIdlConnectionProto)
+                },
+                getBattery: {
+                    value: async (): Promise<BatteryManagerLike> =>
+                        Object.create(webIdlBatteryProto) as BatteryManagerLike
+                },
+                onLine: { get: (): boolean => true }
+            }
+        );
+        const webIdlNav: NavigatorEnvironmentLike = Object.create(
+            webIdlNavProto
+        ) as NavigatorEnvironmentLike;
+        expect(Object.hasOwn(webIdlNav, "onLine")).toBe(false);
+        expect(checkAutoSyncEligibilitySync(bothSettings, webIdlNav)).toBeNull();
+        expect(await checkAutoSyncEligibility(bothSettings, webIdlNav)).toEqual({
+            allowed: false,
+            reason: "Battery level is low"
+        });
+
+        // Timeout bounds hung getBattery probes and absorbs late rejections/resolutions cleanly
         vi.useFakeTimers();
         const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
         let rejectHungBattery: (err: Error) => void = (): void => undefined;
@@ -2075,6 +2159,22 @@ describe("auto-sync network and battery eligibility probes", () => {
 
         // Trigger late rejection after timeout to confirm it is safely caught
         rejectHungBattery(new Error("late battery rejection"));
+        await Promise.resolve();
+
+        // Trigger late low-battery resolution after timeout to confirm single settlement
+        let resolveLateLowBattery: (battery: BatteryManagerLike) => void =
+            (): void => undefined;
+        const lateResolveCheck: Promise<AutoSyncEligibility> =
+            checkAutoSyncEligibility(bothSettings, {
+                getBattery: (): Promise<BatteryManagerLike> =>
+                    new Promise<BatteryManagerLike>((resolve) => {
+                        resolveLateLowBattery = resolve;
+                    }),
+                onLine: true
+            });
+        await vi.advanceTimersByTimeAsync(MAX_BATTERY_PROBE_TIMEOUT_MS);
+        expect(await lateResolveCheck).toEqual({ allowed: true, reason: "" });
+        resolveLateLowBattery({ charging: false, level: 0.01 });
         await Promise.resolve();
 
         // Fast settlement clears the timeout immediately

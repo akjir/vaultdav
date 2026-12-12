@@ -87,6 +87,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private isLayoutReady: boolean = false;
     public isSyncing: boolean = false;
     private isUnloaded: boolean = false;
+    private lifecycleVersion: number = 0;
     private realtimeSyncComponent: Component | null = null;
     private realtimeWatcher: VaultWatcher | null = null;
     private runIdSequence: number = 0;
@@ -102,11 +103,16 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         if (this.isCheckingAutoSyncEligibility) {
             return false;
         }
+        const probeVersion: number = this.lifecycleVersion;
         this.isCheckingAutoSyncEligibility = true;
         try {
             const eligibility: AutoSyncEligibility =
                 await util.checkAutoSyncEligibility(this.settings);
-            if (this.isUnloaded || this.isSyncing) {
+            if (
+                this.isUnloaded ||
+                this.isSyncing ||
+                this.lifecycleVersion !== probeVersion
+            ) {
                 return false;
             }
             if (!eligibility.allowed) {
@@ -115,7 +121,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             }
             return true;
         } finally {
-            this.isCheckingAutoSyncEligibility = false;
+            if (this.lifecycleVersion === probeVersion) {
+                this.isCheckingAutoSyncEligibility = false;
+            }
         }
     }
 
@@ -588,6 +596,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     }
 
     public async onload(): Promise<void> {
+        this.lifecycleVersion += 1;
         this.isUnloaded = false;
         this.isCheckingAutoSyncEligibility = false;
         this.isLayoutReady = false;
@@ -680,6 +689,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     }
 
     public onunload(): void {
+        this.lifecycleVersion += 1;
         this.isUnloaded = true;
         this.isLayoutReady = false;
         this.cancelActiveSync();

@@ -1,8 +1,8 @@
 # Proposal 009: Mobile Network and Power State Detection
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-10-15
-- **Scope:** `src/types.ts`, `src/settings.ts`, `src/utilities.ts`, `src/main.ts`, `tests/utilities.test.ts`, `tests/settings.test.ts`, `tests/main.test.ts`, `tests/obsidian_linter.test.ts`
+- **Scope:** `src/types.ts`, `src/settings.ts`, `src/utilities.ts`, `src/main.ts`, `tests/utilities.test.ts`, `tests/settings.test.ts`, `tests/main.test.ts`, `tests/obsidian_linter.test.ts`, `tests/engine.test.ts`, `tests/setup.test.ts`
 
 ## 1. Objective
 VaultDAV supports Desktop, Android, and iOS (`isDesktopOnly: false`), where automatic background and real-time synchronization over cellular connections or during low-battery states can exhaust mobile data plans and battery life. This proposal adds zero-dependency network and power state detection using standard Web/Capacitor APIs (`navigator.onLine`, `navigator.connection`, and `navigator.getBattery`) to suspend automatic background and real-time sync while offline, on cellular or metered networks, or at low battery, while keeping manual sync available at all times.

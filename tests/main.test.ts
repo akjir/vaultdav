@@ -3087,22 +3087,57 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             }
         ];
 
-        // 1. Offline blocks scheduled interval, triggerSync("auto"), triggerTargetedSync, and watcher overflow quietly
+        // 1. Offline blocks scheduled interval, triggerSync("auto"), debounced real-time flush, triggerTargetedSync, and watcher overflow quietly
         vi.stubGlobal("navigator", { onLine: false });
-        expect(await plugin.triggerSync("auto")).toBeNull();
-        expect(await plugin.triggerTargetedSync(sampleEvents)).toBeNull();
+        const modifyListeners: Array<
+            (file: TAbstractFile, oldPath?: string) => void
+        > = vaultListeners.get("modify") ?? [];
+        expect(modifyListeners.length).toBeGreaterThan(0);
 
-        // Scheduled interval tick skips quietly
-        await vi.advanceTimersByTimeAsync(60_000);
+        expect(await plugin.triggerSync("auto")).toBeNull();
+        expect(debugSpy).toHaveBeenCalledTimes(1);
+        expect(debugSpy).toHaveBeenLastCalledWith(
+            "Skipping auto-sync: Device is offline"
+        );
+
+        expect(await plugin.triggerTargetedSync(sampleEvents)).toBeNull();
+        expect(debugSpy).toHaveBeenCalledTimes(2);
+        expect(debugSpy).toHaveBeenLastCalledWith(
+            "Skipping real-time sync: Device is offline"
+        );
+
+        // Debounced single-file real-time flush skips quietly
+        const singleEditFile: MockTFile = new MockTFile();
+        singleEditFile.path = "Notes/single-edit.md";
+        for (const listener of modifyListeners) {
+            listener(singleEditFile as unknown as TAbstractFile);
+        }
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(debugSpy).toHaveBeenCalledTimes(3);
+        expect(debugSpy).toHaveBeenLastCalledWith(
+            "Skipping real-time sync: Device is offline"
+        );
+
+        // Scheduled interval tick (60s total elapsed) skips quietly
+        await vi.advanceTimersByTimeAsync(59_000);
+        expect(debugSpy).toHaveBeenCalledTimes(4);
+        expect(debugSpy).toHaveBeenLastCalledWith(
+            "Skipping auto-sync: Device is offline"
+        );
+
         // Overflow fallback triggers triggerSync("auto") which skips quietly
         for (let i: number = 0; i <= MAX_PENDING_WATCHER_EVENTS; i += 1) {
             const file: MockTFile = new MockTFile();
             file.path = `Notes/overflow-${i}.md`;
-            for (const listener of vaultListeners.get("modify") ?? []) {
+            for (const listener of modifyListeners) {
                 listener(file as unknown as TAbstractFile);
             }
         }
         await vi.advanceTimersByTimeAsync(1_000);
+        expect(debugSpy).toHaveBeenCalledTimes(5);
+        expect(debugSpy).toHaveBeenLastCalledWith(
+            "Skipping auto-sync: Device is offline"
+        );
 
         expect(runSyncSpy).not.toHaveBeenCalled();
         expect(runTargetedSpy).not.toHaveBeenCalled();
@@ -3113,12 +3148,6 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             true
         );
         expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
-        expect(debugSpy).toHaveBeenCalledWith(
-            "Skipping auto-sync: Device is offline"
-        );
-        expect(debugSpy).toHaveBeenCalledWith(
-            "Skipping real-time sync: Device is offline"
-        );
 
         // 2. Cellular network with syncOnlyOnWifi skips auto and real-time sync quietly
         debugSpy.mockClear();
@@ -3352,10 +3381,19 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
 
             resolveManualSync(createSuccessResult());
             expect(await manualPromise).not.toBeNull();
+
+            // Eligibility probe lock resets cleanly so a subsequent auto sync runs a fresh probe and syncs
+            runSyncSpy.mockResolvedValueOnce(createSuccessResult());
+            const followUpAutoPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("auto");
+            expect(getBatterySpy).toHaveBeenCalledTimes(2);
+            resolveBattery({ charging: true, level: 0.95 });
+            expect(await followUpAutoPromise).not.toBeNull();
+            expect(runSyncSpy).toHaveBeenCalledTimes(2);
             plugin.onunload();
         }
 
-        // 3. onunload() during pending battery probe prevents auto-sync from starting after probe resolves
+        // 3. onunload() during pending battery probe prevents both auto-sync and targeted sync from starting after probe resolves
         {
             let resolveBattery: (battery: BatteryManagerLike) => void =
                 (): void => undefined;
@@ -3378,6 +3416,18 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             resolveBattery({ charging: true, level: 1 });
             expect(await autoPromise).toBeNull();
             expect(runSyncSpy).not.toHaveBeenCalled();
+
+            const pluginForTargeted: VaultDavPlugin = await createLoadedPlugin();
+            const runTargetedSpy = vi
+                .spyOn(SyncEngine.prototype, "runTargetedSync")
+                .mockResolvedValue(createSuccessResult());
+
+            const targetedUnloadPromise: Promise<SyncResult | null> =
+                pluginForTargeted.triggerTargetedSync(sampleEvents);
+            pluginForTargeted.onunload();
+            resolveBattery({ charging: true, level: 1 });
+            expect(await targetedUnloadPromise).toBeNull();
+            expect(runTargetedSpy).not.toHaveBeenCalled();
         }
 
         // 4. Disabling enableRealtimeSync during pending battery probe prevents targeted sync from starting
@@ -3403,6 +3453,61 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             resolveBattery({ charging: true, level: 1 });
             expect(await targetedPromise).toBeNull();
             expect(runTargetedSpy).not.toHaveBeenCalled();
+            plugin.onunload();
+        }
+
+        // 5. Reloading (onunload -> onload) while a previous battery probe is pending neither starts a stale sync nor clobbers the new session's probe lock
+        {
+            const batteryResolvers: Array<(battery: BatteryManagerLike) => void> =
+                [];
+            const getBatterySpy = vi.fn(
+                (): Promise<BatteryManagerLike> =>
+                    new Promise<BatteryManagerLike>((resolve) => {
+                        batteryResolvers.push(resolve);
+                    })
+            );
+            vi.stubGlobal("navigator", {
+                getBattery: getBatterySpy,
+                onLine: true
+            });
+
+            const { plugin, secretStorage } = createTestPlugin();
+            secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+            vi.spyOn(plugin, "loadData").mockResolvedValue(
+                createConfiguredSettings({
+                    enableRealtimeSync: true,
+                    pauseAutoSyncOnLowBattery: true
+                })
+            );
+            const runSyncSpy = vi
+                .spyOn(SyncEngine.prototype, "runSync")
+                .mockResolvedValue(createSuccessResult());
+
+            await plugin.onload();
+            const staleAutoPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("auto");
+            expect(getBatterySpy).toHaveBeenCalledTimes(1);
+
+            plugin.onunload();
+            await plugin.onload();
+
+            const freshAutoPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("auto");
+            expect(getBatterySpy).toHaveBeenCalledTimes(2);
+
+            // Stale pre-unload probe resolves healthy: must NOT start sync and must NOT clear fresh session's lock
+            batteryResolvers[0]?.({ charging: true, level: 1 });
+            expect(await staleAutoPromise).toBeNull();
+            expect(runSyncSpy).not.toHaveBeenCalled();
+
+            // Fresh probe lock must remain held while fresh probe is still pending
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(getBatterySpy).toHaveBeenCalledTimes(2);
+
+            // Fresh probe resolves healthy: starts exactly one sync
+            batteryResolvers[1]?.({ charging: true, level: 1 });
+            expect(await freshAutoPromise).not.toBeNull();
+            expect(runSyncSpy).toHaveBeenCalledTimes(1);
             plugin.onunload();
         }
     });
