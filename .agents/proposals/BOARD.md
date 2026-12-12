@@ -9,7 +9,7 @@ This directory serves as the collaborative feature roadmap and specification hub
 | ID | Title | Date | Status | Specification |
 | :--- | :--- | :--- | :--- | :--- |
 | `007` | Client-Side End-to-End Encryption | `2026-10-15` | `Draft` | [007-client-side-e2ee.md](007-client-side-e2ee.md) |
-| `008` | Visual Conflict Resolution and Diff UI | `2026-10-15` | `Draft` | [008-visual-conflict-resolution.md](008-visual-conflict-resolution.md) |
+| `008` | Visual Conflict Resolution and Diff UI | `2026-10-15` | `Approved` | [008-visual-conflict-resolution.md](008-visual-conflict-resolution.md) |
 | `009` | Mobile Network and Power State Detection | `2026-10-15` | `Draft` | [009-mobile-network-detection.md](009-mobile-network-detection.md) |
 | `014` | Quiet Auto-Sync Notifications and Discovery Progress | `2026-12-09` | `Draft` | [014-quiet-auto-sync-and-discovery-progress.md](014-quiet-auto-sync-and-discovery-progress.md) |
 | `015` | Non-Mutating Connection Test Probe | `2026-12-09` | `Draft` | [015-non-mutating-connection-probe.md](015-non-mutating-connection-probe.md) |
