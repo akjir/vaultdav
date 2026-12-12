@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Keep scheduled background auto-sync quiet when already running or when no files or conflicts change, and avoid repeating identical configuration notices until settings or the condition change.
+- Display live vault discovery progress in the desktop status bar while scanning before file transfers begin.
+
 ## [1.5.0] - 2026-12-13
 
 ### Added

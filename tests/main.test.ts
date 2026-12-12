@@ -3511,4 +3511,724 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             plugin.onunload();
         }
     });
+
+    it("keeps scheduled auto-sync quiet on overlap and idle/folder-only runs while notifying on changes, errors, aborts, cancellations, and manual runs", async () => {
+        const { app, plugin, secretStorage } = createTestPlugin();
+        const storedFiles: Map<string, string> = new Map<string, string>();
+        (
+            app.vault.adapter as unknown as {
+                exists: (path: string) => Promise<boolean>;
+                read: (path: string) => Promise<string>;
+                write: (path: string, data: string) => Promise<void>;
+            }
+        ).exists = async (path: string): Promise<boolean> =>
+            storedFiles.has(path);
+        (
+            app.vault.adapter as unknown as {
+                read: (path: string) => Promise<string>;
+            }
+        ).read = async (path: string): Promise<string> =>
+            storedFiles.get(path) ?? "{}";
+        (
+            app.vault.adapter as unknown as {
+                write: (path: string, data: string) => Promise<void>;
+            }
+        ).write = async (path: string, data: string): Promise<void> => {
+            storedFiles.set(path, data);
+        };
+
+        const statusBarEl: HTMLElement = document.createElement("div");
+        statusBarEl.setText = (val: string): void => {
+            statusBarEl.textContent = val;
+        };
+        vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+        secretStorage.setSecret(
+            DEFAULT_APP_PASSWORD_SECRET_ID,
+            "app-password-123"
+        );
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+            createConfiguredSettings()
+        );
+        await plugin.onload();
+
+        const debugSpy = vi
+            .spyOn(log, "debug")
+            .mockImplementation((): void => undefined);
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+
+        const makeResult = (
+            overrides: Partial<SyncResult> = {}
+        ): SyncResult => ({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: 1_700_000_000_000,
+            uploaded: 0,
+            ...overrides
+        });
+
+        // 1. Overlapping auto-sync skips quietly with debug log and preserves status bar error; manual still notifies
+        statusBarEl.textContent = "VaultDAV: 1 sync error";
+        statusBarEl.classList.add("vaultdav-status-error");
+        statusBarEl.setAttribute("title", "Open sync log");
+        plugin.isSyncing = true;
+
+        expect(await plugin.triggerSync("auto")).toBeNull();
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(debugSpy).toHaveBeenLastCalledWith(
+            "Skipping scheduled auto-sync: synchronization is already in progress."
+        );
+        expect(plugin.getSyncHistoryRuns()).toHaveLength(0);
+        expect(statusBarEl.textContent).toBe("VaultDAV: 1 sync error");
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            true
+        );
+
+        expect(await plugin.triggerSync("manual")).toBeNull();
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Synchronization is already in progress."
+        );
+        plugin.isSyncing = false;
+        notifySpy.mockClear();
+
+        // 2. Auto-sync clean no-op runs emit zero notices and fold consecutive no-op runs in SyncHistoryStore
+        const runSyncSpy = vi.spyOn(SyncEngine.prototype, "runSync");
+        runSyncSpy.mockResolvedValueOnce(makeResult());
+        expect(await plugin.triggerSync("auto")).not.toBeNull();
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(plugin.getSyncHistoryRuns()).toHaveLength(1);
+        expect(plugin.getSyncHistoryRuns()[0]?.collapsedCount).toBe(1);
+        expect(plugin.getSyncHistoryRuns()[0]?.status).toBe("success");
+
+        runSyncSpy.mockResolvedValueOnce(makeResult());
+        expect(await plugin.triggerSync("auto")).not.toBeNull();
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(plugin.getSyncHistoryRuns()).toHaveLength(1);
+        expect(plugin.getSyncHistoryRuns()[0]?.collapsedCount).toBe(2);
+
+        // 3. Auto-sync folder-only clean run stays silent (no all-zero popup) while still recording in history
+        const folderOnlySummary = createEmptyRunSummary();
+        folderOnlySummary.dirsCreatedLocal = 1;
+        folderOnlySummary.dirsCreatedRemote = 1;
+        runSyncSpy.mockResolvedValueOnce(
+            makeResult({ summary: folderOnlySummary })
+        );
+        expect(await plugin.triggerSync("auto")).not.toBeNull();
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(plugin.getSyncHistoryRuns()).toHaveLength(2);
+        expect(plugin.getSyncHistoryRuns()[0]?.summary.dirsCreatedLocal).toBe(
+            1
+        );
+
+        // 4. Non-finite or negative counters do not trigger a false visible-change notice
+        runSyncSpy.mockResolvedValueOnce(
+            makeResult({
+                conflictsResolved: -1,
+                deletedLocal: Number.NEGATIVE_INFINITY,
+                deletedRemote: 0,
+                downloaded: Number.POSITIVE_INFINITY,
+                uploaded: Number.NaN
+            })
+        );
+        expect(await plugin.triggerSync("auto")).not.toBeNull();
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        // 5. Auto-sync notifies on clean completion (without "Starting synchronization...") when any visible counter > 0
+        const visibleChangeCases: ReadonlyArray<{
+            expected: string;
+            patch: Partial<SyncResult>;
+        }> = [
+            {
+                expected: "Sync complete (up: 1, down: 0, conflicts: 0, del: 0).",
+                patch: { uploaded: 1 }
+            },
+            {
+                expected: "Sync complete (up: 0, down: 2, conflicts: 0, del: 0).",
+                patch: { downloaded: 2 }
+            },
+            {
+                expected: "Sync complete (up: 0, down: 0, conflicts: 1, del: 0).",
+                patch: { conflictsResolved: 1 }
+            },
+            {
+                expected: "Sync complete (up: 0, down: 0, conflicts: 0, del: 1).",
+                patch: { deletedLocal: 1 }
+            },
+            {
+                expected: "Sync complete (up: 0, down: 0, conflicts: 0, del: 3).",
+                patch: { deletedRemote: 3 }
+            }
+        ];
+        for (const testCase of visibleChangeCases) {
+            notifySpy.mockClear();
+            runSyncSpy.mockResolvedValueOnce(makeResult(testCase.patch));
+            expect(await plugin.triggerSync("auto")).not.toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(1);
+            expect(notifySpy).toHaveBeenLastCalledWith(testCase.expected);
+            expect(notifySpy).not.toHaveBeenCalledWith(
+                "Starting synchronization..."
+            );
+        }
+
+        // 6. Manual sync always emits both start and completion notices even on a clean no-op run
+        notifySpy.mockClear();
+        runSyncSpy.mockResolvedValueOnce(makeResult());
+        expect(await plugin.triggerSync("manual")).not.toBeNull();
+        expect(notifySpy).toHaveBeenCalledTimes(2);
+        expect(notifySpy).toHaveBeenNthCalledWith(
+            1,
+            "Starting synchronization..."
+        );
+        expect(notifySpy).toHaveBeenNthCalledWith(
+            2,
+            "Sync complete (up: 0, down: 0, conflicts: 0, del: 0)."
+        );
+
+        // 7. Auto-sync preserves notices and vaultdav-status-error on partial errors, mass deletion abort, and thrown failures
+        notifySpy.mockClear();
+        runSyncSpy.mockResolvedValueOnce(
+            makeResult({
+                downloaded: 1,
+                errors: ["note.md: HTTP 500"],
+                uploaded: 2
+            })
+        );
+        expect(await plugin.triggerSync("auto")).not.toBeNull();
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Sync completed with 1 error(s). Uploaded 2, downloaded 1."
+        );
+        expect(statusBarEl.textContent).toBe("VaultDAV: 1 sync error");
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            true
+        );
+
+        notifySpy.mockClear();
+        runSyncSpy.mockResolvedValueOnce(
+            makeResult({
+                aborted: true,
+                errors: ["Mass deletion threshold exceeded"]
+            })
+        );
+        expect(await plugin.triggerSync("auto")).not.toBeNull();
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Mass deletion blocked by safety guard; run a manual sync to review and confirm."
+        );
+        expect(statusBarEl.textContent).toBe(
+            "VaultDAV: mass deletion blocked"
+        );
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            true
+        );
+
+        notifySpy.mockClear();
+        errorSpy.mockClear();
+        runSyncSpy.mockRejectedValueOnce(new Error("HTTP 503 Unavailable"));
+        expect(await plugin.triggerSync("auto")).toBeNull();
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Sync failed: HTTP 503 Unavailable"
+        );
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(statusBarEl.textContent).toBe("VaultDAV: sync failed");
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            true
+        );
+
+        // 8. Auto-sync preserves user-initiated cancellation notices while loaded (including non-finite fallback)
+        notifySpy.mockClear();
+        runSyncSpy.mockResolvedValueOnce(
+            makeResult({ cancelled: true, deletedRemote: 1, uploaded: 2 })
+        );
+        expect(await plugin.triggerSync("auto")).not.toBeNull();
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Sync cancelled (up: 2, down: 0, conflicts: 0, del: 1)."
+        );
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            false
+        );
+
+        notifySpy.mockClear();
+        runSyncSpy.mockResolvedValueOnce(
+            makeResult({
+                cancelled: true,
+                uploaded: Number.NaN
+            })
+        );
+        expect(await plugin.triggerSync("auto")).not.toBeNull();
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+        expect(notifySpy).toHaveBeenLastCalledWith("Sync cancelled.");
+
+        notifySpy.mockClear();
+        runSyncSpy.mockRejectedValueOnce(new SyncCancelledError());
+        expect(await plugin.triggerSync("auto")).toBeNull();
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+        expect(notifySpy).toHaveBeenLastCalledWith("Sync cancelled.");
+
+        // 9. onunload() during an active auto-sync emits zero notices
+        notifySpy.mockClear();
+        let rejectAutoOnUnload!: (err: unknown) => void;
+        runSyncSpy.mockImplementationOnce(
+            (): Promise<SyncResult> =>
+                new Promise<SyncResult>((_resolve, reject) => {
+                    rejectAutoOnUnload = reject;
+                })
+        );
+        const unloadAutoPromise: Promise<SyncResult | null> =
+            plugin.triggerSync("auto");
+        plugin.onunload();
+        rejectAutoOnUnload(new SyncCancelledError());
+        expect(await unloadAutoPromise).toBeNull();
+        expect(notifySpy).not.toHaveBeenCalled();
+    });
+
+    it("deduplicates auto-sync pre-flight config failure notices once per failure state with lifecycle/settings/preflight resets while keeping manual notices and quiet real-time sync", async () => {
+        const debugSpy = vi
+            .spyOn(log, "debug")
+            .mockImplementation((): void => undefined);
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const recordRunSpy = vi
+            .spyOn(SyncHistoryStore.prototype, "recordRun")
+            .mockResolvedValue([]);
+
+        const sampleEvents: QueuedVaultEvent[] = [
+            {
+                isDirectory: false,
+                path: "Notes/a.md",
+                timestamp: 1_700_000_000_000,
+                type: "modify"
+            }
+        ];
+
+        // 1. missing_secret_storage deduplicates on auto, preserves statusBar error and history, manual always notifies without resetting auto state, onunload/onload resets
+        {
+            const { plugin } = createTestPlugin("MyVault", ".obsidian", false);
+            const statusBarEl: HTMLElement = document.createElement("div");
+            statusBarEl.setText = (val: string): void => {
+                statusBarEl.textContent = val;
+            };
+            vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+            vi.spyOn(plugin, "loadData").mockResolvedValue(
+                createConfiguredSettings()
+            );
+            await plugin.onload();
+
+            statusBarEl.textContent = "VaultDAV: 1 sync error";
+            statusBarEl.classList.add("vaultdav-status-error");
+
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(1);
+            expect(notifySpy).toHaveBeenLastCalledWith(
+                "Obsidian 1.13.2 or newer is required for secure password storage."
+            );
+            expect(debugSpy).not.toHaveBeenCalled();
+            expect(recordRunSpy).not.toHaveBeenCalled();
+            expect(statusBarEl.textContent).toBe("VaultDAV: 1 sync error");
+            expect(
+                statusBarEl.classList.contains("vaultdav-status-error")
+            ).toBe(true);
+
+            // Second auto-sync in same failure state is suppressed with debug log
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(1);
+            expect(debugSpy).toHaveBeenLastCalledWith(
+                "Skipping auto-sync: secret storage is unavailable."
+            );
+
+            // Manual sync always notifies without resetting auto dedup state
+            expect(await plugin.triggerSync("manual")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(2);
+            expect(notifySpy).toHaveBeenLastCalledWith(
+                "Obsidian 1.13.2 or newer is required for secure password storage."
+            );
+
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(2);
+            expect(debugSpy).toHaveBeenLastCalledWith(
+                "Skipping auto-sync: secret storage is unavailable."
+            );
+
+            // onunload() + onload() resets deduplication state
+            plugin.onunload();
+            await plugin.onload();
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(3);
+            expect(notifySpy).toHaveBeenLastCalledWith(
+                "Obsidian 1.13.2 or newer is required for secure password storage."
+            );
+            plugin.onunload();
+        }
+
+        // 2. unconfigured <-> missing_app_password transitions, synchronous saveSettings() reset, pre-flight pass reset, and quiet triggerTargetedSync()
+        {
+            debugSpy.mockClear();
+            notifySpy.mockClear();
+            recordRunSpy.mockClear();
+
+            const { plugin, secretStorage } = createTestPlugin();
+            const statusBarEl: HTMLElement = document.createElement("div");
+            statusBarEl.setText = (val: string): void => {
+                statusBarEl.textContent = val;
+            };
+            vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+            vi.spyOn(plugin, "loadData").mockResolvedValue(DEFAULT_SETTINGS);
+            await plugin.onload();
+
+            statusBarEl.textContent = "VaultDAV: sync failed";
+            statusBarEl.classList.add("vaultdav-status-error");
+            plugin.settings = {
+                ...DEFAULT_SETTINGS,
+                enableRealtimeSync: true
+            };
+
+            // unconfigured: first auto notifies, second suppresses, manual still notifies without resetting auto state
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(1);
+            expect(notifySpy).toHaveBeenLastCalledWith(
+                "Configure Nextcloud WebDAV settings before syncing."
+            );
+            expect(statusBarEl.textContent).toBe("VaultDAV: sync failed");
+            expect(
+                statusBarEl.classList.contains("vaultdav-status-error")
+            ).toBe(true);
+
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(1);
+            expect(debugSpy).toHaveBeenLastCalledWith(
+                "Skipping auto-sync: plugin is not configured."
+            );
+
+            expect(await plugin.triggerSync("manual")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(2);
+            expect(notifySpy).toHaveBeenLastCalledWith(
+                "Configure Nextcloud WebDAV settings before syncing."
+            );
+
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(2);
+            expect(debugSpy).toHaveBeenLastCalledWith(
+                "Skipping auto-sync: plugin is not configured."
+            );
+
+            // Real-time targeted sync remains completely silent when unconfigured
+            expect(await plugin.triggerTargetedSync(sampleEvents)).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(2);
+
+            // Transition to missing_app_password notifies once, then suppresses
+            plugin.settings = createConfiguredSettings({
+                enableRealtimeSync: true
+            });
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(3);
+            expect(notifySpy).toHaveBeenLastCalledWith(
+                "App password secret was not found in secret storage."
+            );
+
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(3);
+            expect(debugSpy).toHaveBeenLastCalledWith(
+                "Skipping auto-sync: app password secret is missing."
+            );
+
+            // Real-time targeted sync remains completely silent when secret is missing
+            expect(await plugin.triggerTargetedSync(sampleEvents)).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(3);
+
+            // Transition back to unconfigured notifies again
+            plugin.settings = {
+                ...createConfiguredSettings({ enableRealtimeSync: true }),
+                username: "   "
+            };
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(4);
+            expect(notifySpy).toHaveBeenLastCalledWith(
+                "Configure Nextcloud WebDAV settings before syncing."
+            );
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(4);
+
+            // saveSettings() resets deduplication synchronously BEFORE saveData resolves
+            let resolveSaveData!: () => void;
+            vi.spyOn(plugin, "saveData").mockImplementationOnce(
+                (): Promise<void> =>
+                    new Promise<void>((resolve) => {
+                        resolveSaveData = resolve;
+                    })
+            );
+            const savePromise: Promise<void> = plugin.saveSettings();
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(5);
+            expect(notifySpy).toHaveBeenLastCalledWith(
+                "Configure Nextcloud WebDAV settings before syncing."
+            );
+            resolveSaveData();
+            await savePromise;
+
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(5);
+
+            // Passing pre-flight in manual or auto triggerSync() resets deduplication without calling saveSettings()
+            const emptyResult: SyncResult = {
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: 1_700_000_000_000,
+                uploaded: 0
+            };
+            const runSyncSpy = vi
+                .spyOn(SyncEngine.prototype, "runSync")
+                .mockResolvedValue(emptyResult);
+
+            plugin.settings = createConfiguredSettings({
+                enableRealtimeSync: true
+            });
+            notifySpy.mockClear();
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(1);
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(1);
+
+            // Restore secret -> manual pre-flight passes -> remove secret -> auto notifies again
+            secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "valid-pw");
+            expect(await plugin.triggerSync("manual")).not.toBeNull();
+            expect(runSyncSpy).toHaveBeenCalledTimes(1);
+
+            secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "");
+            notifySpy.mockClear();
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(1);
+            expect(notifySpy).toHaveBeenLastCalledWith(
+                "App password secret was not found in secret storage."
+            );
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(1);
+
+            // Restore secret -> auto pre-flight passes -> remove secret -> auto notifies again
+            secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "valid-pw");
+            expect(await plugin.triggerSync("auto")).not.toBeNull();
+            expect(runSyncSpy).toHaveBeenCalledTimes(2);
+
+            secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "");
+            notifySpy.mockClear();
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            expect(notifySpy).toHaveBeenCalledTimes(1);
+            expect(notifySpy).toHaveBeenLastCalledWith(
+                "App password secret was not found in secret storage."
+            );
+            expect(recordRunSpy).toHaveBeenCalledTimes(2);
+            expect(statusBarEl.textContent).toBe("");
+            plugin.onunload();
+        }
+    });
+
+    it("emits synchronous discovery progress at sync start, clears stale status bar error, leaves skipped/targeted runs untouched, and stays null-safe on mobile", async () => {
+        vi.spyOn(log, "debug").mockImplementation((): void => undefined);
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+
+        const createCleanResult = (
+            overrides: Partial<SyncResult> = {}
+        ): SyncResult => ({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: 1_700_000_000_000,
+            uploaded: 0,
+            ...overrides
+        });
+
+        // 1. Desktop manual and auto runs show "Scanning vault..." synchronously before runSync() resolves, clearing stale error styling
+        {
+            const { plugin, secretStorage } = createTestPlugin();
+            const statusBarEl: HTMLElement = document.createElement("div");
+            statusBarEl.setText = (val: string): void => {
+                statusBarEl.textContent = val;
+            };
+            vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+            secretStorage.setSecret(
+                DEFAULT_APP_PASSWORD_SECRET_ID,
+                "app-password-123"
+            );
+            vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+                createConfiguredSettings({ enableRealtimeSync: true })
+            );
+            await plugin.onload();
+
+            const reportProgressSpy = vi.spyOn(plugin, "reportProgress");
+
+            // Manual run: stale error clears synchronously on start -> transfer progress -> cleared on finish
+            statusBarEl.textContent = "VaultDAV: 1 sync error";
+            statusBarEl.classList.add("vaultdav-status-error");
+            statusBarEl.setAttribute("title", "Open sync log");
+
+            let resolveManualRun!: (res: SyncResult) => void;
+            const runSyncSpy = vi
+                .spyOn(SyncEngine.prototype, "runSync")
+                .mockImplementationOnce(
+                    (): Promise<SyncResult> =>
+                        new Promise<SyncResult>((resolve) => {
+                            resolveManualRun = resolve;
+                        })
+                );
+
+            const manualPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("manual");
+            expect(plugin.isSyncing).toBe(true);
+            expect(reportProgressSpy).toHaveBeenCalledWith("Scanning vault...");
+            expect(statusBarEl.textContent).toBe("Scanning vault...");
+            expect(
+                statusBarEl.classList.contains("vaultdav-status-error")
+            ).toBe(false);
+            expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
+
+            plugin.reportProgress("Uploading note.md (1/2 · file 1/1)");
+            expect(statusBarEl.textContent).toBe(
+                "Uploading note.md (1/2 · file 1/1)"
+            );
+
+            resolveManualRun(createCleanResult({ uploaded: 1 }));
+            expect(await manualPromise).not.toBeNull();
+            expect(statusBarEl.textContent).toBe("");
+            expect(statusBarEl.getAttribute("title")).toBeNull();
+            expect(
+                statusBarEl.classList.contains("vaultdav-status-error")
+            ).toBe(false);
+
+            // Auto run: stale error clears synchronously on start -> user cancel sets "Cancelling synchronization..." -> cleared on exit
+            statusBarEl.textContent = "VaultDAV: sync failed";
+            statusBarEl.classList.add("vaultdav-status-error");
+            statusBarEl.setAttribute("title", "Open sync log");
+            reportProgressSpy.mockClear();
+
+            let resolveAutoRun!: (res: SyncResult) => void;
+            runSyncSpy.mockImplementationOnce(
+                (): Promise<SyncResult> =>
+                    new Promise<SyncResult>((resolve) => {
+                        resolveAutoRun = resolve;
+                    })
+            );
+
+            const autoPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("auto");
+            expect(plugin.isSyncing).toBe(true);
+            expect(reportProgressSpy).toHaveBeenCalledWith("Scanning vault...");
+            expect(statusBarEl.textContent).toBe("Scanning vault...");
+            expect(
+                statusBarEl.classList.contains("vaultdav-status-error")
+            ).toBe(false);
+            expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
+
+            plugin.cancelActiveSync();
+            expect(statusBarEl.textContent).toBe("Cancelling synchronization...");
+
+            resolveAutoRun(createCleanResult({ cancelled: true }));
+            expect(await autoPromise).not.toBeNull();
+            expect(statusBarEl.textContent).toBe("");
+            expect(statusBarEl.getAttribute("title")).toBeNull();
+
+            // Skipped runs (offline, already syncing, unconfigured) never emit "Scanning vault..." and preserve vaultdav-status-error
+            statusBarEl.textContent = "VaultDAV: 2 sync errors";
+            statusBarEl.classList.add("vaultdav-status-error");
+            statusBarEl.setAttribute("title", "Open sync log");
+            reportProgressSpy.mockClear();
+
+            vi.stubGlobal("navigator", { onLine: false });
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            vi.stubGlobal("navigator", { onLine: true });
+
+            plugin.isSyncing = true;
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            plugin.isSyncing = false;
+
+            const savedUrl: string = plugin.settings.url;
+            plugin.settings.url = "";
+            expect(await plugin.triggerSync("auto")).toBeNull();
+            plugin.settings.url = savedUrl;
+
+            expect(reportProgressSpy).not.toHaveBeenCalled();
+            expect(statusBarEl.textContent).toBe("VaultDAV: 2 sync errors");
+            expect(
+                statusBarEl.classList.contains("vaultdav-status-error")
+            ).toBe(true);
+
+            // triggerTargetedSync() never emits "Scanning vault..."
+            let resolveTargetedRun!: (res: SyncResult) => void;
+            vi.spyOn(
+                SyncEngine.prototype,
+                "runTargetedSync"
+            ).mockImplementationOnce(
+                (): Promise<SyncResult> =>
+                    new Promise<SyncResult>((resolve) => {
+                        resolveTargetedRun = resolve;
+                    })
+            );
+            reportProgressSpy.mockClear();
+            const targetedPromise: Promise<SyncResult | null> =
+                plugin.triggerTargetedSync([
+                    {
+                        isDirectory: false,
+                        path: "Notes/a.md",
+                        timestamp: 1_700_000_000_000,
+                        type: "modify"
+                    }
+                ]);
+            expect(plugin.isSyncing).toBe(true);
+            expect(reportProgressSpy).not.toHaveBeenCalledWith(
+                "Scanning vault..."
+            );
+            resolveTargetedRun(createCleanResult({ uploaded: 1 }));
+            expect(await targetedPromise).not.toBeNull();
+            expect(reportProgressSpy).not.toHaveBeenCalledWith(
+                "Scanning vault..."
+            );
+
+            plugin.onunload();
+        }
+
+        // 2. Mobile null-safety when addStatusBarItem() returns undefined (statusBarItem === null)
+        {
+            const { plugin, secretStorage } = createTestPlugin();
+            vi.spyOn(plugin, "addStatusBarItem").mockReturnValueOnce(
+                undefined as unknown as HTMLElement
+            );
+            secretStorage.setSecret(
+                DEFAULT_APP_PASSWORD_SECRET_ID,
+                "app-password-123"
+            );
+            vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+                createConfiguredSettings()
+            );
+            await plugin.onload();
+
+            vi.spyOn(SyncEngine.prototype, "runSync").mockResolvedValue(
+                createCleanResult({ uploaded: 1 })
+            );
+
+            expect(await plugin.triggerSync("manual")).not.toBeNull();
+            expect(await plugin.triggerSync("auto")).not.toBeNull();
+            plugin.onunload();
+        }
+    });
 });

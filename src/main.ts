@@ -62,6 +62,11 @@ import { SYNC_LOG_VIEW_TYPE, SyncLogView } from "./ui/sync_log_view";
 import { util } from "./utilities";
 import { WebDavClient } from "./webdav/client";
 
+type AutoConfigFailureState =
+    | "missing_app_password"
+    | "missing_secret_storage"
+    | "unconfigured";
+
 const MAX_MIGRATION_SECRET_ATTEMPTS: number = 1000;
 
 function createFallbackSummary(result: SyncResult): SyncRunSummary {
@@ -78,6 +83,17 @@ function createFallbackSummary(result: SyncResult): SyncRunSummary {
     return summary;
 }
 
+function hasVisibleSyncChanges(result: SyncResult): boolean {
+    return (
+        (Number.isFinite(result.uploaded) && result.uploaded > 0) ||
+        (Number.isFinite(result.downloaded) && result.downloaded > 0) ||
+        (Number.isFinite(result.conflictsResolved) &&
+            result.conflictsResolved > 0) ||
+        (Number.isFinite(result.deletedLocal) && result.deletedLocal > 0) ||
+        (Number.isFinite(result.deletedRemote) && result.deletedRemote > 0)
+    );
+}
+
 export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private activeSyncAbortController: AbortController | null = null;
     private activeSyncInterval: number = 0;
@@ -87,6 +103,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private isLayoutReady: boolean = false;
     public isSyncing: boolean = false;
     private isUnloaded: boolean = false;
+    private lastAutoConfigFailureState: AutoConfigFailureState | null = null;
     private lifecycleVersion: number = 0;
     private realtimeSyncComponent: Component | null = null;
     private realtimeWatcher: VaultWatcher | null = null;
@@ -600,6 +617,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.isUnloaded = false;
         this.isCheckingAutoSyncEligibility = false;
         this.isLayoutReady = false;
+        this.lastAutoConfigFailureState = null;
         await this.loadSettings();
         if (this.isUnloaded) {
             return;
@@ -692,6 +710,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.lifecycleVersion += 1;
         this.isUnloaded = true;
         this.isLayoutReady = false;
+        this.lastAutoConfigFailureState = null;
         this.cancelActiveSync();
         this.clearAutoSyncTimer();
         this.clearRealtimeSync();
@@ -886,6 +905,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     }
 
     public async saveSettings(): Promise<void> {
+        this.lastAutoConfigFailureState = null;
         await this.persistSettingsData();
         this.configureAutoSync();
         this.configureRealtimeSync();
@@ -903,6 +923,22 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         }
         this.statusBarItem.classList.add("vaultdav-status-error");
         this.statusBarItem.setAttribute("title", "Open sync log");
+    }
+
+    private shouldNotifyConfigFailure(
+        trigger: SyncRunTrigger,
+        state: AutoConfigFailureState,
+        debugMessage: string
+    ): boolean {
+        if (trigger === "manual") {
+            return true;
+        }
+        if (this.lastAutoConfigFailureState === state) {
+            log.debug(debugMessage);
+            return false;
+        }
+        this.lastAutoConfigFailureState = state;
+        return true;
     }
 
     public async testConnection(): Promise<boolean> {
@@ -959,6 +995,12 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             return null;
         }
         if (this.isSyncing) {
+            if (trigger === "auto") {
+                log.debug(
+                    "Skipping scheduled auto-sync: synchronization is already in progress."
+                );
+                return null;
+            }
             log.notify("Synchronization is already in progress.");
             return null;
         }
@@ -979,9 +1021,17 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             }
         }
         if (!this.hasSecretStorage()) {
-            log.notify(
-                "Obsidian 1.13.2 or newer is required for secure password storage."
-            );
+            if (
+                this.shouldNotifyConfigFailure(
+                    trigger,
+                    "missing_secret_storage",
+                    "Skipping auto-sync: secret storage is unavailable."
+                )
+            ) {
+                log.notify(
+                    "Obsidian 1.13.2 or newer is required for secure password storage."
+                );
+            }
             return null;
         }
         const secretId: string = sanitizeSecretId(
@@ -992,20 +1042,38 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.settings.username.trim() === "" ||
             secretId === ""
         ) {
-            log.notify("Configure Nextcloud WebDAV settings before syncing.");
+            if (
+                this.shouldNotifyConfigFailure(
+                    trigger,
+                    "unconfigured",
+                    "Skipping auto-sync: plugin is not configured."
+                )
+            ) {
+                log.notify("Configure Nextcloud WebDAV settings before syncing.");
+            }
             return null;
         }
         const appPassword: string = this.getAppPassword();
         if (appPassword === "") {
-            log.notify("App password secret was not found in secret storage.");
+            if (
+                this.shouldNotifyConfigFailure(
+                    trigger,
+                    "missing_app_password",
+                    "Skipping auto-sync: app password secret is missing."
+                )
+            ) {
+                log.notify("App password secret was not found in secret storage.");
+            }
             return null;
         }
 
+        this.lastAutoConfigFailureState = null;
         const startedAt: number = Date.now();
         let hasErrorStatus: boolean = false;
         const controller: AbortController = new AbortController();
         this.activeSyncAbortController = controller;
         this.isSyncing = true;
+        this.reportProgress("Scanning vault...");
         this.refreshSyncLogViews(true);
         try {
             const resolvedSettings: VaultDavSettings = this.getResolvedSettings();
@@ -1053,7 +1121,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 resolveConflictInteractive
             );
 
-            log.notify("Starting synchronization...");
+            if (trigger === "manual") {
+                log.notify("Starting synchronization...");
+            }
             const result: SyncResult = await engine.runSync(controller.signal);
             if (this.isUnloaded) {
                 return null;
@@ -1082,14 +1152,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                     log.notify(
                         `Sync cancelled with ${result.errors.length} error(s) (up: ${result.uploaded}, down: ${result.downloaded}).`
                     );
-                } else if (
-                    result.uploaded +
-                        result.downloaded +
-                        result.conflictsResolved +
-                        result.deletedLocal +
-                        result.deletedRemote >
-                    0
-                ) {
+                } else if (hasVisibleSyncChanges(result)) {
                     log.notify(
                         `Sync cancelled (up: ${result.uploaded}, down: ${result.downloaded}, conflicts: ${result.conflictsResolved}, del: ${result.deletedLocal + result.deletedRemote}).`
                     );
@@ -1158,7 +1221,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 log.notify(
                     `Sync completed with ${result.errors.length} error(s). Uploaded ${result.uploaded}, downloaded ${result.downloaded}.`
                 );
-            } else {
+            } else if (trigger === "manual" || hasVisibleSyncChanges(result)) {
                 log.notify(
                     `Sync complete (up: ${result.uploaded}, down: ${result.downloaded}, conflicts: ${result.conflictsResolved}, del: ${result.deletedLocal + result.deletedRemote}).`
                 );

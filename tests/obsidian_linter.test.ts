@@ -75,6 +75,8 @@ const NON_ALPHA_STRIP_REGEX: RegExp = /^[^A-Za-z]+|[^A-Za-z]+$/g;
 const ONUNLOAD_BLOCK_REGEX: RegExp = /onunload\s*\([^)]*\)[^{]*\{([\s\S]*?)\n {4}\}/;
 const PLACEHOLDER_SKIP_REGEX: RegExp = /^(https?:\/\/|\d+$|x+-x+)/i;
 const PROBLEMATIC_HEADING_REGEX: RegExp = /\b(vaultdav|settings?|general|options?)\b/i;
+const REPORT_PROGRESS_REGEX: RegExp =
+    /\.reportProgress\(\s*["']([^"']+)["']\s*\)/g;
 const SET_BUTTON_TEXT_REGEX: RegExp = /\.setButtonText\(\s*["']([^"']+)["']\s*\)/g;
 const SET_DESC_REGEX: RegExp = /\.setDesc\(\s*["']([^"']+)["']\s*\)/g;
 const SET_HEADING_REGEX: RegExp = /\.setHeading\(\s*["']([^"']+)["']\s*\)/g;
@@ -667,6 +669,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             ADD_OPTION_LABEL_REGEX,
             ADD_RIBBON_ICON_REGEX,
             LOG_NOTIFY_REGEX,
+            REPORT_PROGRESS_REGEX,
             SET_BUTTON_TEXT_REGEX,
             SET_DESC_REGEX,
             SET_HEADING_REGEX,
@@ -784,6 +787,8 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             "Skip automatic background and real-time sync when the device is discharging at or below 15% battery or data saver is active."
         );
         expect(extractedLiterals).toContain("Enter username");
+        expect(extractedLiterals).toContain("Scanning vault...");
+        expect(extractedLiterals).toContain("Cancelling synchronization...");
         expect(extractedLiterals.length).toBeGreaterThanOrEqual(55);
     });
 });
