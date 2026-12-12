@@ -8,7 +8,7 @@ This directory serves as the collaborative feature roadmap and specification hub
 
 | ID | Title | Date | Status | Specification |
 | :--- | :--- | :--- | :--- | :--- |
-| `006` | Mass Deletion Safety Guard | `2026-10-15` | `Draft` | [006-mass-deletion-safety-guard.md](006-mass-deletion-safety-guard.md) |
+| `006` | Mass Deletion Safety Guard | `2026-10-15` | `Approved` | [006-mass-deletion-safety-guard.md](006-mass-deletion-safety-guard.md) |
 | `007` | Client-Side End-to-End Encryption | `2026-10-15` | `Draft` | [007-client-side-e2ee.md](007-client-side-e2ee.md) |
 | `008` | Visual Conflict Resolution and Diff UI | `2026-10-15` | `Draft` | [008-visual-conflict-resolution.md](008-visual-conflict-resolution.md) |
 | `009` | Mobile Network and Power State Detection | `2026-10-15` | `Draft` | [009-mobile-network-detection.md](009-mobile-network-detection.md) |
