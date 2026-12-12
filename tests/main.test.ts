@@ -1811,6 +1811,22 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(targetedSpy).not.toHaveBeenCalled();
 
         // Rename and delete events forward oldPath and directory flag cleanly
+        targetedSpy.mockImplementationOnce(async function (
+            this: SyncEngine
+        ): Promise<SyncResult> {
+            await this.createLocalDirectory("TargetedFolder");
+            return {
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            };
+        });
         const movedFile: MockTFile = new MockTFile();
         movedFile.path = "Notes/new.md";
         const deletedFolder: MockTFolder = new MockTFolder();
@@ -1834,6 +1850,42 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
                 })
             ])
         );
+
+        // Echo event immediately after targeted sync on TargetedFolder is suppressed
+        const targetedFolder: MockTFolder = new MockTFolder();
+        targetedFolder.path = "TargetedFolder";
+        emitVaultEvent("create", targetedFolder as unknown as TAbstractFile);
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(targetedSpy).toHaveBeenCalledTimes(1);
+
+        // Re-entrancy guard and missing appPassword secret both return null quietly
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        plugin.isSyncing = true;
+        expect(
+            await plugin.triggerTargetedSync([
+                { isDirectory: false, path: "Notes/busy.md", timestamp: Date.now(), type: "modify" }
+            ])
+        ).toBeNull();
+        plugin.isSyncing = false;
+
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "");
+        expect(
+            await plugin.triggerTargetedSync([
+                { isDirectory: false, path: "Notes/no-pw.md", timestamp: Date.now(), type: "modify" }
+            ])
+        ).toBeNull();
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        // Mobile null-safe statusBarItem still executes targeted sync cleanly
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        (plugin as unknown as { statusBarItem: HTMLElement | null }).statusBarItem = null;
+        const mobileRes: SyncResult | null = await plugin.triggerTargetedSync([
+            { isDirectory: false, path: "Notes/mobile.md", timestamp: Date.now(), type: "modify" }
+        ]);
+        expect(mobileRes).not.toBeNull();
+        expect(targetedSpy).toHaveBeenCalledTimes(2);
         plugin.onunload();
     });
 });

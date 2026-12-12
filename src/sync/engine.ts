@@ -39,7 +39,8 @@ const WALK_STAT_CONCURRENCY: number = 5;
 
 interface MovedDirPrefix {
     newPrefix: string;
-    oldPrefixLower: string;
+    oldPathLower: string;
+    oldSegmentCount: number;
 }
 
 interface TargetedSyncContext {
@@ -66,6 +67,25 @@ interface WalkStatCandidate {
 interface WalkStatResult {
     resolvedFsPath: string;
     stat: Stat | null;
+}
+
+function addGraphEdge(
+    from: number,
+    to: number,
+    dependents: number[][],
+    inDegree: number[],
+    edgeKeys: Set<string>
+): void {
+    if (from === to) {
+        return;
+    }
+    const key: string = `${from}:${to}`;
+    if (edgeKeys.has(key)) {
+        return;
+    }
+    edgeKeys.add(key);
+    dependents[from]?.push(to);
+    inDegree[to] = (inDegree[to] ?? 0) + 1;
 }
 
 function addSafeNonNegativeInt(current: number, delta: number): number {
@@ -95,6 +115,37 @@ function addTaintedDirectoryChain(
     for (const level of util.getFolderLevels(normalizedTarget, includeSelf)) {
         taintedDirsLower.add(level.toLowerCase());
     }
+}
+
+function buildEventTargetIndex(
+    events: ReadonlyArray<QueuedVaultEvent>
+): {
+    dependents: number[][];
+    inDegree: number[];
+    targetIndicesByLower: Map<string, number[]>;
+} {
+    const targetIndicesByLower: Map<string, number[]> = new Map<
+        string,
+        number[]
+    >();
+    const dependents: number[][] = [];
+    const inDegree: number[] = [];
+    for (let i: number = 0; i < events.length; i += 1) {
+        dependents.push([]);
+        inDegree.push(0);
+        const evt: QueuedVaultEvent | undefined = events[i];
+        if (evt === undefined) {
+            continue;
+        }
+        const lower: string = evt.path.toLowerCase();
+        const bucket: number[] | undefined = targetIndicesByLower.get(lower);
+        if (bucket !== undefined) {
+            bucket.push(i);
+        } else {
+            targetIndicesByLower.set(lower, [i]);
+        }
+    }
+    return { dependents, inDegree, targetIndicesByLower };
 }
 
 function buildLocalFileItemFromStat(
@@ -638,6 +689,25 @@ export function createDirectoryPruner(
     };
 }
 
+function extractDescendantSuffix(
+    path: string,
+    ancestorPathLower: string,
+    ancestorSegmentCount: number
+): string | null {
+    const segments: string[] = path.split("/");
+    if (segments.length <= ancestorSegmentCount) {
+        return null;
+    }
+    const prefixLower: string = segments
+        .slice(0, ancestorSegmentCount)
+        .join("/")
+        .toLowerCase();
+    if (prefixLower !== ancestorPathLower) {
+        return null;
+    }
+    return segments.slice(ancestorSegmentCount).join("/");
+}
+
 function getNormalizedParentPath(normalizedPath: string): string {
     if (normalizedPath === "") {
         return "";
@@ -787,6 +857,182 @@ function normalizeRemoteTargetKey(target: string): string {
     } catch {
         return trimmed;
     }
+}
+
+function orderPhase1DirectoryEvents(
+    events: ReadonlyArray<QueuedVaultEvent>
+): QueuedVaultEvent[] {
+    const sorted: QueuedVaultEvent[] = [...events].sort(
+        (a: QueuedVaultEvent, b: QueuedVaultEvent) => {
+            const depthDiff: number =
+                util.getPathDepth(a.path) - util.getPathDepth(b.path);
+            if (depthDiff !== 0) {
+                return depthDiff;
+            }
+            return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+        }
+    );
+    const count: number = sorted.length;
+    if (count <= 1) {
+        return sorted;
+    }
+
+    const { dependents, inDegree, targetIndicesByLower } =
+        buildEventTargetIndex(sorted);
+
+    const edgeKeys: Set<string> = new Set<string>();
+    for (let u: number = 0; u < count; u += 1) {
+        const evt: QueuedVaultEvent | undefined = sorted[u];
+        if (evt === undefined) {
+            continue;
+        }
+        for (const ancestor of util.getFolderLevels(evt.path, false)) {
+            const ancestorIndices: number[] | undefined =
+                targetIndicesByLower.get(ancestor.toLowerCase());
+            if (ancestorIndices !== undefined) {
+                for (const aIdx of ancestorIndices) {
+                    addGraphEdge(aIdx, u, dependents, inDegree, edgeKeys);
+                }
+            }
+        }
+        if (evt.type === "rename" && evt.oldPath !== undefined) {
+            const blockedTargets: number[] | undefined =
+                targetIndicesByLower.get(evt.oldPath.toLowerCase());
+            if (blockedTargets !== undefined) {
+                for (const v of blockedTargets) {
+                    addGraphEdge(u, v, dependents, inDegree, edgeKeys);
+                }
+            }
+        }
+    }
+
+    if (edgeKeys.size === 0) {
+        return sorted;
+    }
+
+    const scheduled: boolean[] = new Array<boolean>(count).fill(false);
+    const ordered: QueuedVaultEvent[] = [];
+    for (let step: number = 0; step < count; step += 1) {
+        let nextIdx: number = -1;
+        let fallbackIdx: number = -1;
+        for (let i: number = 0; i < count; i += 1) {
+            if (scheduled[i]) {
+                continue;
+            }
+            if (fallbackIdx === -1) {
+                fallbackIdx = i;
+            }
+            if ((inDegree[i] ?? 0) === 0) {
+                nextIdx = i;
+                break;
+            }
+        }
+        const chosen: number = nextIdx !== -1 ? nextIdx : fallbackIdx;
+        if (chosen === -1) {
+            break;
+        }
+        scheduled[chosen] = true;
+        const chosenEvt: QueuedVaultEvent | undefined = sorted[chosen];
+        if (chosenEvt !== undefined) {
+            ordered.push(chosenEvt);
+        }
+        for (const dep of dependents[chosen] ?? []) {
+            inDegree[dep] = Math.max(0, (inDegree[dep] ?? 0) - 1);
+        }
+    }
+    return ordered;
+}
+
+function partitionPhase2FileWaves(
+    events: ReadonlyArray<QueuedVaultEvent>
+): QueuedVaultEvent[][] {
+    const count: number = events.length;
+    if (count === 0) {
+        return [];
+    }
+    if (count === 1) {
+        const single: QueuedVaultEvent | undefined = events[0];
+        return single !== undefined ? [[single]] : [];
+    }
+
+    const { dependents, inDegree, targetIndicesByLower } =
+        buildEventTargetIndex(events);
+
+    const edgeKeys: Set<string> = new Set<string>();
+    for (const indices of targetIndicesByLower.values()) {
+        for (let k: number = 0; k + 1 < indices.length; k += 1) {
+            const prevIdx: number | undefined = indices[k];
+            const nextIdx: number | undefined = indices[k + 1];
+            if (prevIdx !== undefined && nextIdx !== undefined) {
+                addGraphEdge(prevIdx, nextIdx, dependents, inDegree, edgeKeys);
+            }
+        }
+    }
+    for (let u: number = 0; u < count; u += 1) {
+        const evt: QueuedVaultEvent | undefined = events[u];
+        if (
+            evt === undefined ||
+            evt.type !== "rename" ||
+            evt.oldPath === undefined
+        ) {
+            continue;
+        }
+        const blockedTargets: number[] | undefined = targetIndicesByLower.get(
+            evt.oldPath.toLowerCase()
+        );
+        if (blockedTargets !== undefined) {
+            for (const v of blockedTargets) {
+                addGraphEdge(u, v, dependents, inDegree, edgeKeys);
+            }
+        }
+    }
+
+    if (edgeKeys.size === 0) {
+        return [[...events]];
+    }
+
+    const scheduled: boolean[] = new Array<boolean>(count).fill(false);
+    const waves: QueuedVaultEvent[][] = [];
+    let remaining: number = count;
+    while (remaining > 0) {
+        const readyIndices: number[] = [];
+        let fallbackIdx: number = -1;
+        for (let i: number = 0; i < count; i += 1) {
+            if (scheduled[i]) {
+                continue;
+            }
+            if (fallbackIdx === -1) {
+                fallbackIdx = i;
+            }
+            if ((inDegree[i] ?? 0) === 0) {
+                readyIndices.push(i);
+            }
+        }
+        if (readyIndices.length === 0) {
+            if (fallbackIdx === -1) {
+                break;
+            }
+            readyIndices.push(fallbackIdx);
+        }
+        const wave: QueuedVaultEvent[] = [];
+        for (const idx of readyIndices) {
+            scheduled[idx] = true;
+            remaining -= 1;
+            const evt: QueuedVaultEvent | undefined = events[idx];
+            if (evt !== undefined) {
+                wave.push(evt);
+            }
+        }
+        for (const idx of readyIndices) {
+            for (const dep of dependents[idx] ?? []) {
+                inDegree[dep] = Math.max(0, (inDegree[dep] ?? 0) - 1);
+            }
+        }
+        if (wave.length > 0) {
+            waves.push(wave);
+        }
+    }
+    return waves;
 }
 
 function resolveCanonicalPath(
@@ -2752,7 +2998,10 @@ export class SyncEngine {
         );
         util.throwIfAborted(ctx.signal);
         if (remoteItem === null) {
-            if (!isDirectory || !this.hasTrackedDescendants(normalizedPath)) {
+            if (
+                (!isDirectory && !state.isDirectory) ||
+                !this.hasTrackedDescendants(normalizedPath)
+            ) {
                 this.stateStore.removeRecord(normalizedPath);
             }
             return;
@@ -2845,6 +3094,71 @@ export class SyncEngine {
             path: normalizedPath,
             size: downloadedSize
         });
+    }
+
+    private async executeTargetedFileEvent(
+        fileEvent: QueuedVaultEvent,
+        fileIndex: number,
+        ctx: TargetedSyncContext
+    ): Promise<void> {
+        try {
+            util.throwIfAborted(ctx.signal);
+            if (fileEvent.type === "rename" && fileEvent.oldPath !== undefined) {
+                if (
+                    this.isCoveredByMovedDirectory(
+                        fileEvent.oldPath,
+                        fileEvent.path,
+                        ctx.movedDirPrefixes
+                    )
+                ) {
+                    if (fileEvent.hasLocalModification === true) {
+                        await this.executeTargetedCreateOrModify(
+                            fileEvent.path,
+                            fileIndex,
+                            ctx
+                        );
+                    }
+                    return;
+                }
+                await this.executeTargetedRename(
+                    fileEvent.oldPath,
+                    fileEvent.path,
+                    false,
+                    fileEvent.hasLocalModification === true,
+                    fileIndex,
+                    ctx
+                );
+                return;
+            }
+            await this.executeTargetedCreateOrModify(
+                fileEvent.path,
+                fileIndex,
+                ctx
+            );
+        } catch (err: unknown) {
+            if (isSyncCancelledError(err)) {
+                addTaintedDirectoryChain(
+                    ctx.taintedDirsLower,
+                    fileEvent.path,
+                    false
+                );
+                if (fileEvent.oldPath !== undefined) {
+                    addTaintedDirectoryChain(
+                        ctx.taintedDirsLower,
+                        fileEvent.oldPath,
+                        false
+                    );
+                }
+                throw err;
+            }
+            this.recordTargetedError(
+                fileEvent.path,
+                false,
+                err,
+                ctx,
+                fileEvent.oldPath
+            );
+        }
     }
 
     private async executeTargetedRename(
@@ -3145,13 +3459,14 @@ export class SyncEngine {
         newPath: string,
         movedDirPrefixes: ReadonlyArray<MovedDirPrefix>
     ): boolean {
-        const oldPathLower: string = oldPath.toLowerCase();
         for (const moved of movedDirPrefixes) {
-            if (oldPathLower.startsWith(moved.oldPrefixLower)) {
-                const remapped: string = `${moved.newPrefix}${oldPath.slice(moved.oldPrefixLower.length)}`;
-                if (remapped === newPath) {
-                    return true;
-                }
+            const suffix: string | null = extractDescendantSuffix(
+                oldPath,
+                moved.oldPathLower,
+                moved.oldSegmentCount
+            );
+            if (suffix !== null && `${moved.newPrefix}${suffix}` === newPath) {
+                return true;
             }
         }
         return false;
@@ -3163,7 +3478,8 @@ export class SyncEngine {
         destMovePath: string,
         ctx: TargetedSyncContext
     ): void {
-        const oldPrefixLower: string = `${oldPath.toLowerCase()}/`;
+        const oldPathLower: string = oldPath.toLowerCase();
+        const oldSegmentCount: number = oldPath.split("/").length;
         const newPrefix: string = `${newPath}/`;
         const allRecords: Record<string, SyncStateRecord> =
             this.stateStore.getAll();
@@ -3177,33 +3493,37 @@ export class SyncEngine {
             remoteMtime: util.toSecondPrecision(ctx.now),
             size: 0
         });
-        ctx.remoteDirCasingByLower.delete(oldPath.toLowerCase());
+        ctx.remoteDirCasingByLower.delete(oldPathLower);
         ctx.remoteDirCasingByLower.set(newPath.toLowerCase(), destMovePath);
         for (const record of Object.values(allRecords)) {
-            if (record.path.toLowerCase().startsWith(oldPrefixLower)) {
-                const suffix: string = record.path.slice(oldPrefixLower.length);
-                const migratedPath: string = `${newPrefix}${suffix}`;
-                this.stateStore.removeRecord(record.path);
-                this.stateStore.upsertRecord({
-                    ...record,
-                    etag: record.isDirectory ? "" : record.etag,
-                    lastSyncTime: ctx.now,
-                    path: migratedPath
-                });
-                if (record.isDirectory) {
-                    ctx.remoteDirCasingByLower.delete(
-                        record.path.toLowerCase()
-                    );
-                    ctx.remoteDirCasingByLower.set(
-                        migratedPath.toLowerCase(),
-                        `${destMovePath}/${suffix}`
-                    );
-                }
+            const suffix: string | null = extractDescendantSuffix(
+                record.path,
+                oldPathLower,
+                oldSegmentCount
+            );
+            if (suffix === null) {
+                continue;
+            }
+            const migratedPath: string = `${newPrefix}${suffix}`;
+            this.stateStore.removeRecord(record.path);
+            this.stateStore.upsertRecord({
+                ...record,
+                etag: record.isDirectory ? "" : record.etag,
+                lastSyncTime: ctx.now,
+                path: migratedPath
+            });
+            if (record.isDirectory) {
+                ctx.remoteDirCasingByLower.delete(record.path.toLowerCase());
+                ctx.remoteDirCasingByLower.set(
+                    migratedPath.toLowerCase(),
+                    `${destMovePath}/${suffix}`
+                );
             }
         }
         ctx.movedDirPrefixes.push({
             newPrefix,
-            oldPrefixLower
+            oldPathLower,
+            oldSegmentCount
         });
         addTaintedDirectoryChain(ctx.taintedDirsLower, oldPath, true);
         addTaintedDirectoryChain(ctx.taintedDirsLower, newPath, true);
@@ -3682,14 +4002,8 @@ export class SyncEngine {
             }
         }
 
-        phase1DirEvents.sort((a: QueuedVaultEvent, b: QueuedVaultEvent) => {
-            const depthDiff: number =
-                util.getPathDepth(a.path) - util.getPathDepth(b.path);
-            if (depthDiff !== 0) {
-                return depthDiff;
-            }
-            return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
-        });
+        const orderedPhase1Dirs: QueuedVaultEvent[] =
+            orderPhase1DirectoryEvents(phase1DirEvents);
 
         const ctx: TargetedSyncContext = {
             batchPaths,
@@ -3707,13 +4021,32 @@ export class SyncEngine {
         let cancelled: boolean = isSignalAborted(signal);
 
         // Phase 1: Shallowest-first sequential directory creates and renames
-        for (const dirEvent of phase1DirEvents) {
+        for (const dirEvent of orderedPhase1Dirs) {
             if (cancelled || isSignalAborted(signal)) {
                 cancelled = true;
                 break;
             }
             try {
                 if (dirEvent.type === "rename" && dirEvent.oldPath !== undefined) {
+                    if (
+                        this.isCoveredByMovedDirectory(
+                            dirEvent.oldPath,
+                            dirEvent.path,
+                            ctx.movedDirPrefixes
+                        )
+                    ) {
+                        if (
+                            this.stateStore.getRecord(dirEvent.path)
+                                ?.isDirectory !== true
+                        ) {
+                            await this.executeTargetedCreateOrModify(
+                                dirEvent.path,
+                                1,
+                                ctx
+                            );
+                        }
+                        continue;
+                    }
                     await this.executeTargetedRename(
                         dirEvent.oldPath,
                         dirEvent.path,
@@ -3756,85 +4089,38 @@ export class SyncEngine {
             }
         }
 
-        // Phase 2: Concurrent file renames, creates, and modifies
+        // Phase 2: Dependency-ordered concurrent file renames, creates, and modifies
         if (!cancelled && !isSignalAborted(signal) && phase2FileEvents.length > 0) {
-            const fileTasks: Array<() => Promise<void>> = phase2FileEvents.map(
-                (fileEvent: QueuedVaultEvent, index: number) =>
-                    async (): Promise<void> => {
-                        const fileIndex: number = index + 1;
-                        try {
-                            util.throwIfAborted(signal);
-                            if (
-                                fileEvent.type === "rename" &&
-                                fileEvent.oldPath !== undefined
-                            ) {
-                                if (
-                                    this.isCoveredByMovedDirectory(
-                                        fileEvent.oldPath,
-                                        fileEvent.path,
-                                        ctx.movedDirPrefixes
-                                    )
-                                ) {
-                                    if (fileEvent.hasLocalModification === true) {
-                                        await this.executeTargetedCreateOrModify(
-                                            fileEvent.path,
-                                            fileIndex,
-                                            ctx
-                                        );
-                                    }
-                                    return;
-                                }
-                                await this.executeTargetedRename(
-                                    fileEvent.oldPath,
-                                    fileEvent.path,
-                                    false,
-                                    fileEvent.hasLocalModification === true,
-                                    fileIndex,
-                                    ctx
-                                );
-                            } else {
-                                await this.executeTargetedCreateOrModify(
-                                    fileEvent.path,
-                                    fileIndex,
-                                    ctx
-                                );
-                            }
-                        } catch (err: unknown) {
-                            if (isSyncCancelledError(err)) {
-                                addTaintedDirectoryChain(
-                                    ctx.taintedDirsLower,
-                                    fileEvent.path,
-                                    false
-                                );
-                                if (fileEvent.oldPath !== undefined) {
-                                    addTaintedDirectoryChain(
-                                        ctx.taintedDirsLower,
-                                        fileEvent.oldPath,
-                                        false
-                                    );
-                                }
-                                throw err;
-                            }
-                            this.recordTargetedError(
-                                fileEvent.path,
-                                false,
-                                err,
-                                ctx,
-                                fileEvent.oldPath
-                            );
-                        }
-                    }
-            );
-            try {
-                await util.runConcurrent(
-                    fileTasks,
-                    TRANSFER_CONCURRENCY,
-                    signal
-                );
-            } catch (err: unknown) {
-                if (isSyncCancelledError(err)) {
+            const phase2Waves: QueuedVaultEvent[][] =
+                partitionPhase2FileWaves(phase2FileEvents);
+            let nextFileIndex: number = 1;
+            for (const wave of phase2Waves) {
+                if (cancelled || isSignalAborted(signal)) {
                     cancelled = true;
-                } else {
+                    break;
+                }
+                const waveStartIndex: number = nextFileIndex;
+                nextFileIndex += wave.length;
+                const fileTasks: Array<() => Promise<void>> = wave.map(
+                    (fileEvent: QueuedVaultEvent, index: number) =>
+                        (): Promise<void> =>
+                            this.executeTargetedFileEvent(
+                                fileEvent,
+                                waveStartIndex + index,
+                                ctx
+                            )
+                );
+                try {
+                    await util.runConcurrent(
+                        fileTasks,
+                        TRANSFER_CONCURRENCY,
+                        signal
+                    );
+                } catch (err: unknown) {
+                    if (isSyncCancelledError(err)) {
+                        cancelled = true;
+                        break;
+                    }
                     throw err;
                 }
             }

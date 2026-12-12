@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { log } from "../src/log";
 import {
     LOCAL_MUTATION_SUPPRESSION_MS,
     MAX_IGNORED_MUTATION_PATHS,
@@ -483,5 +484,98 @@ describe("VaultWatcher event coalescing, suppression, and debounce", () => {
         expect(watcher.getPendingCount()).toBe(0);
         vi.advanceTimersByTime(500_000);
         expect(onFlush).toHaveBeenCalledTimes(2);
+    });
+
+    it("evicts overwritten rename sources on round-trip rename, handles rename+create and case-only modified round-trip, and catches async callback rejections", async () => {
+        const flushedBatches: QueuedVaultEvent[][] = [];
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 1,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushedBatches.push(events);
+            }
+        });
+        const t0: number = 1_700_000_000_000;
+
+        // Round-trip overwrite: rename(A -> B), rename(Z -> A), rename(B -> A) must delete Z
+        watcher.enqueueEvent("rename", "Notes/b.md", false, "Notes/a.md", t0);
+        watcher.enqueueEvent("rename", "Notes/a.md", false, "Notes/z.md", t0 + 10);
+        watcher.enqueueEvent("rename", "Notes/a.md", false, "Notes/b.md", t0 + 20);
+
+        // Round-trip overwrite WITH local modification on B must keep modify(A) AND delete(Z2)
+        watcher.enqueueEvent("rename", "Notes/b2.md", false, "Notes/a2.md", t0);
+        watcher.enqueueEvent("modify", "Notes/b2.md", false, undefined, t0 + 5);
+        watcher.enqueueEvent("rename", "Notes/a2.md", false, "Notes/z2.md", t0 + 10);
+        watcher.enqueueEvent("rename", "Notes/a2.md", false, "Notes/b2.md", t0 + 20);
+
+        // rename + create marks hasLocalModification: true
+        watcher.enqueueEvent("rename", "Notes/rc-new.md", false, "Notes/rc-old.md", t0);
+        watcher.enqueueEvent("create", "Notes/rc-new.md", false, undefined, t0 + 10);
+
+        // Case-only round-trip WITH modification becomes modify(original)
+        watcher.enqueueEvent("rename", "Notes/CaseRT.md", false, "Notes/casert.md", t0);
+        watcher.enqueueEvent("modify", "Notes/CaseRT.md", false, undefined, t0 + 5);
+        watcher.enqueueEvent("rename", "Notes/casert.md", false, "Notes/CaseRT.md", t0 + 10);
+
+        vi.advanceTimersByTime(1000);
+        expect(flushedBatches).toHaveLength(1);
+        const byLower: Map<string, QueuedVaultEvent> = new Map<string, QueuedVaultEvent>(
+            (flushedBatches[0] ?? []).map((evt: QueuedVaultEvent) => [
+                evt.path.toLowerCase(),
+                evt
+            ])
+        );
+        expect(byLower.has("notes/a.md")).toBe(false);
+        expect(byLower.get("notes/z.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/z.md",
+            type: "delete"
+        });
+        expect(byLower.get("notes/a2.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/a2.md",
+            type: "modify"
+        });
+        expect(byLower.get("notes/z2.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/z2.md",
+            type: "delete"
+        });
+        expect(byLower.get("notes/rc-new.md")).toMatchObject({
+            hasLocalModification: true,
+            isDirectory: false,
+            oldPath: "Notes/rc-old.md",
+            path: "Notes/rc-new.md",
+            type: "rename"
+        });
+        expect(byLower.get("notes/casert.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/casert.md",
+            type: "modify"
+        });
+
+        // Async onFlush and onOverflow rejections are caught and logged without unhandled rejections
+        const errorSpy = vi.spyOn(log, "error").mockImplementation((): void => undefined);
+        const rejectingWatcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 1,
+            isSyncing: (): boolean => false,
+            onFlush: async (): Promise<void> => {
+                throw new Error("flush-boom");
+            },
+            onOverflow: async (): Promise<void> => {
+                throw new Error("overflow-boom");
+            }
+        });
+        rejectingWatcher.enqueueEvent("modify", "Notes/err.md", false, undefined, t0);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+
+        for (let i: number = 0; i <= MAX_PENDING_WATCHER_EVENTS; i += 1) {
+            rejectingWatcher.enqueueEvent("modify", `Notes/ov-${i}.md`, false, undefined, t0 + i);
+        }
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(errorSpy).toHaveBeenCalledTimes(2);
     });
 });

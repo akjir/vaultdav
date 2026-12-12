@@ -3898,6 +3898,7 @@ describe("WebDavClient", () => {
             { expected: "401 Unauthorized", status: 401 },
             { expected: "403 Forbidden", status: 403 },
             { expected: "423 Locked", status: 423 },
+            { expected: "429 Too Many Requests", status: 429 },
             { expected: "500", status: 500 },
             { expected: "502 Bad Gateway", status: 502 },
             { expected: "503 Service Unavailable", status: 503 },
@@ -3912,6 +3913,12 @@ describe("WebDavClient", () => {
                 `status ${entry.status} throws`
             ).rejects.toThrow(entry.expected);
         }
+
+        // Sibling directory sharing a string prefix (Folder -> Folder2) is permitted
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+            createMockResponse(201)
+        );
+        expect(await client.moveItem("Folder", "Folder2", true)).toBe(true);
     });
 
     it("rejects unsafe paths, self/descendant moves, and aborted signals in moveItem", async () => {

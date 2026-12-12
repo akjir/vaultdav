@@ -281,51 +281,43 @@ export class VaultWatcher {
 
         let resolvedOldPath: string = oldPath;
         let resolvedHasLocalMod: boolean = false;
-        if (priorAtOld !== undefined) {
-            if (priorAtOld.type === "create") {
-                this.applyCreate(newPath, isDirectory, timestamp);
+        if (priorAtOld?.type === "create") {
+            this.applyCreate(newPath, isDirectory, timestamp);
+            return;
+        }
+        if (priorAtOld?.type === "modify") {
+            resolvedHasLocalMod = true;
+        } else if (priorAtOld?.type === "rename") {
+            const orig: string = priorAtOld.oldPath ?? oldPath;
+            const modified: boolean =
+                priorAtOld.hasLocalModification === true;
+            if (orig === newPath) {
+                this.evictOverwrittenRenameSource(
+                    newKey,
+                    orig.toLowerCase(),
+                    timestamp
+                );
+                if (modified) {
+                    this.setPendingEvent(newKey, {
+                        isDirectory,
+                        path: newPath,
+                        timestamp,
+                        type: "modify"
+                    });
+                } else {
+                    this.pendingEvents.delete(newKey);
+                }
                 return;
             }
-            if (priorAtOld.type === "modify") {
-                resolvedHasLocalMod = true;
-            } else if (priorAtOld.type === "rename") {
-                const orig: string = priorAtOld.oldPath ?? oldPath;
-                const modified: boolean =
-                    priorAtOld.hasLocalModification === true;
-                if (orig === newPath) {
-                    if (modified) {
-                        this.setPendingEvent(newKey, {
-                            isDirectory,
-                            path: newPath,
-                            timestamp,
-                            type: "modify"
-                        });
-                    } else {
-                        this.pendingEvents.delete(newKey);
-                    }
-                    return;
-                }
-                resolvedOldPath = orig;
-                resolvedHasLocalMod = modified;
-            }
+            resolvedOldPath = orig;
+            resolvedHasLocalMod = modified;
         }
 
-        const priorAtNew: QueuedVaultEvent | undefined =
-            this.pendingEvents.get(newKey);
-        if (
-            priorAtNew !== undefined &&
-            priorAtNew.type === "rename" &&
-            priorAtNew.oldPath !== undefined
-        ) {
-            const prevSource: string = priorAtNew.oldPath;
-            const prevSourceLower: string = prevSource.toLowerCase();
-            if (
-                prevSourceLower !== newKey &&
-                prevSourceLower !== resolvedOldPath.toLowerCase()
-            ) {
-                this.applyDelete(prevSource, priorAtNew.isDirectory, timestamp);
-            }
-        }
+        this.evictOverwrittenRenameSource(
+            newKey,
+            resolvedOldPath.toLowerCase(),
+            timestamp
+        );
 
         const resolvedEvent: QueuedVaultEvent = {
             isDirectory,
@@ -450,6 +442,30 @@ export class VaultWatcher {
             this.applyDelete(normalizedPath, isDirectory, safeNow);
         }
         this.updateTimerAfterMutation();
+    }
+
+    private evictOverwrittenRenameSource(
+        newKey: string,
+        excludedSourceLower: string,
+        timestamp: number
+    ): void {
+        const priorAtNew: QueuedVaultEvent | undefined =
+            this.pendingEvents.get(newKey);
+        if (
+            priorAtNew === undefined ||
+            priorAtNew.type !== "rename" ||
+            priorAtNew.oldPath === undefined
+        ) {
+            return;
+        }
+        const prevSource: string = priorAtNew.oldPath;
+        const prevSourceLower: string = prevSource.toLowerCase();
+        if (
+            prevSourceLower !== newKey &&
+            prevSourceLower !== excludedSourceLower
+        ) {
+            this.applyDelete(prevSource, priorAtNew.isDirectory, timestamp);
+        }
     }
 
     private flush(): void {
