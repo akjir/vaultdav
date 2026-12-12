@@ -57,12 +57,25 @@ On desktop, the status bar displays live transfer progress and stays clickable w
 - Supports graceful cancellation mid-sync or on plugin unload, preserving completed transfers in sync state, cleaning up incomplete chunked upload staging folders, and recording a `Cancelled` run in sync history.
 - Stores sync state and history per device under `<config-dir>/plugins/vaultdav/` (`sync-state.json` and `sync-history.json`). History is pruned automatically by age, run count, and a 1 MB size limit.
 
-## Compatibility & Privacy
+## Compatibility
 
-- Supports Desktop, Android, and iOS on Obsidian 1.13.2 or newer with zero runtime dependencies.
+- Supports Desktop, Android, and iOS on Obsidian 1.13.2 or newer.
 - Apple iOS blocks self-signed TLS certificates in Obsidian. Use a valid CA-signed HTTPS certificate (for example, Let's Encrypt) when syncing from iOS.
-- Communicates only with the configured Nextcloud server (`https://` by default, or `http://` when explicitly specified). Sends no telemetry or third-party requests.
-- Stores the app password per device in Obsidian SecretStorage, never in plaintext in `<config-dir>/plugins/vaultdav/data.json`.
+
+## Permissions and Privacy
+
+VaultDAV has zero runtime dependencies, collects no telemetry, and communicates exclusively with the user-configured Nextcloud WebDAV server (over HTTPS by default, or HTTP only when explicitly configured). Obsidian SecretStorage stores the Nextcloud app password per device; VaultDAV never writes it in plaintext to `<config-dir>/plugins/vaultdav/data.json`.
+
+VaultDAV uses the following Obsidian capabilities:
+
+| Capability | Purpose |
+| :--- | :--- |
+| **Vault Enumeration** | Uses `vault.adapter.list` (with `adapter.stat`) during sync to list non-excluded files and folders, verify that a folder is empty before local deletion, and prevent `.conflict-*` filename collisions during targeted conflict resolution. Uses `vault.getFiles` in the sync log pane to list active `.conflict-*` conflict copies in the vault. |
+| **Vault Read** | Uses `vault.adapter.readBinary` to read non-excluded local files as binary data for Nextcloud uploads and conflict resolution (byte comparison and conflict copy creation). Uses `vault.adapter.read` and Obsidian `loadData` only to read VaultDAV's own files in `<config-dir>/plugins/vaultdav/` (`data.json`, `sync-state.json`, and `sync-history.json`). |
+| **Vault Write** | Uses `vault.adapter.writeBinary` to save downloaded files and `.conflict-*` copies, `vault.adapter.mkdir` to create synced folders and parent directories, and `vault.adapter.trashLocal` (falling back to `remove` or empty-only `rmdir`) to remove non-excluded items deleted on Nextcloud. Uses `vault.adapter.write` and Obsidian `saveData` to store VaultDAV settings, `sync-state.json`, and `sync-history.json` in `<config-dir>/plugins/vaultdav/`. |
+| **Clipboard Access** | Write-only (`navigator.clipboard.writeText`). Runs only when the user clicks **Copy summary** in the sync log pane to copy a Markdown summary of the selected sync run (with credentials redacted and excluded paths filtered). VaultDAV never reads existing clipboard contents. |
+
+All sync operations enforce `isExcludedPath` to exclude the entire Obsidian configuration directory (`Vault#configDir`, `.obsidian` by default), all hidden dot-files and dot-folders, `node_modules/`, `Thumbs.db`, and `desktop.ini`. During synchronization, VaultDAV never uploads, downloads, or deletes sensitive paths such as `.obsidian/plugins/vaultdav/data.json`, `.obsidian/plugins/vaultdav/sync-state.json`, `.obsidian/plugins/vaultdav/sync-history.json`, other plugins' `data.json`, workspace files, `.git/`, and `.trash/`.
 
 ## Development
 
