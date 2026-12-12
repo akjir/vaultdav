@@ -75,6 +75,7 @@ const SET_DESC_REGEX: RegExp = /\.setDesc\(\s*["']([^"']+)["']\s*\)/g;
 const SET_HEADING_REGEX: RegExp = /\.setHeading\(\s*["']([^"']+)["']\s*\)/g;
 const SET_NAME_REGEX: RegExp = /\.setName\(\s*["']([^"']+)["']\s*\)/g;
 const SET_PLACEHOLDER_REGEX: RegExp = /\.setPlaceholder\(\s*["']([^"']+)["']\s*\)/g;
+const SET_TITLE_REGEX: RegExp = /\.setTitle\(\s*["']([^"']+)["']\s*\)/g;
 const SETTING_DEF_DESC_REGEX: RegExp = /\bdesc:\s*["']([^"']+)["']/g;
 const SETTING_DEF_HEADING_REGEX: RegExp = /\bheading:\s*["']([^"']+)["']/g;
 const SETTING_DEF_NAME_REGEX: RegExp = /\bname:\s*["']([^"']+)["']/g;
@@ -189,7 +190,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
     });
 
     it("loads all TypeScript source files from src/", () => {
-        expect(sourceFiles.length).toBeGreaterThanOrEqual(13);
+        expect(sourceFiles.length).toBeGreaterThanOrEqual(14);
         expect(
             sourceFiles.some(
                 (file: SourceFileEntry): boolean =>
@@ -200,6 +201,12 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             sourceFiles.some(
                 (file: SourceFileEntry): boolean =>
                     file.relativePath === "src/sync/watcher.ts"
+            )
+        ).toBe(true);
+        expect(
+            sourceFiles.some(
+                (file: SourceFileEntry): boolean =>
+                    file.relativePath === "src/ui/safety_modal.ts"
             )
         ).toBe(true);
     });
@@ -283,7 +290,13 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             }
             classMatch = CSS_CLASS_TOKEN_REGEX.exec(strippedCss);
         }
-        expect(cssClasses.size).toBeGreaterThanOrEqual(45);
+        expect(cssClasses.size).toBeGreaterThanOrEqual(51);
+        expect(cssClasses.has("vaultdav-safety-modal")).toBe(true);
+        expect(cssClasses.has("vaultdav-safety-summary")).toBe(true);
+        expect(cssClasses.has("vaultdav-safety-list")).toBe(true);
+        expect(cssClasses.has("vaultdav-safety-path")).toBe(true);
+        expect(cssClasses.has("vaultdav-safety-more")).toBe(true);
+        expect(cssClasses.has("vaultdav-safety-actions")).toBe(true);
         for (const className of cssClasses) {
             expect(
                 allSrcContent.includes(className),
@@ -592,6 +605,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             SET_DESC_REGEX,
             SET_HEADING_REGEX,
             SET_NAME_REGEX,
+            SET_TITLE_REGEX,
             SETTING_DEF_DESC_REGEX,
             SETTING_DEF_HEADING_REGEX,
             SETTING_DEF_NAME_REGEX
@@ -665,7 +679,26 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain(
             "Newline-separated glob patterns or folder paths to exclude from synchronization (for example, assets/** or *.pdf)."
         );
+        expect(extractedLiterals).toContain("Mass deletion file threshold");
+        expect(extractedLiterals).toContain(
+            "Warn before deleting at least this many files in a single sync (0 to disable)."
+        );
+        expect(extractedLiterals).toContain(
+            "Mass deletion percentage threshold"
+        );
+        expect(extractedLiterals).toContain(
+            "Warn before deleting at least this percentage of tracked files in a single sync (0 to disable)."
+        );
+        expect(extractedLiterals).toContain("Confirm mass deletion");
+        expect(extractedLiterals).toContain("Cancel");
+        expect(extractedLiterals).toContain("Delete files");
+        expect(extractedLiterals).toContain(
+            "Mass deletion blocked by safety guard; run a manual sync to review and confirm."
+        );
+        expect(extractedLiterals).toContain(
+            "Synchronization aborted by mass deletion safety guard."
+        );
         expect(extractedLiterals).toContain("Enter username");
-        expect(extractedLiterals.length).toBeGreaterThanOrEqual(36);
+        expect(extractedLiterals.length).toBeGreaterThanOrEqual(45);
     });
 });

@@ -1,0 +1,395 @@
+import type { App } from "obsidian";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { MassDeletionSummary } from "../src/types";
+import {
+    confirmMassDeletionModal,
+    MassDeletionModal,
+    MAX_PREVIEW_PATHS
+} from "../src/ui/safety_modal";
+import { Modal as MockModal, Setting as MockSetting } from "./obsidian_mock";
+
+function createMockApp(): App {
+    return {} as unknown as App;
+}
+
+function createSummary(
+    overrides: Partial<MassDeletionSummary> = {}
+): MassDeletionSummary {
+    return {
+        affectedPaths: ["notes/a.md", "notes/b.md", "notes/c.md"],
+        deleteLocalCount: 2,
+        deleteRemoteCount: 1,
+        deletionPercentage: 15,
+        totalDeletions: 3,
+        totalTrackedFiles: 20,
+        ...overrides
+    };
+}
+
+describe("MassDeletionModal and confirmMassDeletionModal", () => {
+    beforeEach(() => {
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        vi.restoreAllMocks();
+    });
+
+    it("exports MAX_PREVIEW_PATHS as 20", () => {
+        expect(MAX_PREVIEW_PATHS).toBe(20);
+    });
+
+    it("renders title via setTitle, summary prose, escaped path list, focus on Cancel, and mod-warning on Delete files without inline styles or headings", () => {
+        const app: App = createMockApp();
+        const summary: MassDeletionSummary = createSummary({
+            affectedPaths: [
+                "notes/<script>alert(1)</script>.md",
+                "notes/second.md"
+            ],
+            deleteLocalCount: 1,
+            deleteRemoteCount: 1,
+            deletionPercentage: 13.333,
+            totalDeletions: 2,
+            totalTrackedFiles: 15
+        });
+        const onResolve = vi.fn();
+        const modal: MassDeletionModal = new MassDeletionModal(
+            app,
+            summary,
+            onResolve
+        );
+
+        const focusSpy = vi.spyOn(HTMLElement.prototype, "focus");
+        modal.open();
+
+        const mockModal: MockModal | undefined = MockModal.instances[0];
+        expect(mockModal?.isOpen).toBe(true);
+        expect(mockModal?.title).toBe("Confirm mass deletion");
+        expect(modal.titleEl.textContent).toBe("Confirm mass deletion");
+        expect(modal.contentEl.querySelectorAll("h1, h2, h3, h4, h5, h6").length).toBe(
+            0
+        );
+        expect(modal.contentEl.classList.contains("vaultdav-safety-modal")).toBe(
+            true
+        );
+
+        const summaryEl: Element | null = modal.contentEl.querySelector(
+            "p.vaultdav-safety-summary"
+        );
+        expect(summaryEl?.textContent).toBe(
+            "Synchronization plans to delete 2 files (1 local, 1 on Nextcloud, 13.3% of tracked files). Do you want to proceed?"
+        );
+
+        const listEl: Element | null = modal.contentEl.querySelector(
+            "ul.vaultdav-safety-list"
+        );
+        expect(listEl).not.toBeNull();
+        const pathItems: NodeListOf<Element> = modal.contentEl.querySelectorAll(
+            "li.vaultdav-safety-path"
+        );
+        expect(pathItems.length).toBe(2);
+        expect(pathItems[0]?.textContent).toBe(
+            "notes/<script>alert(1)</script>.md"
+        );
+        expect(modal.contentEl.querySelector("script")).toBeNull();
+        expect(modal.contentEl.querySelector(".vaultdav-safety-more")).toBeNull();
+
+        const actionsSetting: MockSetting | undefined = MockSetting.instances[0];
+        expect(actionsSetting).toBeDefined();
+        expect(
+            actionsSetting?.settingEl.classList.contains("vaultdav-safety-actions")
+        ).toBe(true);
+        expect(actionsSetting?.buttons.length).toBe(2);
+
+        const cancelBtn = actionsSetting?.buttons[0];
+        const deleteBtn = actionsSetting?.buttons[1];
+        expect(cancelBtn?.buttonEl.textContent).toBe("Cancel");
+        expect(cancelBtn?.warning).toBe(false);
+        expect(cancelBtn?.buttonEl.classList.contains("mod-warning")).toBe(false);
+        expect(deleteBtn?.buttonEl.textContent).toBe("Delete files");
+        expect(deleteBtn?.warning).toBe(true);
+        expect(deleteBtn?.buttonEl.classList.contains("mod-warning")).toBe(true);
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(focusSpy.mock.instances[0]).toBe(cancelBtn?.buttonEl);
+
+        const allElements: NodeListOf<Element> = modal.contentEl.querySelectorAll("*");
+        for (const el of Array.from(allElements)) {
+            expect(el.getAttribute("style")).toBeNull();
+        }
+    });
+
+    it("formats singular count, whole/non-finite percentages, totalTrackedFiles === 0, and truncates paths beyond MAX_PREVIEW_PATHS", () => {
+        const app: App = createMockApp();
+
+        // Singular + whole percentage
+        const singularModal: MassDeletionModal = new MassDeletionModal(
+            app,
+            createSummary({
+                affectedPaths: ["only.md"],
+                deleteLocalCount: 0,
+                deleteRemoteCount: 1,
+                deletionPercentage: 10.0,
+                totalDeletions: 1,
+                totalTrackedFiles: 10
+            }),
+            vi.fn()
+        );
+        singularModal.open();
+        expect(
+            singularModal.contentEl.querySelector(".vaultdav-safety-summary")
+                ?.textContent
+        ).toBe(
+            "Synchronization plans to delete 1 file (0 local, 1 on Nextcloud, 10% of tracked files). Do you want to proceed?"
+        );
+
+        // Non-finite percentage falls back to 0%
+        const nanPctModal: MassDeletionModal = new MassDeletionModal(
+            app,
+            createSummary({
+                affectedPaths: ["a.md"],
+                deleteLocalCount: 1,
+                deleteRemoteCount: 0,
+                deletionPercentage: Number.NaN,
+                totalDeletions: 1,
+                totalTrackedFiles: 10
+            }),
+            vi.fn()
+        );
+        nanPctModal.open();
+        expect(
+            nanPctModal.contentEl.querySelector(".vaultdav-safety-summary")
+                ?.textContent
+        ).toBe(
+            "Synchronization plans to delete 1 file (1 local, 0 on Nextcloud, 0% of tracked files). Do you want to proceed?"
+        );
+
+        // totalTrackedFiles === 0 omits percentage clause
+        const zeroTrackedModal: MassDeletionModal = new MassDeletionModal(
+            app,
+            createSummary({
+                affectedPaths: ["a.md", "b.md"],
+                deleteLocalCount: 1,
+                deleteRemoteCount: 1,
+                deletionPercentage: 0,
+                totalDeletions: 2,
+                totalTrackedFiles: 0
+            }),
+            vi.fn()
+        );
+        zeroTrackedModal.open();
+        expect(
+            zeroTrackedModal.contentEl.querySelector(".vaultdav-safety-summary")
+                ?.textContent
+        ).toBe(
+            "Synchronization plans to delete 2 files (1 local, 1 on Nextcloud). Do you want to proceed?"
+        );
+
+        // Preview truncation at MAX_PREVIEW_PATHS (25 paths -> 20 items + "And 5 more...")
+        const twentyFivePaths: string[] = Array.from(
+            { length: 25 },
+            (_unused: unknown, index: number): string =>
+                `folder/file-${String(index + 1).padStart(2, "0")}.md`
+        );
+        const truncatedModal: MassDeletionModal = new MassDeletionModal(
+            app,
+            createSummary({
+                affectedPaths: twentyFivePaths,
+                deleteLocalCount: 25,
+                deleteRemoteCount: 0,
+                deletionPercentage: 50,
+                totalDeletions: 25,
+                totalTrackedFiles: 50
+            }),
+            vi.fn()
+        );
+        truncatedModal.open();
+        const renderedItems: NodeListOf<Element> =
+            truncatedModal.contentEl.querySelectorAll("li.vaultdav-safety-path");
+        expect(renderedItems.length).toBe(MAX_PREVIEW_PATHS);
+        expect(renderedItems[0]?.textContent).toBe("folder/file-01.md");
+        expect(renderedItems[19]?.textContent).toBe("folder/file-20.md");
+        expect(
+            truncatedModal.contentEl.querySelector("p.vaultdav-safety-more")
+                ?.textContent
+        ).toBe("And 5 more...");
+    });
+
+    it("resolves true when Delete files is clicked, cleans up DOM and classes, and settles only once", async () => {
+        const app: App = createMockApp();
+        const controller: AbortController = new AbortController();
+        const promise: Promise<boolean> = confirmMassDeletionModal(
+            app,
+            createSummary(),
+            controller.signal
+        );
+
+        expect(MockModal.instances.length).toBe(1);
+        const modal: MockModal | undefined = MockModal.instances[0];
+        expect(modal?.isOpen).toBe(true);
+
+        const actionsSetting: MockSetting | undefined = MockSetting.instances[0];
+        const deleteBtn = actionsSetting?.buttons[1];
+        expect(deleteBtn?.buttonEl.textContent).toBe("Delete files");
+
+        deleteBtn?.buttonEl.click();
+        modal?.close();
+        modal?.onClose();
+        controller.abort();
+
+        await expect(promise).resolves.toBe(true);
+        expect(modal?.isOpen).toBe(false);
+        expect(modal?.contentEl.classList.contains("vaultdav-safety-modal")).toBe(
+            false
+        );
+        expect(modal?.contentEl.childElementCount).toBe(0);
+    });
+
+    it("resolves false when Cancel is clicked or when closed externally (Escape/backdrop)", async () => {
+        const app: App = createMockApp();
+
+        // Cancel click
+        const cancelPromise: Promise<boolean> = confirmMassDeletionModal(
+            app,
+            createSummary()
+        );
+        const cancelModal: MockModal | undefined = MockModal.instances[0];
+        const cancelSetting: MockSetting | undefined = MockSetting.instances[0];
+        cancelSetting?.buttons[0]?.buttonEl.click();
+        await expect(cancelPromise).resolves.toBe(false);
+        expect(cancelModal?.isOpen).toBe(false);
+
+        // External close (Escape / backdrop)
+        const closePromise: Promise<boolean> = confirmMassDeletionModal(
+            app,
+            createSummary()
+        );
+        const closeModal: MockModal | undefined = MockModal.instances[1];
+        expect(closeModal?.isOpen).toBe(true);
+        closeModal?.close();
+        await expect(closePromise).resolves.toBe(false);
+        expect(closeModal?.isOpen).toBe(false);
+    });
+
+    it("enforces single-settlement when onResolve is passed directly to MassDeletionModal", () => {
+        const app: App = createMockApp();
+        const onResolve = vi.fn();
+        const modal: MassDeletionModal = new MassDeletionModal(
+            app,
+            createSummary(),
+            onResolve
+        );
+        modal.open();
+        const deleteBtn = MockSetting.instances[0]?.buttons[1];
+        deleteBtn?.buttonEl.click();
+        modal.onClose();
+        modal.close();
+
+        expect(onResolve).toHaveBeenCalledTimes(1);
+        expect(onResolve).toHaveBeenCalledWith(true);
+    });
+
+    it("resolves false immediately without opening when AbortSignal is already aborted", async () => {
+        const app: App = createMockApp();
+        const controller: AbortController = new AbortController();
+        controller.abort();
+
+        const result: boolean = await confirmMassDeletionModal(
+            app,
+            createSummary(),
+            controller.signal
+        );
+        expect(result).toBe(false);
+        expect(MockModal.instances.length).toBe(0);
+    });
+
+    it("guards direct onOpen() against pre-aborted AbortSignal and stale DOM", () => {
+        const app: App = createMockApp();
+        const abortedController: AbortController = new AbortController();
+        abortedController.abort();
+        const addListenerSpy = vi.spyOn(
+            abortedController.signal,
+            "addEventListener"
+        );
+        const onResolveAborted = vi.fn();
+        const abortedModal: MassDeletionModal = new MassDeletionModal(
+            app,
+            createSummary(),
+            onResolveAborted,
+            abortedController.signal
+        );
+        const closeSpy = vi.spyOn(abortedModal, "close");
+
+        abortedModal.onOpen();
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        expect(addListenerSpy).not.toHaveBeenCalled();
+        expect(abortedModal.contentEl.childElementCount).toBe(0);
+        expect(onResolveAborted).toHaveBeenCalledTimes(1);
+        expect(onResolveAborted).toHaveBeenCalledWith(false);
+
+        // Stale DOM check on direct onOpen()
+        const staleModal: MassDeletionModal = new MassDeletionModal(
+            app,
+            createSummary(),
+            vi.fn()
+        );
+        staleModal.contentEl.createDiv({ cls: "stale-marker", text: "stale" });
+        staleModal.onOpen();
+        expect(staleModal.contentEl.querySelector(".stale-marker")).toBeNull();
+        expect(
+            staleModal.contentEl.querySelector(".vaultdav-safety-summary")
+        ).not.toBeNull();
+    });
+
+    it("closes modal, resolves false, and detaches AbortSignal listener when aborted while open", async () => {
+        const app: App = createMockApp();
+        const controller: AbortController = new AbortController();
+        const removeListenerSpy = vi.spyOn(
+            controller.signal,
+            "removeEventListener"
+        );
+
+        const promise: Promise<boolean> = confirmMassDeletionModal(
+            app,
+            createSummary(),
+            controller.signal
+        );
+        const modal: MockModal | undefined = MockModal.instances[0];
+        expect(modal?.isOpen).toBe(true);
+
+        controller.abort();
+        await expect(promise).resolves.toBe(false);
+        expect(modal?.isOpen).toBe(false);
+        expect(modal?.contentEl.classList.contains("vaultdav-safety-modal")).toBe(
+            false
+        );
+        expect(modal?.contentEl.childElementCount).toBe(0);
+        expect(removeListenerSpy).toHaveBeenCalledWith(
+            "abort",
+            expect.any(Function)
+        );
+    });
+
+    it("detaches AbortSignal listener on normal close so subsequent aborts do not re-close", async () => {
+        const app: App = createMockApp();
+        const controller: AbortController = new AbortController();
+        const removeListenerSpy = vi.spyOn(
+            controller.signal,
+            "removeEventListener"
+        );
+
+        const promise: Promise<boolean> = confirmMassDeletionModal(
+            app,
+            createSummary(),
+            controller.signal
+        );
+        const modal: MockModal | undefined = MockModal.instances[0];
+        expect(modal).toBeDefined();
+        const closeSpy = vi.spyOn(modal as MockModal, "close");
+
+        MockSetting.instances[0]?.buttons[0]?.buttonEl.click();
+        await expect(promise).resolves.toBe(false);
+        expect(removeListenerSpy).toHaveBeenCalledTimes(1);
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+
+        controller.abort();
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+    });
+});

@@ -258,6 +258,60 @@ export abstract class ItemView extends Component {
     }
 }
 
+export class Modal {
+    public static instances: Modal[] = [];
+
+    public app: unknown;
+    public containerEl: HTMLElement;
+    public contentEl: HTMLElement;
+    public isOpen: boolean = false;
+    public modalEl: HTMLElement;
+    public title: string = "";
+    public titleEl: HTMLElement;
+
+    public constructor(app: unknown) {
+        this.app = app;
+        this.containerEl = attachDomHelpers(document.createElement("div"));
+        this.modalEl = attachDomHelpers(document.createElement("div"));
+        this.titleEl = attachDomHelpers(document.createElement("div"));
+        this.contentEl = attachDomHelpers(document.createElement("div"));
+        this.modalEl.appendChild(this.titleEl);
+        this.modalEl.appendChild(this.contentEl);
+        this.containerEl.appendChild(this.modalEl);
+        Modal.instances.push(this);
+    }
+
+    public close(): void {
+        if (!this.isOpen) {
+            return;
+        }
+        this.isOpen = false;
+        this.onClose();
+    }
+
+    public onClose(): void {
+        // Mock implementation.
+    }
+
+    public onOpen(): Promise<void> | void {
+        // Mock implementation.
+    }
+
+    public open(): void {
+        if (this.isOpen) {
+            return;
+        }
+        this.isOpen = true;
+        void this.onOpen();
+    }
+
+    public setTitle(title: string): this {
+        this.title = title;
+        this.titleEl.textContent = title;
+        return this;
+    }
+}
+
 export class Notice {
     public duration: number;
     public message: string;
@@ -326,6 +380,8 @@ export interface MockButtonComponent {
     setButtonText: (text: string) => MockButtonComponent;
     setCta: () => MockButtonComponent;
     setDisabled: (disabled: boolean) => MockButtonComponent;
+    setWarning: () => MockButtonComponent;
+    warning: boolean;
 }
 
 export interface MockDropdownComponent {
@@ -446,6 +502,7 @@ export class Setting {
 
     public buttonComponent: MockButtonComponent | null = null;
     public buttonOnClick: (() => unknown) | null = null;
+    public buttons: MockButtonComponent[] = [];
     public controlEl: HTMLElement;
     public desc: string = "";
     public descEl: HTMLElement;
@@ -474,11 +531,13 @@ export class Setting {
     public addButton(cb: (button: MockButtonComponent) => unknown): this {
         const buttonEl: HTMLButtonElement = document.createElement("button");
         this.controlEl.appendChild(buttonEl);
+        let clickHandler: (() => unknown) | null = null;
         const buttonObj: MockButtonComponent = {
             buttonEl,
             cta: false,
             disabled: false,
             onClick: (handler: () => unknown): MockButtonComponent => {
+                clickHandler = handler;
                 this.buttonOnClick = handler;
                 return buttonObj;
             },
@@ -495,9 +554,21 @@ export class Setting {
                 buttonObj.disabled = disabled;
                 buttonEl.disabled = disabled;
                 return buttonObj;
-            }
+            },
+            setWarning: (): MockButtonComponent => {
+                buttonObj.warning = true;
+                buttonEl.classList.add("mod-warning");
+                return buttonObj;
+            },
+            warning: false
         };
+        buttonEl.addEventListener("click", (): void => {
+            if (!buttonObj.disabled && clickHandler !== null) {
+                clickHandler();
+            }
+        });
         this.buttonComponent = buttonObj;
+        this.buttons.push(buttonObj);
         cb(buttonObj);
         return this;
     }

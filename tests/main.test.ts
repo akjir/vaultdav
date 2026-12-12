@@ -17,16 +17,21 @@ import { SyncEngine } from "../src/sync/engine";
 import { createEmptyRunSummary, SyncHistoryStore } from "../src/sync/history";
 import { MAX_PENDING_WATCHER_EVENTS } from "../src/sync/watcher";
 import {
+    type LocalItem,
     type QueuedVaultEvent,
+    type RemoteItem,
     SyncCancelledError,
     type SyncResult,
+    type SyncRunRecord,
     type VaultDavSettings
 } from "../src/types";
 import { SYNC_LOG_VIEW_TYPE, SyncLogView } from "../src/ui/sync_log_view";
 import { WebDavClient } from "../src/webdav/client";
 import {
     Component as MockComponent,
+    Modal as MockModal,
     SecretStorage as MockSecretStorage,
+    Setting as MockSetting,
     TFile as MockTFile,
     TFolder as MockTFolder,
     WorkspaceLeaf as MockWorkspaceLeaf
@@ -85,6 +90,8 @@ function createTestPlugin(
 
 describe("VaultDavPlugin lifecycle, settings, and actions", () => {
     beforeEach(() => {
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
         vi.restoreAllMocks();
     });
 
@@ -149,6 +156,8 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             conflictStrategy: "newest_wins",
             enableRealtimeSync: false,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
             syncInterval: 0,
@@ -2080,5 +2089,479 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             "A:assets,A:drafts"
         ]);
         plugin.onunload();
+    });
+
+    it("loads, sanitizes, and persists massDeleteFileThreshold and massDeletePercentThreshold in loadSettings() and saveSettings()", async () => {
+        const { plugin } = createTestPlugin();
+        const saveDataSpy = vi
+            .spyOn(plugin, "saveData")
+            .mockResolvedValue(undefined);
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            massDeleteFileThreshold: 0,
+            massDeletePercentThreshold: 25.9
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.massDeleteFileThreshold).toBe(0);
+        expect(plugin.settings.massDeletePercentThreshold).toBe(25);
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            massDeleteFileThreshold: 50000,
+            massDeletePercentThreshold: 200
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.massDeleteFileThreshold).toBe(10000);
+        expect(plugin.settings.massDeletePercentThreshold).toBe(100);
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            massDeleteFileThreshold: -5,
+            massDeletePercentThreshold: Number.NaN
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.massDeleteFileThreshold).toBe(50);
+        expect(plugin.settings.massDeletePercentThreshold).toBe(10);
+
+        plugin.settings.massDeleteFileThreshold = 15000;
+        plugin.settings.massDeletePercentThreshold = -3;
+        await plugin.saveSettings();
+        expect(saveDataSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+                massDeleteFileThreshold: 10000,
+                massDeletePercentThreshold: 10
+            })
+        );
+    });
+
+    it("opens MassDeletionModal on manual sync, aborts cleanly when declined, completes when confirmed, and fails closed on auto and targeted sync", async () => {
+        const t1: number = 1700000000000;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/ObsidianVault";
+
+        const createMassDeletePluginFixture = () => {
+            const { app, plugin, secretStorage } = createTestPlugin();
+            secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+            const records: Record<
+                string,
+                {
+                    etag: string;
+                    isDirectory: boolean;
+                    lastSyncTime: number;
+                    localMtime: number;
+                    path: string;
+                    remoteMtime: number;
+                    size: number;
+                }
+            > = {};
+            for (let i: number = 1; i <= 10; i += 1) {
+                records[`note-${i}.md`] = {
+                    etag: `etag-${i}`,
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: `note-${i}.md`,
+                    remoteMtime: t1,
+                    size: 4
+                };
+            }
+            const stateJson: string = JSON.stringify({
+                records,
+                remoteTarget: targetUrl,
+                version: 1
+            });
+            const adapter = app.vault.adapter as unknown as {
+                exists: (path: string) => Promise<boolean>;
+                list?: () => Promise<{ files: string[]; folders: string[] }>;
+                mkdir: (path: string) => Promise<void>;
+                read: (path: string) => Promise<string>;
+                stat?: () => Promise<{
+                    ctime: number;
+                    mtime: number;
+                    size: number;
+                    type: "file";
+                }>;
+                write: (path: string, data: string) => Promise<void>;
+            };
+            adapter.exists = async (path: string): Promise<boolean> =>
+                path.endsWith("sync-state.json");
+            adapter.read = async (path: string): Promise<string> =>
+                path.endsWith("sync-state.json") ? stateJson : "{}";
+            adapter.list = async () => ({
+                files: Array.from(
+                    { length: 8 },
+                    (_unused: unknown, index: number): string =>
+                        `note-${index + 3}.md`
+                ),
+                folders: []
+            });
+            adapter.stat = async () => ({
+                ctime: t1,
+                mtime: t1,
+                size: 4,
+                type: "file"
+            });
+
+            const statusBarEl: HTMLElement = plugin.addStatusBarItem();
+            statusBarEl.classList.add("vaultdav-status");
+            vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+            vi.spyOn(plugin, "loadData").mockResolvedValue(
+                createConfiguredSettings({
+                    enableRealtimeSync: true,
+                    massDeleteFileThreshold: 50,
+                    massDeletePercentThreshold: 10
+                })
+            );
+            return { app, plugin, statusBarEl };
+        };
+
+        const remoteTenFiles: RemoteItem[] = Array.from(
+            { length: 10 },
+            (_unused: unknown, index: number): RemoteItem => ({
+                etag: `etag-${index + 1}`,
+                href: `/remote.php/dav/files/alice/ObsidianVault/note-${index + 1}.md`,
+                isDirectory: false,
+                mtime: t1,
+                path: `note-${index + 1}.md`,
+                size: 4
+            })
+        );
+
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        vi.spyOn(WebDavClient.prototype, "ensureRemoteBaseDir").mockResolvedValue(
+            undefined
+        );
+        vi.spyOn(WebDavClient.prototype, "walkRemote").mockResolvedValue(
+            remoteTenFiles
+        );
+        const deleteItemSpy = vi
+            .spyOn(WebDavClient.prototype, "deleteItem")
+            .mockResolvedValue(undefined);
+        vi.spyOn(WebDavClient.prototype, "statRemote").mockImplementation(
+            async (path: string): Promise<RemoteItem | null> =>
+                remoteTenFiles.find(
+                    (item: RemoteItem): boolean => item.path === path
+                ) ?? null
+        );
+        const recordedRuns: SyncRunRecord[] = [];
+        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockImplementation(
+            async (run: SyncRunRecord): Promise<SyncRunRecord[]> => {
+                recordedRuns.push(run);
+                return [...recordedRuns];
+            }
+        );
+
+        // 1. Manual sync -> opens MassDeletionModal; user declines via Cancel
+        {
+            const { plugin, statusBarEl } = createMassDeletePluginFixture();
+            await plugin.onload();
+            MockModal.instances.length = 0;
+            MockSetting.instances.length = 0;
+            notifySpy.mockClear();
+            deleteItemSpy.mockClear();
+            recordedRuns.length = 0;
+
+            const syncPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("manual");
+            await vi.waitFor(() => {
+                expect(MockModal.instances.length).toBe(1);
+            });
+            expect(MockModal.instances[0]?.title).toBe("Confirm mass deletion");
+            const cancelBtn = MockSetting.instances[0]?.buttons[0];
+            expect(cancelBtn?.buttonEl.textContent).toBe("Cancel");
+            cancelBtn?.buttonEl.click();
+
+            const result: SyncResult | null = await syncPromise;
+            expect(result?.aborted).toBe(true);
+            expect(deleteItemSpy).not.toHaveBeenCalled();
+            expect(recordedRuns).toHaveLength(1);
+            expect(recordedRuns[0]?.status).toBe("cancelled");
+            expect(recordedRuns[0]?.trigger).toBe("manual");
+            expect(recordedRuns[0]?.summary.warnings).toBe(1);
+            expect(notifySpy).toHaveBeenCalledWith(
+                "Synchronization aborted by mass deletion safety guard."
+            );
+            expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+                false
+            );
+            plugin.onunload();
+        }
+
+        // 2. Manual sync -> opens MassDeletionModal; user confirms via Delete files
+        {
+            const { plugin } = createMassDeletePluginFixture();
+            await plugin.onload();
+            MockModal.instances.length = 0;
+            MockSetting.instances.length = 0;
+            notifySpy.mockClear();
+            deleteItemSpy.mockClear();
+            recordedRuns.length = 0;
+
+            const syncPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("manual");
+            await vi.waitFor(() => {
+                expect(MockModal.instances.length).toBe(1);
+            });
+            const deleteBtn = MockSetting.instances[0]?.buttons[1];
+            expect(deleteBtn?.buttonEl.textContent).toBe("Delete files");
+            deleteBtn?.buttonEl.click();
+
+            const result: SyncResult | null = await syncPromise;
+            expect(result?.aborted).toBeUndefined();
+            expect(result?.deletedRemote).toBe(2);
+            expect(deleteItemSpy).toHaveBeenCalledTimes(2);
+            expect(recordedRuns).toHaveLength(1);
+            expect(recordedRuns[0]?.status).toBe("success");
+            plugin.onunload();
+        }
+
+        // 3. Auto sync -> fails closed without modal, records failed, sets status bar error, notifies
+        {
+            const { plugin, statusBarEl } = createMassDeletePluginFixture();
+            await plugin.onload();
+            MockModal.instances.length = 0;
+            MockSetting.instances.length = 0;
+            notifySpy.mockClear();
+            deleteItemSpy.mockClear();
+            recordedRuns.length = 0;
+
+            const result: SyncResult | null = await plugin.triggerSync("auto");
+            expect(MockModal.instances.length).toBe(0);
+            expect(result?.aborted).toBe(true);
+            expect(deleteItemSpy).not.toHaveBeenCalled();
+            expect(recordedRuns).toHaveLength(1);
+            expect(recordedRuns[0]?.status).toBe("failed");
+            expect(recordedRuns[0]?.trigger).toBe("auto");
+            expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+                true
+            );
+            expect(statusBarEl.textContent).toBe(
+                "VaultDAV: mass deletion blocked"
+            );
+            expect(notifySpy).toHaveBeenCalledWith(
+                "Mass deletion blocked by safety guard; run a manual sync to review and confirm."
+            );
+            plugin.onunload();
+        }
+
+        // 4. Targeted real-time sync -> fails closed without modal, records failed, sets status bar error, notifies
+        {
+            const { plugin, statusBarEl } = createMassDeletePluginFixture();
+            await plugin.onload();
+            MockModal.instances.length = 0;
+            MockSetting.instances.length = 0;
+            notifySpy.mockClear();
+            deleteItemSpy.mockClear();
+            recordedRuns.length = 0;
+
+            const result: SyncResult | null = await plugin.triggerTargetedSync([
+                { isDirectory: false, path: "note-1.md", timestamp: t1, type: "delete" },
+                { isDirectory: false, path: "note-2.md", timestamp: t1, type: "delete" }
+            ]);
+            expect(MockModal.instances.length).toBe(0);
+            expect(result?.aborted).toBe(true);
+            expect(deleteItemSpy).not.toHaveBeenCalled();
+            expect(recordedRuns).toHaveLength(1);
+            expect(recordedRuns[0]?.status).toBe("failed");
+            expect(recordedRuns[0]?.trigger).toBe("auto");
+            expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+                true
+            );
+            expect(statusBarEl.textContent).toBe(
+                "VaultDAV: mass deletion blocked"
+            );
+            expect(notifySpy).toHaveBeenCalledWith(
+                "Mass deletion blocked by safety guard; run a manual sync to review and confirm."
+            );
+            plugin.onunload();
+        }
+    });
+
+    it("closes an open MassDeletionModal on cancelActiveSync() and onunload(), and respects isUnloaded after recordSyncRunSafely() on abort", async () => {
+        const t1: number = 1700000000000;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/ObsidianVault";
+        const remoteTenFiles: RemoteItem[] = Array.from(
+            { length: 10 },
+            (_unused: unknown, index: number): RemoteItem => ({
+                etag: `etag-${index + 1}`,
+                href: `/remote.php/dav/files/alice/ObsidianVault/note-${index + 1}.md`,
+                isDirectory: false,
+                mtime: t1,
+                path: `note-${index + 1}.md`,
+                size: 4
+            })
+        );
+        const localEightFiles: LocalItem[] = Array.from(
+            { length: 8 },
+            (_unused: unknown, index: number): LocalItem => ({
+                ctime: t1,
+                isDirectory: false,
+                mtime: t1,
+                path: `note-${index + 3}.md`,
+                size: 4
+            })
+        );
+
+        const setupPlugin = async () => {
+            const { app, plugin, secretStorage } = createTestPlugin();
+            secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+            const records: Record<
+                string,
+                {
+                    etag: string;
+                    isDirectory: boolean;
+                    lastSyncTime: number;
+                    localMtime: number;
+                    path: string;
+                    remoteMtime: number;
+                    size: number;
+                }
+            > = {};
+            for (let i: number = 1; i <= 10; i += 1) {
+                records[`note-${i}.md`] = {
+                    etag: `etag-${i}`,
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: `note-${i}.md`,
+                    remoteMtime: t1,
+                    size: 4
+                };
+            }
+            const stateJson: string = JSON.stringify({
+                records,
+                remoteTarget: targetUrl,
+                version: 1
+            });
+            const adapter = app.vault.adapter as unknown as {
+                exists: (path: string) => Promise<boolean>;
+                read: (path: string) => Promise<string>;
+            };
+            adapter.exists = async (path: string): Promise<boolean> =>
+                path.endsWith("sync-state.json");
+            adapter.read = async (path: string): Promise<string> =>
+                path.endsWith("sync-state.json") ? stateJson : "{}";
+            vi.spyOn(plugin, "loadData").mockResolvedValue(
+                createConfiguredSettings({ enableRealtimeSync: true })
+            );
+            await plugin.onload();
+            return plugin;
+        };
+
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        vi.spyOn(WebDavClient.prototype, "ensureRemoteBaseDir").mockResolvedValue(
+            undefined
+        );
+        vi.spyOn(WebDavClient.prototype, "walkRemote").mockResolvedValue(
+            remoteTenFiles
+        );
+        vi.spyOn(SyncEngine.prototype, "walkLocal").mockResolvedValue(
+            localEightFiles
+        );
+        const recordedRuns: SyncRunRecord[] = [];
+        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockImplementation(
+            async (run: SyncRunRecord): Promise<SyncRunRecord[]> => {
+                recordedRuns.push(run);
+                return [...recordedRuns];
+            }
+        );
+
+        // 1. cancelActiveSync() closes modal and records cancelled run
+        {
+            const plugin = await setupPlugin();
+            MockModal.instances.length = 0;
+            recordedRuns.length = 0;
+            notifySpy.mockClear();
+
+            const syncPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("manual");
+            await vi.waitFor(() => {
+                expect(MockModal.instances.length).toBe(1);
+            });
+            const modal: MockModal | undefined = MockModal.instances[0];
+            expect(modal?.isOpen).toBe(true);
+
+            plugin.cancelActiveSync();
+            const result: SyncResult | null = await syncPromise;
+            expect(modal?.isOpen).toBe(false);
+            expect(result?.cancelled).toBe(true);
+            expect(result?.aborted).toBeUndefined();
+            expect(recordedRuns).toHaveLength(1);
+            expect(recordedRuns[0]?.status).toBe("cancelled");
+            expect(notifySpy).toHaveBeenCalledWith("Sync cancelled.");
+            plugin.onunload();
+        }
+
+        // 2. onunload() closes open modal and returns null
+        {
+            const plugin = await setupPlugin();
+            MockModal.instances.length = 0;
+
+            const syncPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("manual");
+            await vi.waitFor(() => {
+                expect(MockModal.instances.length).toBe(1);
+            });
+            const modal: MockModal | undefined = MockModal.instances[0];
+            plugin.onunload();
+
+            const result: SyncResult | null = await syncPromise;
+            expect(modal?.isOpen).toBe(false);
+            expect(result).toBeNull();
+        }
+
+        // 3. isUnloaded checked after recordSyncRunSafely() in both triggerSync() and triggerTargetedSync() abort branches
+        {
+            const plugin = await setupPlugin();
+            notifySpy.mockClear();
+            vi.spyOn(
+                SyncHistoryStore.prototype,
+                "recordRun"
+            ).mockImplementationOnce(async (): Promise<SyncRunRecord[]> => {
+                plugin.onunload();
+                return [];
+            });
+
+            const autoResult: SyncResult | null = await plugin.triggerSync("auto");
+            expect(autoResult).toBeNull();
+            expect(notifySpy).not.toHaveBeenCalledWith(
+                "Mass deletion blocked by safety guard; run a manual sync to review and confirm."
+            );
+        }
+
+        {
+            const plugin = await setupPlugin();
+            notifySpy.mockClear();
+            vi.spyOn(
+                SyncHistoryStore.prototype,
+                "recordRun"
+            ).mockImplementationOnce(async (): Promise<SyncRunRecord[]> => {
+                plugin.onunload();
+                return [];
+            });
+
+            const targetedResult: SyncResult | null =
+                await plugin.triggerTargetedSync([
+                    {
+                        isDirectory: false,
+                        path: "note-1.md",
+                        timestamp: t1,
+                        type: "delete"
+                    },
+                    {
+                        isDirectory: false,
+                        path: "note-2.md",
+                        timestamp: t1,
+                        type: "delete"
+                    }
+                ]);
+            expect(targetedResult).toBeNull();
+            expect(notifySpy).not.toHaveBeenCalledWith(
+                "Mass deletion blocked by safety guard; run a manual sync to review and confirm."
+            );
+        }
     });
 });

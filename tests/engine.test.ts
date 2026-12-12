@@ -12,9 +12,11 @@ import { describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
 import {
     FULL_WALK_CADENCE,
+    MIN_TRACKED_FILES_FOR_PERCENT_GUARD,
     SyncEngine,
     buildSyncPlan,
     createDirectoryPruner,
+    evaluateMassDeletionRisk,
     isLocalModified,
     isMetadataEqual,
     isRemoteModified
@@ -23,6 +25,7 @@ import { SyncStateStore } from "../src/sync/state";
 import {
     type CompiledIgnoreRule,
     type LocalItem,
+    type MassDeletionSummary,
     type ProgressReporter,
     type QueuedVaultEvent,
     type RemoteItem,
@@ -337,6 +340,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -494,6 +499,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "newest_wins",
             enableRealtimeSync: false,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -579,6 +586,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -663,6 +672,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -746,6 +757,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -804,6 +817,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -854,6 +869,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -892,6 +909,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -946,6 +965,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -1075,6 +1096,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -1224,6 +1247,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -1305,6 +1330,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -1501,6 +1528,8 @@ describe("SyncEngine delta calculation and execution", () => {
                     conflictStrategy: "keep_both",
                     enableRealtimeSync: false,
                     ignorePatterns: "",
+                    massDeleteFileThreshold: 50,
+                    massDeletePercentThreshold: 10,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
@@ -1580,6 +1609,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -1734,6 +1765,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -1837,6 +1870,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -2001,6 +2036,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -2145,6 +2182,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -2347,6 +2386,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -2489,6 +2530,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -2621,6 +2664,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -2736,6 +2781,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -2935,6 +2982,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -3077,6 +3126,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "VaultB",
                 syncInterval: 0,
@@ -3164,6 +3215,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -3382,6 +3435,8 @@ describe("SyncEngine delta calculation and execution", () => {
                     conflictStrategy: "keep_both",
                     enableRealtimeSync: false,
                     ignorePatterns: "",
+                    massDeleteFileThreshold: 50,
+                    massDeletePercentThreshold: 10,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "vault",
                     syncInterval: 0,
@@ -3424,6 +3479,8 @@ describe("SyncEngine delta calculation and execution", () => {
                     conflictStrategy: "keep_both",
                     enableRealtimeSync: false,
                     ignorePatterns: "",
+                    massDeleteFileThreshold: 50,
+                    massDeletePercentThreshold: 10,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
@@ -3520,6 +3577,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -3923,6 +3982,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -4196,6 +4257,8 @@ describe("SyncEngine delta calculation and execution", () => {
                     conflictStrategy: "keep_both",
                     enableRealtimeSync: false,
                     ignorePatterns: "",
+                    massDeleteFileThreshold: 50,
+                    massDeletePercentThreshold: 10,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
@@ -4292,6 +4355,8 @@ describe("SyncEngine delta calculation and execution", () => {
                     conflictStrategy: "keep_both",
                     enableRealtimeSync: false,
                     ignorePatterns: "",
+                    massDeleteFileThreshold: 50,
+                    massDeletePercentThreshold: 10,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "VaultA",
                     syncInterval: 0,
@@ -4506,6 +4571,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -4568,6 +4635,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "newest_wins",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -4784,6 +4853,8 @@ describe("SyncEngine delta calculation and execution", () => {
                     conflictStrategy: "keep_both",
                     enableRealtimeSync: false,
                     ignorePatterns: "",
+                    massDeleteFileThreshold: 50,
+                    massDeletePercentThreshold: 10,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
@@ -4870,6 +4941,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -4938,6 +5011,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -5014,6 +5089,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -5244,6 +5321,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 conflictStrategy: "keep_both",
                 enableRealtimeSync: false,
                 ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
@@ -5773,6 +5852,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -6402,6 +6483,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -6634,6 +6717,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: true,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -6787,6 +6872,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: true,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -6971,6 +7058,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: true,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -7255,6 +7344,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "newest_wins",
             enableRealtimeSync: true,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -7462,6 +7553,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: true,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -7647,6 +7740,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "newest_wins",
             enableRealtimeSync: true,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -7817,6 +7912,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
             ignorePatterns: "Assets/**\n*.pdf",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -7970,6 +8067,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
             ignorePatterns: "Assets/**\n*.conflict-*",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -8207,6 +8306,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
             ignorePatterns: "*.tmp",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -8439,6 +8540,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: true,
             ignorePatterns: "Ignored/**\nDestDir/*.bin",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -8654,6 +8757,8 @@ describe("SyncEngine delta calculation and execution", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
@@ -8709,6 +8814,808 @@ describe("SyncEngine delta calculation and execution", () => {
         expect(retryRun.downloaded).toBe(1);
         expect(walkOptionsLog[1]?.canPruneDirectory).toBeUndefined();
         expect(stateStore.getIgnoreRulesSignature()).toBe("");
+    });
+});
+
+describe("Mass deletion safety guard (evaluateMassDeletionRisk, executePlan, runSync, runTargetedSync)", () => {
+    function createGuardSettings(
+        overrides: Partial<VaultDavSettings> = {}
+    ): VaultDavSettings {
+        return {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: false,
+            ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice",
+            ...overrides
+        };
+    }
+
+    function makeDeletePlan(
+        actions: SyncAction[],
+        timestamp: number = 1700000000000
+    ): SyncPlan {
+        return {
+            actions,
+            timestamp,
+            warnings: []
+        };
+    }
+
+    it("exports MIN_TRACKED_FILES_FOR_PERCENT_GUARD as 10 and evaluates thresholds, exclusions, deduplication, sorting, and non-finite guards", () => {
+        expect(MIN_TRACKED_FILES_FOR_PERCENT_GUARD).toBe(10);
+
+        // Zero deletions returns null
+        expect(
+            evaluateMassDeletionRisk(
+                makeDeletePlan([
+                    { depth: 1, isDirectory: false, path: "a.md", type: "upload" }
+                ]),
+                100,
+                createGuardSettings()
+            )
+        ).toBeNull();
+
+        // Both thresholds 0 disables guard
+        const fiftyDeletes: SyncAction[] = Array.from(
+            { length: 50 },
+            (_unused: unknown, index: number): SyncAction => ({
+                depth: 1,
+                isDirectory: false,
+                path: `note-${index}.md`,
+                type: "delete_remote"
+            })
+        );
+        expect(
+            evaluateMassDeletionRisk(
+                makeDeletePlan(fiftyDeletes),
+                100,
+                createGuardSettings({
+                    massDeleteFileThreshold: 0,
+                    massDeletePercentThreshold: 0
+                })
+            )
+        ).toBeNull();
+
+        // Below both thresholds returns null
+        expect(
+            evaluateMassDeletionRisk(
+                makeDeletePlan([
+                    { depth: 1, isDirectory: false, path: "a.md", type: "delete_local" }
+                ]),
+                20,
+                createGuardSettings({
+                    massDeleteFileThreshold: 50,
+                    massDeletePercentThreshold: 10
+                })
+            )
+        ).toBeNull();
+
+        // Percentage guard requires safeTrackedFiles >= 10 (9 tracked with 1 delete = 11.1% -> null)
+        expect(
+            evaluateMassDeletionRisk(
+                makeDeletePlan([
+                    { depth: 1, isDirectory: false, path: "a.md", type: "delete_local" }
+                ]),
+                9,
+                createGuardSettings({
+                    massDeleteFileThreshold: 50,
+                    massDeletePercentThreshold: 10
+                })
+            )
+        ).toBeNull();
+
+        // Percentage guard triggers at exactly 10 tracked files with 1 delete (10%)
+        const pctRisk: MassDeletionSummary | null = evaluateMassDeletionRisk(
+            makeDeletePlan([
+                { depth: 1, isDirectory: false, path: "a.md", type: "delete_remote" }
+            ]),
+            10,
+            createGuardSettings({
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10
+            })
+        );
+        expect(pctRisk).toEqual({
+            affectedPaths: ["a.md"],
+            deleteLocalCount: 0,
+            deleteRemoteCount: 1,
+            deletionPercentage: 10,
+            totalDeletions: 1,
+            totalTrackedFiles: 10
+        });
+
+        // File threshold triggers even when totalTrackedFiles < 10
+        const fileRisk: MassDeletionSummary | null = evaluateMassDeletionRisk(
+            makeDeletePlan([
+                { depth: 1, isDirectory: false, path: "z.md", type: "delete_local" },
+                { depth: 1, isDirectory: false, path: "a.md", type: "delete_remote" }
+            ]),
+            2,
+            createGuardSettings({
+                massDeleteFileThreshold: 2,
+                massDeletePercentThreshold: 10
+            })
+        );
+        expect(fileRisk).toEqual({
+            affectedPaths: ["a.md", "z.md"],
+            deleteLocalCount: 1,
+            deleteRemoteCount: 1,
+            deletionPercentage: 100,
+            totalDeletions: 2,
+            totalTrackedFiles: 2
+        });
+
+        // Ignores directories, empty paths, built-in/custom excluded paths; deduplicates case-insensitively and sorts lexicographically
+        const customMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            util.compileIgnorePatterns(["Ignored/**"]);
+        const filteredRisk: MassDeletionSummary | null = evaluateMassDeletionRisk(
+            makeDeletePlan([
+                { depth: 1, isDirectory: true, path: "Folder", type: "delete_local" },
+                { depth: 1, isDirectory: true, path: "Folder2", type: "delete_remote" },
+                { depth: 1, isDirectory: false, path: "", type: "delete_local" },
+                {
+                    depth: 2,
+                    isDirectory: false,
+                    path: "custom-cfg/data.json",
+                    type: "delete_local"
+                },
+                {
+                    depth: 2,
+                    isDirectory: false,
+                    path: ".git/HEAD",
+                    type: "delete_remote"
+                },
+                {
+                    depth: 2,
+                    isDirectory: false,
+                    path: "Ignored/secret.md",
+                    type: "delete_remote"
+                },
+                { depth: 1, isDirectory: false, path: "B.md", type: "delete_local" },
+                { depth: 1, isDirectory: false, path: "b.md", type: "delete_remote" },
+                { depth: 1, isDirectory: false, path: "A.md", type: "delete_remote" }
+            ]),
+            10,
+            createGuardSettings({
+                massDeleteFileThreshold: 2,
+                massDeletePercentThreshold: 0
+            }),
+            "custom-cfg",
+            customMatchers
+        );
+        expect(filteredRisk).toEqual({
+            affectedPaths: ["A.md", "B.md"],
+            deleteLocalCount: 1,
+            deleteRemoteCount: 1,
+            deletionPercentage: 20,
+            totalDeletions: 2,
+            totalTrackedFiles: 10
+        });
+
+        // Non-finite and negative inputs fail closed to defaults (50 / 10), and non-finite totalTrackedFiles sanitizes to 0
+        const corruptedThresholdsRisk: MassDeletionSummary | null =
+            evaluateMassDeletionRisk(
+                makeDeletePlan(fiftyDeletes),
+                Number.NaN,
+                createGuardSettings({
+                    massDeleteFileThreshold: Number.NaN,
+                    massDeletePercentThreshold: -10
+                })
+            );
+        expect(corruptedThresholdsRisk).not.toBeNull();
+        expect(corruptedThresholdsRisk?.totalDeletions).toBe(50);
+        expect(corruptedThresholdsRisk?.totalTrackedFiles).toBe(0);
+        expect(corruptedThresholdsRisk?.deletionPercentage).toBe(0);
+    });
+
+    it("aborts executePlan before any state, local, or remote mutation when confirmMassDeletion is null, declined, throws, or signal aborts", async () => {
+        const t1: number = 1700000000000;
+        const makeState = (
+            path: string,
+            isDirectory: boolean = false
+        ): SyncStateRecord => ({
+            etag: `etag-${path}`,
+            isDirectory,
+            lastSyncTime: t1,
+            localMtime: t1,
+            path,
+            remoteMtime: t1,
+            size: isDirectory ? 0 : 5
+        });
+
+        const createFixture = () => {
+            const stateStore: SyncStateStore = new SyncStateStore(
+                {
+                    exists: async (): Promise<boolean> => false,
+                    mkdir: async (): Promise<void> => undefined,
+                    read: async (): Promise<string> => "{}",
+                    write: async (): Promise<void> => undefined
+                } as unknown as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            // 10 tracked non-excluded files + 1 directory + 1 excluded custom-ignored file
+            for (let i: number = 1; i <= 10; i += 1) {
+                stateStore.upsertRecord(makeState(`note-${i}.md`));
+            }
+            stateStore.upsertRecord(makeState("Folder", true));
+            stateStore.upsertRecord(makeState("Ignored/skip.md"));
+            stateStore.upsertRecord(makeState("stale-prune.md"));
+
+            const pruneSpy = vi.spyOn(stateStore, "pruneExcludedRecords");
+            const removeRecordSpy = vi.spyOn(stateStore, "removeRecord");
+            const saveSpy = vi.spyOn(stateStore, "save");
+
+            const adapter = {
+                exists: vi.fn(async (): Promise<boolean> => true),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                remove: vi.fn(async (): Promise<void> => undefined),
+                rmdir: vi.fn(async (): Promise<void> => undefined),
+                trashLocal: vi.fn(async (): Promise<void> => undefined),
+                writeBinary: vi.fn(async (): Promise<void> => undefined)
+            };
+            const client = {
+                createDirectory: vi.fn(async (): Promise<void> => undefined),
+                deleteItem: vi.fn(async (): Promise<void> => undefined),
+                statRemote: vi.fn(async () => null),
+                uploadFile: vi.fn(async (): Promise<void> => undefined)
+            };
+            const plan: SyncPlan = makeDeletePlan(
+                [
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "stale-prune.md",
+                        type: "prune_state"
+                    },
+                    {
+                        depth: 1,
+                        isDirectory: true,
+                        path: "NewDir",
+                        type: "create_local_dir"
+                    },
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "note-1.md",
+                        type: "delete_local"
+                    },
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "note-2.md",
+                        type: "delete_remote"
+                    }
+                ],
+                t1
+            );
+            const customMatchers: ReadonlyArray<CompiledIgnoreRule> =
+                util.compileIgnorePatterns(["Ignored/**"]);
+            return {
+                adapter,
+                client,
+                customMatchers,
+                plan,
+                pruneSpy,
+                removeRecordSpy,
+                saveSpy,
+                stateStore
+            };
+        };
+
+        // 1. Fail-closed when confirmMassDeletion is null (default)
+        {
+            const fx = createFixture();
+            const engine: SyncEngine = new SyncEngine(
+                { adapter: fx.adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                fx.client as unknown as WebDavClient,
+                fx.stateStore,
+                createGuardSettings({
+                    massDeleteFileThreshold: 50,
+                    massDeletePercentThreshold: 10
+                })
+            );
+            const result: SyncResult = await engine.executePlan(
+                fx.plan,
+                [makeLocal("note-1.md", t1, 5)],
+                [makeRemote("note-2.md", t1, 5, "etag-note-2.md")],
+                [],
+                undefined,
+                fx.customMatchers
+            );
+            expect(result.aborted).toBe(true);
+            expect(result.cancelled).toBeUndefined();
+            expect(result.errors).toEqual([
+                "Mass deletion aborted by safety guard."
+            ]);
+            expect(result.summary.errors).toBe(1);
+            expect(result.events).toContainEqual({
+                kind: "error",
+                message: "Mass deletion aborted by safety guard."
+            });
+            expect(fx.pruneSpy).not.toHaveBeenCalled();
+            expect(fx.removeRecordSpy).not.toHaveBeenCalled();
+            expect(fx.saveSpy).not.toHaveBeenCalled();
+            expect(fx.adapter.mkdir).not.toHaveBeenCalled();
+            expect(fx.adapter.trashLocal).not.toHaveBeenCalled();
+            expect(fx.client.deleteItem).not.toHaveBeenCalled();
+            expect(fx.client.statRemote).not.toHaveBeenCalled();
+        }
+
+        // 2. User declines confirmation modal (resolves false)
+        {
+            const fx = createFixture();
+            const confirmSpy = vi.fn(
+                async (risk: MassDeletionSummary): Promise<boolean> => {
+                    // 10 note-*.md + 1 stale-prune.md = 11 non-dir non-excluded tracked files
+                    expect(risk.totalTrackedFiles).toBe(11);
+                    expect(risk.totalDeletions).toBe(2);
+                    expect(risk.affectedPaths).toEqual(["note-1.md", "note-2.md"]);
+                    return false;
+                }
+            );
+            const engine: SyncEngine = new SyncEngine(
+                { adapter: fx.adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                fx.client as unknown as WebDavClient,
+                fx.stateStore,
+                createGuardSettings(),
+                null,
+                null,
+                confirmSpy
+            );
+            const result: SyncResult = await engine.executePlan(
+                fx.plan,
+                [makeLocal("note-1.md", t1, 5)],
+                [makeRemote("note-2.md", t1, 5, "etag-note-2.md")],
+                [],
+                undefined,
+                fx.customMatchers
+            );
+            expect(confirmSpy).toHaveBeenCalledTimes(1);
+            expect(result.aborted).toBe(true);
+            expect(result.cancelled).toBeUndefined();
+            expect(result.errors).toEqual([]);
+            expect(result.summary.warnings).toBe(1);
+            expect(result.events).toContainEqual({
+                kind: "warning",
+                message: "Mass deletion aborted by user."
+            });
+            expect(fx.pruneSpy).not.toHaveBeenCalled();
+            expect(fx.adapter.trashLocal).not.toHaveBeenCalled();
+            expect(fx.client.deleteItem).not.toHaveBeenCalled();
+        }
+
+        // 3. Callback throws regular error -> fails closed with redacted message
+        {
+            const fx = createFixture();
+            const engine: SyncEngine = new SyncEngine(
+                { adapter: fx.adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                fx.client as unknown as WebDavClient,
+                fx.stateStore,
+                createGuardSettings(),
+                null,
+                null,
+                async (): Promise<boolean> => {
+                    throw new Error(
+                        "Modal crashed at https://alice:super-secret@cloud.example.com"
+                    );
+                }
+            );
+            const result: SyncResult = await engine.executePlan(
+                fx.plan,
+                [makeLocal("note-1.md", t1, 5)],
+                [makeRemote("note-2.md", t1, 5, "etag-note-2.md")],
+                [],
+                undefined,
+                fx.customMatchers
+            );
+            expect(result.aborted).toBe(true);
+            expect(result.errors).toHaveLength(1);
+            expect(result.errors[0]).toContain(
+                "Mass deletion confirmation failed:"
+            );
+            expect(result.errors[0]).not.toContain("super-secret");
+            expect(result.summary.errors).toBe(1);
+            expect(fx.pruneSpy).not.toHaveBeenCalled();
+        }
+
+        // 4. Signal aborts while confirmation is pending (even if callback resolves true or throws SyncCancelledError)
+        {
+            const fx = createFixture();
+            const controller: AbortController = new AbortController();
+            const engine: SyncEngine = new SyncEngine(
+                { adapter: fx.adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                fx.client as unknown as WebDavClient,
+                fx.stateStore,
+                createGuardSettings(),
+                null,
+                null,
+                async (): Promise<boolean> => {
+                    controller.abort();
+                    return true;
+                }
+            );
+            const result: SyncResult = await engine.executePlan(
+                fx.plan,
+                [makeLocal("note-1.md", t1, 5)],
+                [makeRemote("note-2.md", t1, 5, "etag-note-2.md")],
+                [],
+                controller.signal,
+                fx.customMatchers
+            );
+            expect(result.cancelled).toBe(true);
+            expect(result.aborted).toBeUndefined();
+            expect(result.errors).toEqual([]);
+            expect(fx.pruneSpy).not.toHaveBeenCalled();
+        }
+
+        {
+            const fx = createFixture();
+            const engine: SyncEngine = new SyncEngine(
+                { adapter: fx.adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                fx.client as unknown as WebDavClient,
+                fx.stateStore,
+                createGuardSettings(),
+                null,
+                null,
+                async (): Promise<boolean> => {
+                    throw new SyncCancelledError();
+                }
+            );
+            const result: SyncResult = await engine.executePlan(
+                fx.plan,
+                [makeLocal("note-1.md", t1, 5)],
+                [makeRemote("note-2.md", t1, 5, "etag-note-2.md")],
+                [],
+                undefined,
+                fx.customMatchers
+            );
+            expect(result.cancelled).toBe(true);
+            expect(result.aborted).toBeUndefined();
+            expect(result.errors).toEqual([]);
+        }
+
+        // 5. User confirms (resolves true) -> proceeds normally and omits aborted
+        {
+            const fx = createFixture();
+            const engine: SyncEngine = new SyncEngine(
+                { adapter: fx.adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                fx.client as unknown as WebDavClient,
+                fx.stateStore,
+                createGuardSettings(),
+                null,
+                null,
+                async (): Promise<boolean> => true
+            );
+            const result: SyncResult = await engine.executePlan(
+                fx.plan,
+                [makeLocal("note-1.md", t1, 5)],
+                [makeRemote("note-2.md", t1, 5, "etag-note-2.md")],
+                [],
+                undefined,
+                fx.customMatchers
+            );
+            expect(result.aborted).toBeUndefined();
+            expect(result.cancelled).toBeUndefined();
+            expect(result.deletedLocal).toBe(1);
+            expect(result.deletedRemote).toBe(1);
+            expect(fx.adapter.trashLocal).toHaveBeenCalledWith("note-1.md");
+            expect(fx.client.deleteItem).toHaveBeenCalledWith(
+                "note-2.md",
+                false,
+                undefined
+            );
+        }
+    });
+
+    it("skips stateStore.save(), cadence/ignore-signature updates, and restores empty remoteTarget in runSync() when aborted", async () => {
+        const t1: number = 1700000000000;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+        const initialRecords: Record<string, SyncStateRecord> = {};
+        for (let i: number = 1; i <= 10; i += 1) {
+            initialRecords[`note-${i}.md`] = {
+                etag: `etag-${i}`,
+                isDirectory: false,
+                lastSyncTime: t1,
+                localMtime: t1,
+                path: `note-${i}.md`,
+                remoteMtime: t1,
+                size: 4
+            };
+        }
+        const persistedStateJson: string = JSON.stringify({
+            ignoreRulesSignature: "old-sig",
+            records: initialRecords,
+            remoteTarget: "",
+            syncsSinceFullWalk: 3,
+            version: 1
+        });
+        const writeSpy = vi.fn(async (): Promise<void> => undefined);
+        const adapter = {
+            exists: async (path: string): Promise<boolean> =>
+                path === TEST_STATE_PATH,
+            list: async (): Promise<ListedFiles> => ({
+                files: Array.from(
+                    { length: 8 },
+                    (_unused: unknown, index: number): string =>
+                        `note-${index + 3}.md`
+                ),
+                folders: []
+            }),
+            mkdir: async (): Promise<void> => undefined,
+            read: async (): Promise<string> => persistedStateJson,
+            stat: async (): Promise<Stat> => ({
+                ctime: t1,
+                mtime: t1,
+                size: 4,
+                type: "file"
+            }),
+            write: writeSpy
+        };
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter as unknown as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const saveSpy = vi.spyOn(stateStore, "save");
+        const deleteItemSpy = vi.fn(async (): Promise<void> => undefined);
+
+        const engine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            {
+                deleteItem: deleteItemSpy,
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string => targetUrl,
+                walkRemote: async (): Promise<RemoteItem[]> =>
+                    Array.from(
+                        { length: 10 },
+                        (_unused: unknown, index: number): RemoteItem =>
+                            makeRemote(
+                                `note-${index + 1}.md`,
+                                t1,
+                                4,
+                                `etag-${index + 1}`
+                            )
+                    )
+            } as unknown as WebDavClient,
+            stateStore,
+            createGuardSettings({
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10
+            }),
+            null,
+            null,
+            async (): Promise<boolean> => false
+        );
+
+        const result: SyncResult = await engine.runSync();
+        expect(result.aborted).toBe(true);
+        expect(result.summary.warnings).toBe(1);
+        expect(deleteItemSpy).not.toHaveBeenCalled();
+        expect(saveSpy).not.toHaveBeenCalled();
+        expect(writeSpy).not.toHaveBeenCalled();
+        expect(stateStore.getRemoteTarget()).toBe("");
+        expect(stateStore.getSyncsSinceFullWalk()).toBe(3);
+        expect(stateStore.getIgnoreRulesSignature()).toBe("old-sig");
+    });
+
+    it("enforces mass deletion guard in runTargetedSync() before Phase 1-4 mutations and ignores untracked, directory, and excluded deletes", async () => {
+        const t1: number = 1700000000000;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+
+        const buildTargetedSetup = (
+            confirmHandler:
+                | ((
+                      summary: MassDeletionSummary,
+                      signal?: AbortSignal
+                  ) => Promise<boolean>)
+                | null,
+            settingsOverrides: Partial<VaultDavSettings> = {}
+        ) => {
+            const records: Record<string, SyncStateRecord> = {};
+            for (let i: number = 1; i <= 10; i += 1) {
+                records[`note-${i}.md`] = {
+                    etag: `etag-${i}`,
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: `note-${i}.md`,
+                    remoteMtime: t1,
+                    size: 4
+                };
+            }
+            records.EmptyDir = {
+                etag: "etag-dir",
+                isDirectory: true,
+                lastSyncTime: t1,
+                localMtime: t1,
+                path: "EmptyDir",
+                remoteMtime: t1,
+                size: 0
+            };
+            const stateJson: string = JSON.stringify({
+                records,
+                remoteTarget: "",
+                version: 1
+            });
+            const writeSpy = vi.fn(async (): Promise<void> => undefined);
+            const adapter = {
+                exists: vi.fn(async (path: string): Promise<boolean> =>
+                    path === TEST_STATE_PATH || path === "new-file.md"
+                ),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (): Promise<string> => stateJson),
+                readBinary: vi.fn(
+                    async (): Promise<ArrayBuffer> =>
+                        new TextEncoder().encode("hello").buffer
+                ),
+                stat: vi.fn(async (path: string): Promise<Stat | null> => {
+                    if (path === "new-file.md") {
+                        return { ctime: t1, mtime: t1, size: 5, type: "file" };
+                    }
+                    return null;
+                }),
+                write: writeSpy
+            };
+            const stateStore: SyncStateStore = new SyncStateStore(
+                adapter as unknown as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const saveSpy = vi.spyOn(stateStore, "save");
+            const client = {
+                createDirectory: vi.fn(async (): Promise<void> => undefined),
+                deleteItem: vi.fn(async (): Promise<void> => undefined),
+                ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+                getRemoteTarget: (): string => targetUrl,
+                listDirectory: vi.fn(async () => ({ items: [], self: null })),
+                statRemote: vi.fn(async (path: string) =>
+                    path === "note-1.md"
+                        ? makeRemote("note-1.md", t1, 4, "etag-1")
+                        : null
+                ),
+                uploadFile: vi.fn(async (): Promise<void> => undefined)
+            };
+            const engine: SyncEngine = new SyncEngine(
+                { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                client as unknown as WebDavClient,
+                stateStore,
+                createGuardSettings(settingsOverrides),
+                null,
+                null,
+                confirmHandler
+            );
+            return { adapter, client, engine, saveSpy, stateStore, writeSpy };
+        };
+
+        const mixedEvents: QueuedVaultEvent[] = [
+            { isDirectory: true, path: "NewDir", timestamp: t1, type: "create" },
+            { isDirectory: false, path: "new-file.md", timestamp: t1, type: "create" },
+            { isDirectory: false, path: "note-1.md", timestamp: t1, type: "delete" },
+            { isDirectory: false, path: "NOTE-1.md", timestamp: t1, type: "delete" },
+            { isDirectory: false, path: "note-2.md", timestamp: t1, type: "delete" },
+            { isDirectory: false, path: "untracked.md", timestamp: t1, type: "delete" },
+            { isDirectory: true, path: "EmptyDir", timestamp: t1, type: "delete" },
+            { isDirectory: false, path: ".git/HEAD", timestamp: t1, type: "delete" }
+        ];
+
+        // 1. Fail-closed when confirmMassDeletion is null -> blocks BEFORE Phase 1/2/3/4 and stateStore.save()
+        {
+            const fx = buildTargetedSetup(null);
+            const result: SyncResult = await fx.engine.runTargetedSync(mixedEvents);
+            expect(result.aborted).toBe(true);
+            expect(result.errors).toEqual([
+                "Mass deletion aborted by safety guard."
+            ]);
+            expect(fx.client.createDirectory).not.toHaveBeenCalled();
+            expect(fx.client.uploadFile).not.toHaveBeenCalled();
+            expect(fx.client.deleteItem).not.toHaveBeenCalled();
+            expect(fx.saveSpy).not.toHaveBeenCalled();
+            expect(fx.stateStore.getRemoteTarget()).toBe("");
+        }
+
+        // 2. Declined callback -> aborts with warning and exact deduplicated tracked summary
+        {
+            const confirmSpy = vi.fn(
+                async (risk: MassDeletionSummary): Promise<boolean> => {
+                    expect(risk).toEqual({
+                        affectedPaths: ["note-1.md", "note-2.md"],
+                        deleteLocalCount: 0,
+                        deleteRemoteCount: 2,
+                        deletionPercentage: 20,
+                        totalDeletions: 2,
+                        totalTrackedFiles: 10
+                    });
+                    return false;
+                }
+            );
+            const fx = buildTargetedSetup(confirmSpy);
+            const result: SyncResult = await fx.engine.runTargetedSync(mixedEvents);
+            expect(confirmSpy).toHaveBeenCalledTimes(1);
+            expect(result.aborted).toBe(true);
+            expect(result.summary.warnings).toBe(1);
+            expect(fx.client.createDirectory).not.toHaveBeenCalled();
+            expect(fx.client.uploadFile).not.toHaveBeenCalled();
+            expect(fx.client.deleteItem).not.toHaveBeenCalled();
+            expect(fx.saveSpy).not.toHaveBeenCalled();
+        }
+
+        // 3. AbortSignal cancels cleanly during targeted confirmation
+        {
+            const controller: AbortController = new AbortController();
+            const fx = buildTargetedSetup(async (): Promise<boolean> => {
+                controller.abort();
+                return true;
+            });
+            const result: SyncResult = await fx.engine.runTargetedSync(
+                mixedEvents,
+                controller.signal
+            );
+            expect(result.cancelled).toBe(true);
+            expect(result.aborted).toBeUndefined();
+            expect(fx.client.createDirectory).not.toHaveBeenCalled();
+            expect(fx.saveSpy).not.toHaveBeenCalled();
+        }
+
+        // 4. Untracked, directory, and excluded deletes alone do NOT trigger guard
+        {
+            const confirmSpy = vi.fn(async (): Promise<boolean> => false);
+            const fx = buildTargetedSetup(confirmSpy, {
+                massDeleteFileThreshold: 1,
+                massDeletePercentThreshold: 1
+            });
+            const nonTrackedDeletes: QueuedVaultEvent[] = [
+                {
+                    isDirectory: false,
+                    path: "never-synced.md",
+                    timestamp: t1,
+                    type: "delete"
+                },
+                {
+                    isDirectory: true,
+                    path: "EmptyDir",
+                    timestamp: t1,
+                    type: "delete"
+                },
+                {
+                    isDirectory: false,
+                    path: ".obsidian/workspace.json",
+                    timestamp: t1,
+                    type: "delete"
+                }
+            ];
+            const result: SyncResult =
+                await fx.engine.runTargetedSync(nonTrackedDeletes);
+            expect(confirmSpy).not.toHaveBeenCalled();
+            expect(result.aborted).toBeUndefined();
+        }
+
+        // 5. Confirmed callback -> proceeds through targeted sync normally
+        {
+            const fx = buildTargetedSetup(async (): Promise<boolean> => true);
+            const result: SyncResult = await fx.engine.runTargetedSync([
+                { isDirectory: false, path: "note-1.md", timestamp: t1, type: "delete" }
+            ]);
+            expect(result.aborted).toBeUndefined();
+            expect(result.deletedRemote).toBe(1);
+            expect(fx.client.deleteItem).toHaveBeenCalledWith(
+                "note-1.md",
+                false,
+                undefined
+            );
+        }
     });
 });
 

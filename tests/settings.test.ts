@@ -14,6 +14,8 @@ import {
     hasEmbeddedUrlCredentials,
     MAX_CHUNK_SIZE_MB,
     MAX_CHUNKING_THRESHOLD_MB,
+    MAX_MASS_DELETE_FILE_THRESHOLD,
+    MAX_MASS_DELETE_PERCENT_THRESHOLD,
     MAX_REALTIME_DEBOUNCE_SECONDS,
     MAX_SECRET_ID_LENGTH,
     MAX_SYNC_INTERVAL_MINUTES,
@@ -24,6 +26,8 @@ import {
     resolveWebDavUrlPreview,
     sanitizeEnableRealtimeSync,
     sanitizeIgnorePatterns,
+    sanitizeMassDeleteFileThreshold,
+    sanitizeMassDeletePercentThreshold,
     sanitizeRealtimeDebounceSeconds,
     sanitizeSecretId,
     sanitizeServerUrl,
@@ -132,6 +136,8 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             "conflictStrategy",
             "enableRealtimeSync",
             "ignorePatterns",
+            "massDeleteFileThreshold",
+            "massDeletePercentThreshold",
             "realtimeDebounceSeconds",
             "remoteBaseDir",
             "syncInterval",
@@ -146,6 +152,8 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             conflictStrategy: "keep_both",
             enableRealtimeSync: false,
             ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
             syncInterval: 0,
@@ -205,7 +213,9 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                     "Chunking threshold",
                     "Chunk size",
                     "Sync log retention",
-                    "Ignore patterns"
+                    "Ignore patterns",
+                    "Mass deletion file threshold",
+                    "Mass deletion percentage threshold"
                 ],
                 type: "group"
             }
@@ -418,6 +428,32 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             },
             desc: "Newline-separated glob patterns or folder paths to exclude from synchronization (for example, assets/** or *.pdf).",
             name: "Ignore patterns"
+        });
+        expect(advancedItems[4]).toEqual({
+            control: {
+                defaultValue: 50,
+                key: "massDeleteFileThreshold",
+                max: MAX_MASS_DELETE_FILE_THRESHOLD,
+                min: 0,
+                placeholder: "50",
+                step: 1,
+                type: "number"
+            },
+            desc: "Warn before deleting at least this many files in a single sync (0 to disable).",
+            name: "Mass deletion file threshold"
+        });
+        expect(advancedItems[5]).toEqual({
+            control: {
+                defaultValue: 10,
+                key: "massDeletePercentThreshold",
+                max: MAX_MASS_DELETE_PERCENT_THRESHOLD,
+                min: 0,
+                placeholder: "10",
+                step: 1,
+                type: "number"
+            },
+            desc: "Warn before deleting at least this percentage of tracked files in a single sync (0 to disable).",
+            name: "Mass deletion percentage threshold"
         });
 
         expect(cleanups.length).toBe(4);
@@ -1063,5 +1099,85 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         await tab.setControlValue("ignorePatterns", 42);
         expect(plugin.settings.ignorePatterns).toBe("");
         expect(saveSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it("sanitizes mass deletion thresholds and persists them via getControlValue/setControlValue", async () => {
+        expect(MAX_MASS_DELETE_FILE_THRESHOLD).toBe(10000);
+        expect(MAX_MASS_DELETE_PERCENT_THRESHOLD).toBe(100);
+
+        expect(sanitizeMassDeleteFileThreshold(0)).toBe(0);
+        expect(sanitizeMassDeleteFileThreshold(25)).toBe(25);
+        expect(sanitizeMassDeleteFileThreshold(42.9)).toBe(42);
+        expect(sanitizeMassDeleteFileThreshold(20000)).toBe(10000);
+        expect(sanitizeMassDeleteFileThreshold(-1)).toBe(50);
+        expect(sanitizeMassDeleteFileThreshold(Number.NaN)).toBe(50);
+        expect(sanitizeMassDeleteFileThreshold(Number.POSITIVE_INFINITY)).toBe(50);
+        expect(sanitizeMassDeleteFileThreshold(Number.NEGATIVE_INFINITY)).toBe(50);
+        expect(sanitizeMassDeleteFileThreshold("25")).toBe(50);
+        expect(sanitizeMassDeleteFileThreshold(null)).toBe(50);
+        expect(sanitizeMassDeleteFileThreshold(undefined)).toBe(50);
+
+        expect(sanitizeMassDeletePercentThreshold(0)).toBe(0);
+        expect(sanitizeMassDeletePercentThreshold(15)).toBe(15);
+        expect(sanitizeMassDeletePercentThreshold(33.8)).toBe(33);
+        expect(sanitizeMassDeletePercentThreshold(250)).toBe(100);
+        expect(sanitizeMassDeletePercentThreshold(-5)).toBe(10);
+        expect(sanitizeMassDeletePercentThreshold(Number.NaN)).toBe(10);
+        expect(sanitizeMassDeletePercentThreshold(Number.POSITIVE_INFINITY)).toBe(10);
+        expect(sanitizeMassDeletePercentThreshold(Number.NEGATIVE_INFINITY)).toBe(10);
+        expect(sanitizeMassDeletePercentThreshold("20")).toBe(10);
+        expect(sanitizeMassDeletePercentThreshold(null)).toBe(10);
+        expect(sanitizeMassDeletePercentThreshold(undefined)).toBe(10);
+
+        const { app, plugin } = createTestPlugin();
+        const saveSpy = vi
+            .spyOn(plugin, "saveSettings")
+            .mockResolvedValue(undefined);
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+
+        expect(tab.getControlValue("massDeleteFileThreshold")).toBe(50);
+        expect(tab.getControlValue("massDeletePercentThreshold")).toBe(10);
+
+        await tab.setControlValue("massDeleteFileThreshold", "0");
+        expect(plugin.settings.massDeleteFileThreshold).toBe(0);
+        expect(tab.getControlValue("massDeleteFileThreshold")).toBe(0);
+
+        await tab.setControlValue("massDeleteFileThreshold", "75.8");
+        expect(plugin.settings.massDeleteFileThreshold).toBe(75);
+        expect(tab.getControlValue("massDeleteFileThreshold")).toBe(75);
+
+        await tab.setControlValue("massDeleteFileThreshold", "99999");
+        expect(plugin.settings.massDeleteFileThreshold).toBe(10000);
+
+        await tab.setControlValue("massDeleteFileThreshold", "-10");
+        expect(plugin.settings.massDeleteFileThreshold).toBe(50);
+
+        await tab.setControlValue("massDeleteFileThreshold", "   ");
+        expect(plugin.settings.massDeleteFileThreshold).toBe(50);
+
+        await tab.setControlValue("massDeleteFileThreshold", "abc");
+        expect(plugin.settings.massDeleteFileThreshold).toBe(50);
+
+        await tab.setControlValue("massDeletePercentThreshold", 0);
+        expect(plugin.settings.massDeletePercentThreshold).toBe(0);
+        expect(tab.getControlValue("massDeletePercentThreshold")).toBe(0);
+
+        await tab.setControlValue("massDeletePercentThreshold", "25.9");
+        expect(plugin.settings.massDeletePercentThreshold).toBe(25);
+        expect(tab.getControlValue("massDeletePercentThreshold")).toBe(25);
+
+        await tab.setControlValue("massDeletePercentThreshold", 150);
+        expect(plugin.settings.massDeletePercentThreshold).toBe(100);
+
+        await tab.setControlValue("massDeletePercentThreshold", -1);
+        expect(plugin.settings.massDeletePercentThreshold).toBe(10);
+
+        await tab.setControlValue("massDeletePercentThreshold", "   ");
+        expect(plugin.settings.massDeletePercentThreshold).toBe(10);
+
+        await tab.setControlValue("massDeletePercentThreshold", Number.NaN);
+        expect(plugin.settings.massDeletePercentThreshold).toBe(10);
+
+        expect(saveSpy).toHaveBeenCalledTimes(12);
     });
 });

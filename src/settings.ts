@@ -23,6 +23,8 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
         conflictStrategy: "keep_both",
         enableRealtimeSync: false,
         ignorePatterns: "",
+        massDeleteFileThreshold: 50,
+        massDeletePercentThreshold: 10,
         realtimeDebounceSeconds: 5,
         remoteBaseDir: "",
         syncInterval: 0,
@@ -32,6 +34,8 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
     });
 export const MAX_CHUNKING_THRESHOLD_MB: number = 512;
 export const MAX_CHUNK_SIZE_MB: number = 512;
+export const MAX_MASS_DELETE_FILE_THRESHOLD: number = 10000;
+export const MAX_MASS_DELETE_PERCENT_THRESHOLD: number = 100;
 export const MAX_REALTIME_DEBOUNCE_SECONDS: number = 300;
 export const MAX_SECRET_ID_LENGTH: number = 64;
 export const MAX_SYNC_INTERVAL_MINUTES: number = 10080;
@@ -295,6 +299,28 @@ export function sanitizeIgnorePatterns(value: unknown): string {
     return parts.join("");
 }
 
+export function sanitizeMassDeleteFileThreshold(value: unknown): number {
+    if (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        value >= 0
+    ) {
+        return Math.min(MAX_MASS_DELETE_FILE_THRESHOLD, Math.floor(value));
+    }
+    return DEFAULT_SETTINGS.massDeleteFileThreshold;
+}
+
+export function sanitizeMassDeletePercentThreshold(value: unknown): number {
+    if (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        value >= 0
+    ) {
+        return Math.min(MAX_MASS_DELETE_PERCENT_THRESHOLD, Math.floor(value));
+    }
+    return DEFAULT_SETTINGS.massDeletePercentThreshold;
+}
+
 export function sanitizeRealtimeDebounceSeconds(value: unknown): number {
     if (
         typeof value === "number" &&
@@ -515,6 +541,10 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 return this.pluginInstance.settings.enableRealtimeSync;
             case "ignorePatterns":
                 return this.pluginInstance.settings.ignorePatterns;
+            case "massDeleteFileThreshold":
+                return this.pluginInstance.settings.massDeleteFileThreshold;
+            case "massDeletePercentThreshold":
+                return this.pluginInstance.settings.massDeletePercentThreshold;
             case "realtimeDebounceSeconds":
                 return this.pluginInstance.settings.realtimeDebounceSeconds;
             case "remoteBaseDir":
@@ -692,6 +722,34 @@ export class VaultDavSettingTab extends PluginSettingTab {
                         },
                         desc: "Newline-separated glob patterns or folder paths to exclude from synchronization (for example, assets/** or *.pdf).",
                         name: "Ignore patterns"
+                    },
+                    {
+                        control: {
+                            defaultValue:
+                                DEFAULT_SETTINGS.massDeleteFileThreshold,
+                            key: "massDeleteFileThreshold",
+                            max: MAX_MASS_DELETE_FILE_THRESHOLD,
+                            min: 0,
+                            placeholder: "50",
+                            step: 1,
+                            type: "number"
+                        },
+                        desc: "Warn before deleting at least this many files in a single sync (0 to disable).",
+                        name: "Mass deletion file threshold"
+                    },
+                    {
+                        control: {
+                            defaultValue:
+                                DEFAULT_SETTINGS.massDeletePercentThreshold,
+                            key: "massDeletePercentThreshold",
+                            max: MAX_MASS_DELETE_PERCENT_THRESHOLD,
+                            min: 0,
+                            placeholder: "10",
+                            step: 1,
+                            type: "number"
+                        },
+                        desc: "Warn before deleting at least this percentage of tracked files in a single sync (0 to disable).",
+                        name: "Mass deletion percentage threshold"
                     }
                 ],
                 type: "group"
@@ -761,6 +819,16 @@ export class VaultDavSettingTab extends PluginSettingTab {
             case "ignorePatterns":
                 this.pluginInstance.settings.ignorePatterns =
                     sanitizeIgnorePatterns(value);
+                break;
+            case "massDeleteFileThreshold":
+                this.pluginInstance.settings.massDeleteFileThreshold =
+                    sanitizeMassDeleteFileThreshold(parseNumericInput(value));
+                break;
+            case "massDeletePercentThreshold":
+                this.pluginInstance.settings.massDeletePercentThreshold =
+                    sanitizeMassDeletePercentThreshold(
+                        parseNumericInput(value)
+                    );
                 break;
             case "realtimeDebounceSeconds":
                 this.pluginInstance.settings.realtimeDebounceSeconds =

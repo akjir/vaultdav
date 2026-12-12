@@ -6,6 +6,8 @@ import {
     type DownloadedFile,
     isSyncCancelledError,
     type LocalItem,
+    type MassDeletionConfirmHandler,
+    type MassDeletionSummary,
     type ProgressReporter,
     type QueuedVaultEvent,
     type RemoteItem,
@@ -60,11 +62,16 @@ interface WalkStatResult {
 
 export const FULL_WALK_CADENCE: number = 10;
 export const MAX_FILE_SIZE_BYTES: number = util.MAX_FILE_SIZE_BYTES;
+export const MIN_TRACKED_FILES_FOR_PERCENT_GUARD: number = 10;
 
 const BYTES_PER_MB: number = 1024 * 1024;
 const DEFAULT_CHUNKING_THRESHOLD_MB: number = 90;
+const DEFAULT_MASS_DELETE_FILE_THRESHOLD: number = 50;
+const DEFAULT_MASS_DELETE_PERCENT_THRESHOLD: number = 10;
 const MAX_CHUNKED_FILE_SIZE_BYTES: number = 1024 * 1024 * 1024;
 const MAX_CHUNKING_THRESHOLD_MB: number = 512;
+const MAX_MASS_DELETE_FILE_THRESHOLD: number = 10000;
+const MAX_MASS_DELETE_PERCENT_THRESHOLD: number = 100;
 const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: number = 5 * 1024 * 1024;
 const STATE_CHECKPOINT_INTERVAL: number = 25;
 const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
@@ -611,6 +618,27 @@ function countNormalizedPathDepth(normalizedPath: string): number {
     return depth;
 }
 
+function countTrackedFiles(
+    records: Readonly<Record<string, SyncStateRecord>>,
+    configDir: string = "",
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): number {
+    let count: number = 0;
+    for (const record of Object.values(records)) {
+        if (typeof record !== "object" || record === null || record.isDirectory) {
+            continue;
+        }
+        const normalizedPath: string = util.normalizeVaultPath(record.path);
+        if (
+            normalizedPath !== "" &&
+            !util.isExcludedPath(normalizedPath, configDir, customMatchers)
+        ) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
 export function createDirectoryPruner(
     records: Readonly<Record<string, SyncStateRecord>>,
     configDir: string = "",
@@ -692,6 +720,98 @@ export function createDirectoryPruner(
             });
         }
         return mapped;
+    };
+}
+
+export function evaluateMassDeletionRisk(
+    plan: SyncPlan,
+    totalTrackedFiles: number,
+    settings: Pick<
+        VaultDavSettings,
+        "massDeleteFileThreshold" | "massDeletePercentThreshold"
+    >,
+    configDir: string = "",
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): MassDeletionSummary | null {
+    const safeTrackedFiles: number =
+        Number.isFinite(totalTrackedFiles) && totalTrackedFiles > 0
+            ? Math.floor(totalTrackedFiles)
+            : 0;
+    const fileThreshold: number =
+        Number.isFinite(settings.massDeleteFileThreshold) &&
+        settings.massDeleteFileThreshold >= 0
+            ? Math.min(
+                  MAX_MASS_DELETE_FILE_THRESHOLD,
+                  Math.floor(settings.massDeleteFileThreshold)
+              )
+            : DEFAULT_MASS_DELETE_FILE_THRESHOLD;
+    const percentThreshold: number =
+        Number.isFinite(settings.massDeletePercentThreshold) &&
+        settings.massDeletePercentThreshold >= 0
+            ? Math.min(
+                  MAX_MASS_DELETE_PERCENT_THRESHOLD,
+                  Math.floor(settings.massDeletePercentThreshold)
+              )
+            : DEFAULT_MASS_DELETE_PERCENT_THRESHOLD;
+
+    let deleteLocalCount: number = 0;
+    let deleteRemoteCount: number = 0;
+    const affectedPaths: string[] = [];
+    const seenLower: Set<string> = new Set<string>();
+
+    for (const action of plan.actions) {
+        if (
+            action.isDirectory === true ||
+            (action.type !== "delete_local" && action.type !== "delete_remote")
+        ) {
+            continue;
+        }
+        const normalizedPath: string = util.normalizeVaultPath(action.path);
+        if (
+            normalizedPath === "" ||
+            util.isExcludedPath(normalizedPath, configDir, customMatchers)
+        ) {
+            continue;
+        }
+        const lowerPath: string = normalizedPath.toLowerCase();
+        if (seenLower.has(lowerPath)) {
+            continue;
+        }
+        seenLower.add(lowerPath);
+        if (action.type === "delete_local") {
+            deleteLocalCount += 1;
+        } else {
+            deleteRemoteCount += 1;
+        }
+        affectedPaths.push(normalizedPath);
+    }
+
+    const totalDeletions: number = deleteLocalCount + deleteRemoteCount;
+    if (totalDeletions === 0) {
+        return null;
+    }
+    const deletionPercentage: number =
+        safeTrackedFiles > 0 ? (totalDeletions / safeTrackedFiles) * 100 : 0;
+    const exceedsFileThreshold: boolean =
+        fileThreshold > 0 && totalDeletions >= fileThreshold;
+    const exceedsPercentThreshold: boolean =
+        percentThreshold > 0 &&
+        safeTrackedFiles >= MIN_TRACKED_FILES_FOR_PERCENT_GUARD &&
+        deletionPercentage >= percentThreshold;
+    if (!exceedsFileThreshold && !exceedsPercentThreshold) {
+        return null;
+    }
+
+    affectedPaths.sort((a: string, b: string): number =>
+        a < b ? -1 : a > b ? 1 : 0
+    );
+    return {
+        affectedPaths,
+        deleteLocalCount,
+        deleteRemoteCount,
+        deletionPercentage,
+        totalDeletions,
+        totalTrackedFiles: safeTrackedFiles
     };
 }
 
@@ -1184,6 +1304,7 @@ function resolveRemotePathCasing(
 export class SyncEngine {
     private readonly client: WebDavClient;
     private readonly configDir: string;
+    private readonly confirmMassDeletion: MassDeletionConfirmHandler | null;
     private readonly onLocalMutation: ((path: string) => void) | null;
     private readonly planReservedConflictPaths: Set<string> = new Set<string>();
     private readonly progressReporter: ProgressReporter | null;
@@ -1197,7 +1318,8 @@ export class SyncEngine {
         stateStore: SyncStateStore,
         settings: VaultDavSettings,
         progressReporter: ProgressReporter | null = null,
-        onLocalMutation: ((path: string) => void) | null = null
+        onLocalMutation: ((path: string) => void) | null = null,
+        confirmMassDeletion: MassDeletionConfirmHandler | null = null
     ) {
         this.vault = vault;
         this.configDir =
@@ -1209,6 +1331,42 @@ export class SyncEngine {
         this.settings = settings;
         this.progressReporter = progressReporter;
         this.onLocalMutation = onLocalMutation;
+        this.confirmMassDeletion = confirmMassDeletion;
+    }
+
+    private buildTargetedDeletePlan(
+        phase3FileDeletes: ReadonlyArray<QueuedVaultEvent>,
+        timestamp: number
+    ): SyncPlan {
+        const seenLower: Set<string> = new Set<string>();
+        const actions: SyncAction[] = [];
+        for (const event of phase3FileDeletes) {
+            const normalizedPath: string = util.normalizeVaultPath(event.path);
+            if (normalizedPath === "") {
+                continue;
+            }
+            const lowerPath: string = normalizedPath.toLowerCase();
+            if (seenLower.has(lowerPath)) {
+                continue;
+            }
+            const record: SyncStateRecord | undefined =
+                this.stateStore.getRecord(normalizedPath);
+            if (record === undefined || record.isDirectory) {
+                continue;
+            }
+            seenLower.add(lowerPath);
+            actions.push({
+                depth: 0,
+                isDirectory: false,
+                path: normalizedPath,
+                type: "delete_remote"
+            });
+        }
+        return {
+            actions,
+            timestamp,
+            warnings: []
+        };
     }
 
     public async createLocalDirectory(
@@ -1419,6 +1577,61 @@ export class SyncEngine {
             );
         }
         return downloaded;
+    }
+
+    private async enforceMassDeletionGuard(
+        risk: MassDeletionSummary,
+        result: SyncResult,
+        signal?: AbortSignal
+    ): Promise<"allow" | "aborted" | "cancelled"> {
+        if (this.confirmMassDeletion === null) {
+            const message: string = "Mass deletion aborted by safety guard.";
+            result.aborted = true;
+            result.errors.push(message);
+            result.summary.errors += 1;
+            result.events.push({
+                kind: "error",
+                message
+            });
+            return "aborted";
+        }
+        let confirmed: boolean = false;
+        try {
+            confirmed = await this.confirmMassDeletion(risk, signal);
+        } catch (err: unknown) {
+            if (isSyncCancelledError(err) || isSignalAborted(signal)) {
+                result.cancelled = true;
+                return "cancelled";
+            }
+            const msg: string =
+                "Mass deletion confirmation failed: " +
+                redactSensitiveText(
+                    err instanceof Error ? err.message : String(err)
+                );
+            result.aborted = true;
+            result.errors.push(msg);
+            result.summary.errors += 1;
+            result.events.push({
+                kind: "error",
+                message: msg
+            });
+            return "aborted";
+        }
+        if (isSignalAborted(signal)) {
+            result.cancelled = true;
+            return "cancelled";
+        }
+        if (confirmed !== true) {
+            const message: string = "Mass deletion aborted by user.";
+            result.aborted = true;
+            result.events.push({
+                kind: "warning",
+                message
+            });
+            result.summary.warnings += 1;
+            return "aborted";
+        }
+        return "allow";
     }
 
     private async ensureRemoteAncestors(
@@ -2015,6 +2228,31 @@ export class SyncEngine {
         if (isSignalAborted(signal)) {
             result.cancelled = true;
             return result;
+        }
+
+        const totalTrackedFiles: number = countTrackedFiles(
+            this.stateStore.getAll(),
+            this.configDir,
+            customMatchers
+        );
+        const massDeletionRisk: MassDeletionSummary | null =
+            evaluateMassDeletionRisk(
+                plan,
+                totalTrackedFiles,
+                this.settings,
+                this.configDir,
+                customMatchers
+            );
+        if (massDeletionRisk !== null) {
+            const guardOutcome: "allow" | "aborted" | "cancelled" =
+                await this.enforceMassDeletionGuard(
+                    massDeletionRisk,
+                    result,
+                    signal
+                );
+            if (guardOutcome !== "allow") {
+                return result;
+            }
         }
 
         const protectedDeleteDirsLower: Set<string> = new Set<string>();
@@ -4189,6 +4427,12 @@ export class SyncEngine {
             signal,
             customMatchers
         );
+        if (result.aborted === true) {
+            if (currentTarget !== "" && previousTarget === "") {
+                this.stateStore.setRemoteTarget("");
+            }
+            return result;
+        }
 
         let shouldSaveFinalState: boolean = shouldPersistTarget;
         if (currentTarget !== "" && result.cancelled !== true) {
@@ -4309,25 +4553,57 @@ export class SyncEngine {
             typeof stateData.remoteTarget === "string"
                 ? stateData.remoteTarget
                 : "";
-        if (currentTarget !== "") {
-            if (
-                previousTarget !== "" &&
-                normalizeRemoteTargetKey(previousTarget) !==
-                    normalizeRemoteTargetKey(currentTarget)
-            ) {
-                const msg: string =
-                    "Remote WebDAV target changed; local sync state was reset to prevent unintended deletions.";
-                log.warn(msg);
-                result.events.push({
-                    kind: "warning",
-                    message: msg
-                });
-                summary.warnings += 1;
-                this.stateStore.resetForRemoteTarget(currentTarget);
-                await this.stateStore.save();
-            } else if (previousTarget === "") {
-                this.stateStore.setRemoteTarget(currentTarget);
+        if (
+            currentTarget !== "" &&
+            previousTarget !== "" &&
+            normalizeRemoteTargetKey(previousTarget) !==
+                normalizeRemoteTargetKey(currentTarget)
+        ) {
+            const msg: string =
+                "Remote WebDAV target changed; local sync state was reset to prevent unintended deletions.";
+            log.warn(msg);
+            result.events.push({
+                kind: "warning",
+                message: msg
+            });
+            summary.warnings += 1;
+            this.stateStore.resetForRemoteTarget(currentTarget);
+            await this.stateStore.save();
+        }
+
+        if (phase3FileDeletes.length > 0) {
+            const totalTrackedFiles: number = countTrackedFiles(
+                this.stateStore.getAll(),
+                this.configDir,
+                customMatchers
+            );
+            const targetedDeletePlan: SyncPlan = this.buildTargetedDeletePlan(
+                phase3FileDeletes,
+                now
+            );
+            const massDeletionRisk: MassDeletionSummary | null =
+                evaluateMassDeletionRisk(
+                    targetedDeletePlan,
+                    totalTrackedFiles,
+                    this.settings,
+                    this.configDir,
+                    customMatchers
+                );
+            if (massDeletionRisk !== null) {
+                const guardOutcome: "allow" | "aborted" | "cancelled" =
+                    await this.enforceMassDeletionGuard(
+                        massDeletionRisk,
+                        result,
+                        signal
+                    );
+                if (guardOutcome !== "allow") {
+                    return result;
+                }
             }
+        }
+
+        if (currentTarget !== "" && previousTarget === "") {
+            this.stateStore.setRemoteTarget(currentTarget);
         }
 
         const remoteDirCasingByLower: Map<string, string> = new Map<

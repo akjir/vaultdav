@@ -19,6 +19,8 @@ import {
     sanitizeChunkSizeMB,
     sanitizeEnableRealtimeSync,
     sanitizeIgnorePatterns,
+    sanitizeMassDeleteFileThreshold,
+    sanitizeMassDeletePercentThreshold,
     sanitizeRealtimeDebounceSeconds,
     sanitizeRemoteBaseDir,
     sanitizeSecretId,
@@ -36,6 +38,8 @@ import {
     type CompiledIgnoreRule,
     type ConflictStrategy,
     isSyncCancelledError,
+    type MassDeletionConfirmHandler,
+    type MassDeletionSummary,
     type ProgressReporter,
     type QueuedVaultEvent,
     type SyncResult,
@@ -45,6 +49,7 @@ import {
     type VaultDavSettings,
     type WebDavClientConfig
 } from "./types";
+import { confirmMassDeletionModal } from "./ui/safety_modal";
 import { SYNC_LOG_VIEW_TYPE, SyncLogView } from "./ui/sync_log_view";
 import { util } from "./utilities";
 import { WebDavClient } from "./webdav/client";
@@ -319,6 +324,12 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         return {
             ...this.settings,
             ignorePatterns: sanitizeIgnorePatterns(this.settings.ignorePatterns),
+            massDeleteFileThreshold: sanitizeMassDeleteFileThreshold(
+                this.settings.massDeleteFileThreshold
+            ),
+            massDeletePercentThreshold: sanitizeMassDeletePercentThreshold(
+                this.settings.massDeletePercentThreshold
+            ),
             remoteBaseDir: fallbackBaseDir
         };
     }
@@ -388,6 +399,13 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         const ignorePatterns: string = sanitizeIgnorePatterns(
             record.ignorePatterns
         );
+        const massDeleteFileThreshold: number = sanitizeMassDeleteFileThreshold(
+            record.massDeleteFileThreshold
+        );
+        const massDeletePercentThreshold: number =
+            sanitizeMassDeletePercentThreshold(
+                record.massDeletePercentThreshold
+            );
         const realtimeDebounceSeconds: number = sanitizeRealtimeDebounceSeconds(
             record.realtimeDebounceSeconds
         );
@@ -445,6 +463,8 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             conflictStrategy,
             enableRealtimeSync,
             ignorePatterns,
+            massDeleteFileThreshold,
+            massDeletePercentThreshold,
             realtimeDebounceSeconds,
             remoteBaseDir,
             syncInterval,
@@ -668,6 +688,12 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             enableRealtimeSync: this.settings.enableRealtimeSync,
             ignorePatterns: sanitizeIgnorePatterns(
                 this.settings.ignorePatterns
+            ),
+            massDeleteFileThreshold: sanitizeMassDeleteFileThreshold(
+                this.settings.massDeleteFileThreshold
+            ),
+            massDeletePercentThreshold: sanitizeMassDeletePercentThreshold(
+                this.settings.massDeletePercentThreshold
             ),
             realtimeDebounceSeconds: this.settings.realtimeDebounceSeconds,
             remoteBaseDir: this.settings.remoteBaseDir,
@@ -923,6 +949,14 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 undefined,
                 configDir
             );
+            const confirmMassDeletion: MassDeletionConfirmHandler | null =
+                trigger === "manual"
+                    ? (
+                          summary: MassDeletionSummary,
+                          signal?: AbortSignal
+                      ): Promise<boolean> =>
+                          confirmMassDeletionModal(this.app, summary, signal)
+                    : null;
             const engine: SyncEngine = new SyncEngine(
                 this.app.vault,
                 client,
@@ -931,7 +965,8 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 this,
                 (mutatedPath: string): void => {
                     this.realtimeWatcher?.suppressLocalMutation(mutatedPath);
-                }
+                },
+                confirmMassDeletion
             );
 
             log.notify("Starting synchronization...");
@@ -976,6 +1011,37 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                     );
                 } else {
                     log.notify("Sync cancelled.");
+                }
+                return result;
+            }
+            if (result.aborted === true) {
+                const abortedRecord: SyncRunRecord = {
+                    collapsedCount: 1,
+                    detailsPruned: false,
+                    durationMs: Math.max(0, finishedAt - startedAt),
+                    events: Array.isArray(result.events) ? result.events : [],
+                    finishedAt,
+                    id: this.createRunId(finishedAt),
+                    omittedEvents: 0,
+                    startedAt,
+                    status: result.errors.length > 0 ? "failed" : "cancelled",
+                    summary: runSummary,
+                    trigger
+                };
+                await this.recordSyncRunSafely(abortedRecord);
+                if (this.isUnloaded) {
+                    return null;
+                }
+                if (result.errors.length > 0) {
+                    hasErrorStatus = true;
+                    this.setStatusBarError("VaultDAV: mass deletion blocked");
+                    log.notify(
+                        "Mass deletion blocked by safety guard; run a manual sync to review and confirm."
+                    );
+                } else {
+                    log.notify(
+                        "Synchronization aborted by mass deletion safety guard."
+                    );
                 }
                 return result;
             }
@@ -1136,7 +1202,8 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 this,
                 (mutatedPath: string): void => {
                     this.realtimeWatcher?.suppressLocalMutation(mutatedPath);
-                }
+                },
+                null
             );
 
             const result: SyncResult = await engine.runTargetedSync(
@@ -1177,6 +1244,31 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                         `Sync cancelled with ${result.errors.length} error(s) (up: ${result.uploaded}, down: ${result.downloaded}).`
                     );
                 }
+                return result;
+            }
+            if (result.aborted === true) {
+                const abortedRecord: SyncRunRecord = {
+                    collapsedCount: 1,
+                    detailsPruned: false,
+                    durationMs: Math.max(0, finishedAt - startedAt),
+                    events: Array.isArray(result.events) ? result.events : [],
+                    finishedAt,
+                    id: this.createRunId(finishedAt),
+                    omittedEvents: 0,
+                    startedAt,
+                    status: result.errors.length > 0 ? "failed" : "cancelled",
+                    summary: runSummary,
+                    trigger: "auto"
+                };
+                await this.recordSyncRunSafely(abortedRecord);
+                if (this.isUnloaded) {
+                    return null;
+                }
+                hasErrorStatus = true;
+                this.setStatusBarError("VaultDAV: mass deletion blocked");
+                log.notify(
+                    "Mass deletion blocked by safety guard; run a manual sync to review and confirm."
+                );
                 return result;
             }
 

@@ -42,6 +42,20 @@ export interface LocalItem {
     size: number;
 }
 
+export type MassDeletionConfirmHandler = (
+    summary: MassDeletionSummary,
+    signal?: AbortSignal
+) => Promise<boolean>;
+
+export interface MassDeletionSummary {
+    affectedPaths: ReadonlyArray<string>;
+    deleteLocalCount: number;
+    deleteRemoteCount: number;
+    deletionPercentage: number;
+    totalDeletions: number;
+    totalTrackedFiles: number;
+}
+
 export interface MultiStatusResult {
     items: RemoteItem[];
     self: RemoteItem | null;
@@ -128,6 +142,7 @@ export interface SyncPlan {
 }
 
 export interface SyncResult {
+    aborted?: boolean;
     cancelled?: boolean;
     conflictsResolved: number;
     deletedLocal: number;
@@ -203,6 +218,8 @@ export interface VaultDavSettings {
     conflictStrategy: ConflictStrategy;
     enableRealtimeSync: boolean;
     ignorePatterns: string;
+    massDeleteFileThreshold: number;
+    massDeletePercentThreshold: number;
     realtimeDebounceSeconds: number;
     remoteBaseDir: string;
     syncInterval: number;

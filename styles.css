@@ -435,6 +435,52 @@
     overflow-wrap: break-word;
 }
 
+.vaultdav-safety-modal {
+    display: flex;
+    flex-direction: column;
+    gap: var(--size-4-2);
+    min-width: 0;
+}
+
+.vaultdav-safety-summary {
+    margin: 0;
+    overflow-wrap: break-word;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-normal);
+}
+
+.vaultdav-safety-list {
+    margin: 0;
+    list-style-position: inside;
+    max-height: 240px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-primary);
+}
+
+.vaultdav-safety-path {
+    font-family: var(--font-monospace);
+    font-size: var(--font-ui-smaller);
+    color: var(--text-normal);
+    word-break: break-all;
+}
+
+.vaultdav-safety-more {
+    margin: 0;
+    font-size: var(--font-ui-smaller);
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.vaultdav-safety-actions {
+    border-top: var(--border-width) solid var(--background-modifier-border);
+    padding-top: var(--size-4-3);
+    margin-top: var(--size-4-1);
+}
+
 @container (min-width: 680px) {
     .vaultdav-log-workspace-grid {
         grid-template-columns: minmax(250px, 320px) minmax(0, 1fr);
@@ -460,5 +506,9 @@
 
     .vaultdav-log-run-item.is-selected {
         padding-inline-start: calc(var(--size-4-2) - 3px + var(--border-width));
+    }
+
+    .vaultdav-safety-actions button {
+        min-height: 36px;
     }
 }
