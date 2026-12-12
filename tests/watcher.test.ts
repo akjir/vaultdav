@@ -1,0 +1,487 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+    LOCAL_MUTATION_SUPPRESSION_MS,
+    MAX_IGNORED_MUTATION_PATHS,
+    MAX_PENDING_WATCHER_EVENTS,
+    VaultWatcher
+} from "../src/sync/watcher";
+import type { QueuedVaultEvent } from "../src/types";
+
+describe("VaultWatcher event coalescing, suppression, and debounce", () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+    });
+
+    it("coalesces create, modify, delete, and rename sequences deterministically", () => {
+        const flushedBatches: QueuedVaultEvent[][] = [];
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 5,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushedBatches.push(events);
+            }
+        });
+
+        const t0: number = 1_700_000_000_000;
+
+        // 1. create + modify -> create
+        watcher.enqueueEvent("create", "Notes/new.md", false, undefined, t0);
+        watcher.enqueueEvent("modify", "Notes/new.md", false, undefined, t0 + 100);
+        // 2. create + delete -> net no-op
+        watcher.enqueueEvent("create", "Notes/temp.md", false, undefined, t0);
+        watcher.enqueueEvent("delete", "Notes/temp.md", false, undefined, t0 + 50);
+        // 3. delete + create -> modify (atomic save)
+        watcher.enqueueEvent("delete", "Notes/atomic.md", false, undefined, t0);
+        watcher.enqueueEvent("create", "Notes/atomic.md", false, undefined, t0 + 20);
+        // 4. modify + delete -> delete
+        watcher.enqueueEvent("modify", "Notes/gone.md", false, undefined, t0);
+        watcher.enqueueEvent("delete", "Notes/gone.md", false, undefined, t0 + 20);
+        // 5. rename + modify -> rename with hasLocalModification: true
+        watcher.enqueueEvent("rename", "Notes/renamed.md", false, "Notes/orig.md", t0);
+        watcher.enqueueEvent("modify", "Notes/renamed.md", false, undefined, t0 + 30);
+        // 6. rename(A -> B) + delete(B) -> delete(A)
+        watcher.enqueueEvent("rename", "Notes/b.md", false, "Notes/a.md", t0);
+        watcher.enqueueEvent("delete", "Notes/b.md", false, undefined, t0 + 40);
+        // 7. create(A) + rename(A -> B) + delete(B) -> net no-op
+        watcher.enqueueEvent("create", "Notes/ephemeral-a.md", false, undefined, t0);
+        watcher.enqueueEvent(
+            "rename",
+            "Notes/ephemeral-b.md",
+            false,
+            "Notes/ephemeral-a.md",
+            t0 + 10
+        );
+        watcher.enqueueEvent(
+            "delete",
+            "Notes/ephemeral-b.md",
+            false,
+            undefined,
+            t0 + 20
+        );
+        // 8. Chained rename A -> B -> C collapses to A -> C
+        watcher.enqueueEvent("rename", "Notes/chain-b.md", false, "Notes/chain-a.md", t0);
+        watcher.enqueueEvent(
+            "rename",
+            "Notes/chain-c.md",
+            false,
+            "Notes/chain-b.md",
+            t0 + 10
+        );
+        // 9. Round-trip rename A -> B -> A without modification cancels out
+        watcher.enqueueEvent("rename", "Notes/rt-b.md", false, "Notes/rt-a.md", t0);
+        watcher.enqueueEvent("rename", "Notes/rt-a.md", false, "Notes/rt-b.md", t0 + 10);
+        // 10. Round-trip rename A -> B -> A WITH modification becomes modify(A)
+        watcher.enqueueEvent("rename", "Notes/rtm-b.md", false, "Notes/rtm-a.md", t0);
+        watcher.enqueueEvent("modify", "Notes/rtm-b.md", false, undefined, t0 + 10);
+        watcher.enqueueEvent("rename", "Notes/rtm-a.md", false, "Notes/rtm-b.md", t0 + 20);
+        // 11. Case-only rename note.md -> Note.md
+        watcher.enqueueEvent("rename", "Notes/Note.md", false, "Notes/note.md", t0);
+        // 12. Case-only rename after create stays create with updated casing
+        watcher.enqueueEvent("create", "Notes/case-new.md", false, undefined, t0);
+        watcher.enqueueEvent(
+            "rename",
+            "Notes/Case-New.md",
+            false,
+            "Notes/case-new.md",
+            t0 + 10
+        );
+        // 13. Case-only rename after modify preserves hasLocalModification
+        watcher.enqueueEvent("modify", "Notes/case-mod.md", false, undefined, t0);
+        watcher.enqueueEvent(
+            "rename",
+            "Notes/Case-Mod.md",
+            false,
+            "Notes/case-mod.md",
+            t0 + 10
+        );
+        // 14. Overwriting a pending rename target rename(Z -> Target) then rename(X -> Target) emits delete(Z)
+        watcher.enqueueEvent("rename", "Notes/target.md", false, "Notes/z.md", t0);
+        watcher.enqueueEvent("rename", "Notes/target.md", false, "Notes/x.md", t0 + 10);
+        // 15. Directory modify is ignored
+        watcher.enqueueEvent("modify", "FolderOnly", true, undefined, t0);
+
+        expect(watcher.getPendingCount()).toBe(12);
+        vi.advanceTimersByTime(4999);
+        expect(flushedBatches).toHaveLength(0);
+
+        vi.advanceTimersByTime(1);
+        expect(flushedBatches).toHaveLength(1);
+        expect(watcher.getPendingCount()).toBe(0);
+
+        const byLowerPath: Map<string, QueuedVaultEvent> = new Map<
+            string,
+            QueuedVaultEvent
+        >(
+            (flushedBatches[0] ?? []).map((event: QueuedVaultEvent) => [
+                event.path.toLowerCase(),
+                event
+            ])
+        );
+
+        expect(byLowerPath.get("notes/new.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/new.md",
+            type: "create"
+        });
+        expect(byLowerPath.has("notes/temp.md")).toBe(false);
+        expect(byLowerPath.get("notes/atomic.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/atomic.md",
+            type: "modify"
+        });
+        expect(byLowerPath.get("notes/gone.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/gone.md",
+            type: "delete"
+        });
+        expect(byLowerPath.get("notes/renamed.md")).toMatchObject({
+            hasLocalModification: true,
+            isDirectory: false,
+            oldPath: "Notes/orig.md",
+            path: "Notes/renamed.md",
+            type: "rename"
+        });
+        expect(byLowerPath.has("notes/b.md")).toBe(false);
+        expect(byLowerPath.get("notes/a.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/a.md",
+            type: "delete"
+        });
+        expect(byLowerPath.has("notes/ephemeral-a.md")).toBe(false);
+        expect(byLowerPath.has("notes/ephemeral-b.md")).toBe(false);
+        expect(byLowerPath.get("notes/chain-c.md")).toMatchObject({
+            isDirectory: false,
+            oldPath: "Notes/chain-a.md",
+            path: "Notes/chain-c.md",
+            type: "rename"
+        });
+        expect(byLowerPath.has("notes/rt-a.md")).toBe(false);
+        expect(byLowerPath.has("notes/rt-b.md")).toBe(false);
+        expect(byLowerPath.get("notes/rtm-a.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/rtm-a.md",
+            type: "modify"
+        });
+        expect(byLowerPath.get("notes/note.md")).toMatchObject({
+            isDirectory: false,
+            oldPath: "Notes/note.md",
+            path: "Notes/Note.md",
+            type: "rename"
+        });
+        expect(byLowerPath.get("notes/case-new.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/Case-New.md",
+            type: "create"
+        });
+        expect(byLowerPath.get("notes/case-mod.md")).toMatchObject({
+            hasLocalModification: true,
+            isDirectory: false,
+            oldPath: "Notes/case-mod.md",
+            path: "Notes/Case-Mod.md",
+            type: "rename"
+        });
+        expect(byLowerPath.get("notes/z.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/z.md",
+            type: "delete"
+        });
+        expect(byLowerPath.get("notes/target.md")).toMatchObject({
+            isDirectory: false,
+            oldPath: "Notes/x.md",
+            path: "Notes/target.md",
+            type: "rename"
+        });
+        expect(byLowerPath.has("folderonly")).toBe(false);
+    });
+
+    it("cancels active timer when coalescing leaves queue empty and handles case-only round-trip and boundary-crossing renames", () => {
+        const onFlush = vi.fn();
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: "custom-config",
+            debounceSeconds: 2,
+            isSyncing: (): boolean => false,
+            onFlush
+        });
+
+        const t0: number = 1_700_000_000_000;
+        // create + delete empties queue and cancels pending timer
+        watcher.enqueueEvent("create", "scratch.md", false, undefined, t0);
+        watcher.enqueueEvent("delete", "scratch.md", false, undefined, t0 + 10);
+        expect(watcher.getPendingCount()).toBe(0);
+        vi.advanceTimersByTime(5000);
+        expect(onFlush).not.toHaveBeenCalled();
+
+        // Case-only round-trip note.md -> Note.md -> note.md cancels out
+        watcher.enqueueEvent("rename", "Note.md", false, "note.md", t0);
+        watcher.enqueueEvent("rename", "note.md", false, "Note.md", t0 + 10);
+        expect(watcher.getPendingCount()).toBe(0);
+
+        // Excluded -> included rename translates to create
+        watcher.enqueueEvent("rename", "Notes/restored.md", false, ".trash/restored.md", t0);
+        // Included -> excluded rename translates to delete
+        watcher.enqueueEvent(
+            "rename",
+            "custom-config/plugins/vaultdav/moved.md",
+            false,
+            "Notes/trashed.md",
+            t0
+        );
+        // Both excluded or identical paths are discarded
+        watcher.enqueueEvent("rename", ".git/b", false, ".git/a", t0);
+        watcher.enqueueEvent("rename", "Notes/same.md", false, "Notes/same.md", t0);
+        // create(A) + rename(A -> B) coalesces with delete(B) into modify(B)
+        watcher.enqueueEvent("delete", "Notes/replaced.md", false, undefined, t0);
+        watcher.enqueueEvent("create", "Notes/staging.md", false, undefined, t0 + 5);
+        watcher.enqueueEvent(
+            "rename",
+            "Notes/replaced.md",
+            false,
+            "Notes/staging.md",
+            t0 + 10
+        );
+
+        vi.advanceTimersByTime(2000);
+        expect(onFlush).toHaveBeenCalledTimes(1);
+        const events: QueuedVaultEvent[] = onFlush.mock.calls[0]?.[0] ?? [];
+        expect(events).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({ path: "Notes/restored.md", type: "create" }),
+                expect.objectContaining({ path: "Notes/trashed.md", type: "delete" }),
+                expect.objectContaining({ path: "Notes/replaced.md", type: "modify" })
+            ])
+        );
+        expect(events).toHaveLength(3);
+    });
+
+    it("excludes dot-files, traversal paths, ignored system files, and custom non-dot Vault#configDir", () => {
+        const onFlush = vi.fn();
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: "custom-config",
+            debounceSeconds: 1,
+            isSyncing: (): boolean => false,
+            onFlush
+        });
+
+        const excludedPaths: string[] = [
+            ".obsidian/workspace.json",
+            ".git/HEAD",
+            ".trash/old.md",
+            "custom-config/plugins/vaultdav/sync-state.json",
+            "CUSTOM-CONFIG/app.json",
+            "node_modules/pkg/index.js",
+            "Notes/Thumbs.db",
+            "desktop.ini",
+            "../outside.md",
+            ""
+        ];
+        for (const path of excludedPaths) {
+            watcher.enqueueEvent("modify", path, false, undefined, 1_700_000_000_000);
+        }
+
+        expect(watcher.getPendingCount()).toBe(0);
+        vi.advanceTimersByTime(5000);
+        expect(onFlush).not.toHaveBeenCalled();
+    });
+
+    it("suppresses events during isSyncing and local mutation TTL while enforcing MAX_IGNORED_MUTATION_PATHS", () => {
+        let syncing: boolean = true;
+        const onFlush = vi.fn();
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 1,
+            isSyncing: (): boolean => syncing,
+            onFlush
+        });
+
+        const t0: number = 1_700_000_000_000;
+        // Ignored while syncing
+        watcher.enqueueEvent("modify", "Notes/during-sync.md", false, undefined, t0);
+        expect(watcher.getPendingCount()).toBe(0);
+
+        syncing = false;
+        // Suppress local mutation: create + modify within TTL are both ignored (entry not deleted early)
+        watcher.suppressLocalMutation("Notes/downloaded.md", t0);
+        watcher.enqueueEvent("create", "Notes/downloaded.md", false, undefined, t0 + 100);
+        watcher.enqueueEvent(
+            "modify",
+            "notes/DOWNLOADED.md",
+            false,
+            undefined,
+            t0 + LOCAL_MUTATION_SUPPRESSION_MS
+        );
+        expect(watcher.getPendingCount()).toBe(0);
+
+        // Rename is ignored only when BOTH oldPath and newPath are suppressed
+        watcher.suppressLocalMutation("Notes/pair-a.md", t0);
+        watcher.suppressLocalMutation("Notes/pair-b.md", t0);
+        watcher.enqueueEvent(
+            "rename",
+            "Notes/pair-b.md",
+            false,
+            "Notes/pair-a.md",
+            t0 + 500
+        );
+        expect(watcher.getPendingCount()).toBe(0);
+
+        watcher.enqueueEvent(
+            "rename",
+            "Notes/unsuppressed.md",
+            false,
+            "Notes/pair-a.md",
+            t0 + 500
+        );
+        expect(watcher.getPendingCount()).toBe(1);
+
+        // After TTL expires, events are accepted again
+        watcher.enqueueEvent(
+            "modify",
+            "Notes/downloaded.md",
+            false,
+            undefined,
+            t0 + LOCAL_MUTATION_SUPPRESSION_MS + 1
+        );
+        expect(watcher.getPendingCount()).toBe(2);
+
+        // Evicts oldest suppression entry when MAX_IGNORED_MUTATION_PATHS is exceeded
+        const t1: number = t0 + 10_000;
+        watcher.suppressLocalMutation("Notes/oldest.md", t1);
+        for (let i: number = 0; i < MAX_IGNORED_MUTATION_PATHS; i += 1) {
+            watcher.suppressLocalMutation(`Notes/suppressed-${i}.md`, t1);
+        }
+        // Oldest entry was evicted so an event for it is accepted
+        watcher.enqueueEvent("modify", "Notes/oldest.md", false, undefined, t1 + 10);
+        expect(watcher.getPendingCount()).toBe(3);
+        // Latest entry is still suppressed
+        watcher.enqueueEvent(
+            "modify",
+            `Notes/suppressed-${MAX_IGNORED_MUTATION_PATHS - 1}.md`,
+            false,
+            undefined,
+            t1 + 10
+        );
+        expect(watcher.getPendingCount()).toBe(3);
+
+        // Non-finite timestamps are clamped safely to Date.now()
+        watcher.suppressLocalMutation("Notes/nan-ts.md", Number.NaN);
+        watcher.enqueueEvent("modify", "Notes/nan-ts.md", false, undefined, Number.NaN);
+        expect(watcher.getPendingCount()).toBe(3);
+    });
+
+    it("re-arms debounce timer without dropping queued events when flush fires during active sync", () => {
+        let syncing: boolean = false;
+        const onFlush = vi.fn();
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 2,
+            isSyncing: (): boolean => syncing,
+            onFlush
+        });
+
+        watcher.enqueueEvent("modify", "Notes/pending.md", false, undefined, 1_700_000_000_000);
+        expect(watcher.getPendingCount()).toBe(1);
+
+        // Sync begins before debounce timer fires
+        syncing = true;
+        vi.advanceTimersByTime(2000);
+        expect(onFlush).not.toHaveBeenCalled();
+        expect(watcher.getPendingCount()).toBe(1);
+
+        // Sync finishes before re-armed timer fires
+        syncing = false;
+        vi.advanceTimersByTime(2000);
+        expect(onFlush).toHaveBeenCalledTimes(1);
+        expect(onFlush.mock.calls[0]?.[0]).toEqual([
+            expect.objectContaining({ path: "Notes/pending.md", type: "modify" })
+        ]);
+        expect(watcher.getPendingCount()).toBe(0);
+    });
+
+    it("triggers onOverflow instead of onFlush when distinct paths exceed MAX_PENDING_WATCHER_EVENTS", () => {
+        const onFlush = vi.fn();
+        const onOverflow = vi.fn();
+        let syncing: boolean = false;
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 3,
+            isSyncing: (): boolean => syncing,
+            onFlush,
+            onOverflow
+        });
+
+        const t0: number = 1_700_000_000_000;
+        for (let i: number = 0; i < MAX_PENDING_WATCHER_EVENTS; i += 1) {
+            watcher.enqueueEvent("modify", `Notes/file-${i}.md`, false, undefined, t0 + i);
+        }
+        expect(watcher.getPendingCount()).toBe(MAX_PENDING_WATCHER_EVENTS);
+
+        // 101st distinct path triggers overflow mode and clears pendingEvents
+        watcher.enqueueEvent("modify", "Notes/overflow-trigger.md", false, undefined, t0 + 500);
+        expect(watcher.getPendingCount()).toBe(0);
+
+        // Overflow flag survives busy re-arm
+        syncing = true;
+        vi.advanceTimersByTime(3000);
+        expect(onOverflow).not.toHaveBeenCalled();
+        expect(onFlush).not.toHaveBeenCalled();
+
+        syncing = false;
+        vi.advanceTimersByTime(3000);
+        expect(onOverflow).toHaveBeenCalledTimes(1);
+        expect(onFlush).not.toHaveBeenCalled();
+
+        // Subsequent events resume normal targeted batching
+        watcher.enqueueEvent("modify", "Notes/after-overflow.md", false, undefined, t0 + 10_000);
+        vi.advanceTimersByTime(3000);
+        expect(onFlush).toHaveBeenCalledTimes(1);
+        expect(onOverflow).toHaveBeenCalledTimes(1);
+    });
+
+    it("clamps debounceSeconds, re-arms active timer on setDebounceSeconds, and cleans up completely on dispose", () => {
+        const onFlush = vi.fn();
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: Number.NaN,
+            isSyncing: (): boolean => false,
+            onFlush
+        });
+
+        expect(watcher.isActive()).toBe(true);
+        // NaN defaults to 5s
+        watcher.enqueueEvent("modify", "Notes/a.md", false, undefined, 1_700_000_000_000);
+        vi.advanceTimersByTime(4000);
+        expect(onFlush).not.toHaveBeenCalled();
+
+        // Lowering debounce to 1s re-arms active timer
+        watcher.setDebounceSeconds(1.9);
+        vi.advanceTimersByTime(999);
+        expect(onFlush).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+        expect(onFlush).toHaveBeenCalledTimes(1);
+
+        // Upper clamping to 300s
+        watcher.setDebounceSeconds(999);
+        watcher.enqueueEvent("modify", "Notes/b.md", false, undefined, 1_700_000_010_000);
+        vi.advanceTimersByTime(299_999);
+        expect(onFlush).toHaveBeenCalledTimes(1);
+        vi.advanceTimersByTime(1);
+        expect(onFlush).toHaveBeenCalledTimes(2);
+
+        // dispose cancels timers, empties queue, and rejects further events
+        watcher.enqueueEvent("modify", "Notes/c.md", false, undefined, 1_700_000_020_000);
+        expect(watcher.getPendingCount()).toBe(1);
+        watcher.dispose();
+        expect(watcher.isActive()).toBe(false);
+        expect(watcher.getPendingCount()).toBe(0);
+
+        watcher.enqueueEvent("modify", "Notes/d.md", false, undefined, 1_700_000_020_100);
+        expect(watcher.getPendingCount()).toBe(0);
+        vi.advanceTimersByTime(500_000);
+        expect(onFlush).toHaveBeenCalledTimes(2);
+    });
+});

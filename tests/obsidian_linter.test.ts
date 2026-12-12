@@ -126,7 +126,13 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
     });
 
     it("loads all TypeScript source files from src/", () => {
-        expect(sourceFiles.length).toBeGreaterThanOrEqual(8);
+        expect(sourceFiles.length).toBeGreaterThanOrEqual(9);
+        expect(
+            sourceFiles.some(
+                (file: SourceFileEntry): boolean =>
+                    file.relativePath === "src/sync/watcher.ts"
+            )
+        ).toBe(true);
     });
 
     it("validates manifest.json against Obsidian Community Directory rules (validate-manifest)", () => {
@@ -455,7 +461,15 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             "App password secret was not found in secret storage."
         );
         expect(extractedLiterals).toContain("Resolved WebDAV URL");
+        expect(extractedLiterals).toContain("Real-time sync");
+        expect(extractedLiterals).toContain(
+            "Automatically sync local file changes shortly after editing (disabled by default)."
+        );
+        expect(extractedLiterals).toContain("Real-time debounce delay");
+        expect(extractedLiterals).toContain(
+            "Seconds to wait after the last local edit before syncing changes (1 to 300)."
+        );
         expect(extractedLiterals).toContain("Enter username");
-        expect(extractedLiterals.length).toBeGreaterThanOrEqual(30);
+        expect(extractedLiterals.length).toBeGreaterThanOrEqual(34);
     });
 });

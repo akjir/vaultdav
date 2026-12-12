@@ -6,6 +6,7 @@ import {
     isSyncCancelledError,
     type LocalItem,
     type ProgressReporter,
+    type QueuedVaultEvent,
     type RemoteItem,
     type RemoteWalkOptions,
     type SyncAction,
@@ -35,6 +36,24 @@ const STATE_CHECKPOINT_INTERVAL: number = 25;
 const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
 const TRANSFER_CONCURRENCY: number = 4;
 const WALK_STAT_CONCURRENCY: number = 5;
+
+interface MovedDirPrefix {
+    newPrefix: string;
+    oldPrefixLower: string;
+}
+
+interface TargetedSyncContext {
+    batchPaths: Set<string>;
+    ensuredRemoteDirPromisesLower: Map<string, Promise<void>>;
+    fallbackDeleteDirs: Set<string>;
+    movedDirPrefixes: MovedDirPrefix[];
+    now: number;
+    remoteDirCasingByLower: Map<string, string>;
+    result: SyncResult;
+    signal?: AbortSignal;
+    taintedDirsLower: Set<string>;
+    totalFiles: number;
+}
 
 interface WalkStatCandidate {
     depth: number;
@@ -76,6 +95,26 @@ function addTaintedDirectoryChain(
     for (const level of util.getFolderLevels(normalizedTarget, includeSelf)) {
         taintedDirsLower.add(level.toLowerCase());
     }
+}
+
+function buildLocalFileItemFromStat(
+    normalizedPath: string,
+    stat: Stat
+): LocalItem {
+    const safeMtime: number =
+        Number.isFinite(stat.mtime) && stat.mtime > 0 ? stat.mtime : 0;
+    const safeCtime: number =
+        Number.isFinite(stat.ctime) && stat.ctime > 0 ? stat.ctime : 0;
+    const mtime: number = safeMtime > 0 ? safeMtime : safeCtime;
+    const size: number =
+        Number.isFinite(stat.size) && stat.size > 0 ? stat.size : 0;
+    return {
+        ctime: safeCtime > 0 ? safeCtime : mtime,
+        isDirectory: false,
+        mtime,
+        path: normalizedPath,
+        size
+    };
 }
 
 export function buildSyncPlan(
@@ -892,6 +931,7 @@ function resolveRemotePathCasing(
 export class SyncEngine {
     private readonly client: WebDavClient;
     private readonly configDir: string;
+    private readonly onLocalMutation: ((path: string) => void) | null;
     private readonly planReservedConflictPaths: Set<string> = new Set<string>();
     private readonly progressReporter: ProgressReporter | null;
     private readonly settings: VaultDavSettings;
@@ -903,7 +943,8 @@ export class SyncEngine {
         client: WebDavClient,
         stateStore: SyncStateStore,
         settings: VaultDavSettings,
-        progressReporter: ProgressReporter | null = null
+        progressReporter: ProgressReporter | null = null,
+        onLocalMutation: ((path: string) => void) | null = null
     ) {
         this.vault = vault;
         this.configDir =
@@ -914,6 +955,7 @@ export class SyncEngine {
         this.stateStore = stateStore;
         this.settings = settings;
         this.progressReporter = progressReporter;
+        this.onLocalMutation = onLocalMutation;
     }
 
     public async createLocalDirectory(
@@ -957,6 +999,7 @@ export class SyncEngine {
             if (!exists) {
                 util.throwIfAborted(signal);
                 await this.vault.adapter.mkdir(folder);
+                this.notifyLocalMutation(folder);
             }
         }
     }
@@ -1020,6 +1063,7 @@ export class SyncEngine {
         util.throwIfAborted(signal);
         if (typeof this.vault.adapter.trashLocal === "function") {
             await this.vault.adapter.trashLocal(targetPath);
+            this.notifyLocalMutation(targetPath);
             return;
         }
         if (isDirectory) {
@@ -1027,6 +1071,7 @@ export class SyncEngine {
         } else {
             await this.vault.adapter.remove(targetPath);
         }
+        this.notifyLocalMutation(targetPath);
     }
 
     private async downloadContent(
@@ -1113,6 +1158,68 @@ export class SyncEngine {
             );
         }
         return downloaded;
+    }
+
+    private async ensureRemoteAncestors(
+        normalizedPath: string,
+        ctx: TargetedSyncContext
+    ): Promise<void> {
+        for (const ancestor of util.getFolderLevels(normalizedPath, false)) {
+            util.throwIfAborted(ctx.signal);
+            if (this.stateStore.getRecord(ancestor)?.isDirectory === true) {
+                continue;
+            }
+            const lowerAncestor: string = ancestor.toLowerCase();
+            const existingPromise: Promise<void> | undefined =
+                ctx.ensuredRemoteDirPromisesLower.get(lowerAncestor);
+            if (existingPromise !== undefined) {
+                await existingPromise;
+                continue;
+            }
+            const ensureTask: Promise<void> = (async (): Promise<void> => {
+                const remoteAncestorPath: string = resolveRemotePathCasing(
+                    ancestor,
+                    undefined,
+                    ctx.remoteDirCasingByLower
+                );
+                await this.client.createDirectory(
+                    remoteAncestorPath,
+                    ctx.signal
+                );
+                addTaintedDirectoryChain(ctx.taintedDirsLower, ancestor, true);
+                ctx.remoteDirCasingByLower.set(
+                    lowerAncestor,
+                    remoteAncestorPath
+                );
+                this.stateStore.upsertRecord({
+                    etag: "",
+                    isDirectory: true,
+                    lastSyncTime: ctx.now,
+                    localMtime: util.toSecondPrecision(ctx.now),
+                    path: ancestor,
+                    remoteMtime: util.toSecondPrecision(ctx.now),
+                    size: 0
+                });
+                ctx.result.summary.dirsCreatedRemote += 1;
+                ctx.result.events.push({
+                    isDirectory: true,
+                    kind: "create_remote_dir",
+                    path: ancestor
+                });
+            })();
+            ctx.ensuredRemoteDirPromisesLower.set(lowerAncestor, ensureTask);
+            try {
+                await ensureTask;
+            } catch (err: unknown) {
+                if (
+                    ctx.ensuredRemoteDirPromisesLower.get(lowerAncestor) ===
+                    ensureTask
+                ) {
+                    ctx.ensuredRemoteDirPromisesLower.delete(lowerAncestor);
+                }
+                throw err;
+            }
+        }
     }
 
     public async executeConflict(
@@ -1333,6 +1440,7 @@ export class SyncEngine {
             localBuffer,
             conflictWriteOptions
         );
+        this.notifyLocalMutation(conflictPath);
         const remoteConflictPath: string = resolveRemotePathCasing(
             conflictPath,
             remoteMap,
@@ -1373,6 +1481,7 @@ export class SyncEngine {
             remoteBuffer,
             mainWriteOptions
         );
+        this.notifyLocalMutation(normalizedPath);
         const mainStat: Stat | null = await this.vault.adapter.stat(localReadPath);
         const resolvedMainMtime: number =
             mainStat !== null && Number.isFinite(mainStat.mtime) && mainStat.mtime > 0
@@ -1460,6 +1569,7 @@ export class SyncEngine {
             content,
             writeOptions
         );
+        this.notifyLocalMutation(normalizedPath);
         const localStat: Stat | null = await this.vault.adapter.stat(localWritePath);
         const resolvedLocalMtime: number =
             localStat !== null &&
@@ -2334,6 +2444,589 @@ export class SyncEngine {
         return result;
     }
 
+    private async executeTargetedConflict(
+        normalizedPath: string,
+        localMap: ReadonlyMap<string, LocalItem>,
+        remoteMap: ReadonlyMap<string, RemoteItem>,
+        fileIndex: number,
+        ctx: TargetedSyncContext
+    ): Promise<void> {
+        const existingPaths: Set<string> = new Set<string>([
+            ...Object.keys(this.stateStore.getAll()),
+            ...ctx.batchPaths
+        ]);
+        const parentDir: string = getNormalizedParentPath(normalizedPath);
+        if (typeof this.vault.adapter.list === "function") {
+            try {
+                const listed: ListedFiles =
+                    await this.vault.adapter.list(parentDir);
+                for (const siblingFile of listed.files) {
+                    const normSibling: string =
+                        util.normalizeVaultPath(siblingFile);
+                    if (normSibling !== "") {
+                        existingPaths.add(normSibling);
+                    }
+                }
+                for (const siblingFolder of listed.folders) {
+                    const normSibling: string =
+                        util.normalizeVaultPath(siblingFolder);
+                    if (normSibling !== "") {
+                        existingPaths.add(normSibling);
+                    }
+                }
+            } catch (listErr: unknown) {
+                log.warn(
+                    `Failed to list sibling paths in ${parentDir || "/"}:`,
+                    listErr
+                );
+            }
+        }
+        const existingPathsLower: Set<string> = new Set<string>();
+        for (const existingPath of existingPaths) {
+            existingPathsLower.add(existingPath.toLowerCase());
+        }
+        const action: SyncAction = {
+            depth: util.getPathDepth(normalizedPath),
+            isDirectory: false,
+            path: normalizedPath,
+            type: "conflict"
+        };
+        const outcome: ConflictOutcome | null = await this.executeConflict(
+            action,
+            localMap,
+            remoteMap,
+            existingPaths,
+            ctx.now,
+            fileIndex,
+            ctx.totalFiles,
+            ctx.remoteDirCasingByLower,
+            undefined,
+            existingPathsLower,
+            ctx.signal
+        );
+        if (outcome === null) {
+            addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, false);
+            return;
+        }
+        if (
+            outcome.resolution === "keep_both" ||
+            outcome.resolution === "newest_wins_local"
+        ) {
+            addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, false);
+            if (outcome.conflictCopyPath !== undefined) {
+                addTaintedDirectoryChain(
+                    ctx.taintedDirsLower,
+                    outcome.conflictCopyPath,
+                    false
+                );
+            }
+        }
+        ctx.result.conflictsResolved += 1;
+        ctx.result.summary.conflictsResolved += 1;
+        ctx.result.summary.bytesUploaded = addSafeNonNegativeInt(
+            ctx.result.summary.bytesUploaded,
+            outcome.bytesUploaded
+        );
+        ctx.result.summary.bytesDownloaded = addSafeNonNegativeInt(
+            ctx.result.summary.bytesDownloaded,
+            outcome.bytesDownloaded
+        );
+        if (outcome.resolution === "keep_both") {
+            ctx.result.summary.conflictsKeepBoth += 1;
+        } else if (outcome.resolution === "identical") {
+            ctx.result.summary.conflictsIdentical += 1;
+        } else {
+            ctx.result.summary.conflictsNewestWins += 1;
+        }
+        const conflictEvent: SyncLogEvent = {
+            isDirectory: false,
+            kind: "conflict",
+            path: normalizedPath,
+            resolution: outcome.resolution,
+            size: outcome.size
+        };
+        if (outcome.conflictCopyPath !== undefined) {
+            conflictEvent.conflictCopyPath = outcome.conflictCopyPath;
+        }
+        ctx.result.events.push(conflictEvent);
+    }
+
+    private async executeTargetedCreateOrModify(
+        normalizedPath: string,
+        fileIndex: number,
+        ctx: TargetedSyncContext
+    ): Promise<void> {
+        util.throwIfAborted(ctx.signal);
+        const localStat: Stat | null =
+            await this.vault.adapter.stat(normalizedPath);
+        util.throwIfAborted(ctx.signal);
+        if (localStat === null) {
+            return;
+        }
+        const isDir: boolean = localStat.type === "folder";
+        const remoteProbePath: string = resolveRemotePathCasing(
+            normalizedPath,
+            undefined,
+            ctx.remoteDirCasingByLower
+        );
+        const remoteItem: RemoteItem | null = await this.client.statRemote(
+            remoteProbePath,
+            isDir,
+            ctx.signal
+        );
+        util.throwIfAborted(ctx.signal);
+        const state: SyncStateRecord | undefined =
+            this.stateStore.getRecord(normalizedPath);
+
+        if (remoteItem !== null && remoteItem.isDirectory !== isDir) {
+            const msg: string = `Skipping path with file/directory type conflict: ${normalizedPath}`;
+            log.warn(msg);
+            ctx.result.events.push({
+                isDirectory: isDir,
+                kind: "warning",
+                message: msg,
+                path: normalizedPath
+            });
+            ctx.result.summary.warnings += 1;
+            addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, isDir);
+            return;
+        }
+
+        if (isDir) {
+            await this.ensureRemoteAncestors(normalizedPath, ctx);
+            if (remoteItem === null) {
+                const remoteDirPath: string = resolveRemotePathCasing(
+                    normalizedPath,
+                    undefined,
+                    ctx.remoteDirCasingByLower
+                );
+                await this.client.createDirectory(remoteDirPath, ctx.signal);
+                ctx.remoteDirCasingByLower.set(
+                    normalizedPath.toLowerCase(),
+                    remoteDirPath
+                );
+                ctx.result.summary.dirsCreatedRemote += 1;
+                ctx.result.events.push({
+                    isDirectory: true,
+                    kind: "create_remote_dir",
+                    path: normalizedPath
+                });
+            } else {
+                const normRemoteDir: string =
+                    util.normalizeVaultPath(remoteItem.path) || normalizedPath;
+                ctx.remoteDirCasingByLower.set(
+                    normalizedPath.toLowerCase(),
+                    normRemoteDir
+                );
+            }
+            this.stateStore.upsertRecord({
+                etag: "",
+                isDirectory: true,
+                lastSyncTime: ctx.now,
+                localMtime: util.toSecondPrecision(ctx.now),
+                path: normalizedPath,
+                remoteMtime: util.toSecondPrecision(
+                    remoteItem?.mtime ?? ctx.now
+                ),
+                size: 0
+            });
+            addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, true);
+            return;
+        }
+
+        const localItem: LocalItem = buildLocalFileItemFromStat(
+            normalizedPath,
+            localStat
+        );
+        const localMap: Map<string, LocalItem> = new Map<string, LocalItem>([
+            [normalizedPath, localItem]
+        ]);
+        const remoteMap: Map<string, RemoteItem> = new Map<
+            string,
+            RemoteItem
+        >();
+        if (remoteItem !== null) {
+            remoteMap.set(normalizedPath, remoteItem);
+            if (state === undefined) {
+                if (isMetadataEqual(localItem, remoteItem)) {
+                    this.stateStore.upsertRecord({
+                        etag: util.normalizeEtag(remoteItem.etag),
+                        isDirectory: false,
+                        lastSyncTime: ctx.now,
+                        localMtime: util.toSecondPrecision(localItem.mtime),
+                        path: normalizedPath,
+                        remoteMtime: util.toSecondPrecision(remoteItem.mtime),
+                        size: remoteItem.size
+                    });
+                    return;
+                }
+                await this.executeTargetedConflict(
+                    normalizedPath,
+                    localMap,
+                    remoteMap,
+                    fileIndex,
+                    ctx
+                );
+                return;
+            }
+            const localMod: boolean = isLocalModified(localItem, state);
+            const remoteMod: boolean = isRemoteModified(remoteItem, state);
+            if (!localMod && !remoteMod) {
+                return;
+            }
+            if (!localMod && remoteMod) {
+                await this.executeTargetedDownload(
+                    normalizedPath,
+                    remoteMap,
+                    localMap,
+                    fileIndex,
+                    ctx
+                );
+                return;
+            }
+            if (localMod && remoteMod) {
+                await this.executeTargetedConflict(
+                    normalizedPath,
+                    localMap,
+                    remoteMap,
+                    fileIndex,
+                    ctx
+                );
+                return;
+            }
+        }
+
+        await this.ensureRemoteAncestors(normalizedPath, ctx);
+        const uploadedSize: number = await this.executeUpload(
+            normalizedPath,
+            localMap,
+            ctx.now,
+            fileIndex,
+            ctx.totalFiles,
+            remoteMap,
+            ctx.remoteDirCasingByLower,
+            ctx.signal
+        );
+        ctx.result.uploaded += 1;
+        ctx.result.summary.uploaded += 1;
+        ctx.result.summary.bytesUploaded = addSafeNonNegativeInt(
+            ctx.result.summary.bytesUploaded,
+            uploadedSize
+        );
+        ctx.result.events.push({
+            isDirectory: false,
+            kind: "upload",
+            path: normalizedPath,
+            size: uploadedSize
+        });
+        addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, false);
+    }
+
+    private async executeTargetedDelete(
+        normalizedPath: string,
+        isDirectory: boolean,
+        fileIndex: number,
+        ctx: TargetedSyncContext
+    ): Promise<void> {
+        util.throwIfAborted(ctx.signal);
+        const existsLocally: boolean =
+            await this.vault.adapter.exists(normalizedPath);
+        util.throwIfAborted(ctx.signal);
+        if (existsLocally) {
+            return;
+        }
+        const state: SyncStateRecord | undefined =
+            this.stateStore.getRecord(normalizedPath);
+        if (state === undefined) {
+            return;
+        }
+        const remoteDeletePath: string = resolveRemotePathCasing(
+            normalizedPath,
+            undefined,
+            ctx.remoteDirCasingByLower
+        );
+        const remoteItem: RemoteItem | null = await this.client.statRemote(
+            remoteDeletePath,
+            isDirectory,
+            ctx.signal
+        );
+        util.throwIfAborted(ctx.signal);
+        if (remoteItem === null) {
+            if (!isDirectory || !this.hasTrackedDescendants(normalizedPath)) {
+                this.stateStore.removeRecord(normalizedPath);
+            }
+            return;
+        }
+        if (remoteItem.isDirectory !== isDirectory) {
+            const msg: string = `Skipping remote delete due to file/directory type conflict: ${normalizedPath}`;
+            log.warn(msg);
+            ctx.result.events.push({
+                isDirectory,
+                kind: "warning",
+                message: msg,
+                path: normalizedPath
+            });
+            ctx.result.summary.warnings += 1;
+            addTaintedDirectoryChain(
+                ctx.taintedDirsLower,
+                normalizedPath,
+                isDirectory
+            );
+            return;
+        }
+        if (isDirectory) {
+            const targetRemoteDir: string =
+                util.normalizeVaultPath(remoteItem.path) || remoteDeletePath;
+            await this.client.deleteItem(targetRemoteDir, true, ctx.signal);
+            this.stateStore.removeRecord(normalizedPath);
+            ctx.result.summary.deletedRemoteDirs += 1;
+            ctx.result.events.push({
+                isDirectory: true,
+                kind: "delete_remote",
+                path: normalizedPath
+            });
+            addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, true);
+            return;
+        }
+        if (isRemoteModified(remoteItem, state)) {
+            const remoteMap: Map<string, RemoteItem> = new Map<
+                string,
+                RemoteItem
+            >([[normalizedPath, remoteItem]]);
+            await this.executeTargetedDownload(
+                normalizedPath,
+                remoteMap,
+                undefined,
+                fileIndex,
+                ctx
+            );
+            return;
+        }
+        const targetRemoteFile: string =
+            util.normalizeVaultPath(remoteItem.path) || remoteDeletePath;
+        await this.client.deleteItem(targetRemoteFile, false, ctx.signal);
+        this.stateStore.removeRecord(normalizedPath);
+        ctx.result.deletedRemote += 1;
+        ctx.result.summary.deletedRemote += 1;
+        ctx.result.events.push({
+            isDirectory: false,
+            kind: "delete_remote",
+            path: normalizedPath
+        });
+        addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, false);
+    }
+
+    private async executeTargetedDownload(
+        normalizedPath: string,
+        remoteMap: ReadonlyMap<string, RemoteItem>,
+        localMap: ReadonlyMap<string, LocalItem> | undefined,
+        fileIndex: number,
+        ctx: TargetedSyncContext
+    ): Promise<void> {
+        const downloadedSize: number = await this.executeDownload(
+            normalizedPath,
+            remoteMap,
+            ctx.now,
+            fileIndex,
+            ctx.totalFiles,
+            localMap,
+            undefined,
+            ctx.signal
+        );
+        ctx.result.downloaded += 1;
+        ctx.result.summary.downloaded += 1;
+        ctx.result.summary.bytesDownloaded = addSafeNonNegativeInt(
+            ctx.result.summary.bytesDownloaded,
+            downloadedSize
+        );
+        ctx.result.events.push({
+            isDirectory: false,
+            kind: "download",
+            path: normalizedPath,
+            size: downloadedSize
+        });
+    }
+
+    private async executeTargetedRename(
+        oldPath: string,
+        newPath: string,
+        eventIsDirectory: boolean,
+        hasLocalModification: boolean,
+        fileIndex: number,
+        ctx: TargetedSyncContext
+    ): Promise<void> {
+        util.throwIfAborted(ctx.signal);
+        const localNewStat: Stat | null =
+            await this.vault.adapter.stat(newPath);
+        util.throwIfAborted(ctx.signal);
+        const oldState: SyncStateRecord | undefined =
+            this.stateStore.getRecord(oldPath);
+        if (localNewStat === null) {
+            await this.executeTargetedDelete(
+                oldPath,
+                oldState?.isDirectory ?? eventIsDirectory,
+                fileIndex,
+                ctx
+            );
+            return;
+        }
+        const isDir: boolean = localNewStat.type === "folder";
+        const oldRemotePath: string = resolveRemotePathCasing(
+            oldPath,
+            undefined,
+            ctx.remoteDirCasingByLower
+        );
+        const newRemotePath: string = resolveRemotePathCasing(
+            newPath,
+            undefined,
+            ctx.remoteDirCasingByLower
+        );
+        const oldRemote: RemoteItem | null =
+            oldState !== undefined
+                ? await this.client.statRemote(oldRemotePath, isDir, ctx.signal)
+                : null;
+        util.throwIfAborted(ctx.signal);
+        const newRemote: RemoteItem | null = await this.client.statRemote(
+            newRemotePath,
+            isDir,
+            ctx.signal
+        );
+        util.throwIfAborted(ctx.signal);
+
+        let canAtomicMove: boolean =
+            oldState !== undefined &&
+            oldState.isDirectory === isDir &&
+            oldRemote !== null &&
+            oldRemote.isDirectory === isDir &&
+            newRemote === null;
+        if (
+            canAtomicMove &&
+            !isDir &&
+            oldRemote !== null &&
+            oldState !== undefined
+        ) {
+            const localNewItem: LocalItem = buildLocalFileItemFromStat(
+                newPath,
+                localNewStat
+            );
+            canAtomicMove =
+                !isRemoteModified(oldRemote, oldState) &&
+                !hasLocalModification &&
+                !isLocalModified(localNewItem, oldState);
+        }
+
+        if (canAtomicMove && oldRemote !== null && oldState !== undefined) {
+            await this.ensureRemoteAncestors(newPath, ctx);
+            const sourceMovePath: string =
+                util.normalizeVaultPath(oldRemote.path) || oldRemotePath;
+            const destMovePath: string = resolveRemotePathCasing(
+                newPath,
+                undefined,
+                ctx.remoteDirCasingByLower
+            );
+            const moved: boolean = await this.client.moveItem(
+                sourceMovePath,
+                destMovePath,
+                isDir,
+                ctx.signal
+            );
+            if (moved) {
+                if (isDir) {
+                    this.migrateMovedDirectoryState(
+                        oldPath,
+                        newPath,
+                        destMovePath,
+                        ctx
+                    );
+                    return;
+                }
+                let postMoveCancelled: boolean = isSignalAborted(ctx.signal);
+                let freshRemote: RemoteItem | null = null;
+                if (!postMoveCancelled) {
+                    try {
+                        freshRemote = await this.client.statRemote(
+                            destMovePath,
+                            false,
+                            ctx.signal
+                        );
+                    } catch (statErr: unknown) {
+                        if (isSyncCancelledError(statErr)) {
+                            postMoveCancelled = true;
+                        } else {
+                            log.warn(
+                                `Failed to fetch post-MOVE metadata for ${newPath}:`,
+                                statErr
+                            );
+                        }
+                    }
+                }
+                const localNewItem: LocalItem = buildLocalFileItemFromStat(
+                    newPath,
+                    localNewStat
+                );
+                const resolvedEtag: string =
+                    freshRemote !== null && !freshRemote.isDirectory
+                        ? util.normalizeEtag(freshRemote.etag)
+                        : util.normalizeEtag(oldState.etag);
+                const resolvedRemoteMtime: number =
+                    freshRemote !== null &&
+                    !freshRemote.isDirectory &&
+                    freshRemote.mtime > 0
+                        ? util.toSecondPrecision(freshRemote.mtime)
+                        : util.toSecondPrecision(oldState.remoteMtime);
+                const resolvedSize: number =
+                    freshRemote !== null && !freshRemote.isDirectory
+                        ? freshRemote.size
+                        : localNewItem.size;
+                this.stateStore.removeRecord(oldPath);
+                this.stateStore.upsertRecord({
+                    etag: resolvedEtag,
+                    isDirectory: false,
+                    lastSyncTime: ctx.now,
+                    localMtime: util.toSecondPrecision(localNewItem.mtime),
+                    path: newPath,
+                    remoteMtime: resolvedRemoteMtime,
+                    size: resolvedSize
+                });
+                addTaintedDirectoryChain(ctx.taintedDirsLower, oldPath, false);
+                addTaintedDirectoryChain(ctx.taintedDirsLower, newPath, false);
+                ctx.result.uploaded += 1;
+                ctx.result.summary.uploaded += 1;
+                ctx.result.deletedRemote += 1;
+                ctx.result.summary.deletedRemote += 1;
+                ctx.result.events.push(
+                    {
+                        isDirectory: false,
+                        kind: "upload",
+                        path: newPath,
+                        size: 0
+                    },
+                    {
+                        isDirectory: false,
+                        kind: "delete_remote",
+                        path: oldPath
+                    }
+                );
+                if (postMoveCancelled || isSignalAborted(ctx.signal)) {
+                    throw new SyncCancelledError();
+                }
+                return;
+            }
+        }
+
+        if (isDir) {
+            await this.executeTargetedCreateOrModify(newPath, fileIndex, ctx);
+            if (oldPath.toLowerCase() !== newPath.toLowerCase()) {
+                ctx.fallbackDeleteDirs.add(oldPath);
+            }
+            return;
+        }
+        await this.executeTargetedCreateOrModify(newPath, fileIndex, ctx);
+        if (oldPath.toLowerCase() !== newPath.toLowerCase()) {
+            await this.executeTargetedDelete(oldPath, false, fileIndex, ctx);
+        }
+    }
+
     public async executeUpload(
         path: string,
         localMap: ReadonlyMap<string, LocalItem>,
@@ -2403,6 +3096,28 @@ export class SyncEngine {
         return content.byteLength;
     }
 
+    private flushTaintedDirectoryEtags(
+        taintedDirsLower: ReadonlySet<string>
+    ): void {
+        if (taintedDirsLower.size === 0) {
+            return;
+        }
+        const currentRecords: Record<string, SyncStateRecord> =
+            this.stateStore.getAll();
+        for (const record of Object.values(currentRecords)) {
+            if (
+                record.isDirectory &&
+                taintedDirsLower.has(record.path.toLowerCase()) &&
+                record.etag !== ""
+            ) {
+                this.stateStore.upsertRecord({
+                    ...record,
+                    etag: ""
+                });
+            }
+        }
+    }
+
     private getChunkingThresholdBytes(): number {
         const thresholdMB: number =
             Number.isFinite(this.settings.chunkingThresholdMB) &&
@@ -2413,6 +3128,109 @@ export class SyncEngine {
                   )
                 : DEFAULT_CHUNKING_THRESHOLD_MB;
         return thresholdMB * BYTES_PER_MB;
+    }
+
+    private hasTrackedDescendants(dirPath: string): boolean {
+        const prefixLower: string = `${dirPath.toLowerCase()}/`;
+        for (const key of Object.keys(this.stateStore.getAll())) {
+            if (key.toLowerCase().startsWith(prefixLower)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private isCoveredByMovedDirectory(
+        oldPath: string,
+        newPath: string,
+        movedDirPrefixes: ReadonlyArray<MovedDirPrefix>
+    ): boolean {
+        const oldPathLower: string = oldPath.toLowerCase();
+        for (const moved of movedDirPrefixes) {
+            if (oldPathLower.startsWith(moved.oldPrefixLower)) {
+                const remapped: string = `${moved.newPrefix}${oldPath.slice(moved.oldPrefixLower.length)}`;
+                if (remapped === newPath) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private migrateMovedDirectoryState(
+        oldPath: string,
+        newPath: string,
+        destMovePath: string,
+        ctx: TargetedSyncContext
+    ): void {
+        const oldPrefixLower: string = `${oldPath.toLowerCase()}/`;
+        const newPrefix: string = `${newPath}/`;
+        const allRecords: Record<string, SyncStateRecord> =
+            this.stateStore.getAll();
+        this.stateStore.removeRecord(oldPath);
+        this.stateStore.upsertRecord({
+            etag: "",
+            isDirectory: true,
+            lastSyncTime: ctx.now,
+            localMtime: util.toSecondPrecision(ctx.now),
+            path: newPath,
+            remoteMtime: util.toSecondPrecision(ctx.now),
+            size: 0
+        });
+        ctx.remoteDirCasingByLower.delete(oldPath.toLowerCase());
+        ctx.remoteDirCasingByLower.set(newPath.toLowerCase(), destMovePath);
+        for (const record of Object.values(allRecords)) {
+            if (record.path.toLowerCase().startsWith(oldPrefixLower)) {
+                const suffix: string = record.path.slice(oldPrefixLower.length);
+                const migratedPath: string = `${newPrefix}${suffix}`;
+                this.stateStore.removeRecord(record.path);
+                this.stateStore.upsertRecord({
+                    ...record,
+                    etag: record.isDirectory ? "" : record.etag,
+                    lastSyncTime: ctx.now,
+                    path: migratedPath
+                });
+                if (record.isDirectory) {
+                    ctx.remoteDirCasingByLower.delete(
+                        record.path.toLowerCase()
+                    );
+                    ctx.remoteDirCasingByLower.set(
+                        migratedPath.toLowerCase(),
+                        `${destMovePath}/${suffix}`
+                    );
+                }
+            }
+        }
+        ctx.movedDirPrefixes.push({
+            newPrefix,
+            oldPrefixLower
+        });
+        addTaintedDirectoryChain(ctx.taintedDirsLower, oldPath, true);
+        addTaintedDirectoryChain(ctx.taintedDirsLower, newPath, true);
+        ctx.result.summary.dirsCreatedRemote += 1;
+        ctx.result.summary.deletedRemoteDirs += 1;
+        ctx.result.events.push(
+            {
+                isDirectory: true,
+                kind: "create_remote_dir",
+                path: newPath
+            },
+            {
+                isDirectory: true,
+                kind: "delete_remote",
+                path: oldPath
+            }
+        );
+    }
+
+    private notifyLocalMutation(path: string): void {
+        if (this.onLocalMutation === null) {
+            return;
+        }
+        const normalized: string = util.normalizeVaultPath(path);
+        if (normalized !== "") {
+            this.onLocalMutation(normalized);
+        }
     }
 
     private async reconcileDirectoryEtags(
@@ -2548,6 +3366,34 @@ export class SyncEngine {
         if (reconciledDirty) {
             await this.stateStore.save();
         }
+    }
+
+    private recordTargetedError(
+        path: string,
+        isDirectory: boolean,
+        err: unknown,
+        ctx: TargetedSyncContext,
+        secondaryPath?: string
+    ): void {
+        addTaintedDirectoryChain(ctx.taintedDirsLower, path, isDirectory);
+        if (secondaryPath !== undefined && secondaryPath !== "") {
+            addTaintedDirectoryChain(
+                ctx.taintedDirsLower,
+                secondaryPath,
+                isDirectory
+            );
+        }
+        const msg: string = err instanceof Error ? err.message : String(err);
+        const safeMsg: string = redactSensitiveText(msg);
+        log.error(`Targeted sync failed for ${path}: ${safeMsg}`);
+        ctx.result.errors.push(`${path}: ${safeMsg}`);
+        ctx.result.summary.errors += 1;
+        ctx.result.events.push({
+            isDirectory,
+            kind: "error",
+            message: safeMsg,
+            path
+        });
     }
 
     public async runSync(signal?: AbortSignal): Promise<SyncResult> {
@@ -2688,6 +3534,417 @@ export class SyncEngine {
         }
         if (shouldSaveFinalState) {
             await this.stateStore.save();
+        }
+        return result;
+    }
+
+    public async runTargetedSync(
+        events: ReadonlyArray<QueuedVaultEvent>,
+        signal?: AbortSignal
+    ): Promise<SyncResult> {
+        const now: number = Date.now();
+        const summary: SyncRunSummary = createEmptyRunSummary();
+        const result: SyncResult = {
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary,
+            timestamp: now,
+            uploaded: 0
+        };
+        this.planReservedConflictPaths.clear();
+
+        if (events.length === 0) {
+            return result;
+        }
+        if (isSignalAborted(signal)) {
+            result.cancelled = true;
+            return result;
+        }
+
+        let stateData: SyncStateData;
+        try {
+            await this.client.ensureRemoteBaseDir(signal);
+            util.throwIfAborted(signal);
+            stateData = await this.stateStore.load();
+            util.throwIfAborted(signal);
+        } catch (err: unknown) {
+            if (isSyncCancelledError(err) || isSignalAborted(signal)) {
+                result.cancelled = true;
+                return result;
+            }
+            throw err;
+        }
+
+        const currentTarget: string =
+            typeof this.client.getRemoteTarget === "function"
+                ? this.client.getRemoteTarget()
+                : "";
+        const previousTarget: string =
+            typeof stateData.remoteTarget === "string"
+                ? stateData.remoteTarget
+                : "";
+        if (currentTarget !== "") {
+            if (
+                previousTarget !== "" &&
+                normalizeRemoteTargetKey(previousTarget) !==
+                    normalizeRemoteTargetKey(currentTarget)
+            ) {
+                const msg: string =
+                    "Remote WebDAV target changed; local sync state was reset to prevent unintended deletions.";
+                log.warn(msg);
+                result.events.push({
+                    kind: "warning",
+                    message: msg
+                });
+                summary.warnings += 1;
+                this.stateStore.resetForRemoteTarget(currentTarget);
+                await this.stateStore.save();
+            } else if (previousTarget === "") {
+                this.stateStore.setRemoteTarget(currentTarget);
+            }
+        }
+
+        const remoteDirCasingByLower: Map<string, string> = new Map<
+            string,
+            string
+        >();
+        for (const record of Object.values(this.stateStore.getAll())) {
+            if (record.isDirectory) {
+                remoteDirCasingByLower.set(
+                    record.path.toLowerCase(),
+                    record.path
+                );
+            }
+        }
+
+        const batchPaths: Set<string> = new Set<string>();
+        const phase1DirEvents: QueuedVaultEvent[] = [];
+        const phase2FileEvents: QueuedVaultEvent[] = [];
+        const phase3FileDeletes: QueuedVaultEvent[] = [];
+        const phase4DirDeletes: string[] = [];
+
+        for (const rawEvent of events) {
+            const normalizedPath: string = util.normalizeVaultPath(
+                rawEvent.path
+            );
+            if (
+                normalizedPath === "" ||
+                util.isExcludedPath(normalizedPath, this.configDir)
+            ) {
+                continue;
+            }
+            let normalizedOldPath: string | undefined = undefined;
+            if (rawEvent.type === "rename") {
+                const candidateOld: string =
+                    typeof rawEvent.oldPath === "string"
+                        ? util.normalizeVaultPath(rawEvent.oldPath)
+                        : "";
+                if (
+                    candidateOld === "" ||
+                    util.isExcludedPath(candidateOld, this.configDir)
+                ) {
+                    continue;
+                }
+                normalizedOldPath = candidateOld;
+                batchPaths.add(candidateOld);
+            }
+            batchPaths.add(normalizedPath);
+            const normalizedEvent: QueuedVaultEvent = {
+                isDirectory: rawEvent.isDirectory,
+                path: normalizedPath,
+                timestamp: rawEvent.timestamp,
+                type: rawEvent.type
+            };
+            if (normalizedOldPath !== undefined) {
+                normalizedEvent.oldPath = normalizedOldPath;
+            }
+            if (rawEvent.hasLocalModification === true) {
+                normalizedEvent.hasLocalModification = true;
+            }
+
+            if (normalizedEvent.isDirectory) {
+                if (
+                    normalizedEvent.type === "create" ||
+                    normalizedEvent.type === "rename"
+                ) {
+                    phase1DirEvents.push(normalizedEvent);
+                } else if (normalizedEvent.type === "delete") {
+                    phase4DirDeletes.push(normalizedEvent.path);
+                }
+            } else if (normalizedEvent.type === "delete") {
+                phase3FileDeletes.push(normalizedEvent);
+            } else {
+                phase2FileEvents.push(normalizedEvent);
+            }
+        }
+
+        phase1DirEvents.sort((a: QueuedVaultEvent, b: QueuedVaultEvent) => {
+            const depthDiff: number =
+                util.getPathDepth(a.path) - util.getPathDepth(b.path);
+            if (depthDiff !== 0) {
+                return depthDiff;
+            }
+            return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+        });
+
+        const ctx: TargetedSyncContext = {
+            batchPaths,
+            ensuredRemoteDirPromisesLower: new Map<string, Promise<void>>(),
+            fallbackDeleteDirs: new Set<string>(),
+            movedDirPrefixes: [],
+            now,
+            remoteDirCasingByLower,
+            result,
+            signal,
+            taintedDirsLower: new Set<string>(),
+            totalFiles: Math.max(1, phase2FileEvents.length)
+        };
+
+        let cancelled: boolean = isSignalAborted(signal);
+
+        // Phase 1: Shallowest-first sequential directory creates and renames
+        for (const dirEvent of phase1DirEvents) {
+            if (cancelled || isSignalAborted(signal)) {
+                cancelled = true;
+                break;
+            }
+            try {
+                if (dirEvent.type === "rename" && dirEvent.oldPath !== undefined) {
+                    await this.executeTargetedRename(
+                        dirEvent.oldPath,
+                        dirEvent.path,
+                        true,
+                        dirEvent.hasLocalModification === true,
+                        1,
+                        ctx
+                    );
+                } else {
+                    await this.executeTargetedCreateOrModify(
+                        dirEvent.path,
+                        1,
+                        ctx
+                    );
+                }
+            } catch (err: unknown) {
+                if (isSyncCancelledError(err)) {
+                    addTaintedDirectoryChain(
+                        ctx.taintedDirsLower,
+                        dirEvent.path,
+                        true
+                    );
+                    if (dirEvent.oldPath !== undefined) {
+                        addTaintedDirectoryChain(
+                            ctx.taintedDirsLower,
+                            dirEvent.oldPath,
+                            true
+                        );
+                    }
+                    cancelled = true;
+                    break;
+                }
+                this.recordTargetedError(
+                    dirEvent.path,
+                    true,
+                    err,
+                    ctx,
+                    dirEvent.oldPath
+                );
+            }
+        }
+
+        // Phase 2: Concurrent file renames, creates, and modifies
+        if (!cancelled && !isSignalAborted(signal) && phase2FileEvents.length > 0) {
+            const fileTasks: Array<() => Promise<void>> = phase2FileEvents.map(
+                (fileEvent: QueuedVaultEvent, index: number) =>
+                    async (): Promise<void> => {
+                        const fileIndex: number = index + 1;
+                        try {
+                            util.throwIfAborted(signal);
+                            if (
+                                fileEvent.type === "rename" &&
+                                fileEvent.oldPath !== undefined
+                            ) {
+                                if (
+                                    this.isCoveredByMovedDirectory(
+                                        fileEvent.oldPath,
+                                        fileEvent.path,
+                                        ctx.movedDirPrefixes
+                                    )
+                                ) {
+                                    if (fileEvent.hasLocalModification === true) {
+                                        await this.executeTargetedCreateOrModify(
+                                            fileEvent.path,
+                                            fileIndex,
+                                            ctx
+                                        );
+                                    }
+                                    return;
+                                }
+                                await this.executeTargetedRename(
+                                    fileEvent.oldPath,
+                                    fileEvent.path,
+                                    false,
+                                    fileEvent.hasLocalModification === true,
+                                    fileIndex,
+                                    ctx
+                                );
+                            } else {
+                                await this.executeTargetedCreateOrModify(
+                                    fileEvent.path,
+                                    fileIndex,
+                                    ctx
+                                );
+                            }
+                        } catch (err: unknown) {
+                            if (isSyncCancelledError(err)) {
+                                addTaintedDirectoryChain(
+                                    ctx.taintedDirsLower,
+                                    fileEvent.path,
+                                    false
+                                );
+                                if (fileEvent.oldPath !== undefined) {
+                                    addTaintedDirectoryChain(
+                                        ctx.taintedDirsLower,
+                                        fileEvent.oldPath,
+                                        false
+                                    );
+                                }
+                                throw err;
+                            }
+                            this.recordTargetedError(
+                                fileEvent.path,
+                                false,
+                                err,
+                                ctx,
+                                fileEvent.oldPath
+                            );
+                        }
+                    }
+            );
+            try {
+                await util.runConcurrent(
+                    fileTasks,
+                    TRANSFER_CONCURRENCY,
+                    signal
+                );
+            } catch (err: unknown) {
+                if (isSyncCancelledError(err)) {
+                    cancelled = true;
+                } else {
+                    throw err;
+                }
+            }
+        }
+
+        // Phase 3: Concurrent file deletes
+        if (
+            !cancelled &&
+            !isSignalAborted(signal) &&
+            phase3FileDeletes.length > 0
+        ) {
+            const deleteTasks: Array<() => Promise<void>> =
+                phase3FileDeletes.map(
+                    (deleteEvent: QueuedVaultEvent, index: number) =>
+                        async (): Promise<void> => {
+                            try {
+                                util.throwIfAborted(signal);
+                                await this.executeTargetedDelete(
+                                    deleteEvent.path,
+                                    false,
+                                    index + 1,
+                                    ctx
+                                );
+                            } catch (err: unknown) {
+                                if (isSyncCancelledError(err)) {
+                                    addTaintedDirectoryChain(
+                                        ctx.taintedDirsLower,
+                                        deleteEvent.path,
+                                        false
+                                    );
+                                    throw err;
+                                }
+                                this.recordTargetedError(
+                                    deleteEvent.path,
+                                    false,
+                                    err,
+                                    ctx
+                                );
+                            }
+                        }
+                );
+            try {
+                await util.runConcurrent(
+                    deleteTasks,
+                    TRANSFER_CONCURRENCY,
+                    signal
+                );
+            } catch (err: unknown) {
+                if (isSyncCancelledError(err)) {
+                    cancelled = true;
+                } else {
+                    throw err;
+                }
+            }
+        }
+
+        // Phase 4: Deepest-first sequential directory deletes (explicit + fallback rename old dirs)
+        if (!cancelled && !isSignalAborted(signal)) {
+            const dedupedDirDeletes: Map<string, string> = new Map<
+                string,
+                string
+            >();
+            for (const dirPath of phase4DirDeletes) {
+                const lower: string = dirPath.toLowerCase();
+                if (!dedupedDirDeletes.has(lower)) {
+                    dedupedDirDeletes.set(lower, dirPath);
+                }
+            }
+            for (const fallbackDir of ctx.fallbackDeleteDirs) {
+                const lower: string = fallbackDir.toLowerCase();
+                if (!dedupedDirDeletes.has(lower)) {
+                    dedupedDirDeletes.set(lower, fallbackDir);
+                }
+            }
+            const sortedDirDeletes: string[] = Array.from(
+                dedupedDirDeletes.values()
+            ).sort((a: string, b: string) => {
+                const depthDiff: number =
+                    util.getPathDepth(b) - util.getPathDepth(a);
+                if (depthDiff !== 0) {
+                    return depthDiff;
+                }
+                return a < b ? -1 : a > b ? 1 : 0;
+            });
+            for (const dirPath of sortedDirDeletes) {
+                if (cancelled || isSignalAborted(signal)) {
+                    cancelled = true;
+                    break;
+                }
+                try {
+                    await this.executeTargetedDelete(dirPath, true, 1, ctx);
+                } catch (err: unknown) {
+                    if (isSyncCancelledError(err)) {
+                        addTaintedDirectoryChain(
+                            ctx.taintedDirsLower,
+                            dirPath,
+                            true
+                        );
+                        cancelled = true;
+                        break;
+                    }
+                    this.recordTargetedError(dirPath, true, err, ctx);
+                }
+            }
+        }
+
+        this.flushTaintedDirectoryEtags(ctx.taintedDirsLower);
+        await this.stateStore.save();
+        if (cancelled || isSignalAborted(signal)) {
+            result.cancelled = true;
         }
         return result;
     }

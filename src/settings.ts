@@ -21,6 +21,8 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
         chunkSizeMB: 10,
         chunkingThresholdMB: 90,
         conflictStrategy: "keep_both",
+        enableRealtimeSync: false,
+        realtimeDebounceSeconds: 5,
         remoteBaseDir: "",
         syncInterval: 0,
         syncLogRetentionDays: 30,
@@ -29,9 +31,11 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
     });
 export const MAX_CHUNK_SIZE_MB: number = 512;
 export const MAX_CHUNKING_THRESHOLD_MB: number = 512;
+export const MAX_REALTIME_DEBOUNCE_SECONDS: number = 300;
 export const MAX_SECRET_ID_LENGTH: number = 64;
 export const MAX_SYNC_INTERVAL_MINUTES: number = 10080;
 export const MAX_SYNC_LOG_RETENTION_DAYS: number = 365;
+export const MIN_REALTIME_DEBOUNCE_SECONDS: number = 1;
 export const MIN_SYNC_LOG_RETENTION_DAYS: number = 1;
 
 const BARE_URL_USERINFO_REGEX: RegExp = /^[^/?#\\]+@/;
@@ -245,6 +249,21 @@ export function sanitizeChunkingThresholdMB(value: unknown): number {
     return DEFAULT_SETTINGS.chunkingThresholdMB;
 }
 
+export function sanitizeEnableRealtimeSync(value: unknown): boolean {
+    return value === true;
+}
+
+export function sanitizeRealtimeDebounceSeconds(value: unknown): number {
+    if (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        value >= MIN_REALTIME_DEBOUNCE_SECONDS
+    ) {
+        return Math.min(MAX_REALTIME_DEBOUNCE_SECONDS, Math.floor(value));
+    }
+    return DEFAULT_SETTINGS.realtimeDebounceSeconds;
+}
+
 export function sanitizeRemoteBaseDir(value: string, configDir: string): string {
     const normalized: string = util.normalizeVaultPath(value);
     return normalized !== "" && util.isExcludedPath(normalized, configDir)
@@ -450,6 +469,10 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 return this.pluginInstance.settings.chunkingThresholdMB;
             case "conflictStrategy":
                 return this.pluginInstance.settings.conflictStrategy;
+            case "enableRealtimeSync":
+                return this.pluginInstance.settings.enableRealtimeSync;
+            case "realtimeDebounceSeconds":
+                return this.pluginInstance.settings.realtimeDebounceSeconds;
             case "remoteBaseDir":
                 return this.pluginInstance.settings.remoteBaseDir;
             case "syncInterval":
@@ -519,6 +542,31 @@ export class VaultDavSettingTab extends PluginSettingTab {
                         },
                         desc: "Automatic synchronization interval in minutes (0 to disable).",
                         name: "Sync interval"
+                    },
+                    {
+                        control: {
+                            defaultValue: DEFAULT_SETTINGS.enableRealtimeSync,
+                            key: "enableRealtimeSync",
+                            type: "toggle"
+                        },
+                        desc: "Automatically sync local file changes shortly after editing (disabled by default).",
+                        name: "Real-time sync"
+                    },
+                    {
+                        control: {
+                            defaultValue:
+                                DEFAULT_SETTINGS.realtimeDebounceSeconds,
+                            disabled: (): boolean =>
+                                !this.pluginInstance.settings.enableRealtimeSync,
+                            key: "realtimeDebounceSeconds",
+                            max: MAX_REALTIME_DEBOUNCE_SECONDS,
+                            min: MIN_REALTIME_DEBOUNCE_SECONDS,
+                            placeholder: "5",
+                            step: 1,
+                            type: "number"
+                        },
+                        desc: "Seconds to wait after the last local edit before syncing changes (1 to 300).",
+                        name: "Real-time debounce delay"
                     },
                     {
                         control: {
@@ -648,6 +696,17 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 this.pluginInstance.settings.conflictStrategy = strategy;
                 break;
             }
+            case "enableRealtimeSync":
+                this.pluginInstance.settings.enableRealtimeSync =
+                    sanitizeEnableRealtimeSync(value);
+                if (typeof this.refreshDomState === "function") {
+                    this.refreshDomState();
+                }
+                break;
+            case "realtimeDebounceSeconds":
+                this.pluginInstance.settings.realtimeDebounceSeconds =
+                    sanitizeRealtimeDebounceSeconds(parseNumericInput(value));
+                break;
             case "remoteBaseDir":
                 this.pluginInstance.settings.remoteBaseDir =
                     sanitizeRemoteBaseDir(

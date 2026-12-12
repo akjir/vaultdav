@@ -31,6 +31,8 @@ Bidirectional Nextcloud WebDAV sync for Obsidian on Desktop, Android, and iOS. R
 | App password | Obsidian SecretStorage entry for your Nextcloud app password. |
 | Remote base directory | Target folder inside your Nextcloud files root. Defaults to the vault name. |
 | Sync interval | Auto-sync interval in minutes (`0` to `10080`; `0` disables auto-sync). |
+| Real-time sync | Automatically sync local file changes shortly after editing (disabled by default). |
+| Real-time debounce delay | Seconds to wait after the last local edit before syncing changes (`1` to `300`, default `5`). |
 | Conflict strategy | Concurrent edit handling: `Keep both (create conflict copy)` (default) or `Newest wins`. |
 | Chunking threshold | File size in MB (`1` to `512`, default `90`) above which uploads use Nextcloud chunked transfer. |
 | Chunk size | Chunk size in MB (`1` to `512`, default `10`) for chunked uploads and parallel range downloads. |
@@ -51,6 +53,7 @@ On desktop, the status bar displays live transfer progress and stays clickable w
 - Tracks modification times and ETags locally to sync additions, edits, and deletions. Changing the server, username, or remote base directory resets local sync state automatically so existing files are not deleted.
 - Transfers files as binary data, using Nextcloud chunked uploads above the configured threshold and parallel range downloads for files larger than 5 MB.
 - Resolves identical concurrent edits without creating copies. For differing edits, `Keep both` creates a `.conflict-*` copy and `Newest wins` keeps the newer file.
+- Supports optional real-time sync (disabled by default) that coalesces rapid local edits, renames, and deletions and syncs only changed paths after the configured debounce delay, falling back to a full sync on large bursts.
 - Supports graceful cancellation mid-sync or on plugin unload, preserving completed transfers in sync state, cleaning up incomplete chunked upload staging folders, and recording a `Cancelled` run in sync history.
 - Stores sync state and history per device under `<config-dir>/plugins/vaultdav/` (`sync-state.json` and `sync-history.json`). History is pruned automatically by age, run count, and a 1 MB size limit.
 

@@ -14,12 +14,16 @@ import {
     hasEmbeddedUrlCredentials,
     MAX_CHUNK_SIZE_MB,
     MAX_CHUNKING_THRESHOLD_MB,
+    MAX_REALTIME_DEBOUNCE_SECONDS,
     MAX_SECRET_ID_LENGTH,
     MAX_SYNC_INTERVAL_MINUTES,
     MAX_SYNC_LOG_RETENTION_DAYS,
+    MIN_REALTIME_DEBOUNCE_SECONDS,
     MIN_SYNC_LOG_RETENTION_DAYS,
     resolveRemoteBaseDir,
     resolveWebDavUrlPreview,
+    sanitizeEnableRealtimeSync,
+    sanitizeRealtimeDebounceSeconds,
     sanitizeSecretId,
     sanitizeServerUrl,
     VaultDavSettingTab
@@ -124,6 +128,8 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             "chunkSizeMB",
             "chunkingThresholdMB",
             "conflictStrategy",
+            "enableRealtimeSync",
+            "realtimeDebounceSeconds",
             "remoteBaseDir",
             "syncInterval",
             "syncLogRetentionDays",
@@ -135,6 +141,8 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             chunkSizeMB: 10,
             chunkingThresholdMB: 90,
             conflictStrategy: "keep_both",
+            enableRealtimeSync: false,
+            realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -174,7 +182,12 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             },
             {
                 heading: "",
-                names: ["Sync interval", "Conflict strategy"],
+                names: [
+                    "Sync interval",
+                    "Real-time sync",
+                    "Real-time debounce delay",
+                    "Conflict strategy"
+                ],
                 type: "group"
             },
             {
@@ -284,6 +297,48 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             name: "Sync interval"
         });
         expect(syncItems[1]).toEqual({
+            control: {
+                defaultValue: false,
+                key: "enableRealtimeSync",
+                type: "toggle"
+            },
+            desc: "Automatically sync local file changes shortly after editing (disabled by default).",
+            name: "Real-time sync"
+        });
+        const debounceItem = syncItems[2] as
+            | {
+                  control?: {
+                      defaultValue?: number;
+                      disabled?: () => boolean;
+                      key?: string;
+                      max?: number;
+                      min?: number;
+                      placeholder?: string;
+                      step?: number;
+                      type?: string;
+                  };
+                  desc?: string;
+                  name?: string;
+              }
+            | undefined;
+        expect(debounceItem?.name).toBe("Real-time debounce delay");
+        expect(debounceItem?.desc).toBe(
+            "Seconds to wait after the last local edit before syncing changes (1 to 300)."
+        );
+        expect(debounceItem?.control?.key).toBe("realtimeDebounceSeconds");
+        expect(debounceItem?.control?.type).toBe("number");
+        expect(debounceItem?.control?.defaultValue).toBe(5);
+        expect(debounceItem?.control?.min).toBe(MIN_REALTIME_DEBOUNCE_SECONDS);
+        expect(debounceItem?.control?.max).toBe(MAX_REALTIME_DEBOUNCE_SECONDS);
+        expect(debounceItem?.control?.placeholder).toBe("5");
+        expect(debounceItem?.control?.step).toBe(1);
+        expect(typeof debounceItem?.control?.disabled).toBe("function");
+        expect(debounceItem?.control?.disabled?.()).toBe(true);
+        plugin.settings.enableRealtimeSync = true;
+        expect(debounceItem?.control?.disabled?.()).toBe(false);
+        plugin.settings.enableRealtimeSync = false;
+
+        expect(syncItems[3]).toEqual({
             control: {
                 defaultValue: "keep_both",
                 key: "conflictStrategy",
@@ -894,5 +949,67 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         superHideSpy.mockRestore();
         await tab.setControlValue("url", "example.org");
         expect(plugin.settings.url).toBe("https://example.org");
+    });
+
+    it("sanitizes enableRealtimeSync and realtimeDebounceSeconds and refreshes DOM state on toggle", async () => {
+        expect(MIN_REALTIME_DEBOUNCE_SECONDS).toBe(1);
+        expect(MAX_REALTIME_DEBOUNCE_SECONDS).toBe(300);
+
+        expect(sanitizeEnableRealtimeSync(true)).toBe(true);
+        expect(sanitizeEnableRealtimeSync(false)).toBe(false);
+        expect(sanitizeEnableRealtimeSync(undefined)).toBe(false);
+        expect(sanitizeEnableRealtimeSync(null)).toBe(false);
+        expect(sanitizeEnableRealtimeSync("true")).toBe(false);
+        expect(sanitizeEnableRealtimeSync(1)).toBe(false);
+        expect(sanitizeEnableRealtimeSync({})).toBe(false);
+
+        expect(sanitizeRealtimeDebounceSeconds(1)).toBe(1);
+        expect(sanitizeRealtimeDebounceSeconds(5)).toBe(5);
+        expect(sanitizeRealtimeDebounceSeconds(12.9)).toBe(12);
+        expect(sanitizeRealtimeDebounceSeconds(300)).toBe(300);
+        expect(sanitizeRealtimeDebounceSeconds(999)).toBe(300);
+        expect(sanitizeRealtimeDebounceSeconds(0)).toBe(5);
+        expect(sanitizeRealtimeDebounceSeconds(0.9)).toBe(5);
+        expect(sanitizeRealtimeDebounceSeconds(-10)).toBe(5);
+        expect(sanitizeRealtimeDebounceSeconds(Number.NaN)).toBe(5);
+        expect(sanitizeRealtimeDebounceSeconds(Number.POSITIVE_INFINITY)).toBe(5);
+        expect(sanitizeRealtimeDebounceSeconds(Number.NEGATIVE_INFINITY)).toBe(5);
+        expect(sanitizeRealtimeDebounceSeconds("10")).toBe(5);
+        expect(sanitizeRealtimeDebounceSeconds(undefined)).toBe(5);
+
+        const { app, plugin } = createTestPlugin();
+        const saveSpy = vi
+            .spyOn(plugin, "saveSettings")
+            .mockResolvedValue(undefined);
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+        const refreshSpy = vi.spyOn(tab, "refreshDomState");
+
+        expect(tab.getControlValue("enableRealtimeSync")).toBe(false);
+        expect(tab.getControlValue("realtimeDebounceSeconds")).toBe(5);
+
+        await tab.setControlValue("enableRealtimeSync", true);
+        expect(plugin.settings.enableRealtimeSync).toBe(true);
+        expect(tab.getControlValue("enableRealtimeSync")).toBe(true);
+        expect(refreshSpy).toHaveBeenCalledTimes(1);
+        expect(saveSpy).toHaveBeenCalledTimes(1);
+
+        await tab.setControlValue("enableRealtimeSync", "true");
+        expect(plugin.settings.enableRealtimeSync).toBe(false);
+        expect(refreshSpy).toHaveBeenCalledTimes(2);
+        expect(saveSpy).toHaveBeenCalledTimes(2);
+
+        await tab.setControlValue("realtimeDebounceSeconds", "15.8");
+        expect(plugin.settings.realtimeDebounceSeconds).toBe(15);
+        expect(tab.getControlValue("realtimeDebounceSeconds")).toBe(15);
+        await tab.setControlValue("realtimeDebounceSeconds", "500");
+        expect(plugin.settings.realtimeDebounceSeconds).toBe(300);
+        await tab.setControlValue("realtimeDebounceSeconds", "0");
+        expect(plugin.settings.realtimeDebounceSeconds).toBe(5);
+        await tab.setControlValue("realtimeDebounceSeconds", "abc");
+        expect(plugin.settings.realtimeDebounceSeconds).toBe(5);
+        await tab.setControlValue("realtimeDebounceSeconds", "   ");
+        expect(plugin.settings.realtimeDebounceSeconds).toBe(5);
+        expect(refreshSpy).toHaveBeenCalledTimes(2);
+        expect(saveSpy).toHaveBeenCalledTimes(7);
     });
 });

@@ -3800,5 +3800,164 @@ describe("WebDavClient", () => {
             ).rejects.toThrow(SyncCancelledError);
         }
     });
+
+    it("executes moveItem with Destination, Overwrite: F, retryOnTimeout: false, and status classification", async () => {
+        const requests: RequestUrlParam[] = [];
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        const client: WebDavClient = new WebDavClient(
+            DEFAULT_TEST_SETTINGS,
+            0,
+            "custom-config"
+        );
+
+        expect(client.formatStatusError("MOVE", "Notes/a.md", 412).message).toBe(
+            "WebDAV MOVE Notes/a.md failed (412 Precondition Failed)"
+        );
+
+        // 200, 201, 204 return true (files without trailing slash, directories with trailing slash)
+        for (const status of [200, 201, 204]) {
+            requests.length = 0;
+            requestSpy.mockImplementationOnce(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    requests.push(param);
+                    return createMockResponse(status);
+                }
+            );
+            const movedFile: boolean = await client.moveItem(
+                "Notes/old name.md",
+                "Archive/new name.md",
+                false
+            );
+            expect(movedFile, `status ${status} file move`).toBe(true);
+            expect(requests).toHaveLength(1);
+            expect(requests[0]?.method).toBe("MOVE");
+            expect(requests[0]?.url).toBe(
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/Notes/old%20name.md"
+            );
+            expect(requests[0]?.headers?.["Destination"]).toBe(
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/Archive/new%20name.md"
+            );
+            expect(requests[0]?.headers?.["Overwrite"]).toBe("F");
+        }
+
+        requests.length = 0;
+        requestSpy.mockImplementationOnce(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                requests.push(param);
+                return createMockResponse(201);
+            }
+        );
+        expect(await client.moveItem("FolderA", "FolderB", true)).toBe(true);
+        expect(requests[0]?.url).toBe(
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/FolderA/"
+        );
+        expect(requests[0]?.headers?.["Destination"]).toBe(
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/FolderB/"
+        );
+        expect(requests[0]?.headers?.["Overwrite"]).toBe("F");
+
+        // Case-only rename is permitted (not treated as identical or self-descendant)
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+            createMockResponse(201)
+        );
+        expect(await client.moveItem("Notes/note.md", "Notes/Note.md", false)).toBe(
+            true
+        );
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+            createMockResponse(201)
+        );
+        expect(await client.moveItem("Folder", "folder", true)).toBe(true);
+
+        // 404, 409, 412 return false without throwing
+        for (const status of [404, 409, 412]) {
+            requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+                createMockResponse(status)
+            );
+            expect(
+                await client.moveItem("a.md", "b.md", false),
+                `status ${status} returns false`
+            ).toBe(false);
+        }
+
+        // 504 does not retry because retryOnTimeout is false
+        requestSpy.mockClear();
+        requestSpy.mockImplementation((): RequestUrlResponsePromise =>
+            createMockResponse(504)
+        );
+        await expect(client.moveItem("a.md", "b.md", false)).rejects.toThrow(
+            "WebDAV MOVE a.md failed (504 Gateway Timeout)"
+        );
+        expect(requestSpy).toHaveBeenCalledTimes(1);
+
+        // Other non-fallback statuses throw formatStatusError (including exhausted retryables)
+        const errorCases: Array<{ expected: string; status: number }> = [
+            { expected: "401 Unauthorized", status: 401 },
+            { expected: "403 Forbidden", status: 403 },
+            { expected: "423 Locked", status: 423 },
+            { expected: "500", status: 500 },
+            { expected: "502 Bad Gateway", status: 502 },
+            { expected: "503 Service Unavailable", status: 503 },
+            { expected: "507 Insufficient Storage", status: 507 }
+        ];
+        for (const entry of errorCases) {
+            requestSpy.mockImplementation((): RequestUrlResponsePromise =>
+                createMockResponse(entry.status)
+            );
+            await expect(
+                client.moveItem("a.md", "b.md", false),
+                `status ${entry.status} throws`
+            ).rejects.toThrow(entry.expected);
+        }
+    });
+
+    it("rejects unsafe paths, self/descendant moves, and aborted signals in moveItem", async () => {
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        const client: WebDavClient = new WebDavClient(
+            DEFAULT_TEST_SETTINGS,
+            0,
+            "custom-config"
+        );
+
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        await expect(
+            client.moveItem("a.md", "b.md", false, preAborted.signal)
+        ).rejects.toThrow(SyncCancelledError);
+
+        await expect(client.moveItem("../evil.md", "b.md", false)).rejects.toThrow();
+        await expect(client.moveItem("a.md", "../evil.md", false)).rejects.toThrow();
+        await expect(client.moveItem("", "b.md", false)).rejects.toThrow();
+        await expect(client.moveItem("a.md", "/", false)).rejects.toThrow();
+        await expect(
+            client.moveItem(".obsidian/app.json", "b.md", false)
+        ).rejects.toThrow();
+        await expect(
+            client.moveItem("a.md", "custom-config/plugins/vaultdav/data.json", false)
+        ).rejects.toThrow();
+        await expect(
+            client.moveItem("Notes/a.md", "Notes/a.md", false)
+        ).rejects.toThrow();
+        await expect(
+            client.moveItem("Folder", "Folder/Sub", true)
+        ).rejects.toThrow();
+        await expect(
+            client.moveItem("Folder", "folder/sub/deep", true)
+        ).rejects.toThrow();
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        // Mid-flight abort throws SyncCancelledError after response
+        const midAbort: AbortController = new AbortController();
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise => {
+            midAbort.abort();
+            return createMockResponse(201);
+        });
+        await expect(
+            client.moveItem("a.md", "b.md", false, midAbort.signal)
+        ).rejects.toThrow(SyncCancelledError);
+    });
 });
 

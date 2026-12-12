@@ -2,6 +2,8 @@ import {
     Component,
     Plugin,
     type SecretStorage,
+    type TAbstractFile,
+    TFolder,
     type WorkspaceLeaf
 } from "obsidian";
 import { log, redactSensitiveText } from "./log";
@@ -16,6 +18,8 @@ import {
     sanitizeAppPassword,
     sanitizeChunkSizeMB,
     sanitizeChunkingThresholdMB,
+    sanitizeEnableRealtimeSync,
+    sanitizeRealtimeDebounceSeconds,
     sanitizeRemoteBaseDir,
     sanitizeSecretId,
     sanitizeServerUrl,
@@ -26,10 +30,12 @@ import {
 import { SyncEngine } from "./sync/engine";
 import { createEmptyRunSummary, SyncHistoryStore } from "./sync/history";
 import { SyncStateStore } from "./sync/state";
+import { VaultWatcher } from "./sync/watcher";
 import {
     type ConflictStrategy,
     isSyncCancelledError,
     type ProgressReporter,
+    type QueuedVaultEvent,
     type SyncResult,
     type SyncRunRecord,
     type SyncRunSummary,
@@ -62,8 +68,11 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private activeSyncInterval: number = 0;
     private autoSyncComponent: Component | null = null;
     private historyStore: SyncHistoryStore | null = null;
+    private isLayoutReady: boolean = false;
     public isSyncing: boolean = false;
     private isUnloaded: boolean = false;
+    private realtimeSyncComponent: Component | null = null;
+    private realtimeWatcher: VaultWatcher | null = null;
     private runIdSequence: number = 0;
     private saveSettingsPromise: Promise<void> = Promise.resolve();
     public settings: VaultDavSettings = { ...DEFAULT_SETTINGS };
@@ -96,6 +105,19 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.syncIntervalId = null;
         }
         this.activeSyncInterval = 0;
+    }
+
+    private clearRealtimeSync(): void {
+        if (this.realtimeSyncComponent !== null) {
+            const existing: Component = this.realtimeSyncComponent;
+            this.realtimeSyncComponent = null;
+            this.removeChild(existing);
+        }
+        if (this.realtimeWatcher !== null) {
+            const existingWatcher: VaultWatcher = this.realtimeWatcher;
+            this.realtimeWatcher = null;
+            existingWatcher.dispose();
+        }
     }
 
     public async clearSyncHistory(): Promise<void> {
@@ -138,6 +160,87 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.autoSyncComponent = child;
             this.syncIntervalId = child.registerInterval(id);
         }
+    }
+
+    public configureRealtimeSync(): void {
+        if (this.isUnloaded || !this.settings.enableRealtimeSync) {
+            this.clearRealtimeSync();
+            return;
+        }
+        if (!this.isLayoutReady) {
+            return;
+        }
+        if (
+            this.realtimeWatcher !== null &&
+            this.realtimeSyncComponent !== null
+        ) {
+            this.realtimeWatcher.setDebounceSeconds(
+                this.settings.realtimeDebounceSeconds
+            );
+            return;
+        }
+        if (typeof this.app.vault.on !== "function") {
+            return;
+        }
+        this.clearRealtimeSync();
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: this.app.vault.configDir,
+            debounceSeconds: this.settings.realtimeDebounceSeconds,
+            isSyncing: (): boolean => this.isSyncing,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                void this.triggerTargetedSync(events);
+            },
+            onOverflow: (): void => {
+                if (!this.isUnloaded && this.settings.enableRealtimeSync) {
+                    void this.triggerSync("auto");
+                }
+            }
+        });
+        const child: Component = new Component();
+        child.load();
+        this.addChild(child);
+        child.registerEvent(
+            this.app.vault.on("create", (file: TAbstractFile): void => {
+                watcher.enqueueEvent(
+                    "create",
+                    file.path,
+                    file instanceof TFolder
+                );
+            })
+        );
+        child.registerEvent(
+            this.app.vault.on("modify", (file: TAbstractFile): void => {
+                watcher.enqueueEvent(
+                    "modify",
+                    file.path,
+                    file instanceof TFolder
+                );
+            })
+        );
+        child.registerEvent(
+            this.app.vault.on("delete", (file: TAbstractFile): void => {
+                watcher.enqueueEvent(
+                    "delete",
+                    file.path,
+                    file instanceof TFolder
+                );
+            })
+        );
+        child.registerEvent(
+            this.app.vault.on(
+                "rename",
+                (file: TAbstractFile, oldPath: string): void => {
+                    watcher.enqueueEvent(
+                        "rename",
+                        file.path,
+                        file instanceof TFolder,
+                        oldPath
+                    );
+                }
+            )
+        );
+        this.realtimeWatcher = watcher;
+        this.realtimeSyncComponent = child;
     }
 
     private createRunId(timestamp: number): string {
@@ -270,6 +373,12 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             record.conflictStrategy === "keep_both"
                 ? record.conflictStrategy
                 : DEFAULT_SETTINGS.conflictStrategy;
+        const enableRealtimeSync: boolean = sanitizeEnableRealtimeSync(
+            record.enableRealtimeSync
+        );
+        const realtimeDebounceSeconds: number = sanitizeRealtimeDebounceSeconds(
+            record.realtimeDebounceSeconds
+        );
         const remoteBaseDir: string =
             typeof record.remoteBaseDir === "string"
                 ? sanitizeRemoteBaseDir(record.remoteBaseDir, configDir)
@@ -320,6 +429,8 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             chunkSizeMB,
             chunkingThresholdMB,
             conflictStrategy,
+            enableRealtimeSync,
+            realtimeDebounceSeconds,
             remoteBaseDir,
             syncInterval,
             syncLogRetentionDays,
@@ -401,6 +512,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
 
     public async onload(): Promise<void> {
         this.isUnloaded = false;
+        this.isLayoutReady = false;
         await this.loadSettings();
         if (this.isUnloaded) {
             return;
@@ -474,12 +586,26 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
 
         this.addSettingTab(new VaultDavSettingTab(this.app, this));
         this.configureAutoSync();
+        if (
+            this.app.workspace !== undefined &&
+            typeof this.app.workspace.onLayoutReady === "function"
+        ) {
+            this.app.workspace.onLayoutReady((): void => {
+                if (this.isUnloaded) {
+                    return;
+                }
+                this.isLayoutReady = true;
+                this.configureRealtimeSync();
+            });
+        }
     }
 
     public onunload(): void {
         this.isUnloaded = true;
+        this.isLayoutReady = false;
         this.cancelActiveSync();
         this.clearAutoSyncTimer();
+        this.clearRealtimeSync();
         this.reportProgress("");
         this.statusBarItem = null;
     }
@@ -523,6 +649,8 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             chunkSizeMB: this.settings.chunkSizeMB,
             chunkingThresholdMB: this.settings.chunkingThresholdMB,
             conflictStrategy: this.settings.conflictStrategy,
+            enableRealtimeSync: this.settings.enableRealtimeSync,
+            realtimeDebounceSeconds: this.settings.realtimeDebounceSeconds,
             remoteBaseDir: this.settings.remoteBaseDir,
             syncInterval: this.settings.syncInterval,
             syncLogRetentionDays: this.settings.syncLogRetentionDays,
@@ -652,6 +780,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     public async saveSettings(): Promise<void> {
         await this.persistSettingsData();
         this.configureAutoSync();
+        this.configureRealtimeSync();
     }
 
     private setStatusBarError(message: string): void {
@@ -776,7 +905,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 client,
                 store,
                 resolvedSettings,
-                this
+                this,
+                (mutatedPath: string): void => {
+                    this.realtimeWatcher?.suppressLocalMutation(mutatedPath);
+                }
             );
 
             log.notify("Starting synchronization...");
@@ -913,6 +1045,198 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             hasErrorStatus = true;
             this.setStatusBarError("VaultDAV: sync failed");
             log.error("Synchronization failed:", err);
+            log.notify(`Sync failed: ${msg}`);
+            return null;
+        } finally {
+            if (this.activeSyncAbortController === controller) {
+                this.activeSyncAbortController = null;
+            }
+            if (!hasErrorStatus && !this.isUnloaded) {
+                this.reportProgress("");
+            }
+            this.isSyncing = false;
+            if (!this.isUnloaded) {
+                this.refreshSyncLogViews(false);
+            }
+        }
+    }
+
+    public async triggerTargetedSync(
+        events: ReadonlyArray<QueuedVaultEvent>
+    ): Promise<SyncResult | null> {
+        if (
+            this.isUnloaded ||
+            !this.settings.enableRealtimeSync ||
+            events.length === 0 ||
+            this.isSyncing
+        ) {
+            return null;
+        }
+        if (!this.hasSecretStorage() || !this.isConfigured()) {
+            log.debug("Skipping real-time sync: plugin is not configured.");
+            return null;
+        }
+        const appPassword: string = this.getAppPassword();
+        if (appPassword === "") {
+            log.debug("Skipping real-time sync: app password secret is missing.");
+            return null;
+        }
+
+        const startedAt: number = Date.now();
+        let hasErrorStatus: boolean = false;
+        const controller: AbortController = new AbortController();
+        this.activeSyncAbortController = controller;
+        this.isSyncing = true;
+        this.refreshSyncLogViews(true);
+        try {
+            const resolvedSettings: VaultDavSettings = this.getResolvedSettings();
+            const clientConfig: WebDavClientConfig =
+                this.getResolvedClientConfig(resolvedSettings, appPassword);
+            const configDir: string = this.app.vault.configDir;
+            const store: SyncStateStore =
+                this.stateStore ??
+                new SyncStateStore(
+                    this.app.vault.adapter,
+                    util.getSyncStateFilePath(configDir),
+                    configDir
+                );
+            const client: WebDavClient = new WebDavClient(
+                clientConfig,
+                undefined,
+                configDir
+            );
+            const engine: SyncEngine = new SyncEngine(
+                this.app.vault,
+                client,
+                store,
+                resolvedSettings,
+                this,
+                (mutatedPath: string): void => {
+                    this.realtimeWatcher?.suppressLocalMutation(mutatedPath);
+                }
+            );
+
+            const result: SyncResult = await engine.runTargetedSync(
+                events,
+                controller.signal
+            );
+            if (this.isUnloaded) {
+                return null;
+            }
+            const finishedAt: number = Date.now();
+            const runSummary: SyncRunSummary = createFallbackSummary(result);
+            if (result.cancelled === true) {
+                const cancelledRecord: SyncRunRecord = {
+                    collapsedCount: 1,
+                    detailsPruned: false,
+                    durationMs: Math.max(0, finishedAt - startedAt),
+                    events: Array.isArray(result.events) ? result.events : [],
+                    finishedAt,
+                    id: this.createRunId(finishedAt),
+                    omittedEvents: 0,
+                    startedAt,
+                    status: "cancelled",
+                    summary: runSummary,
+                    trigger: "auto"
+                };
+                await this.recordSyncRunSafely(cancelledRecord);
+                if (this.isUnloaded) {
+                    return null;
+                }
+                if (result.errors.length > 0) {
+                    hasErrorStatus = true;
+                    const errorStatusText: string =
+                        result.errors.length === 1
+                            ? "VaultDAV: 1 sync error"
+                            : `VaultDAV: ${result.errors.length} sync errors`;
+                    this.setStatusBarError(errorStatusText);
+                    log.notify(
+                        `Sync cancelled with ${result.errors.length} error(s) (up: ${result.uploaded}, down: ${result.downloaded}).`
+                    );
+                }
+                return result;
+            }
+
+            const runRecord: SyncRunRecord = {
+                collapsedCount: 1,
+                detailsPruned: false,
+                durationMs: Math.max(0, finishedAt - startedAt),
+                events: Array.isArray(result.events) ? result.events : [],
+                finishedAt,
+                id: this.createRunId(finishedAt),
+                omittedEvents: 0,
+                startedAt,
+                status: result.errors.length > 0 ? "partial" : "success",
+                summary: runSummary,
+                trigger: "auto"
+            };
+            await this.recordSyncRunSafely(runRecord);
+            if (this.isUnloaded) {
+                return null;
+            }
+
+            if (result.errors.length > 0) {
+                hasErrorStatus = true;
+                const errorStatusText: string =
+                    result.errors.length === 1
+                        ? "VaultDAV: 1 sync error"
+                        : `VaultDAV: ${result.errors.length} sync errors`;
+                this.setStatusBarError(errorStatusText);
+                log.notify(
+                    `Sync completed with ${result.errors.length} error(s). Uploaded ${result.uploaded}, downloaded ${result.downloaded}.`
+                );
+            }
+            return result;
+        } catch (err: unknown) {
+            if (this.isUnloaded) {
+                return null;
+            }
+            const finishedAt: number = Date.now();
+            if (isSyncCancelledError(err)) {
+                const cancelledRun: SyncRunRecord = {
+                    collapsedCount: 1,
+                    detailsPruned: false,
+                    durationMs: Math.max(0, finishedAt - startedAt),
+                    events: [],
+                    finishedAt,
+                    id: this.createRunId(finishedAt),
+                    omittedEvents: 0,
+                    startedAt,
+                    status: "cancelled",
+                    summary: createEmptyRunSummary(),
+                    trigger: "auto"
+                };
+                await this.recordSyncRunSafely(cancelledRun);
+                return null;
+            }
+            const msg: string = err instanceof Error ? err.message : String(err);
+            const failedSummary: SyncRunSummary = createEmptyRunSummary();
+            failedSummary.errors = 1;
+            const failedRun: SyncRunRecord = {
+                collapsedCount: 1,
+                detailsPruned: false,
+                durationMs: Math.max(0, finishedAt - startedAt),
+                events: [
+                    {
+                        kind: "error",
+                        message: redactSensitiveText(msg)
+                    }
+                ],
+                finishedAt,
+                id: this.createRunId(finishedAt),
+                omittedEvents: 0,
+                startedAt,
+                status: "failed",
+                summary: failedSummary,
+                trigger: "auto"
+            };
+            await this.recordSyncRunSafely(failedRun);
+            if (this.isUnloaded) {
+                return null;
+            }
+            hasErrorStatus = true;
+            this.setStatusBarError("VaultDAV: sync failed");
+            log.error("Real-time synchronization failed:", err);
             log.notify(`Sync failed: ${msg}`);
             return null;
         } finally {

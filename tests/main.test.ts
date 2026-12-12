@@ -1,4 +1,10 @@
-import type { App, Command, PluginManifest } from "obsidian";
+import type {
+    App,
+    Command,
+    EventRef,
+    PluginManifest,
+    TAbstractFile
+} from "obsidian";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
 import VaultDavPlugin from "../src/main";
@@ -9,7 +15,9 @@ import {
 } from "../src/settings";
 import { SyncEngine } from "../src/sync/engine";
 import { createEmptyRunSummary, SyncHistoryStore } from "../src/sync/history";
+import { MAX_PENDING_WATCHER_EVENTS } from "../src/sync/watcher";
 import {
+    type QueuedVaultEvent,
     SyncCancelledError,
     type SyncResult,
     type VaultDavSettings
@@ -19,6 +27,8 @@ import { WebDavClient } from "../src/webdav/client";
 import {
     Component as MockComponent,
     SecretStorage as MockSecretStorage,
+    TFile as MockTFile,
+    TFolder as MockTFolder,
     WorkspaceLeaf as MockWorkspaceLeaf
 } from "./obsidian_mock";
 
@@ -137,6 +147,8 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             chunkSizeMB: 10,
             chunkingThresholdMB: 90,
             conflictStrategy: "newest_wins",
+            enableRealtimeSync: false,
+            realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -1371,5 +1383,457 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             expect(plugin.isSyncing).toBe(false);
             expect(plugin.isCancellingSync()).toBe(false);
         }
+    });
+
+    it("keeps real-time sync disabled by default on startup and legacy data.json with zero vault listeners or timers", async () => {
+        vi.useFakeTimers();
+        const registeredListeners: Map<string, Set<(...args: unknown[]) => void>> =
+            new Map<string, Set<(...args: unknown[]) => void>>();
+        const layoutCallbacks: Array<() => void> = [];
+        const vaultOnSpy = vi.fn(
+            (name: string, cb: (...args: unknown[]) => void): EventRef => {
+                let bucket: Set<(...args: unknown[]) => void> | undefined =
+                    registeredListeners.get(name);
+                if (bucket === undefined) {
+                    bucket = new Set<(...args: unknown[]) => void>();
+                    registeredListeners.set(name, bucket);
+                }
+                bucket.add(cb);
+                return {
+                    off: (): void => {
+                        bucket?.delete(cb);
+                    }
+                } as unknown as EventRef;
+            }
+        );
+
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        (
+            app as unknown as {
+                vault: { on: typeof vaultOnSpy };
+                workspace: { onLayoutReady: (cb: () => void) => void };
+            }
+        ).vault.on = vaultOnSpy;
+        (
+            app as unknown as {
+                workspace: { onLayoutReady: (cb: () => void) => void };
+            }
+        ).workspace = {
+            onLayoutReady: (cb: () => void): void => {
+                layoutCallbacks.push(cb);
+            }
+        };
+
+        // Legacy data.json without enableRealtimeSync or realtimeDebounceSeconds
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            appPasswordSecret: DEFAULT_APP_PASSWORD_SECRET_ID,
+            remoteBaseDir: "ObsidianVault",
+            url: "https://cloud.example.com",
+            username: "alice"
+        });
+        const targetedSpy = vi.spyOn(SyncEngine.prototype, "runTargetedSync");
+        const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+
+        await plugin.onload();
+        expect(plugin.settings.enableRealtimeSync).toBe(false);
+        expect(plugin.settings.realtimeDebounceSeconds).toBe(5);
+        expect(layoutCallbacks).toHaveLength(1);
+        layoutCallbacks[0]?.();
+
+        expect(vaultOnSpy).not.toHaveBeenCalled();
+        expect(setTimeoutSpy).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(60_000);
+        expect(targetedSpy).not.toHaveBeenCalled();
+        plugin.onunload();
+    });
+
+    it("manages real-time sync enable/disable, onLayoutReady gating, quiet targeted sync, debounce updates, overflow, cancel, and unload cleanup", async () => {
+        vi.useFakeTimers();
+        const listeners: Map<string, Set<(...args: unknown[]) => void>> = new Map<
+            string,
+            Set<(...args: unknown[]) => void>
+        >();
+        const emitVaultEvent = (name: string, ...args: unknown[]): void => {
+            const bucket: Set<(...args: unknown[]) => void> | undefined =
+                listeners.get(name);
+            if (bucket !== undefined) {
+                for (const cb of [...bucket]) {
+                    cb(...args);
+                }
+            }
+        };
+        const activeListenerCount = (): number => {
+            let count: number = 0;
+            for (const bucket of listeners.values()) {
+                count += bucket.size;
+            }
+            return count;
+        };
+        const layoutCallbacks: Array<() => void> = [];
+        const vaultOnSpy = vi.fn(
+            (name: string, cb: (...args: unknown[]) => void): EventRef => {
+                let bucket: Set<(...args: unknown[]) => void> | undefined =
+                    listeners.get(name);
+                if (bucket === undefined) {
+                    bucket = new Set<(...args: unknown[]) => void>();
+                    listeners.set(name, bucket);
+                }
+                bucket.add(cb);
+                return {
+                    off: (): void => {
+                        bucket?.delete(cb);
+                    }
+                } as unknown as EventRef;
+            }
+        );
+
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        (
+            app as unknown as {
+                vault: { on: typeof vaultOnSpy };
+                workspace: { onLayoutReady: (cb: () => void) => void };
+            }
+        ).vault.on = vaultOnSpy;
+        (
+            app as unknown as {
+                workspace: { onLayoutReady: (cb: () => void) => void };
+            }
+        ).workspace = {
+            onLayoutReady: (cb: () => void): void => {
+                layoutCallbacks.push(cb);
+            }
+        };
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            appPasswordSecret: DEFAULT_APP_PASSWORD_SECRET_ID,
+            enableRealtimeSync: true,
+            realtimeDebounceSeconds: 3,
+            remoteBaseDir: "ObsidianVault",
+            url: "https://cloud.example.com",
+            username: "alice"
+        });
+        vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const recordRunSpy = vi
+            .spyOn(SyncHistoryStore.prototype, "recordRun")
+            .mockResolvedValue([]);
+        const targetedSpy = vi
+            .spyOn(SyncEngine.prototype, "runTargetedSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [{ isDirectory: false, kind: "upload", path: "Notes/a.md", size: 5 }],
+                summary: { ...createEmptyRunSummary(), bytesUploaded: 5, uploaded: 1 },
+                timestamp: 1_700_000_000_000,
+                uploaded: 1
+            });
+
+        // 1. Before onLayoutReady fires, zero vault listeners are attached
+        await plugin.onload();
+        expect(vaultOnSpy).not.toHaveBeenCalled();
+        expect(activeListenerCount()).toBe(0);
+
+        // 2. Once onLayoutReady fires, create/modify/delete/rename listeners attach
+        layoutCallbacks[0]?.();
+        expect(vaultOnSpy).toHaveBeenCalledTimes(4);
+        expect(activeListenerCount()).toBe(4);
+
+        const fileA: MockTFile = new MockTFile();
+        fileA.path = "Notes/a.md";
+        const folderB: MockTFolder = new MockTFolder();
+        folderB.path = "Notes/Sub";
+        emitVaultEvent("modify", fileA as unknown as TAbstractFile);
+        emitVaultEvent("create", folderB as unknown as TAbstractFile);
+
+        await vi.advanceTimersByTimeAsync(2999);
+        expect(targetedSpy).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(targetedSpy).toHaveBeenCalledTimes(1);
+        const passedEvents: ReadonlyArray<QueuedVaultEvent> =
+            targetedSpy.mock.calls[0]?.[0] ?? [];
+        expect(passedEvents).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({ isDirectory: false, path: "Notes/a.md", type: "modify" }),
+                expect.objectContaining({ isDirectory: true, path: "Notes/Sub", type: "create" })
+            ])
+        );
+        // Quiet policy: zero Notice popups on routine success, history recorded as trigger: "auto"
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(recordRunSpy).toHaveBeenCalledTimes(1);
+        expect(recordRunSpy.mock.calls[0]?.[0]?.trigger).toBe("auto");
+        expect(recordRunSpy.mock.calls[0]?.[0]?.status).toBe("success");
+
+        // 3. Updating realtimeDebounceSeconds updates delay WITHOUT re-registering vault listeners
+        plugin.settings.realtimeDebounceSeconds = 1;
+        await plugin.saveSettings();
+        expect(vaultOnSpy).toHaveBeenCalledTimes(4);
+        expect(activeListenerCount()).toBe(4);
+
+        emitVaultEvent("modify", fileA as unknown as TAbstractFile);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(targetedSpy).toHaveBeenCalledTimes(2);
+
+        // 4. Partial error notifies user and marks status bar error
+        targetedSpy.mockResolvedValueOnce({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: ["Notes/a.md: 500"],
+            events: [{ isDirectory: false, kind: "error", message: "500", path: "Notes/a.md" }],
+            summary: { ...createEmptyRunSummary(), errors: 1 },
+            timestamp: 1_700_000_005_000,
+            uploaded: 0
+        });
+        emitVaultEvent("modify", fileA as unknown as TAbstractFile);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+        expect(notifySpy.mock.calls[0]?.[0]).toContain("error(s)");
+
+        // 5. Cancellation integrates with cancelActiveSync() and records cancelled run quietly
+        notifySpy.mockClear();
+        recordRunSpy.mockClear();
+        const capturedSignals: Array<AbortSignal | undefined> = [];
+        let resolveCancelled!: (res: SyncResult) => void;
+        targetedSpy.mockImplementationOnce(
+            (_events: ReadonlyArray<QueuedVaultEvent>, signal?: AbortSignal): Promise<SyncResult> => {
+                capturedSignals.push(signal);
+                return new Promise<SyncResult>((resolve) => {
+                    resolveCancelled = resolve;
+                });
+            }
+        );
+        const cancelRunPromise: Promise<SyncResult | null> = plugin.triggerTargetedSync([
+            { isDirectory: false, path: "Notes/a.md", timestamp: 1_700_000_010_000, type: "modify" }
+        ]);
+        expect(plugin.isSyncing).toBe(true);
+        plugin.cancelActiveSync();
+        expect(capturedSignals[0]?.aborted).toBe(true);
+        resolveCancelled({
+            cancelled: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: 1_700_000_010_000,
+            uploaded: 0
+        });
+        const cancelResult: SyncResult | null = await cancelRunPromise;
+        expect(cancelResult?.cancelled).toBe(true);
+        expect(recordRunSpy).toHaveBeenCalledTimes(1);
+        expect(recordRunSpy.mock.calls[0]?.[0]?.status).toBe("cancelled");
+        expect(recordRunSpy.mock.calls[0]?.[0]?.trigger).toBe("auto");
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        // 5b. Uncaught failure notifies user and records failed run with trigger: "auto"
+        notifySpy.mockClear();
+        recordRunSpy.mockClear();
+        const errorLogSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+        targetedSpy.mockRejectedValueOnce(new Error("Network offline"));
+        const failedResult: SyncResult | null = await plugin.triggerTargetedSync([
+            { isDirectory: false, path: "Notes/a.md", timestamp: 1_700_000_011_000, type: "modify" }
+        ]);
+        expect(failedResult).toBeNull();
+        expect(recordRunSpy).toHaveBeenCalledTimes(1);
+        expect(recordRunSpy.mock.calls[0]?.[0]?.status).toBe("failed");
+        expect(recordRunSpy.mock.calls[0]?.[0]?.trigger).toBe("auto");
+        expect(notifySpy).toHaveBeenCalledWith("Sync failed: Network offline");
+        errorLogSpy.mockRestore();
+
+        // 5c. Unconfigured state skips triggerTargetedSync silently with zero notices
+        notifySpy.mockClear();
+        const savedUrl: string = plugin.settings.url;
+        plugin.settings.url = "";
+        expect(
+            await plugin.triggerTargetedSync([
+                { isDirectory: false, path: "Notes/a.md", timestamp: 1_700_000_012_000, type: "modify" }
+            ])
+        ).toBeNull();
+        expect(notifySpy).not.toHaveBeenCalled();
+        plugin.settings.url = savedUrl;
+
+        // 6. Overflow falls back to triggerSync("auto")
+        const triggerSyncSpy = vi
+            .spyOn(plugin, "triggerSync")
+            .mockResolvedValue(null);
+        for (let i: number = 0; i <= MAX_PENDING_WATCHER_EVENTS; i += 1) {
+            const f: MockTFile = new MockTFile();
+            f.path = `Notes/bulk-${i}.md`;
+            emitVaultEvent("modify", f as unknown as TAbstractFile);
+        }
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(triggerSyncSpy).toHaveBeenCalledTimes(1);
+        expect(triggerSyncSpy).toHaveBeenCalledWith("auto");
+
+        // 7. Disabling enableRealtimeSync detaches all listeners and cancels pending timer
+        targetedSpy.mockClear();
+        emitVaultEvent("modify", fileA as unknown as TAbstractFile);
+        plugin.settings.enableRealtimeSync = false;
+        await plugin.saveSettings();
+        expect(activeListenerCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(targetedSpy).not.toHaveBeenCalled();
+
+        // 8. Re-enabling attaches listeners again; onunload detaches listeners and blocks late onLayoutReady
+        plugin.settings.enableRealtimeSync = true;
+        await plugin.saveSettings();
+        expect(activeListenerCount()).toBe(4);
+        plugin.onunload();
+        expect(activeListenerCount()).toBe(0);
+
+        // Late onLayoutReady after onunload must NOT re-attach listeners
+        const countBeforeLateReady: number = vaultOnSpy.mock.calls.length;
+        layoutCallbacks[0]?.();
+        expect(vaultOnSpy.mock.calls.length).toBe(countBeforeLateReady);
+        expect(activeListenerCount()).toBe(0);
+    });
+
+    it("wires rename/delete events and suppresses post-sync local mutation echoes from both triggerSync and triggerTargetedSync", async () => {
+        vi.useFakeTimers();
+        const listeners: Map<string, Set<(...args: unknown[]) => void>> = new Map<
+            string,
+            Set<(...args: unknown[]) => void>
+        >();
+        const emitVaultEvent = (name: string, ...args: unknown[]): void => {
+            const bucket: Set<(...args: unknown[]) => void> | undefined =
+                listeners.get(name);
+            if (bucket !== undefined) {
+                for (const cb of [...bucket]) {
+                    cb(...args);
+                }
+            }
+        };
+        const layoutCallbacks: Array<() => void> = [];
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        (
+            app as unknown as {
+                vault: {
+                    on: (
+                        name: string,
+                        cb: (...args: unknown[]) => void
+                    ) => EventRef;
+                };
+                workspace: { onLayoutReady: (cb: () => void) => void };
+            }
+        ).vault.on = (
+            name: string,
+            cb: (...args: unknown[]) => void
+        ): EventRef => {
+            let bucket: Set<(...args: unknown[]) => void> | undefined =
+                listeners.get(name);
+            if (bucket === undefined) {
+                bucket = new Set<(...args: unknown[]) => void>();
+                listeners.set(name, bucket);
+            }
+            bucket.add(cb);
+            return {
+                off: (): void => {
+                    bucket?.delete(cb);
+                }
+            } as unknown as EventRef;
+        };
+        (
+            app as unknown as {
+                workspace: { onLayoutReady: (cb: () => void) => void };
+            }
+        ).workspace = {
+            onLayoutReady: (cb: () => void): void => {
+                layoutCallbacks.push(cb);
+            }
+        };
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            appPasswordSecret: DEFAULT_APP_PASSWORD_SECRET_ID,
+            enableRealtimeSync: true,
+            realtimeDebounceSeconds: 1,
+            remoteBaseDir: "ObsidianVault",
+            url: "https://cloud.example.com",
+            username: "alice"
+        });
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+
+        // Full triggerSync invokes onLocalMutation when creating a local dir -> suppresses echo modify
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockImplementationOnce(async function (this: SyncEngine): Promise<SyncResult> {
+                await this.createLocalDirectory("SyncedFolder");
+                return {
+                    conflictsResolved: 0,
+                    deletedLocal: 0,
+                    deletedRemote: 0,
+                    downloaded: 0,
+                    errors: [],
+                    events: [],
+                    summary: createEmptyRunSummary(),
+                    timestamp: Date.now(),
+                    uploaded: 0
+                };
+            });
+        const targetedSpy = vi
+            .spyOn(SyncEngine.prototype, "runTargetedSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+
+        await plugin.onload();
+        layoutCallbacks[0]?.();
+
+        await plugin.triggerSync("manual");
+        expect(runSyncSpy).toHaveBeenCalledTimes(1);
+
+        // Echo event immediately after full sync on SyncedFolder is suppressed
+        const syncedFolder: MockTFolder = new MockTFolder();
+        syncedFolder.path = "SyncedFolder";
+        emitVaultEvent("create", syncedFolder as unknown as TAbstractFile);
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(targetedSpy).not.toHaveBeenCalled();
+
+        // Rename and delete events forward oldPath and directory flag cleanly
+        const movedFile: MockTFile = new MockTFile();
+        movedFile.path = "Notes/new.md";
+        const deletedFolder: MockTFolder = new MockTFolder();
+        deletedFolder.path = "OldFolder";
+        emitVaultEvent("rename", movedFile as unknown as TAbstractFile, "Notes/old.md");
+        emitVaultEvent("delete", deletedFolder as unknown as TAbstractFile);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(targetedSpy).toHaveBeenCalledTimes(1);
+        expect(targetedSpy.mock.calls[0]?.[0]).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    isDirectory: false,
+                    oldPath: "Notes/old.md",
+                    path: "Notes/new.md",
+                    type: "rename"
+                }),
+                expect.objectContaining({
+                    isDirectory: true,
+                    path: "OldFolder",
+                    type: "delete"
+                })
+            ])
+        );
+        plugin.onunload();
     });
 });

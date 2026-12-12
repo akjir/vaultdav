@@ -46,6 +46,15 @@ export interface ProgressReporter {
     reportProgress: (message: string) => void;
 }
 
+export interface QueuedVaultEvent {
+    hasLocalModification?: boolean;
+    isDirectory: boolean;
+    oldPath?: string;
+    path: string;
+    timestamp: number;
+    type: WatcherEventType;
+}
+
 export interface RemoteItem {
     etag: string;
     href: string;
@@ -185,12 +194,16 @@ export interface VaultDavSettings {
     chunkSizeMB: number;
     chunkingThresholdMB: number;
     conflictStrategy: ConflictStrategy;
+    enableRealtimeSync: boolean;
+    realtimeDebounceSeconds: number;
     remoteBaseDir: string;
     syncInterval: number;
     syncLogRetentionDays: number;
     url: string;
     username: string;
 }
+
+export type WatcherEventType = "create" | "delete" | "modify" | "rename";
 
 export interface WebDavClientConfig {
     appPassword: string;

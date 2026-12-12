@@ -1,4 +1,9 @@
-import type { RequestUrlParam, RequestUrlResponse, RequestUrlResponsePromise } from "obsidian";
+import type {
+    EventRef,
+    RequestUrlParam,
+    RequestUrlResponse,
+    RequestUrlResponsePromise
+} from "obsidian";
 
 interface DomElementOptions {
     cls?: string | string[];
@@ -140,6 +145,26 @@ export class Component {
         el.addEventListener(type, callback);
         this.register((): void => {
             el.removeEventListener(type, callback);
+        });
+    }
+
+    public registerEvent(eventRef: EventRef): void {
+        this.register((): void => {
+            const candidate: {
+                e?: { offref?: (ref: EventRef) => void };
+                off?: () => void;
+            } = eventRef as {
+                e?: { offref?: (ref: EventRef) => void };
+                off?: () => void;
+            };
+            if (typeof candidate.off === "function") {
+                candidate.off();
+            } else if (
+                candidate.e !== undefined &&
+                typeof candidate.e.offref === "function"
+            ) {
+                candidate.e.offref(eventRef);
+            }
         });
     }
 
@@ -346,7 +371,15 @@ export class PluginSettingTab {
         // Mock implementation.
     }
 
+    public refreshDomState(): void {
+        // Mock implementation.
+    }
+
     public setControlValue(_key: string, _value: unknown): void | Promise<void> {
+        // Mock implementation.
+    }
+
+    public update(): void {
         // Mock implementation.
     }
 }

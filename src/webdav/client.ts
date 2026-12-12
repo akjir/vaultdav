@@ -676,6 +676,11 @@ export class WebDavClient {
         if (status === 409) {
             return new Error(`WebDAV ${method} ${displayPath} failed (409 Conflict)`);
         }
+        if (status === 412) {
+            return new Error(
+                `WebDAV ${method} ${displayPath} failed (412 Precondition Failed)`
+            );
+        }
         if (status === 423) {
             return new Error(`WebDAV ${method} ${displayPath} failed (423 Locked)`);
         }
@@ -865,6 +870,72 @@ export class WebDavClient {
             this.settings.remoteBaseDir,
             normalizedDir
         );
+    }
+
+    public async moveItem(
+        sourcePath: string,
+        destinationPath: string,
+        isDirectory: boolean,
+        signal?: AbortSignal
+    ): Promise<boolean> {
+        util.throwIfAborted(signal);
+        const normalizedSource: string = this.resolveScopedPath(
+            sourcePath,
+            false,
+            "MOVE"
+        );
+        const normalizedDest: string = this.resolveScopedPath(
+            destinationPath,
+            false,
+            "MOVE"
+        );
+        if (normalizedSource === normalizedDest) {
+            throw new Error(
+                `WebDAV MOVE refused on identical paths: ${normalizedSource}`
+            );
+        }
+        if (
+            isDirectory &&
+            normalizedDest
+                .toLowerCase()
+                .startsWith(`${normalizedSource.toLowerCase()}/`)
+        ) {
+            throw new Error(
+                `WebDAV MOVE refused into descendant directory: ${normalizedSource} -> ${normalizedDest}`
+            );
+        }
+        const response: RequestUrlResponse = await this.requestWithRetry(
+            {
+                headers: {
+                    Destination: this.buildResourceUrl(
+                        normalizedDest,
+                        isDirectory
+                    ),
+                    Overwrite: "F"
+                },
+                method: "MOVE",
+                path: normalizedSource,
+                retryOnTimeout: false,
+                signal
+            },
+            isDirectory
+        );
+        util.throwIfAborted(signal);
+        if (
+            response.status === 200 ||
+            response.status === 201 ||
+            response.status === 204
+        ) {
+            return true;
+        }
+        if (
+            response.status === 404 ||
+            response.status === 409 ||
+            response.status === 412
+        ) {
+            return false;
+        }
+        throw this.formatStatusError("MOVE", normalizedSource, response.status);
     }
 
     public parseRetryAfterMs(

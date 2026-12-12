@@ -23,6 +23,7 @@ import { SyncStateStore } from "../src/sync/state";
 import {
     type LocalItem,
     type ProgressReporter,
+    type QueuedVaultEvent,
     type RemoteItem,
     type RemoteWalkOptions,
     type SyncAction,
@@ -333,6 +334,8 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkSizeMB: 10,
             chunkingThresholdMB: 90,
             conflictStrategy: "keep_both",
+            enableRealtimeSync: false,
+            realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -487,6 +490,8 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkSizeMB: 10,
             chunkingThresholdMB: 90,
             conflictStrategy: "newest_wins",
+            enableRealtimeSync: false,
+            realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -569,6 +574,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -650,6 +657,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -730,6 +739,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -785,6 +796,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -832,6 +845,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -867,6 +882,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -918,6 +935,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1044,6 +1063,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1190,6 +1211,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1268,6 +1291,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1461,6 +1486,8 @@ describe("SyncEngine delta calculation and execution", () => {
                     chunkSizeMB: 10,
                     chunkingThresholdMB: 90,
                     conflictStrategy: "keep_both",
+                    enableRealtimeSync: false,
+                    realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -1537,6 +1564,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1688,6 +1717,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 5000,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1788,6 +1819,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1949,6 +1982,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2090,6 +2125,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2289,6 +2326,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2428,6 +2467,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2557,6 +2598,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2669,6 +2712,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2865,6 +2910,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -3004,6 +3051,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "VaultB",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -3088,6 +3137,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -3303,6 +3354,8 @@ describe("SyncEngine delta calculation and execution", () => {
                     chunkSizeMB: 10,
                     chunkingThresholdMB: 90,
                     conflictStrategy: "keep_both",
+                    enableRealtimeSync: false,
+                    realtimeDebounceSeconds: 5,
                     remoteBaseDir: "vault",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -3342,6 +3395,8 @@ describe("SyncEngine delta calculation and execution", () => {
                     chunkSizeMB: 10,
                     chunkingThresholdMB: 90,
                     conflictStrategy: "keep_both",
+                    enableRealtimeSync: false,
+                    realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -3435,6 +3490,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -3835,6 +3892,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -4105,6 +4164,8 @@ describe("SyncEngine delta calculation and execution", () => {
                     chunkSizeMB: 10,
                     chunkingThresholdMB: 90,
                     conflictStrategy: "keep_both",
+                    enableRealtimeSync: false,
+                    realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -4198,6 +4259,8 @@ describe("SyncEngine delta calculation and execution", () => {
                     chunkSizeMB: 10,
                     chunkingThresholdMB: 90,
                     conflictStrategy: "keep_both",
+                    enableRealtimeSync: false,
+                    realtimeDebounceSeconds: 5,
                     remoteBaseDir: "VaultA",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -4409,6 +4472,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -4468,6 +4533,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "newest_wins",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -4681,6 +4748,8 @@ describe("SyncEngine delta calculation and execution", () => {
                     chunkSizeMB: 10,
                     chunkingThresholdMB: 90,
                     conflictStrategy: "keep_both",
+                    enableRealtimeSync: false,
+                    realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -4764,6 +4833,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -4829,6 +4900,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -4902,6 +4975,8 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkSizeMB: 10,
             chunkingThresholdMB: 90,
             conflictStrategy: "keep_both",
+            enableRealtimeSync: false,
+            realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -5129,6 +5204,8 @@ describe("SyncEngine delta calculation and execution", () => {
                 chunkSizeMB: 10,
                 chunkingThresholdMB: 90,
                 conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -5655,6 +5732,8 @@ describe("SyncEngine delta calculation and execution", () => {
             chunkSizeMB: 1,
             chunkingThresholdMB: 1,
             conflictStrategy: "keep_both",
+            enableRealtimeSync: false,
+            realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -6230,6 +6309,1038 @@ describe("SyncEngine delta calculation and execution", () => {
             loadAbortEngine.runSync(loadAbortController.signal)
         ).rejects.toThrow(SyncCancelledError);
         expect(walkSpy).not.toHaveBeenCalled();
+    });
+
+    it("invokes onLocalMutation on local directory creation, downloads, deletions, and conflict writes", async () => {
+        const t0: number = 1_728_928_000_000;
+        const files: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>([
+            ["Notes/conflict.md", new TextEncoder().encode("local-v").buffer],
+            ["Notes/to-delete.md", new TextEncoder().encode("del").buffer]
+        ]);
+        const dirs: Set<string> = new Set<string>(["Notes"]);
+        const mutations: string[] = [];
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                files.has(p) || dirs.has(p),
+            list: async (): Promise<ListedFiles> => ({ files: [], folders: [] }),
+            mkdir: async (p: string): Promise<void> => {
+                dirs.add(p);
+            },
+            read: async (): Promise<string> => "{}",
+            readBinary: async (p: string): Promise<ArrayBuffer> =>
+                files.get(p) ?? new ArrayBuffer(0),
+            remove: async (p: string): Promise<void> => {
+                files.delete(p);
+            },
+            rmdir: async (p: string): Promise<void> => {
+                dirs.delete(p);
+            },
+            stat: async (p: string): Promise<Stat | null> => {
+                if (dirs.has(p)) {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                const buf: ArrayBuffer | undefined = files.get(p);
+                if (buf !== undefined) {
+                    return {
+                        ctime: t0,
+                        mtime: t0,
+                        size: buf.byteLength,
+                        type: "file"
+                    };
+                }
+                return null;
+            },
+            write: async (): Promise<void> => undefined,
+            writeBinary: async (p: string, data: ArrayBuffer): Promise<void> => {
+                files.set(p, data);
+            }
+        };
+        const settings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: false,
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const engine: SyncEngine = new SyncEngine(
+            {
+                adapter: adapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {
+                downloadFileWithMetadata: async (): Promise<{
+                    content: ArrayBuffer;
+                    etag: string;
+                    mtime: number;
+                }> => ({
+                    content: new TextEncoder().encode("remote-v").buffer,
+                    etag: "etag-r",
+                    mtime: t0 + 2000
+                }),
+                uploadFile: async (
+                    path: string,
+                    content: ArrayBuffer,
+                    mtime: number
+                ): Promise<RemoteItem> =>
+                    makeRemote(path, mtime, content.byteLength, "etag-c")
+            } as unknown as WebDavClient,
+            stateStore,
+            settings,
+            null,
+            (mutatedPath: string): void => {
+                mutations.push(mutatedPath);
+            }
+        );
+
+        await engine.createLocalDirectory("NewDir/SubDir");
+        await engine.executeDownload(
+            "Notes/fresh.md",
+            new Map<string, RemoteItem>([
+                ["Notes/fresh.md", makeRemote("Notes/fresh.md", t0, 8, "etag-r")]
+            ]),
+            t0
+        );
+        await engine.deleteLocalItem("Notes/to-delete.md", false);
+        const outcome = await engine.executeConflict(
+            {
+                depth: 2,
+                isDirectory: false,
+                path: "Notes/conflict.md",
+                type: "conflict"
+            },
+            new Map<string, LocalItem>([
+                ["Notes/conflict.md", makeLocal("Notes/conflict.md", t0, 7)]
+            ]),
+            new Map<string, RemoteItem>([
+                [
+                    "Notes/conflict.md",
+                    makeRemote("Notes/conflict.md", t0 + 2000, 8, "etag-r")
+                ]
+            ]),
+            new Set<string>(["Notes/conflict.md"]),
+            t0
+        );
+
+        expect(mutations).toContain("NewDir");
+        expect(mutations).toContain("NewDir/SubDir");
+        expect(mutations).toContain("Notes/fresh.md");
+        expect(mutations).toContain("Notes/to-delete.md");
+        expect(outcome?.conflictCopyPath).toBeDefined();
+        expect(mutations).toContain(outcome?.conflictCopyPath);
+        expect(mutations).toContain("Notes/conflict.md");
+    });
+
+    it("executes runTargetedSync for uploads, deduplicated ancestor MKCOL, skips, downloads, conflicts, and folder ETag tainting", async () => {
+        const t0: number = 1_728_928_000_000;
+        const t1: number = 1_728_929_000_000;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+        const files: Map<string, { buf: ArrayBuffer; mtime: number }> = new Map([
+            [
+                "Deep/Sub/a.md",
+                { buf: new TextEncoder().encode("file-a").buffer, mtime: t1 }
+            ],
+            [
+                "Deep/Sub/b.md",
+                { buf: new TextEncoder().encode("file-b").buffer, mtime: t1 }
+            ],
+            [
+                "Synced/unchanged.md",
+                { buf: new TextEncoder().encode("same").buffer, mtime: t0 }
+            ],
+            [
+                "Synced/remote-newer.md",
+                { buf: new TextEncoder().encode("old").buffer, mtime: t0 }
+            ],
+            [
+                "Synced/tracked-conflict.md",
+                { buf: new TextEncoder().encode("local-edit").buffer, mtime: t1 }
+            ],
+            [
+                "Synced/untracked-equal.md",
+                { buf: new TextEncoder().encode("match").buffer, mtime: t0 }
+            ],
+            [
+                "Synced/untracked-diff.md",
+                { buf: new TextEncoder().encode("local-untracked").buffer, mtime: t1 }
+            ]
+        ]);
+        const dirs: Set<string> = new Set<string>([
+            "Deep",
+            "Deep/Sub",
+            "Synced"
+        ]);
+        const textFiles: Map<string, string> = new Map<string, string>([
+            [
+                TEST_STATE_PATH,
+                JSON.stringify({
+                    records: {
+                        Synced: makeState("Synced", t0, t0, 0, "dir-etag-1", true),
+                        "Synced/remote-newer.md": makeState(
+                            "Synced/remote-newer.md",
+                            t0,
+                            t0,
+                            3,
+                            "etag-old"
+                        ),
+                        "Synced/tracked-conflict.md": makeState(
+                            "Synced/tracked-conflict.md",
+                            t0,
+                            t0,
+                            4,
+                            "etag-base"
+                        ),
+                        "Synced/unchanged.md": makeState(
+                            "Synced/unchanged.md",
+                            t0,
+                            t0,
+                            4,
+                            "etag-same"
+                        )
+                    },
+                    remoteTarget: targetUrl,
+                    syncsSinceFullWalk: 3,
+                    version: 1
+                })
+            ]
+        ]);
+        const existingConflictSibling: string = util.getConflictPath(
+            "Synced/untracked-diff.md",
+            t1
+        );
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                textFiles.has(p) || files.has(p) || dirs.has(p),
+            list: async (dir: string): Promise<ListedFiles> => {
+                if (dir === "Synced") {
+                    return {
+                        files: [existingConflictSibling],
+                        folders: []
+                    };
+                }
+                return { files: [], folders: [] };
+            },
+            mkdir: async (p: string): Promise<void> => {
+                dirs.add(p);
+            },
+            read: async (p: string): Promise<string> => textFiles.get(p) ?? "{}",
+            readBinary: async (p: string): Promise<ArrayBuffer> =>
+                files.get(p)?.buf ?? new ArrayBuffer(0),
+            stat: async (p: string): Promise<Stat | null> => {
+                if (dirs.has(p)) {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                const entry = files.get(p);
+                if (entry !== undefined) {
+                    return {
+                        ctime: entry.mtime,
+                        mtime: entry.mtime,
+                        size: entry.buf.byteLength,
+                        type: "file"
+                    };
+                }
+                return null;
+            },
+            write: async (p: string, data: string): Promise<void> => {
+                textFiles.set(p, data);
+            },
+            writeBinary: async (p: string, data: ArrayBuffer): Promise<void> => {
+                files.set(p, { buf: data, mtime: t1 });
+            }
+        };
+
+        const mkcolCalls: string[] = [];
+        const uploadedPaths: string[] = [];
+        const downloadedPaths: string[] = [];
+        const remoteMap: Map<string, RemoteItem> = new Map<string, RemoteItem>([
+            [
+                "Synced/unchanged.md",
+                makeRemote("Synced/unchanged.md", t0, 4, "etag-same")
+            ],
+            [
+                "Synced/remote-newer.md",
+                makeRemote("Synced/remote-newer.md", t1, 10, "etag-new")
+            ],
+            [
+                "Synced/tracked-conflict.md",
+                makeRemote("Synced/tracked-conflict.md", t1, 11, "etag-remote-edit")
+            ],
+            [
+                "Synced/untracked-equal.md",
+                makeRemote("Synced/untracked-equal.md", t0, 5, "etag-eq")
+            ],
+            [
+                "Synced/untracked-diff.md",
+                makeRemote("Synced/untracked-diff.md", t1, 12, "etag-remote-diff")
+            ]
+        ]);
+        const mutations: string[] = [];
+        const settings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: true,
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const engine: SyncEngine = new SyncEngine(
+            {
+                adapter: adapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {
+                createDirectory: async (path: string): Promise<void> => {
+                    mkcolCalls.push(path);
+                },
+                downloadFileWithMetadata: async (
+                    path: string
+                ): Promise<{
+                    content: ArrayBuffer;
+                    etag: string;
+                    mtime: number;
+                }> => {
+                    downloadedPaths.push(path);
+                    return {
+                        content: new TextEncoder().encode(`remote-${path}`).buffer,
+                        etag: remoteMap.get(path)?.etag ?? "etag-dl",
+                        mtime: t1
+                    };
+                },
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string => targetUrl,
+                statRemote: async (path: string): Promise<RemoteItem | null> =>
+                    remoteMap.get(path) ?? null,
+                uploadFile: async (
+                    path: string,
+                    content: ArrayBuffer,
+                    mtime: number
+                ): Promise<RemoteItem> => {
+                    uploadedPaths.push(path);
+                    return makeRemote(path, mtime, content.byteLength, `etag-up-${path}`);
+                }
+            } as unknown as WebDavClient,
+            stateStore,
+            settings,
+            null,
+            (mutatedPath: string): void => {
+                mutations.push(mutatedPath);
+            }
+        );
+
+        const nowSpy = vi.spyOn(Date, "now").mockReturnValue(t1);
+        try {
+            const batch: QueuedVaultEvent[] = [
+                { isDirectory: false, path: "Deep/Sub/a.md", timestamp: t1, type: "create" },
+                { isDirectory: false, path: "Deep/Sub/b.md", timestamp: t1, type: "create" },
+                { isDirectory: false, path: "Synced/unchanged.md", timestamp: t1, type: "modify" },
+                { isDirectory: false, path: "Synced/remote-newer.md", timestamp: t1, type: "modify" },
+                { isDirectory: false, path: "Synced/tracked-conflict.md", timestamp: t1, type: "modify" },
+                { isDirectory: false, path: "Synced/untracked-equal.md", timestamp: t1, type: "create" },
+                { isDirectory: false, path: "Synced/untracked-diff.md", timestamp: t1, type: "create" }
+            ];
+            const res: SyncResult = await engine.runTargetedSync(batch);
+            expect(res.errors).toEqual([]);
+            expect(res.uploaded).toBe(2);
+            expect(res.downloaded).toBe(1);
+            expect(res.conflictsResolved).toBe(2);
+            expect(res.summary.dirsCreatedRemote).toBe(2);
+            // Concurrent ancestor MKCOL calls for Deep and Deep/Sub happen exactly once each
+            expect(mkcolCalls.filter((p: string) => p === "Deep")).toHaveLength(1);
+            expect(mkcolCalls.filter((p: string) => p === "Deep/Sub")).toHaveLength(1);
+            expect(uploadedPaths).toContain("Deep/Sub/a.md");
+            expect(uploadedPaths).toContain("Deep/Sub/b.md");
+            expect(uploadedPaths).not.toContain("Synced/unchanged.md");
+            expect(downloadedPaths).toContain("Synced/remote-newer.md");
+
+            // Untracked metadata-equal refreshed state without uploading/downloading
+            expect(stateStore.getRecord("Synced/untracked-equal.md")?.etag).toBe("etag-eq");
+            // Sibling conflict copy avoided colliding with existingConflictSibling
+            const untrackedConflictEvent = res.events.find(
+                (evt: SyncLogEvent) =>
+                    evt.kind === "conflict" && evt.path === "Synced/untracked-diff.md"
+            );
+            expect(untrackedConflictEvent?.conflictCopyPath).toBeDefined();
+            expect(untrackedConflictEvent?.conflictCopyPath).not.toBe(
+                existingConflictSibling
+            );
+            // Folder ETag on Synced was tainted (cleared to "") after conflict upload
+            expect(stateStore.getRecord("Synced")?.etag).toBe("");
+            // syncsSinceFullWalk must remain untouched
+            expect(stateStore.getSyncsSinceFullWalk()).toBe(3);
+            // onLocalMutation fired for downloaded and conflict-written files
+            expect(mutations).toContain("Synced/remote-newer.md");
+            expect(mutations).toContain("Synced/tracked-conflict.md");
+        } finally {
+            nowSpy.mockRestore();
+        }
+    });
+
+    it("protects deletes, non-empty remote directories, type mismatches, and resets on remoteTarget drift in runTargetedSync", async () => {
+        const t0: number = 1_728_928_000_000;
+        const t1: number = 1_728_929_000_000;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+        const localFiles: Set<string> = new Set<string>(["still-here.md", "type-flip.md"]);
+        const textFiles: Map<string, string> = new Map<string, string>([
+            [
+                TEST_STATE_PATH,
+                JSON.stringify({
+                    records: {
+                        "DirNonEmpty": makeState("DirNonEmpty", t0, t0, 0, "etag-d1", true),
+                        "DirPruneHasChild": makeState("DirPruneHasChild", t0, t0, 0, "etag-d2", true),
+                        "DirPruneHasChild/child.md": makeState("DirPruneHasChild/child.md", t0, t0, 5, "etag-c"),
+                        "deleted-clean.md": makeState("deleted-clean.md", t0, t0, 5, "etag-1"),
+                        "deleted-remote-mod.md": makeState("deleted-remote-mod.md", t0, t0, 5, "etag-old"),
+                        "still-here.md": makeState("still-here.md", t0, t0, 5, "etag-keep")
+                    },
+                    remoteTarget: targetUrl,
+                    syncsSinceFullWalk: 4,
+                    version: 1
+                })
+            ]
+        ]);
+        const downloadedFiles: string[] = [];
+        const deletedRemoteCalls: Array<{ isDir: boolean; path: string }> = [];
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                textFiles.has(p) || localFiles.has(p),
+            mkdir: async (): Promise<void> => undefined,
+            read: async (p: string): Promise<string> => textFiles.get(p) ?? "{}",
+            stat: async (p: string): Promise<Stat | null> =>
+                localFiles.has(p)
+                    ? { ctime: t1, mtime: t1, size: 10, type: "file" }
+                    : null,
+            write: async (p: string, data: string): Promise<void> => {
+                textFiles.set(p, data);
+            },
+            writeBinary: async (p: string): Promise<void> => {
+                localFiles.add(p);
+            }
+        };
+        const settings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: true,
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const engine: SyncEngine = new SyncEngine(
+            {
+                adapter: adapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {
+                deleteItem: async (path: string, isDir: boolean): Promise<void> => {
+                    deletedRemoteCalls.push({ isDir, path });
+                    if (path === "DirNonEmpty") {
+                        throw new Error("ENOTEMPTY: Remote directory not empty: DirNonEmpty");
+                    }
+                },
+                downloadFileWithMetadata: async (path: string) => {
+                    downloadedFiles.push(path);
+                    return {
+                        content: new TextEncoder().encode("remote-edited").buffer,
+                        etag: "etag-remote-edited",
+                        mtime: t1
+                    };
+                },
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string => targetUrl,
+                statRemote: async (path: string): Promise<RemoteItem | null> => {
+                    if (path === "deleted-clean.md") {
+                        return makeRemote(path, t0, 5, "etag-1");
+                    }
+                    if (path === "deleted-remote-mod.md") {
+                        return makeRemote(path, t1, 13, "etag-remote-edited");
+                    }
+                    if (path === "DirNonEmpty") {
+                        return makeRemote(path, t0, 0, "etag-d1", true);
+                    }
+                    if (path === "type-flip.md") {
+                        return makeRemote(path, t0, 0, "etag-dir", true);
+                    }
+                    return null;
+                }
+            } as unknown as WebDavClient,
+            stateStore,
+            settings
+        );
+
+        const res: SyncResult = await engine.runTargetedSync([
+            { isDirectory: false, path: "still-here.md", timestamp: t1, type: "delete" },
+            { isDirectory: false, path: "untracked.md", timestamp: t1, type: "delete" },
+            { isDirectory: false, path: "deleted-clean.md", timestamp: t1, type: "delete" },
+            { isDirectory: false, path: "deleted-remote-mod.md", timestamp: t1, type: "delete" },
+            { isDirectory: true, path: "DirNonEmpty", timestamp: t1, type: "delete" },
+            { isDirectory: true, path: "DirPruneHasChild", timestamp: t1, type: "delete" },
+            { isDirectory: false, path: "type-flip.md", timestamp: t1, type: "modify" }
+        ]);
+
+        expect(res.deletedRemote).toBe(1);
+        expect(res.downloaded).toBe(1);
+        expect(downloadedFiles).toEqual(["deleted-remote-mod.md"]);
+        expect(deletedRemoteCalls).toEqual([
+            { isDir: false, path: "deleted-clean.md" },
+            { isDir: true, path: "DirNonEmpty" }
+        ]);
+        expect(res.errors).toHaveLength(1);
+        expect(res.errors[0]).toContain("ENOTEMPTY");
+        expect(res.summary.warnings).toBe(1);
+        expect(stateStore.getRecord("deleted-clean.md")).toBeUndefined();
+        // DirPruneHasChild retained because tracked child remains
+        expect(stateStore.getRecord("DirPruneHasChild")).toBeDefined();
+
+        // Remote target drift resets state before processing events, preventing stale remote deletes
+        const driftDeleteSpy = vi.fn();
+        const driftStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const driftEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: adapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {
+                deleteItem: driftDeleteSpy,
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string =>
+                    "https://new-server.example.com/remote.php/dav/files/alice/Vault",
+                statRemote: async (): Promise<RemoteItem | null> =>
+                    makeRemote("still-here.md", t0, 5, "etag-keep")
+            } as unknown as WebDavClient,
+            driftStore,
+            settings
+        );
+        localFiles.delete("still-here.md");
+        const driftRes: SyncResult = await driftEngine.runTargetedSync([
+            { isDirectory: false, path: "still-here.md", timestamp: t1, type: "delete" }
+        ]);
+        expect(driftDeleteSpy).not.toHaveBeenCalled();
+        expect(driftRes.summary.warnings).toBe(1);
+        expect(driftStore.getRemoteTarget()).toBe(
+            "https://new-server.example.com/remote.php/dav/files/alice/Vault"
+        );
+        expect(driftStore.getSyncsSinceFullWalk()).toBeUndefined();
+    });
+
+    it("handles atomic MOVE, directory prefix migration, safe rename fallbacks, case-only renames, and AbortSignal cancellation", async () => {
+        const t0: number = 1_728_928_000_000;
+        const t1: number = 1_728_929_000_000;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+        const files: Map<string, { buf: ArrayBuffer; mtime: number }> = new Map([
+            ["NewDir/child.md", { buf: new TextEncoder().encode("c1").buffer, mtime: t0 }],
+            ["NewDir/edited.md", { buf: new TextEncoder().encode("c2-mod").buffer, mtime: t1 }],
+            ["Archive/moved.md", { buf: new TextEncoder().encode("orig").buffer, mtime: t0 }],
+            ["fallback-new.md", { buf: new TextEncoder().encode("local-new").buffer, mtime: t1 }],
+            ["CaseNote.md", { buf: new TextEncoder().encode("case-edit").buffer, mtime: t1 }]
+        ]);
+        const dirs: Set<string> = new Set<string>(["NewDir", "Archive"]);
+        const textFiles: Map<string, string> = new Map<string, string>([
+            [
+                TEST_STATE_PATH,
+                JSON.stringify({
+                    records: {
+                        OldDir: makeState("OldDir", t0, t0, 0, "etag-olddir", true),
+                        "OldDir/child.md": makeState("OldDir/child.md", t0, t0, 2, "etag-c1"),
+                        "OldDir/edited.md": makeState("OldDir/edited.md", t0, t0, 2, "etag-c2"),
+                        "casenote.md": makeState("casenote.md", t0, t0, 4, "etag-case"),
+                        "fallback-old.md": makeState("fallback-old.md", t0, t0, 4, "etag-fb"),
+                        "orig.md": makeState("orig.md", t0, t0, 4, "etag-orig")
+                    },
+                    remoteTarget: targetUrl,
+                    version: 1
+                })
+            ]
+        ]);
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                textFiles.has(p) || files.has(p) || dirs.has(p),
+            mkdir: async (p: string): Promise<void> => {
+                dirs.add(p);
+            },
+            read: async (p: string): Promise<string> => textFiles.get(p) ?? "{}",
+            readBinary: async (p: string): Promise<ArrayBuffer> =>
+                files.get(p)?.buf ?? new ArrayBuffer(0),
+            stat: async (p: string): Promise<Stat | null> => {
+                if (dirs.has(p)) {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                const entry = files.get(p);
+                return entry !== undefined
+                    ? {
+                          ctime: entry.mtime,
+                          mtime: entry.mtime,
+                          size: entry.buf.byteLength,
+                          type: "file"
+                      }
+                    : null;
+            },
+            write: async (p: string, data: string): Promise<void> => {
+                textFiles.set(p, data);
+            },
+            writeBinary: async (p: string, data: ArrayBuffer): Promise<void> => {
+                files.set(p, { buf: data, mtime: t1 });
+            }
+        };
+        const moveCalls: Array<{ dest: string; isDir: boolean; src: string }> = [];
+        const deleteCalls: string[] = [];
+        const uploadCalls: string[] = [];
+        const downloadCalls: string[] = [];
+        const settings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: true,
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const engine: SyncEngine = new SyncEngine(
+            {
+                adapter: adapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {
+                createDirectory: async (): Promise<void> => undefined,
+                deleteItem: async (path: string): Promise<void> => {
+                    deleteCalls.push(path);
+                },
+                downloadFileWithMetadata: async (path: string) => {
+                    downloadCalls.push(path);
+                    return {
+                        content: new TextEncoder().encode("remote-saved").buffer,
+                        etag: "etag-remote-saved",
+                        mtime: t1
+                    };
+                },
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string => targetUrl,
+                moveItem: async (
+                    src: string,
+                    dest: string,
+                    isDir: boolean
+                ): Promise<boolean> => {
+                    moveCalls.push({ dest, isDir, src });
+                    return true;
+                },
+                statRemote: async (path: string): Promise<RemoteItem | null> => {
+                    if (path === "OldDir") {
+                        return makeRemote("OldDir", t0, 0, "etag-olddir", true);
+                    }
+                    if (path === "NewDir/edited.md") {
+                        return makeRemote("NewDir/edited.md", t0, 2, "etag-c2");
+                    }
+                    if (path === "orig.md") {
+                        return makeRemote("orig.md", t0, 4, "etag-orig");
+                    }
+                    if (path === "Archive/moved.md") {
+                        return moveCalls.some((c) => c.dest === "Archive/moved.md")
+                            ? makeRemote("Archive/moved.md", t0, 4, "etag-moved")
+                            : null;
+                    }
+                    if (path === "fallback-old.md") {
+                        // Remotely modified -> MOVE unsafe -> fallback uploads new and downloads old!
+                        return makeRemote("fallback-old.md", t1, 12, "etag-remote-saved");
+                    }
+                    if (path === "casenote.md") {
+                        return makeRemote("casenote.md", t0, 4, "etag-case");
+                    }
+                    return null;
+                },
+                uploadFile: async (
+                    path: string,
+                    content: ArrayBuffer,
+                    mtime: number
+                ): Promise<RemoteItem> => {
+                    uploadCalls.push(path);
+                    return makeRemote(path, mtime, content.byteLength, `etag-up-${path}`);
+                }
+            } as unknown as WebDavClient,
+            stateStore,
+            settings
+        );
+
+        const res: SyncResult = await engine.runTargetedSync([
+            {
+                isDirectory: true,
+                oldPath: "OldDir",
+                path: "NewDir",
+                timestamp: t1,
+                type: "rename"
+            },
+            {
+                isDirectory: false,
+                oldPath: "OldDir/child.md",
+                path: "NewDir/child.md",
+                timestamp: t1,
+                type: "rename"
+            },
+            {
+                hasLocalModification: true,
+                isDirectory: false,
+                oldPath: "OldDir/edited.md",
+                path: "NewDir/edited.md",
+                timestamp: t1,
+                type: "rename"
+            },
+            {
+                isDirectory: false,
+                oldPath: "orig.md",
+                path: "Archive/moved.md",
+                timestamp: t1,
+                type: "rename"
+            },
+            {
+                isDirectory: false,
+                oldPath: "fallback-old.md",
+                path: "fallback-new.md",
+                timestamp: t1,
+                type: "rename"
+            },
+            {
+                hasLocalModification: true,
+                isDirectory: false,
+                oldPath: "casenote.md",
+                path: "CaseNote.md",
+                timestamp: t1,
+                type: "rename"
+            }
+        ]);
+
+        expect(res.errors).toEqual([]);
+        // Directory MOVE happened once; child rename was deduplicated; modified child was uploaded
+        expect(moveCalls).toEqual([
+            { dest: "NewDir", isDir: true, src: "OldDir" },
+            { dest: "Archive/moved.md", isDir: false, src: "orig.md" }
+        ]);
+        expect(stateStore.getRecord("OldDir")).toBeUndefined();
+        expect(stateStore.getRecord("NewDir")?.isDirectory).toBe(true);
+        expect(stateStore.getRecord("NewDir/child.md")?.etag).toBe("etag-c1");
+        expect(stateStore.getRecord("Archive/moved.md")?.etag).toBe("etag-moved");
+        expect(uploadCalls).toContain("NewDir/edited.md");
+        expect(uploadCalls).toContain("fallback-new.md");
+        expect(uploadCalls).toContain("CaseNote.md");
+        // fallback-old.md was remotely modified so it was downloaded instead of deleted
+        expect(downloadCalls).toEqual(["fallback-old.md"]);
+        // Case-only fallback rename NEVER self-deletes
+        expect(deleteCalls).not.toContain("casenote.md");
+        expect(deleteCalls).not.toContain("CaseNote.md");
+
+        // Post-MOVE cancellation commits stateStore move before returning cancelled: true
+        const cancelController: AbortController = new AbortController();
+        const cancelStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        textFiles.set(
+            TEST_STATE_PATH,
+            JSON.stringify({
+                records: {
+                    "post-move-old.md": makeState("post-move-old.md", t0, t0, 4, "etag-pm")
+                },
+                remoteTarget: targetUrl,
+                version: 1
+            })
+        );
+        files.set("post-move-new.md", {
+            buf: new TextEncoder().encode("data").buffer,
+            mtime: t0
+        });
+        const cancelEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: adapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string => targetUrl,
+                moveItem: async (): Promise<boolean> => true,
+                statRemote: async (path: string): Promise<RemoteItem | null> => {
+                    if (path === "post-move-old.md") {
+                        return makeRemote("post-move-old.md", t0, 4, "etag-pm");
+                    }
+                    if (path === "post-move-new.md" && !cancelController.signal.aborted) {
+                        // First probe before MOVE -> null; second probe after MOVE -> abort!
+                        if (postMoveProbeCount === 0) {
+                            postMoveProbeCount += 1;
+                            return null;
+                        }
+                        cancelController.abort();
+                        throw new SyncCancelledError();
+                    }
+                    return null;
+                }
+            } as unknown as WebDavClient,
+            cancelStore,
+            settings
+        );
+        let postMoveProbeCount: number = 0;
+        const cancelRes: SyncResult = await cancelEngine.runTargetedSync(
+            [
+                {
+                    isDirectory: false,
+                    oldPath: "post-move-old.md",
+                    path: "post-move-new.md",
+                    timestamp: t1,
+                    type: "rename"
+                }
+            ],
+            cancelController.signal
+        );
+        expect(cancelRes.cancelled).toBe(true);
+        expect(cancelStore.getRecord("post-move-old.md")).toBeUndefined();
+        expect(cancelStore.getRecord("post-move-new.md")?.etag).toBe("etag-pm");
+    });
+
+    it("enforces 4-phase directory ordering, fallback directory rename deletes, empty/pre-aborted early returns, and Stat numeric clamping in runTargetedSync", async () => {
+        const t0: number = 1_728_928_000_000;
+        const t1: number = 1_728_929_000_000;
+        const targetUrl: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+        const operationLog: string[] = [];
+        const files: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>([
+            ["NewParent/Sub/item.md", new TextEncoder().encode("item").buffer],
+            ["nan-stat.md", new TextEncoder().encode("abc").buffer]
+        ]);
+        const dirs: Set<string> = new Set<string>([
+            "NewParent",
+            "NewParent/Sub",
+            "MovedDest"
+        ]);
+        const textFiles: Map<string, string> = new Map<string, string>([
+            [
+                TEST_STATE_PATH,
+                JSON.stringify({
+                    records: {
+                        MovedSrc: makeState("MovedSrc", t0, t0, 0, "etag-ms", true),
+                        "MovedSrc/f.md": makeState("MovedSrc/f.md", t0, t0, 2, "etag-mf"),
+                        "OldTree": makeState("OldTree", t0, t0, 0, "etag-ot", true),
+                        "OldTree/Nested": makeState("OldTree/Nested", t0, t0, 0, "etag-on", true),
+                        "OldTree/Nested/gone.md": makeState("OldTree/Nested/gone.md", t0, t0, 3, "etag-og"),
+                        "vanished-old.md": makeState("vanished-old.md", t0, t0, 3, "etag-vo")
+                    },
+                    remoteTarget: targetUrl,
+                    version: 1
+                })
+            ]
+        ]);
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                textFiles.has(p) || files.has(p) || dirs.has(p),
+            mkdir: async (p: string): Promise<void> => {
+                dirs.add(p);
+            },
+            read: async (p: string): Promise<string> => textFiles.get(p) ?? "{}",
+            readBinary: async (p: string): Promise<ArrayBuffer> =>
+                files.get(p) ?? new ArrayBuffer(0),
+            stat: async (p: string): Promise<Stat | null> => {
+                if (dirs.has(p)) {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                if (p === "nan-stat.md") {
+                    return {
+                        ctime: Number.NaN,
+                        mtime: Number.NaN,
+                        size: Number.NaN,
+                        type: "file"
+                    };
+                }
+                const buf: ArrayBuffer | undefined = files.get(p);
+                return buf !== undefined
+                    ? {
+                          ctime: t1,
+                          mtime: t1,
+                          size: buf.byteLength,
+                          type: "file"
+                      }
+                    : null;
+            },
+            write: async (p: string, data: string): Promise<void> => {
+                textFiles.set(p, data);
+            }
+        };
+        const settings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "newest_wins",
+            enableRealtimeSync: true,
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const engine: SyncEngine = new SyncEngine(
+            {
+                adapter: adapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {
+                createDirectory: async (path: string): Promise<void> => {
+                    operationLog.push(`mkcol:${path}`);
+                },
+                deleteItem: async (path: string, isDir: boolean): Promise<void> => {
+                    operationLog.push(`delete:${isDir ? "dir" : "file"}:${path}`);
+                },
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string => targetUrl,
+                moveItem: async (src: string, dest: string): Promise<boolean> => {
+                    operationLog.push(`move:${src}->${dest}`);
+                    // Force fallback for directory rename MovedSrc -> MovedDest
+                    return false;
+                },
+                statRemote: async (
+                    path: string,
+                    isDir: boolean
+                ): Promise<RemoteItem | null> => {
+                    if (
+                        path === "MovedSrc" ||
+                        path === "OldTree" ||
+                        path === "OldTree/Nested"
+                    ) {
+                        return makeRemote(path, t0, 0, "etag-dir", true);
+                    }
+                    if (path === "OldTree/Nested/gone.md") {
+                        return makeRemote(path, t0, 3, "etag-og", false);
+                    }
+                    if (path === "vanished-old.md") {
+                        return makeRemote(path, t0, 3, "etag-vo", false);
+                    }
+                    if (isDir) {
+                        return null;
+                    }
+                    return null;
+                },
+                uploadFile: async (
+                    path: string,
+                    content: ArrayBuffer,
+                    mtime: number
+                ): Promise<RemoteItem> => {
+                    operationLog.push(`upload:${path}`);
+                    return makeRemote(path, mtime, content.byteLength, `etag-${path}`);
+                }
+            } as unknown as WebDavClient,
+            stateStore,
+            settings
+        );
+
+        // Empty batch returns immediately with zero operations
+        const emptyRes: SyncResult = await engine.runTargetedSync([]);
+        expect(emptyRes.uploaded).toBe(0);
+        expect(emptyRes.cancelled).toBeUndefined();
+        expect(operationLog).toHaveLength(0);
+
+        // Pre-aborted signal returns cancelled immediately
+        const preAbort: AbortController = new AbortController();
+        preAbort.abort();
+        const abortedRes: SyncResult = await engine.runTargetedSync(
+            [{ isDirectory: false, path: "nan-stat.md", timestamp: t1, type: "create" }],
+            preAbort.signal
+        );
+        expect(abortedRes.cancelled).toBe(true);
+        expect(operationLog).toHaveLength(0);
+
+        // Full 4-phase batch (intentionally supplied out of order)
+        const res: SyncResult = await engine.runTargetedSync([
+            { isDirectory: true, path: "OldTree", timestamp: t1, type: "delete" },
+            { isDirectory: true, path: "OldTree/Nested", timestamp: t1, type: "delete" },
+            { isDirectory: false, path: "OldTree/Nested/gone.md", timestamp: t1, type: "delete" },
+            { isDirectory: true, path: "NewParent/Sub", timestamp: t1, type: "create" },
+            { isDirectory: true, path: "NewParent", timestamp: t1, type: "create" },
+            {
+                isDirectory: true,
+                oldPath: "MovedSrc",
+                path: "MovedDest",
+                timestamp: t1,
+                type: "rename"
+            },
+            { isDirectory: false, path: "NewParent/Sub/item.md", timestamp: t1, type: "create" },
+            { isDirectory: false, path: "nan-stat.md", timestamp: t1, type: "create" },
+            {
+                isDirectory: false,
+                oldPath: "vanished-old.md",
+                path: "vanished-new.md",
+                timestamp: t1,
+                type: "rename"
+            }
+        ]);
+
+        expect(res.errors).toEqual([]);
+        // Phase 1: NewParent created before NewParent/Sub
+        expect(operationLog.indexOf("mkcol:NewParent")).toBeLessThan(
+            operationLog.indexOf("mkcol:NewParent/Sub")
+        );
+        // Phase 1 fallback dir rename created MovedDest and queued MovedSrc for Phase 4
+        expect(operationLog).toContain("move:MovedSrc->MovedDest");
+        expect(operationLog).toContain("mkcol:MovedDest");
+        // Phase 2 files ran before Phase 3/4 deletes; vanished-new.md missing locally triggered delete on vanished-old.md
+        expect(operationLog).toContain("upload:NewParent/Sub/item.md");
+        expect(operationLog).toContain("upload:nan-stat.md");
+        expect(operationLog).toContain("delete:file:vanished-old.md");
+        expect(operationLog).toContain("delete:file:OldTree/Nested/gone.md");
+        // Phase 4: deepest-first directory deletion (OldTree/Nested before OldTree, and fallback MovedSrc deleted in Phase 4)
+        expect(operationLog.indexOf("delete:file:OldTree/Nested/gone.md")).toBeLessThan(
+            operationLog.indexOf("delete:dir:OldTree/Nested")
+        );
+        expect(operationLog.indexOf("delete:dir:OldTree/Nested")).toBeLessThan(
+            operationLog.indexOf("delete:dir:OldTree")
+        );
+        expect(operationLog).toContain("delete:dir:MovedSrc");
+        // NaN Stat was clamped safely (no NaN persisted in stateStore)
+        expect(Number.isFinite(stateStore.getRecord("nan-stat.md")?.localMtime)).toBe(true);
+        expect(Number.isFinite(stateStore.getRecord("nan-stat.md")?.size)).toBe(true);
     });
 });
 
