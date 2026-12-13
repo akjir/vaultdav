@@ -9,7 +9,7 @@ This directory serves as the collaborative feature roadmap and specification hub
 | ID | Title | Date | Status | Specification |
 | :--- | :--- | :--- | :--- | :--- |
 | `007` | Client-Side End-to-End Encryption | `2026-10-15` | `Draft` | [007-client-side-e2ee.md](007-client-side-e2ee.md) |
-| `020` | Per-Device Maximum File Size Filter | `2026-12-13` | `Draft` | [020-per-device-max-file-size.md](020-per-device-max-file-size.md) |
+| `020` | Per-Device Maximum File Size Filter | `2026-12-13` | `Approved` | [020-per-device-max-file-size.md](020-per-device-max-file-size.md) |
 | `021` | Resolve Active Conflict Copies from Sync Log | `2026-12-13` | `Draft` | [021-sync-log-conflict-resolution.md](021-sync-log-conflict-resolution.md) |
 | `022` | Dry-Run Sync Preview Modal | `2026-12-13` | `Draft` | [022-dry-run-sync-preview.md](022-dry-run-sync-preview.md) |
 | `023` | Sync Direction Modes and State Recovery Commands | `2026-12-13` | `Draft` | [023-sync-direction-and-recovery-tools.md](023-sync-direction-and-recovery-tools.md) |
