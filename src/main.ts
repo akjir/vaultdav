@@ -2,7 +2,9 @@ import {
     Component,
     Plugin,
     type SecretStorage,
+    type Stat,
     type TAbstractFile,
+    TFile,
     TFolder,
     type WorkspaceLeaf
 } from "obsidian";
@@ -44,6 +46,7 @@ import { createEmptyRunSummary, SyncHistoryStore } from "./sync/history";
 import { SyncStateStore } from "./sync/state";
 import { VaultWatcher } from "./sync/watcher";
 import {
+    type ActiveConflictItem,
     type AutoSyncEligibility,
     type CompiledIgnoreRule,
     type ConflictModalContext,
@@ -65,9 +68,39 @@ import {
 } from "./types";
 import { resolveConflictModal } from "./ui/conflict_modal";
 import { confirmMassDeletionModal } from "./ui/safety_modal";
-import { SYNC_LOG_VIEW_TYPE, SyncLogView } from "./ui/sync_log_view";
+import {
+    collectActiveConflicts,
+    SYNC_LOG_VIEW_TYPE,
+    SyncLogView
+} from "./ui/sync_log_view";
 import { util } from "./utilities";
 import { WebDavClient } from "./webdav/client";
+
+interface ActiveConflictAttemptResult {
+    needsRefresh: boolean;
+    outcome: ActiveConflictResolutionOutcome;
+}
+
+type ActiveConflictReadResult =
+    | {
+          conflictContent: ArrayBuffer;
+          conflictStat: Stat;
+          localContent: ArrayBuffer;
+          ok: true;
+          originalStat: Stat | null;
+      }
+    | {
+          attempt: ActiveConflictAttemptResult;
+          ok: false;
+      };
+
+type ActiveConflictResolutionOutcome =
+    | "aborted"
+    | "cancelled"
+    | "error"
+    | "missing"
+    | "resolved"
+    | "skipped";
 
 type AutoConfigFailureState =
     | "missing_app_password"
@@ -104,7 +137,27 @@ function hasVisibleSyncChanges(result: SyncResult): boolean {
     );
 }
 
+function isFolderLikeAbstractFile(candidate: TAbstractFile): boolean {
+    return (
+        candidate instanceof TFolder ||
+        ("children" in candidate &&
+            Array.isArray((candidate as { children?: unknown }).children)) ||
+        typeof (candidate as { isRoot?: unknown }).isRoot === "function"
+    );
+}
+
+function isSignalAborted(signal: AbortSignal | undefined): boolean {
+    return signal?.aborted === true;
+}
+
+function normalizeConflictMtime(mtime: number | undefined): number {
+    return mtime !== undefined && Number.isFinite(mtime) && mtime > 0
+        ? Math.floor(mtime)
+        : 0;
+}
+
 export default class VaultDavPlugin extends Plugin implements ProgressReporter {
+    private activeConflictAbortController: AbortController | null = null;
     private activeSyncAbortController: AbortController | null = null;
     private activeSyncInterval: number = 0;
     private activeSyncOnReconnect: boolean = false;
@@ -115,6 +168,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private isAutoSyncPaused: boolean = false;
     private isCheckingAutoSyncEligibility: boolean = false;
     private isLayoutReady: boolean = false;
+    private isResolvingConflict: boolean = false;
     public isSyncing: boolean = false;
     private isUnloaded: boolean = false;
     private lastAutoConfigFailureState: AutoConfigFailureState | null = null;
@@ -134,6 +188,125 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private statusBarItem: HTMLElement | null = null;
     private syncIntervalId: number | null = null;
 
+    private abortActiveConflictResolution(): void {
+        if (this.activeConflictAbortController !== null) {
+            const controller: AbortController =
+                this.activeConflictAbortController;
+            this.activeConflictAbortController = null;
+            if (!controller.signal.aborted) {
+                controller.abort();
+            }
+        }
+        this.isResolvingConflict = false;
+    }
+
+    private async applyActiveConflictDecision(
+        decision: ConflictResolutionDecision,
+        normalizedOriginal: string,
+        normalizedConflict: string,
+        conflictContent: ArrayBuffer,
+        configDir: string,
+        signal: AbortSignal,
+        notifyOnResolve: boolean
+    ): Promise<ActiveConflictAttemptResult> {
+        if (isSignalAborted(signal) || this.isUnloaded) {
+            return { needsRefresh: false, outcome: "aborted" };
+        }
+        let contentToWrite: ArrayBuffer | null = null;
+        switch (decision.choice) {
+            case "keep_both":
+                return { needsRefresh: false, outcome: "cancelled" };
+            case "keep_local":
+                break;
+            case "keep_remote":
+                contentToWrite = conflictContent;
+                break;
+            case "merge":
+                if (
+                    !(decision.mergedContent instanceof ArrayBuffer) ||
+                    decision.mergedContent.byteLength > util.MAX_FILE_SIZE_BYTES
+                ) {
+                    log.warn(
+                        "Conflict merge content is invalid or exceeds maximum size."
+                    );
+                    log.notify("Failed to apply conflict resolution.");
+                    return { needsRefresh: false, outcome: "error" };
+                }
+                contentToWrite = decision.mergedContent;
+                break;
+            default: {
+                const exhaustive: never = decision.choice;
+                return exhaustive;
+            }
+        }
+
+        if (contentToWrite !== null) {
+            try {
+                const targetStat: Stat | null =
+                    typeof this.app.vault.adapter.stat === "function"
+                        ? ((await this.app.vault.adapter.stat(
+                              normalizedOriginal
+                          )) ?? null)
+                        : null;
+                if (isSignalAborted(signal) || this.isUnloaded) {
+                    return { needsRefresh: false, outcome: "aborted" };
+                }
+                if (targetStat !== null && targetStat.type !== "file") {
+                    throw new Error(
+                        `Conflict target is not a file: ${normalizedOriginal}`
+                    );
+                }
+                await this.app.vault.adapter.writeBinary(
+                    normalizedOriginal,
+                    contentToWrite
+                );
+            } catch (err: unknown) {
+                if (isSignalAborted(signal) || this.isUnloaded) {
+                    return { needsRefresh: false, outcome: "aborted" };
+                }
+                log.warn("Failed to apply conflict resolution:", err);
+                log.notify("Failed to apply conflict resolution.");
+                return { needsRefresh: true, outcome: "error" };
+            }
+            if (isSignalAborted(signal) || this.isUnloaded) {
+                return { needsRefresh: false, outcome: "aborted" };
+            }
+        }
+
+        try {
+            await this.trashResolvedConflictCopy(
+                normalizedConflict,
+                configDir,
+                signal
+            );
+        } catch (err: unknown) {
+            if (isSignalAborted(signal) || this.isUnloaded) {
+                return { needsRefresh: false, outcome: "aborted" };
+            }
+            if (contentToWrite !== null) {
+                log.warn(
+                    "Updated original file, but could not remove conflict copy:",
+                    err
+                );
+                log.notify(
+                    "Updated original file, but could not remove the conflict copy."
+                );
+            } else {
+                log.warn("Failed to apply conflict resolution:", err);
+                log.notify("Failed to apply conflict resolution.");
+            }
+            return { needsRefresh: true, outcome: "error" };
+        }
+        if (isSignalAborted(signal) || this.isUnloaded) {
+            return { needsRefresh: false, outcome: "aborted" };
+        }
+
+        if (notifyOnResolve) {
+            log.notify("Conflict resolved.");
+        }
+        return { needsRefresh: true, outcome: "resolved" };
+    }
+
     private async awaitAutoSyncEligibility(
         skipLogPrefix: string
     ): Promise<boolean> {
@@ -148,6 +321,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             if (
                 this.isUnloaded ||
                 this.isSyncing ||
+                this.isResolvingConflict ||
                 this.lifecycleVersion !== probeVersion
             ) {
                 return false;
@@ -651,6 +825,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         );
     }
 
+    public isResolvingConflictState(): boolean {
+        return this.isResolvingConflict;
+    }
+
     public async loadSettings(): Promise<void> {
         const loadVersion: number = this.lifecycleVersion;
         const loaded: unknown = await this.loadData();
@@ -872,9 +1050,11 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.lifecycleVersion += 1;
         const loadVersion: number = this.lifecycleVersion;
         this.isUnloaded = false;
+        this.activeConflictAbortController = null;
         this.isAutoSyncPaused = false;
         this.isCheckingAutoSyncEligibility = false;
         this.isLayoutReady = false;
+        this.isResolvingConflict = false;
         this.lastAutoConfigFailureState = null;
         this.clearLifecycleTriggers();
         await this.loadSettings();
@@ -957,6 +1137,14 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             name: "Pause or resume automatic sync"
         });
 
+        this.addCommand({
+            callback: () => {
+                void this.resolveActiveConflicts();
+            },
+            id: "resolve-active-conflicts",
+            name: "Resolve active conflicts"
+        });
+
         this.addSettingTab(new VaultDavSettingTab(this.app, this));
         this.configureAutoSync();
         if (
@@ -982,6 +1170,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.isLayoutReady = false;
         this.lastAutoConfigFailureState = null;
         this.cancelActiveSync();
+        this.abortActiveConflictResolution();
         this.clearAutoSyncTimer();
         this.clearRealtimeSync();
         this.clearLifecycleTriggers();
@@ -1072,6 +1261,125 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         );
         this.saveSettingsPromise = nextPromise.catch(() => undefined);
         return nextPromise;
+    }
+
+    private async readActiveConflictPair(
+        normalizedOriginal: string,
+        normalizedConflict: string,
+        signal: AbortSignal
+    ): Promise<ActiveConflictReadResult> {
+        try {
+            const conflictStat: Stat | null =
+                (await this.app.vault.adapter.stat(normalizedConflict)) ?? null;
+            if (isSignalAborted(signal) || this.isUnloaded) {
+                return {
+                    attempt: { needsRefresh: false, outcome: "aborted" },
+                    ok: false
+                };
+            }
+            const originalStat: Stat | null =
+                (await this.app.vault.adapter.stat(normalizedOriginal)) ?? null;
+            if (isSignalAborted(signal) || this.isUnloaded) {
+                return {
+                    attempt: { needsRefresh: false, outcome: "aborted" },
+                    ok: false
+                };
+            }
+            if (conflictStat === null) {
+                log.notify("Conflict copy no longer exists.");
+                return {
+                    attempt: { needsRefresh: true, outcome: "missing" },
+                    ok: false
+                };
+            }
+            if (
+                conflictStat.type !== "file" ||
+                (originalStat !== null && originalStat.type !== "file")
+            ) {
+                log.notify("Conflict target must be a file.");
+                return {
+                    attempt: { needsRefresh: false, outcome: "skipped" },
+                    ok: false
+                };
+            }
+            const hasInvalidConflictSize: boolean =
+                !Number.isFinite(conflictStat.size) || conflictStat.size < 0;
+            const hasInvalidOriginalSize: boolean =
+                originalStat !== null &&
+                (!Number.isFinite(originalStat.size) || originalStat.size < 0);
+            if (hasInvalidConflictSize || hasInvalidOriginalSize) {
+                log.notify("Failed to read conflict files.");
+                return {
+                    attempt: { needsRefresh: false, outcome: "error" },
+                    ok: false
+                };
+            }
+            if (
+                conflictStat.size > util.MAX_FILE_SIZE_BYTES ||
+                (originalStat !== null &&
+                    originalStat.size > util.MAX_FILE_SIZE_BYTES)
+            ) {
+                log.notify(
+                    "Conflict file exceeds the 50 MB resolution limit."
+                );
+                return {
+                    attempt: { needsRefresh: false, outcome: "skipped" },
+                    ok: false
+                };
+            }
+            const conflictContent: ArrayBuffer =
+                await this.app.vault.adapter.readBinary(normalizedConflict);
+            if (isSignalAborted(signal) || this.isUnloaded) {
+                return {
+                    attempt: { needsRefresh: false, outcome: "aborted" },
+                    ok: false
+                };
+            }
+            const localContent: ArrayBuffer =
+                originalStat !== null
+                    ? await this.app.vault.adapter.readBinary(
+                          normalizedOriginal
+                      )
+                    : new ArrayBuffer(0);
+            if (isSignalAborted(signal) || this.isUnloaded) {
+                return {
+                    attempt: { needsRefresh: false, outcome: "aborted" },
+                    ok: false
+                };
+            }
+            if (
+                localContent.byteLength > util.MAX_FILE_SIZE_BYTES ||
+                conflictContent.byteLength > util.MAX_FILE_SIZE_BYTES
+            ) {
+                log.notify(
+                    "Conflict file exceeds the 50 MB resolution limit."
+                );
+                return {
+                    attempt: { needsRefresh: false, outcome: "skipped" },
+                    ok: false
+                };
+            }
+            return {
+                conflictContent,
+                conflictStat,
+                localContent,
+                ok: true,
+                originalStat
+            };
+        } catch (err: unknown) {
+            if (isSignalAborted(signal) || this.isUnloaded) {
+                return {
+                    attempt: { needsRefresh: false, outcome: "aborted" },
+                    ok: false
+                };
+            }
+            log.warn("Failed to read conflict files:", err);
+            log.notify("Failed to read conflict files.");
+            return {
+                attempt: { needsRefresh: false, outcome: "error" },
+                ok: false
+            };
+        }
     }
 
     private async recordSyncRunSafely(run: SyncRunRecord): Promise<void> {
@@ -1191,6 +1499,237 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 leaf.view.resetForHistoryClear();
             }
         }
+    }
+
+    public async resolveActiveConflict(
+        item: ActiveConflictItem
+    ): Promise<boolean> {
+        if (this.isUnloaded) {
+            return false;
+        }
+        if (this.isSyncing) {
+            log.notify(
+                "Wait for synchronization to finish before resolving conflicts."
+            );
+            return false;
+        }
+        if (this.isResolvingConflict) {
+            log.notify("Conflict resolution is already in progress.");
+            return false;
+        }
+
+        this.isResolvingConflict = true;
+        this.refreshSyncLogViews(true);
+        let needsFullRefresh: boolean = false;
+        try {
+            const attempt: ActiveConflictAttemptResult =
+                await this.resolveActiveConflictItem(item, true);
+            needsFullRefresh = attempt.needsRefresh;
+            return attempt.outcome === "resolved";
+        } finally {
+            this.isResolvingConflict = false;
+            if (!this.isUnloaded) {
+                this.refreshSyncLogViews(!needsFullRefresh);
+            }
+        }
+    }
+
+    private async resolveActiveConflictItem(
+        item: ActiveConflictItem,
+        notifyOnResolve: boolean
+    ): Promise<ActiveConflictAttemptResult> {
+        if (this.isUnloaded) {
+            return { needsRefresh: false, outcome: "aborted" };
+        }
+        if (this.isSyncing) {
+            log.notify(
+                "Wait for synchronization to finish before resolving conflicts."
+            );
+            return { needsRefresh: false, outcome: "skipped" };
+        }
+
+        const controller: AbortController = new AbortController();
+        this.activeConflictAbortController = controller;
+        try {
+            const configDir: string = this.app.vault.configDir;
+            const normalizedOriginal: string =
+                typeof item.originalPath === "string"
+                    ? util.normalizeVaultPath(item.originalPath)
+                    : "";
+            const normalizedConflict: string =
+                typeof item.conflictPath === "string"
+                    ? util.normalizeVaultPath(item.conflictPath)
+                    : "";
+            const parsed: { originalPath: string; timestampUtc: string } | null =
+                normalizedConflict !== ""
+                    ? util.parseConflictCopyPath(normalizedConflict)
+                    : null;
+            if (
+                normalizedOriginal === "" ||
+                normalizedConflict === "" ||
+                normalizedOriginal === normalizedConflict ||
+                util.isExcludedPath(normalizedOriginal, configDir) ||
+                util.isExcludedPath(normalizedConflict, configDir) ||
+                parsed === null ||
+                parsed.originalPath !== normalizedOriginal
+            ) {
+                log.notify(
+                    "Cannot resolve conflict for an invalid or excluded file path."
+                );
+                return { needsRefresh: false, outcome: "skipped" };
+            }
+
+            const loaded: ActiveConflictReadResult =
+                await this.readActiveConflictPair(
+                    normalizedOriginal,
+                    normalizedConflict,
+                    controller.signal
+                );
+            if (!loaded.ok) {
+                return loaded.attempt;
+            }
+
+            const context: ConflictModalContext = {
+                keepBothLabel: "Cancel",
+                keepLocalLabel:
+                    loaded.originalStat !== null
+                        ? "Keep original"
+                        : "Delete conflict copy",
+                keepRemoteLabel: "Keep conflict copy",
+                localContent: loaded.localContent,
+                localLabel:
+                    loaded.originalStat !== null
+                        ? "Original file"
+                        : "Original file (missing)",
+                localMtime: normalizeConflictMtime(loaded.originalStat?.mtime),
+                localSize: loaded.localContent.byteLength,
+                path: normalizedOriginal,
+                remoteContent: loaded.conflictContent,
+                remoteLabel: "Conflict copy",
+                remoteMtime: normalizeConflictMtime(loaded.conflictStat.mtime),
+                remoteSize: loaded.conflictContent.byteLength,
+                title: "Resolve conflict"
+            };
+            const decision: ConflictResolutionDecision =
+                await resolveConflictModal(
+                    this.app,
+                    context,
+                    controller.signal
+                );
+            if (isSignalAborted(controller.signal) || this.isUnloaded) {
+                return { needsRefresh: false, outcome: "aborted" };
+            }
+
+            return await this.applyActiveConflictDecision(
+                decision,
+                normalizedOriginal,
+                normalizedConflict,
+                loaded.conflictContent,
+                configDir,
+                controller.signal,
+                notifyOnResolve
+            );
+        } finally {
+            if (this.activeConflictAbortController === controller) {
+                this.activeConflictAbortController = null;
+            }
+        }
+    }
+
+    public async resolveActiveConflicts(): Promise<void> {
+        if (this.isUnloaded) {
+            return;
+        }
+        if (this.isSyncing) {
+            log.notify(
+                "Wait for synchronization to finish before resolving conflicts."
+            );
+            return;
+        }
+        if (this.isResolvingConflict) {
+            log.notify("Conflict resolution is already in progress.");
+            return;
+        }
+
+        const conflicts: ActiveConflictItem[] =
+            typeof this.app.vault.getFiles === "function"
+                ? collectActiveConflicts(
+                      this.app.vault.getFiles(),
+                      this.app.vault.configDir
+                  )
+                : [];
+        if (conflicts.length === 0) {
+            log.notify("No active conflict copies found.");
+            return;
+        }
+
+        this.isResolvingConflict = true;
+        this.refreshSyncLogViews(true);
+        let needsFullRefresh: boolean = false;
+        let resolvedCount: number = 0;
+        try {
+            for (const item of conflicts) {
+                if (this.isUnloaded || this.isSyncing) {
+                    break;
+                }
+                const attempt: ActiveConflictAttemptResult =
+                    await this.resolveActiveConflictItem(item, false);
+                if (attempt.needsRefresh) {
+                    needsFullRefresh = true;
+                }
+                if (attempt.outcome === "resolved") {
+                    resolvedCount += 1;
+                } else if (
+                    attempt.outcome === "cancelled" ||
+                    attempt.outcome === "aborted"
+                ) {
+                    break;
+                }
+            }
+        } finally {
+            this.isResolvingConflict = false;
+            if (!this.isUnloaded) {
+                this.refreshSyncLogViews(!needsFullRefresh);
+                if (resolvedCount > 0) {
+                    log.notify(
+                        `Resolved ${resolvedCount} ${resolvedCount === 1 ? "conflict copy" : "conflict copies"}.`
+                    );
+                }
+            }
+        }
+    }
+
+    private resolveIndexedConflictFile(
+        normalizedPath: string,
+        configDir: string
+    ): TFile | null {
+        if (
+            typeof this.app.fileManager?.trashFile !== "function" ||
+            typeof this.app.vault.getAbstractFileByPath !== "function"
+        ) {
+            return null;
+        }
+        const candidate: TAbstractFile | null =
+            this.app.vault.getAbstractFileByPath(normalizedPath);
+        if (candidate === null) {
+            return null;
+        }
+        if (isFolderLikeAbstractFile(candidate)) {
+            throw new Error(
+                `Conflict copy delete refused because target is a directory: ${normalizedPath}`
+            );
+        }
+        if (!(candidate instanceof TFile)) {
+            return null;
+        }
+        const candidatePath: string = util.normalizeVaultPath(candidate.path);
+        if (
+            candidatePath !== normalizedPath ||
+            util.isExcludedPath(candidatePath, configDir)
+        ) {
+            return null;
+        }
+        return candidate;
     }
 
     private resolveMigrationSecretId(
@@ -1390,6 +1929,55 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         }
     }
 
+    private async trashResolvedConflictCopy(
+        normalizedPath: string,
+        configDir: string,
+        signal?: AbortSignal
+    ): Promise<void> {
+        const safePath: string = util.normalizeVaultPath(normalizedPath);
+        if (
+            safePath === "" ||
+            safePath !== normalizedPath ||
+            util.isExcludedPath(safePath, configDir)
+        ) {
+            throw new Error(
+                `Conflict copy delete refused on invalid or excluded path: ${normalizedPath}`
+            );
+        }
+        const exists: boolean = await this.app.vault.adapter.exists(safePath);
+        if (!exists || this.isUnloaded || isSignalAborted(signal)) {
+            return;
+        }
+        if (typeof this.app.vault.adapter.stat === "function") {
+            const targetStat: Stat | null =
+                (await this.app.vault.adapter.stat(safePath)) ?? null;
+            if (this.isUnloaded || isSignalAborted(signal)) {
+                return;
+            }
+            if (targetStat !== null && targetStat.type === "folder") {
+                throw new Error(
+                    `Conflict copy delete refused because target is a directory: ${safePath}`
+                );
+            }
+        }
+        const indexedFile: TFile | null = this.resolveIndexedConflictFile(
+            safePath,
+            configDir
+        );
+        if (
+            indexedFile !== null &&
+            typeof this.app.fileManager?.trashFile === "function"
+        ) {
+            await this.app.fileManager.trashFile(indexedFile);
+            return;
+        }
+        if (typeof this.app.vault.adapter.trashLocal === "function") {
+            await this.app.vault.adapter.trashLocal(safePath);
+            return;
+        }
+        await this.app.vault.adapter.remove(safePath);
+    }
+
     public async triggerSync(
         trigger: SyncRunTrigger = "manual"
     ): Promise<SyncResult | null> {
@@ -1404,6 +1992,16 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 return null;
             }
             log.notify("Synchronization is already in progress.");
+            return null;
+        }
+        if (this.isResolvingConflict) {
+            if (trigger === "auto") {
+                log.debug(
+                    "Skipping auto-sync: conflict resolution is in progress."
+                );
+                return null;
+            }
+            log.notify("Finish resolving conflicts before syncing.");
             return null;
         }
         if (trigger === "auto") {
@@ -1426,6 +2024,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                     !allowed ||
                     this.isUnloaded ||
                     this.isSyncing ||
+                    this.isResolvingConflict ||
                     this.isAutoSyncPaused
                 ) {
                     return null;
@@ -1718,7 +2317,8 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.isUnloaded ||
             !this.settings.enableRealtimeSync ||
             events.length === 0 ||
-            this.isSyncing
+            this.isSyncing ||
+            this.isResolvingConflict
         ) {
             return null;
         }
@@ -1741,6 +2341,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 !allowed ||
                 this.isUnloaded ||
                 this.isSyncing ||
+                this.isResolvingConflict ||
                 this.isAutoSyncPaused ||
                 !this.settings.enableRealtimeSync
             ) {

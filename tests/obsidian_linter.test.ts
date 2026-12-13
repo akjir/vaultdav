@@ -36,8 +36,14 @@ const BARE_TIMER_CALL_REGEX: RegExp =
     /(?:^|[^.\w])(?:setTimeout|clearTimeout|setInterval|clearInterval)\s*\(/;
 const CLICK_LISTENER_VAR_REGEX: RegExp =
     /\b([A-Za-z_$][A-Za-z0-9_$]*)\.addEventListener\(\s*["']click["']/g;
+const CONFLICT_MODAL_CONTEXT_LABEL_EXPR_REGEX: RegExp =
+    /\b(?:keepBothLabel|keepLocalLabel|keepRemoteLabel|localLabel|remoteLabel|title)\s*:\s*([^,}]+)/g;
+const CONFLICT_MODAL_DEFAULT_LABEL_REGEX: RegExp =
+    /\bconst\s+DEFAULT_(?:KEEP_BOTH_LABEL|KEEP_LOCAL_LABEL|KEEP_REMOTE_LABEL|LOCAL_LABEL|REMOTE_LABEL|TITLE)\s*:\s*string\s*=\s*["']([^"']+)["']/g;
 const CONTROL_CHAR_REGEX_LITERAL: RegExp =
     /\/[^\n/]*(?:\\x(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])|\\u00(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])|\\c[A-Za-z])[^\n/]*\//;
+const CREATE_BUTTON_TEXT_EXPR_REGEX: RegExp =
+    /\.createEl\(\s*["']button["']\s*,\s*\{[^{}]*\btext\s*:\s*([^,}]+)/g;
 const CREATE_INPUT_EL_REGEX: RegExp =
     /\.createEl\(\s*["'](?:input|textarea)["']/g;
 const CREATE_LABEL_EL_REGEX: RegExp = /\.createEl\(\s*["']label["']/g;
@@ -77,6 +83,7 @@ const NON_ALPHA_STRIP_REGEX: RegExp = /^[^A-Za-z]+|[^A-Za-z]+$/g;
 const ONUNLOAD_BLOCK_REGEX: RegExp = /onunload\s*\([^)]*\)[^{]*\{([\s\S]*?)\n {4}\}/;
 const PLACEHOLDER_SKIP_REGEX: RegExp = /^(https?:\/\/|\d+$|x+-x+)/i;
 const PROBLEMATIC_HEADING_REGEX: RegExp = /\b(vaultdav|settings?|general|options?)\b/i;
+const QUOTED_STRING_LITERAL_REGEX: RegExp = /["']([^"']+)["']/g;
 const REPORT_PROGRESS_REGEX: RegExp =
     /\.reportProgress\(\s*["']([^"']+)["']\s*\)/g;
 const SET_BUTTON_TEXT_REGEX: RegExp = /\.setButtonText\(\s*["']([^"']+)["']\s*\)/g;
@@ -782,6 +789,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             }
         }
         expect(commandIds).toContain("toggle-pause-auto-sync");
+        expect(commandIds).toContain("resolve-active-conflicts");
     });
 
     it("prohibits explicit any types and suppression directives in src/", () => {
@@ -827,6 +835,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             ADD_COMMAND_NAME_REGEX,
             ADD_OPTION_LABEL_REGEX,
             ADD_RIBBON_ICON_REGEX,
+            CONFLICT_MODAL_DEFAULT_LABEL_REGEX,
             LOG_NOTIFY_REGEX,
             REPORT_PROGRESS_REGEX,
             SET_BUTTON_TEXT_REGEX,
@@ -837,6 +846,10 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             SETTING_DEF_DESC_REGEX,
             SETTING_DEF_HEADING_REGEX,
             SETTING_DEF_NAME_REGEX
+        ];
+        const uiExpressionRegexes: ReadonlyArray<RegExp> = [
+            CONFLICT_MODAL_CONTEXT_LABEL_EXPR_REGEX,
+            CREATE_BUTTON_TEXT_EXPR_REGEX
         ];
         const extractedLiterals: string[] = [];
         for (const file of sourceFiles) {
@@ -851,6 +864,29 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                         `${file.relativePath} contains non-Sentence-case UI literal: "${literal}"`
                     ).toBe(true);
                     match = regex.exec(file.content);
+                }
+            }
+            for (const exprRegex of uiExpressionRegexes) {
+                exprRegex.lastIndex = 0;
+                let exprMatch: RegExpExecArray | null = exprRegex.exec(
+                    file.content
+                );
+                while (exprMatch !== null) {
+                    const expression: string = exprMatch[1] ?? "";
+                    QUOTED_STRING_LITERAL_REGEX.lastIndex = 0;
+                    let literalMatch: RegExpExecArray | null =
+                        QUOTED_STRING_LITERAL_REGEX.exec(expression);
+                    while (literalMatch !== null) {
+                        const literal: string = literalMatch[1] ?? "";
+                        extractedLiterals.push(literal);
+                        expect(
+                            isSentenceCase(literal),
+                            `${file.relativePath} contains non-Sentence-case UI literal: "${literal}"`
+                        ).toBe(true);
+                        literalMatch =
+                            QUOTED_STRING_LITERAL_REGEX.exec(expression);
+                    }
+                    exprMatch = exprRegex.exec(file.content);
                 }
             }
             SET_PLACEHOLDER_REGEX.lastIndex = 0;
@@ -945,10 +981,46 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain("Cancel");
         expect(extractedLiterals).toContain("Delete files");
         expect(extractedLiterals).toContain("Resolve conflict");
+        expect(extractedLiterals).toContain("Local version");
+        expect(extractedLiterals).toContain("Remote version");
         expect(extractedLiterals).toContain("Keep local");
         expect(extractedLiterals).toContain("Keep remote");
         expect(extractedLiterals).toContain("Keep both");
         expect(extractedLiterals).toContain("Save merged");
+        expect(extractedLiterals).toContain("Compare and resolve");
+        expect(extractedLiterals).toContain("Resolve active conflicts");
+        expect(extractedLiterals).toContain("Original file");
+        expect(extractedLiterals).toContain("Original file (missing)");
+        expect(extractedLiterals).toContain("Conflict copy");
+        expect(extractedLiterals).toContain("Keep original");
+        expect(extractedLiterals).toContain("Delete conflict copy");
+        expect(extractedLiterals).toContain("Keep conflict copy");
+        expect(extractedLiterals).toContain(
+            "Finish resolving conflicts before syncing."
+        );
+        expect(extractedLiterals).toContain(
+            "Wait for synchronization to finish before resolving conflicts."
+        );
+        expect(extractedLiterals).toContain(
+            "Conflict resolution is already in progress."
+        );
+        expect(extractedLiterals).toContain(
+            "Cannot resolve conflict for an invalid or excluded file path."
+        );
+        expect(extractedLiterals).toContain("Failed to read conflict files.");
+        expect(extractedLiterals).toContain("Conflict copy no longer exists.");
+        expect(extractedLiterals).toContain("Conflict target must be a file.");
+        expect(extractedLiterals).toContain(
+            "Conflict file exceeds the 50 MB resolution limit."
+        );
+        expect(extractedLiterals).toContain(
+            "Failed to apply conflict resolution."
+        );
+        expect(extractedLiterals).toContain(
+            "Updated original file, but could not remove the conflict copy."
+        );
+        expect(extractedLiterals).toContain("Conflict resolved.");
+        expect(extractedLiterals).toContain("No active conflict copies found.");
         expect(extractedLiterals).toContain(
             "Resolution mode for concurrent edits (keep both, newest wins, or visual diff)."
         );

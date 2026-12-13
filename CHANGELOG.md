@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Add direct visual diff and merge resolution for existing conflict copies from the sync log pane and the command palette.
 - Add a device-local maximum file size limit to skip oversized files non-destructively across full and real-time synchronization with bounded sync log warnings.
 - Add a session-scoped pause toggle in the command palette and sync log toolbar to temporarily suspend scheduled, lifecycle, and real-time syncs while keeping manual sync available and showing a clickable desktop status bar indicator.
 - Add opt-in automatic sync triggers on vault startup, app resume with configurable cooldown, and network reconnection.

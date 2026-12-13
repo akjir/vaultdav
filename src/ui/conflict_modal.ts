@@ -12,6 +12,12 @@ import type {
 } from "../types";
 import { util } from "../utilities";
 
+const DEFAULT_KEEP_BOTH_LABEL: string = "Keep both";
+const DEFAULT_KEEP_LOCAL_LABEL: string = "Keep local";
+const DEFAULT_KEEP_REMOTE_LABEL: string = "Keep remote";
+const DEFAULT_LOCAL_LABEL: string = "Local version";
+const DEFAULT_REMOTE_LABEL: string = "Remote version";
+const DEFAULT_TITLE: string = "Resolve conflict";
 const DIFF_LINE_CLASSES: Readonly<Record<DiffLineType, string>> = Object.freeze(
     {
         add: "is-add",
@@ -93,6 +99,14 @@ export function resolveConflictModal(
     );
 }
 
+function resolveLabel(value: string | undefined, fallback: string): string {
+    if (typeof value !== "string") {
+        return fallback;
+    }
+    const trimmed: string = value.trim();
+    return trimmed !== "" ? trimmed : fallback;
+}
+
 export class ConflictResolutionModal extends Modal {
     private abortHandler: (() => void) | null = null;
     private readonly context: ConflictModalContext;
@@ -142,7 +156,7 @@ export class ConflictResolutionModal extends Modal {
             this.signal.addEventListener("abort", handleAbort, { once: true });
         }
 
-        this.setTitle("Resolve conflict");
+        this.setTitle(resolveLabel(this.context.title, DEFAULT_TITLE));
         this.contentEl.empty();
         this.modalEl.addClass("vaultdav-conflict-modal-shell");
         this.contentEl.addClass("vaultdav-conflict-modal");
@@ -193,23 +207,44 @@ export class ConflictResolutionModal extends Modal {
         const actionsSetting: Setting = new Setting(this.contentEl);
         actionsSetting.settingEl.classList.add("vaultdav-conflict-actions");
         actionsSetting.addButton((button) =>
-            button.setButtonText("Keep local").onClick((): void => {
-                this.settle({ choice: "keep_local" });
-                this.close();
-            })
+            button
+                .setButtonText(
+                    resolveLabel(
+                        this.context.keepLocalLabel,
+                        DEFAULT_KEEP_LOCAL_LABEL
+                    )
+                )
+                .onClick((): void => {
+                    this.settle({ choice: "keep_local" });
+                    this.close();
+                })
         );
         actionsSetting.addButton((button) =>
-            button.setButtonText("Keep remote").onClick((): void => {
-                this.settle({ choice: "keep_remote" });
-                this.close();
-            })
+            button
+                .setButtonText(
+                    resolveLabel(
+                        this.context.keepRemoteLabel,
+                        DEFAULT_KEEP_REMOTE_LABEL
+                    )
+                )
+                .onClick((): void => {
+                    this.settle({ choice: "keep_remote" });
+                    this.close();
+                })
         );
         actionsSetting.addButton((button) => {
             focusTargets.push(button.buttonEl);
-            return button.setButtonText("Keep both").onClick((): void => {
-                this.settle({ choice: "keep_both" });
-                this.close();
-            });
+            return button
+                .setButtonText(
+                    resolveLabel(
+                        this.context.keepBothLabel,
+                        DEFAULT_KEEP_BOTH_LABEL
+                    )
+                )
+                .onClick((): void => {
+                    this.settle({ choice: "keep_both" });
+                    this.close();
+                });
         });
         if (analysis.isTextDiff && editorEl !== null) {
             const activeEditor: HTMLTextAreaElement = editorEl;
@@ -286,7 +321,7 @@ export class ConflictResolutionModal extends Modal {
         });
         localCard.createDiv({
             cls: "vaultdav-conflict-meta-label",
-            text: "Local version"
+            text: resolveLabel(this.context.localLabel, DEFAULT_LOCAL_LABEL)
         });
         localCard.createDiv({
             cls: "vaultdav-conflict-meta-detail",
@@ -300,7 +335,7 @@ export class ConflictResolutionModal extends Modal {
         });
         remoteCard.createDiv({
             cls: "vaultdav-conflict-meta-label",
-            text: "Remote version"
+            text: resolveLabel(this.context.remoteLabel, DEFAULT_REMOTE_LABEL)
         });
         remoteCard.createDiv({
             cls: "vaultdav-conflict-meta-detail",

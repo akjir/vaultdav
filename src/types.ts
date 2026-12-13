@@ -27,13 +27,19 @@ export interface CompiledIgnoreRule {
 }
 
 export interface ConflictModalContext {
+    keepBothLabel?: string;
+    keepLocalLabel?: string;
+    keepRemoteLabel?: string;
     localContent: ArrayBuffer;
+    localLabel?: string;
     localMtime: number;
     localSize: number;
     path: string;
     remoteContent: ArrayBuffer;
+    remoteLabel?: string;
     remoteMtime: number;
     remoteSize: number;
+    title?: string;
 }
 
 export interface ConflictOutcome {

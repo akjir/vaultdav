@@ -2168,4 +2168,188 @@ describe("SyncLogView and formatting helpers", () => {
         expect(partialButtons[1]?.disabled).toBe(false);
         expect(() => partialButtons[1]?.click()).not.toThrow();
     });
+
+    it("renders Compare and resolve before Open copy/Open original, invokes resolveActiveConflict, and disables controls live via refreshSyncStatus()", async () => {
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        const conflictFiles: TFile[] = [];
+        for (let index: number = 1; index <= CONFLICT_PAGE_SIZE + 2; index += 1) {
+            conflictFiles.push(
+                createMockTFile(
+                    `Notes/Doc-${index}.conflict-20261213-1000${String(index).padStart(2, "0")}.md`,
+                    1_760_000_000_000 + index * 1000,
+                    256 + index
+                )
+            );
+        }
+        const sampleRun: SyncRunRecord = createSampleRun({
+            id: "run-resolve-ui-1"
+        });
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFiles: (): TFile[] => conflictFiles
+            },
+            workspace: {
+                openLinkText: vi.fn().mockResolvedValue(undefined)
+            }
+        } as unknown as App;
+
+        let syncing: boolean = false;
+        let resolving: boolean = false;
+        const resolveActiveConflictSpy = vi.fn(
+            async (_item: ActiveConflictItem): Promise<boolean> => true
+        );
+        const mockPlugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [sampleRun],
+            isResolvingConflictState: (): boolean => resolving,
+            get isSyncing(): boolean {
+                return syncing;
+            },
+            loadSyncHistory: vi.fn().mockResolvedValue([sampleRun]),
+            resolveActiveConflict: resolveActiveConflictSpy,
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            mockPlugin
+        );
+        await view.onOpen();
+
+        // 1. First conflict row renders three native buttons in exact order with CTA styling on Compare and resolve
+        const firstRowButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll(
+                ".vaultdav-log-conflict-item:first-child .vaultdav-log-conflict-actions button"
+            )
+        );
+        expect(
+            firstRowButtons.map((btn: HTMLButtonElement) => btn.textContent)
+        ).toEqual(["Compare and resolve", "Open copy", "Open original"]);
+        const firstResolveBtn: HTMLButtonElement | undefined = firstRowButtons[0];
+        expect(firstResolveBtn?.type).toBe("button");
+        expect(
+            firstResolveBtn?.classList.contains("vaultdav-log-mini-btn")
+        ).toBe(true);
+        expect(firstResolveBtn?.classList.contains("mod-cta")).toBe(true);
+        expect(firstResolveBtn?.disabled).toBe(false);
+
+        // 2. Clicking Compare and resolve invokes plugin.resolveActiveConflict with the newest ActiveConflictItem
+        firstResolveBtn?.click();
+        await Promise.resolve();
+        expect(resolveActiveConflictSpy).toHaveBeenCalledTimes(1);
+        expect(resolveActiveConflictSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+                conflictPath: `Notes/Doc-${CONFLICT_PAGE_SIZE + 2}.conflict-20261213-1000${String(CONFLICT_PAGE_SIZE + 2).padStart(2, "0")}.md`,
+                originalPath: `Notes/Doc-${CONFLICT_PAGE_SIZE + 2}.md`
+            })
+        );
+
+        // 3. Expanding conflict pagination tracks newly created buttons too
+        const showMoreConflictsBtn: HTMLButtonElement | undefined = Array.from(
+            view.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-conflict-footer button"
+            )
+        ).find((btn: HTMLButtonElement): boolean =>
+            (btn.textContent ?? "").startsWith("Show more conflicts")
+        );
+        expect(showMoreConflictsBtn).toBeDefined();
+        showMoreConflictsBtn?.click();
+        const allResolveButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-conflict-actions button"
+            )
+        ).filter(
+            (btn: HTMLButtonElement): boolean =>
+                btn.textContent === "Compare and resolve"
+        );
+        expect(allResolveButtons.length).toBe(CONFLICT_PAGE_SIZE + 2);
+
+        // 4. Setting resolving = true disables Compare and resolve and Synchronize now (keeping "Synchronize now" text) without replacing search DOM
+        const searchBefore: HTMLInputElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-run-search-input"
+        );
+        resolving = true;
+        view.refreshSyncStatus();
+        expect(
+            view.contentEl.querySelector(".vaultdav-log-run-search-input")
+        ).toBe(searchBefore);
+        for (const btn of allResolveButtons) {
+            expect(btn.disabled).toBe(true);
+        }
+        const syncBtnWhileResolving: HTMLButtonElement | null =
+            view.contentEl.querySelector(".vaultdav-log-toolbar button");
+        expect(syncBtnWhileResolving?.textContent).toBe("Synchronize now");
+        expect(syncBtnWhileResolving?.disabled).toBe(true);
+
+        // 5. Clearing resolving re-enables buttons; setting syncing = true disables both and changes toolbar text to Syncing...
+        resolving = false;
+        view.refreshSyncStatus();
+        for (const btn of allResolveButtons) {
+            expect(btn.disabled).toBe(false);
+        }
+        expect(
+            (
+                view.contentEl.querySelector(
+                    ".vaultdav-log-toolbar button"
+                ) as HTMLButtonElement | null
+            )?.disabled
+        ).toBe(false);
+
+        syncing = true;
+        view.refreshSyncStatus();
+        for (const btn of allResolveButtons) {
+            expect(btn.disabled).toBe(true);
+        }
+        const syncBtnWhileSyncing: HTMLButtonElement | null =
+            view.contentEl.querySelector(".vaultdav-log-toolbar button");
+        expect(syncBtnWhileSyncing?.textContent).toBe("Syncing...");
+        expect(syncBtnWhileSyncing?.disabled).toBe(true);
+
+        syncing = false;
+        view.refreshSyncStatus();
+        for (const btn of allResolveButtons) {
+            expect(btn.disabled).toBe(false);
+        }
+
+        // 6. Unexpected rejection from resolveActiveConflict is caught and logged via log.warn
+        resolveActiveConflictSpy.mockRejectedValueOnce(
+            new Error("unexpected modal error")
+        );
+        allResolveButtons[0]?.click();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(warnSpy).toHaveBeenCalledWith(
+            "Failed to resolve active conflict:",
+            expect.any(Error)
+        );
+
+        // 7. Partial plugin mock omitting isResolvingConflictState and resolveActiveConflict renders safely and ignores clicks
+        const partialPlugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [sampleRun],
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue([sampleRun]),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+        const partialView: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            partialPlugin
+        );
+        await partialView.onOpen();
+        const partialResolveBtn: HTMLButtonElement | undefined = Array.from(
+            partialView.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-conflict-actions button"
+            )
+        ).find(
+            (btn: HTMLButtonElement): boolean =>
+                btn.textContent === "Compare and resolve"
+        );
+        expect(partialResolveBtn).toBeDefined();
+        expect(partialResolveBtn?.disabled).toBe(false);
+        expect(() => partialResolveBtn?.click()).not.toThrow();
+        await Promise.resolve();
+    });
 });

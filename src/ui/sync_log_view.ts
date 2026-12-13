@@ -1008,6 +1008,7 @@ export class SyncLogView extends ItemView {
     private activeEventFilter: SyncLogFilter = "all";
     private activeRunFilter: SyncRunFilter = "all";
     private confirmingClear: boolean = false;
+    private conflictResolveButtons: HTMLButtonElement[] = [];
     private detailsSectionEl: HTMLElement | null = null;
     private eventSearchQuery: string = "";
     private filteredRunsCache: SyncRunRecord[] = [];
@@ -1040,6 +1041,7 @@ export class SyncLogView extends ItemView {
     }
 
     private clearDomReferences(): void {
+        this.conflictResolveButtons = [];
         this.detailsSectionEl = null;
         this.historyCountEl = null;
         this.runButtonMap.clear();
@@ -1188,6 +1190,19 @@ export class SyncLogView extends ItemView {
         }
     }
 
+    private async handleResolveConflict(
+        item: ActiveConflictItem
+    ): Promise<void> {
+        if (typeof this.plugin.resolveActiveConflict !== "function") {
+            return;
+        }
+        try {
+            await this.plugin.resolveActiveConflict(item);
+        } catch (err: unknown) {
+            log.warn("Failed to resolve active conflict:", err);
+        }
+    }
+
     private handleSelectRun(runId: string): void {
         if (this.selectedRunId === runId) {
             return;
@@ -1219,6 +1234,14 @@ export class SyncLogView extends ItemView {
         } catch (err: unknown) {
             log.warn("Failed to trigger manual sync:", err);
         }
+    }
+
+    private isConflictResolutionDisabled(): boolean {
+        return (
+            this.plugin.isSyncing ||
+            (typeof this.plugin.isResolvingConflictState === "function" &&
+                this.plugin.isResolvingConflictState())
+        );
     }
 
     private isOpenableVaultPath(path: string): boolean {
@@ -1273,6 +1296,7 @@ export class SyncLogView extends ItemView {
             return;
         }
         this.renderToolbar();
+        this.updateConflictResolveButtons();
     }
 
     private render(): void {
@@ -1376,6 +1400,7 @@ export class SyncLogView extends ItemView {
 
         const populateConflicts = (): void => {
             const prevScrollTop: number = list.scrollTop;
+            this.conflictResolveButtons = [];
             clearElement(list);
             clearElement(footer);
 
@@ -1427,6 +1452,20 @@ export class SyncLogView extends ItemView {
                 const actions: HTMLElement = row.createDiv({
                     cls: "vaultdav-log-conflict-actions"
                 });
+                const resolveBtn: HTMLButtonElement = actions.createEl(
+                    "button",
+                    {
+                        cls: "vaultdav-log-mini-btn mod-cta",
+                        text: "Compare and resolve"
+                    }
+                );
+                resolveBtn.type = "button";
+                resolveBtn.disabled = this.isConflictResolutionDisabled();
+                resolveBtn.addEventListener("click", (): void => {
+                    void this.handleResolveConflict(item);
+                });
+                this.conflictResolveButtons.push(resolveBtn);
+
                 const openCopyBtn: HTMLButtonElement = actions.createEl(
                     "button",
                     {
@@ -2051,7 +2090,7 @@ export class SyncLogView extends ItemView {
             text: this.plugin.isSyncing ? "Syncing..." : "Synchronize now"
         });
         syncBtn.type = "button";
-        syncBtn.disabled = this.plugin.isSyncing;
+        syncBtn.disabled = this.isConflictResolutionDisabled();
         syncBtn.addEventListener("click", (): void => {
             void this.handleTriggerSync();
         });
@@ -2186,6 +2225,13 @@ export class SyncLogView extends ItemView {
             return null;
         }
         return candidate;
+    }
+
+    private updateConflictResolveButtons(): void {
+        const disabled: boolean = this.isConflictResolutionDisabled();
+        for (const button of this.conflictResolveButtons) {
+            button.disabled = disabled;
+        }
     }
 
     private updateRunListView(resetScroll: boolean): void {

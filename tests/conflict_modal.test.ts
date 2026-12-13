@@ -530,4 +530,110 @@ describe("ConflictResolutionModal and resolveConflictModal", () => {
         normalController.abort();
         expect(normalCloseSpy).toHaveBeenCalledTimes(1);
     });
+
+    it("renders custom title, metadata labels, and action labels when provided and focuses the third button", () => {
+        const app: App = createMockApp();
+        const focusSpy = vi.spyOn(HTMLElement.prototype, "focus");
+        const modal: ConflictResolutionModal = new ConflictResolutionModal(
+            app,
+            createTextContext({
+                keepBothLabel: "  Cancel  ",
+                keepLocalLabel: "Keep original",
+                keepRemoteLabel: "Keep conflict copy",
+                localLabel: "Original file",
+                remoteLabel: "Conflict copy",
+                title: "  Compare conflict copy  "
+            }),
+            vi.fn()
+        );
+        modal.open();
+
+        expect(MockModal.instances[0]?.title).toBe("Compare conflict copy");
+        expect(modal.titleEl.textContent).toBe("Compare conflict copy");
+        const cardLabels: string[] = Array.from(
+            modal.contentEl.querySelectorAll(".vaultdav-conflict-meta-label")
+        ).map((el: Element): string => el.textContent ?? "");
+        expect(cardLabels).toEqual(["Original file", "Conflict copy"]);
+
+        const actionsSetting: MockSetting | undefined = MockSetting.instances[0];
+        const buttonTexts: string[] = (actionsSetting?.buttons ?? []).map(
+            (btn): string => btn.buttonEl.textContent ?? ""
+        );
+        expect(buttonTexts).toEqual([
+            "Keep original",
+            "Keep conflict copy",
+            "Cancel",
+            "Save merged"
+        ]);
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(focusSpy.mock.instances[0]).toBe(
+            actionsSetting?.buttons[2]?.buttonEl
+        );
+
+        const missingOriginalModal: ConflictResolutionModal =
+            new ConflictResolutionModal(
+                app,
+                createTextContext({
+                    keepBothLabel: "Cancel",
+                    keepLocalLabel: "Delete conflict copy",
+                    keepRemoteLabel: "Keep conflict copy",
+                    localLabel: "Original file (missing)",
+                    remoteLabel: "Conflict copy",
+                    title: "Resolve conflict"
+                }),
+                vi.fn()
+            );
+        missingOriginalModal.open();
+        const missingLabels: string[] = Array.from(
+            missingOriginalModal.contentEl.querySelectorAll(
+                ".vaultdav-conflict-meta-label"
+            )
+        ).map((el: Element): string => el.textContent ?? "");
+        expect(missingLabels).toEqual([
+            "Original file (missing)",
+            "Conflict copy"
+        ]);
+        expect(
+            MockSetting.instances[1]?.buttons.map((b) => b.buttonEl.textContent)
+        ).toEqual([
+            "Delete conflict copy",
+            "Keep conflict copy",
+            "Cancel",
+            "Save merged"
+        ]);
+    });
+
+    it("falls back cleanly to default labels when optional overrides are omitted, empty, or whitespace-only", () => {
+        const app: App = createMockApp();
+        const modal: ConflictResolutionModal = new ConflictResolutionModal(
+            app,
+            createTextContext({
+                keepBothLabel: "   ",
+                keepLocalLabel: "",
+                keepRemoteLabel: "\t\n ",
+                localLabel: "",
+                remoteLabel: "   ",
+                title: "   "
+            }),
+            vi.fn()
+        );
+        modal.open();
+
+        expect(MockModal.instances[0]?.title).toBe("Resolve conflict");
+        expect(modal.titleEl.textContent).toBe("Resolve conflict");
+        const cardLabels: string[] = Array.from(
+            modal.contentEl.querySelectorAll(".vaultdav-conflict-meta-label")
+        ).map((el: Element): string => el.textContent ?? "");
+        expect(cardLabels).toEqual(["Local version", "Remote version"]);
+
+        const buttonTexts: string[] = (MockSetting.instances[0]?.buttons ?? []).map(
+            (btn): string => btn.buttonEl.textContent ?? ""
+        );
+        expect(buttonTexts).toEqual([
+            "Keep local",
+            "Keep remote",
+            "Keep both",
+            "Save merged"
+        ]);
+    });
 });
