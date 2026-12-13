@@ -1,4 +1,5 @@
-import { type App, Modal, Setting } from "obsidian";
+import { type App, Setting } from "obsidian";
+import { redactSensitiveText } from "../log";
 import {
     analyzeConflictBuffers,
     type ConflictDiffResult,
@@ -11,6 +12,9 @@ import type {
     ConflictResolutionDecision
 } from "../types";
 import { util } from "../utilities";
+import { AbortableModal, formatTimestamp } from "./ui_utils";
+
+export const DIFF_PAGE_SIZE: number = 300;
 
 const DEFAULT_KEEP_BOTH_LABEL: string = "Keep both";
 const DEFAULT_KEEP_LOCAL_LABEL: string = "Keep local";
@@ -32,7 +36,6 @@ const DIFF_LINE_MARKERS: Readonly<Record<DiffLineType, string>> = Object.freeze(
         remove: "-"
     }
 );
-const MAX_SAFE_TIMESTAMP_MS: number = 8_640_000_000_000_000;
 const SKIP_REASON_NOTICES: Readonly<Record<ConflictDiffSkipReason, string>> =
     Object.freeze({
         binary: "Binary file detected; visual diff is unavailable.",
@@ -42,41 +45,6 @@ const SKIP_REASON_NOTICES: Readonly<Record<ConflictDiffSkipReason, string>> =
             "File exceeds the 5000-line visual diff limit; compare file metadata to choose a version."
     });
 const UTF8_ENCODER: TextEncoder = new TextEncoder();
-
-function encodeUtf8ToArrayBuffer(text: string): ArrayBuffer {
-    const encoded: Uint8Array = UTF8_ENCODER.encode(text);
-    const buffer: ArrayBuffer = new ArrayBuffer(encoded.byteLength);
-    new Uint8Array(buffer).set(encoded);
-    return buffer;
-}
-
-function formatConflictTimestamp(timestampMs: number): string {
-    if (
-        !Number.isFinite(timestampMs) ||
-        timestampMs <= 0 ||
-        timestampMs > MAX_SAFE_TIMESTAMP_MS
-    ) {
-        return "Unknown time";
-    }
-    const date: Date = new Date(Math.floor(timestampMs));
-    if (!Number.isFinite(date.getTime())) {
-        return "Unknown time";
-    }
-    const yyyy: string = String(date.getFullYear()).padStart(4, "0");
-    const mm: string = String(date.getMonth() + 1).padStart(2, "0");
-    const dd: string = String(date.getDate()).padStart(2, "0");
-    const hh: string = String(date.getHours()).padStart(2, "0");
-    const min: string = String(date.getMinutes()).padStart(2, "0");
-    const ss: string = String(date.getSeconds()).padStart(2, "0");
-    return `${yyyy}-${mm}-${dd} ${hh}:${min}:${ss}`;
-}
-
-function formatMetadataDetail(mtime: number, size: number): string {
-    const formattedTime: string = formatConflictTimestamp(mtime);
-    const safeSize: number =
-        Number.isFinite(size) && size >= 0 ? Math.floor(size) : 0;
-    return `${formattedTime} · ${util.formatByteSize(safeSize)}`;
-}
 
 export function resolveConflictModal(
     app: App,
@@ -99,6 +67,64 @@ export function resolveConflictModal(
     );
 }
 
+function buildDiffLinesFragment(
+    doc: Document,
+    lines: ReadonlyArray<DiffLine>,
+    startIndex: number,
+    endIndex: number
+): DocumentFragment {
+    const fragment: DocumentFragment = doc.createDocumentFragment();
+    for (let i: number = startIndex; i < endIndex; i += 1) {
+        const line: DiffLine | undefined = lines[i];
+        if (line === undefined) {
+            continue;
+        }
+        const rowEl: HTMLDivElement = doc.createElement("div");
+        rowEl.className = `vaultdav-conflict-diff-line ${DIFF_LINE_CLASSES[line.type]}`;
+
+        const localNumEl: HTMLSpanElement = doc.createElement("span");
+        localNumEl.className = "vaultdav-conflict-line-num";
+        localNumEl.setAttribute("aria-hidden", "true");
+        localNumEl.textContent =
+            line.localLineNumber !== null ? String(line.localLineNumber) : "";
+        rowEl.appendChild(localNumEl);
+
+        const remoteNumEl: HTMLSpanElement = doc.createElement("span");
+        remoteNumEl.className = "vaultdav-conflict-line-num";
+        remoteNumEl.setAttribute("aria-hidden", "true");
+        remoteNumEl.textContent =
+            line.remoteLineNumber !== null ? String(line.remoteLineNumber) : "";
+        rowEl.appendChild(remoteNumEl);
+
+        const markerEl: HTMLSpanElement = doc.createElement("span");
+        markerEl.className = "vaultdav-conflict-line-marker";
+        markerEl.textContent = DIFF_LINE_MARKERS[line.type];
+        rowEl.appendChild(markerEl);
+
+        const textEl: HTMLSpanElement = doc.createElement("span");
+        textEl.className = "vaultdav-conflict-line-text";
+        textEl.textContent = line.text;
+        rowEl.appendChild(textEl);
+
+        fragment.appendChild(rowEl);
+    }
+    return fragment;
+}
+
+function encodeUtf8ToArrayBuffer(text: string): ArrayBuffer {
+    const encoded: Uint8Array = UTF8_ENCODER.encode(text);
+    const buffer: ArrayBuffer = new ArrayBuffer(encoded.byteLength);
+    new Uint8Array(buffer).set(encoded);
+    return buffer;
+}
+
+function formatMetadataDetail(mtime: number, size: number): string {
+    const formattedTime: string = formatTimestamp(mtime);
+    const safeSize: number =
+        Number.isFinite(size) && size >= 0 ? Math.floor(size) : 0;
+    return `${formattedTime} · ${util.formatByteSize(safeSize)}`;
+}
+
 function resolveLabel(value: string | undefined, fallback: string): string {
     if (typeof value !== "string") {
         return fallback;
@@ -107,12 +133,8 @@ function resolveLabel(value: string | undefined, fallback: string): string {
     return trimmed !== "" ? trimmed : fallback;
 }
 
-export class ConflictResolutionModal extends Modal {
-    private abortHandler: (() => void) | null = null;
+export class ConflictResolutionModal extends AbortableModal<ConflictResolutionDecision> {
     private readonly context: ConflictModalContext;
-    private readonly onResolve: (decision: ConflictResolutionDecision) => void;
-    private settled: boolean = false;
-    private readonly signal: AbortSignal | undefined;
 
     public constructor(
         app: App,
@@ -120,53 +142,93 @@ export class ConflictResolutionModal extends Modal {
         onResolve: (decision: ConflictResolutionDecision) => void,
         signal?: AbortSignal
     ) {
-        super(app);
+        super(app, { choice: "keep_both" }, onResolve, signal);
         this.context = context;
-        this.onResolve = onResolve;
-        this.signal = signal;
     }
 
-    private detachAbortListener(): void {
-        if (this.signal !== undefined && this.abortHandler !== null) {
-            this.signal.removeEventListener("abort", this.abortHandler);
-            this.abortHandler = null;
-        }
-    }
-
-    public onClose(): void {
-        this.detachAbortListener();
+    protected cleanupOnClose(): void {
         this.modalEl.removeClass("vaultdav-conflict-modal-shell");
         this.contentEl.removeClass("vaultdav-conflict-modal");
-        this.contentEl.empty();
-        this.settle({ choice: "keep_both" });
     }
 
-    public onOpen(): void {
-        this.detachAbortListener();
-        if (this.signal?.aborted === true) {
-            this.settle({ choice: "keep_both" });
-            this.close();
-            return;
+    private renderActions(
+        analysis: ConflictDiffResult,
+        editorEl: HTMLTextAreaElement | null
+    ): HTMLButtonElement | null {
+        const focusTargets: HTMLButtonElement[] = [];
+        const actionsSetting: Setting = new Setting(this.contentEl);
+        actionsSetting.settingEl.classList.add("vaultdav-conflict-actions");
+        actionsSetting.addButton((button) =>
+            button
+                .setButtonText(
+                    resolveLabel(
+                        this.context.keepLocalLabel,
+                        DEFAULT_KEEP_LOCAL_LABEL
+                    )
+                )
+                .onClick((): void => {
+                    this.settleAndClose({ choice: "keep_local" });
+                })
+        );
+        actionsSetting.addButton((button) =>
+            button
+                .setButtonText(
+                    resolveLabel(
+                        this.context.keepRemoteLabel,
+                        DEFAULT_KEEP_REMOTE_LABEL
+                    )
+                )
+                .onClick((): void => {
+                    this.settleAndClose({ choice: "keep_remote" });
+                })
+        );
+        actionsSetting.addButton((button) => {
+            focusTargets.push(button.buttonEl);
+            return button
+                .setButtonText(
+                    resolveLabel(
+                        this.context.keepBothLabel,
+                        DEFAULT_KEEP_BOTH_LABEL
+                    )
+                )
+                .onClick((): void => {
+                    this.settleAndClose({ choice: "keep_both" });
+                });
+        });
+        if (analysis.isTextDiff && editorEl !== null) {
+            const activeEditor: HTMLTextAreaElement = editorEl;
+            actionsSetting.addButton((button) =>
+                button
+                    .setButtonText("Save merged")
+                    .setCta()
+                    .onClick((): void => {
+                        this.settleAndClose({
+                            choice: "merge",
+                            mergedContent: encodeUtf8ToArrayBuffer(
+                                activeEditor.value
+                            )
+                        });
+                    })
+            );
         }
-        if (this.signal !== undefined) {
-            const handleAbort = (): void => {
-                this.close();
-            };
-            this.abortHandler = handleAbort;
-            this.signal.addEventListener("abort", handleAbort, { once: true });
-        }
+        return focusTargets[0] ?? null;
+    }
 
+    protected renderContent(): void {
         this.setTitle(resolveLabel(this.context.title, DEFAULT_TITLE));
-        this.contentEl.empty();
         this.modalEl.addClass("vaultdav-conflict-modal-shell");
         this.contentEl.addClass("vaultdav-conflict-modal");
 
         this.renderMetadataSection();
 
-        const analysis: ConflictDiffResult = analyzeConflictBuffers(
-            this.context.localContent,
-            this.context.remoteContent
-        );
+        const analysis: ConflictDiffResult =
+            this.context.localContent !== undefined &&
+            this.context.remoteContent !== undefined
+                ? analyzeConflictBuffers(
+                      this.context.localContent,
+                      this.context.remoteContent
+                  )
+                : { isTextDiff: false, reason: "too_large" };
         let editorEl: HTMLTextAreaElement | null = null;
         if (analysis.isTextDiff) {
             this.renderDiffViewer(analysis.lines);
@@ -199,73 +261,6 @@ export class ConflictResolutionModal extends Modal {
         }
     }
 
-    private renderActions(
-        analysis: ConflictDiffResult,
-        editorEl: HTMLTextAreaElement | null
-    ): HTMLButtonElement | null {
-        const focusTargets: HTMLButtonElement[] = [];
-        const actionsSetting: Setting = new Setting(this.contentEl);
-        actionsSetting.settingEl.classList.add("vaultdav-conflict-actions");
-        actionsSetting.addButton((button) =>
-            button
-                .setButtonText(
-                    resolveLabel(
-                        this.context.keepLocalLabel,
-                        DEFAULT_KEEP_LOCAL_LABEL
-                    )
-                )
-                .onClick((): void => {
-                    this.settle({ choice: "keep_local" });
-                    this.close();
-                })
-        );
-        actionsSetting.addButton((button) =>
-            button
-                .setButtonText(
-                    resolveLabel(
-                        this.context.keepRemoteLabel,
-                        DEFAULT_KEEP_REMOTE_LABEL
-                    )
-                )
-                .onClick((): void => {
-                    this.settle({ choice: "keep_remote" });
-                    this.close();
-                })
-        );
-        actionsSetting.addButton((button) => {
-            focusTargets.push(button.buttonEl);
-            return button
-                .setButtonText(
-                    resolveLabel(
-                        this.context.keepBothLabel,
-                        DEFAULT_KEEP_BOTH_LABEL
-                    )
-                )
-                .onClick((): void => {
-                    this.settle({ choice: "keep_both" });
-                    this.close();
-                });
-        });
-        if (analysis.isTextDiff && editorEl !== null) {
-            const activeEditor: HTMLTextAreaElement = editorEl;
-            actionsSetting.addButton((button) =>
-                button
-                    .setButtonText("Save merged")
-                    .setCta()
-                    .onClick((): void => {
-                        this.settle({
-                            choice: "merge",
-                            mergedContent: encodeUtf8ToArrayBuffer(
-                                activeEditor.value
-                            )
-                        });
-                        this.close();
-                    })
-            );
-        }
-        return focusTargets[0] ?? null;
-    }
-
     private renderDiffViewer(lines: ReadonlyArray<DiffLine>): void {
         this.contentEl.createDiv({
             cls: "vaultdav-conflict-section-label",
@@ -274,44 +269,59 @@ export class ConflictResolutionModal extends Modal {
         const diffEl: HTMLDivElement = this.contentEl.createDiv({
             cls: "vaultdav-conflict-diff"
         });
-        for (const line of lines) {
-            const rowEl: HTMLDivElement = diffEl.createDiv({
-                cls: `vaultdav-conflict-diff-line ${DIFF_LINE_CLASSES[line.type]}`
-            });
-            rowEl.createSpan({
-                cls: "vaultdav-conflict-line-num",
-                text:
-                    line.localLineNumber !== null
-                        ? String(line.localLineNumber)
-                        : ""
-            });
-            rowEl.createSpan({
-                cls: "vaultdav-conflict-line-num",
-                text:
-                    line.remoteLineNumber !== null
-                        ? String(line.remoteLineNumber)
-                        : ""
-            });
-            rowEl.createSpan({
-                cls: "vaultdav-conflict-line-marker",
-                text: DIFF_LINE_MARKERS[line.type]
-            });
-            rowEl.createSpan({
-                cls: "vaultdav-conflict-line-text",
-                text: line.text
-            });
+        diffEl.setAttribute("tabindex", "0");
+        diffEl.setAttribute("role", "region");
+        diffEl.setAttribute("aria-label", "Visual diff");
+
+        const doc: Document = diffEl.ownerDocument;
+        let renderedCount: number = Math.min(lines.length, DIFF_PAGE_SIZE);
+        diffEl.appendChild(buildDiffLinesFragment(doc, lines, 0, renderedCount));
+
+        if (lines.length <= renderedCount) {
+            return;
         }
+
+        const pagerEl: HTMLDivElement = this.contentEl.createDiv({
+            cls: "vaultdav-conflict-diff-pager"
+        });
+        const countEl: HTMLSpanElement = pagerEl.createSpan({
+            text: `Showing ${renderedCount} of ${lines.length} lines`
+        });
+        const remainingInitial: number = lines.length - renderedCount;
+        const moreBtn: HTMLButtonElement = pagerEl.createEl("button", {
+            cls: "vaultdav-log-mini-btn",
+            text: `Show more lines (${remainingInitial} remaining)`
+        });
+        moreBtn.type = "button";
+        moreBtn.addEventListener("click", (): void => {
+            const nextCount: number = Math.min(
+                lines.length,
+                renderedCount + DIFF_PAGE_SIZE
+            );
+            diffEl.appendChild(
+                buildDiffLinesFragment(doc, lines, renderedCount, nextCount)
+            );
+            renderedCount = nextCount;
+            if (renderedCount >= lines.length) {
+                pagerEl.remove();
+                return;
+            }
+            const remaining: number = lines.length - renderedCount;
+            countEl.textContent = `Showing ${renderedCount} of ${lines.length} lines`;
+            moreBtn.textContent = `Show more lines (${remaining} remaining)`;
+        });
     }
 
     private renderMetadataSection(): void {
         const normalizedPath: string =
             util.normalizeVaultPath(this.context.path) || this.context.path;
+        const displayPath: string = redactSensitiveText(normalizedPath);
         const metaEl: HTMLDivElement = this.contentEl.createDiv({
             cls: "vaultdav-conflict-meta"
         });
         metaEl.createDiv({
             cls: "vaultdav-conflict-path",
-            text: normalizedPath
+            text: displayPath
         });
         const gridEl: HTMLDivElement = metaEl.createDiv({
             cls: "vaultdav-conflict-meta-grid"
@@ -344,13 +354,5 @@ export class ConflictResolutionModal extends Modal {
                 this.context.remoteSize
             )
         });
-    }
-
-    private settle(decision: ConflictResolutionDecision): void {
-        if (this.settled) {
-            return;
-        }
-        this.settled = true;
-        this.onResolve(decision);
     }
 }

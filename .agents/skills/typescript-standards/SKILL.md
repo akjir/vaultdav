@@ -1,6 +1,6 @@
 ---
 name: typescript-standards
-description: TypeScript 5.x strict-mode and Obsidian plugin engineering standards (also covering .mjs tooling): DOM/WebDAV/path/prototype/ReDoS security, Obsidian linter compliance, AbortSignal cancellation, async queues, zero hot-path allocations, binary safety, lifecycle disposal, flat flow, layout, and Vitest testing. Activate for any .ts or .mjs work.
+description: TypeScript 5.x strict-mode, .mjs tooling, and Obsidian plugin standards (security, linter, cancellation, performance, layout, Vitest). Activate for any .ts or .mjs work.
 ---
 
 # TypeScript Engineering Standards

@@ -1,6 +1,6 @@
 ---
 name: update-documentation
-description: Synchronizes project documentation and metadata (README.md, AGENTS.md, manifest.json, versions.json) with the current codebase. Use after modifying settings, commands, file structure, version requirements, or public behavior.
+description: Synchronizes README.md, AGENTS.md, manifest.json, and versions.json with the codebase after settings, command, architecture, or version changes.
 ---
 
 # Update Documentation Workflow
@@ -16,7 +16,7 @@ Check which files require updates based on the code change:
 ## 2. Content Rules
 - **`README.md`:** Include only factual setup instructions (Nextcloud App Password generation, WebDAV URL format `https://<domain>/remote.php/dav/files/<user>/<remote-base-dir>/`), available commands, settings table (using the exact Sentence case labels and bounds from `src/settings.ts`), sync behavior (referencing dynamic `<config-dir>` exclusions, not hardcoded `.obsidian`), compatibility & privacy disclosures (Desktop/Android/iOS support, Apple iOS self-signed TLS certificate blocking, HTTPS-only communication without telemetry), and build commands.
 - **`AGENTS.md`:** Keep token-efficient. Update only the affected bullet points.
-- **`manifest.json` & `versions.json`:** Format with 4 spaces. Enforce Obsidian Community Directory `validate-manifest` rules: keep required `id`, `name`, `version`, `minAppVersion`, `description`, and `author` fields; ensure `description` is <= 250 chars, starts with an action verb, ends with `.`, and contains no `"Obsidian"`, `"plugin"`, or emojis; ensure `isDesktopOnly` remains `false`; omit `fundingUrl` when unused; ensure optional `authorUrl` uses HTTPS and never points to `obsidian.md`; keep `package.json` `description` aligned.
+- **`manifest.json` & `versions.json`:** Format with 4 spaces, enforce `AGENTS.md` `validate-manifest` rules (`isDesktopOnly: false`, HTTPS `authorUrl` not pointing to `obsidian.md`), and keep `package.json` `description` aligned.
 
 ## 3. Verification
 1. Verify that every setting in `VaultDavSettings` (`src/types.ts`) and its exact Sentence case label and limits in `src/settings.ts` match `README.md`.

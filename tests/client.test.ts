@@ -5315,5 +5315,237 @@ ${childrenXml}
             warnSpy.mockRestore();
         }
     });
+
+    it("hardens MOVE non-idempotency, async abort racing, buildResourceUrl traversal, 200-OK chunk fallback, weak If-Match, MKCOL 405 file check, and urlOverride origin", async () => {
+        const client: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                chunkSizeMB: 4 / (1024 * 1024)
+            },
+            1
+        );
+
+        // 1. buildResourceUrl rejects traversal paths instead of collapsing to baseUrl
+        expect(() => client.buildResourceUrl("../escape", false)).toThrow(
+            /invalid/i
+        );
+        expect(() => client.buildResourceUrl("..", true)).toThrow(/invalid/i);
+
+        // 2. requestWithRetry rejects cross-origin urlOverride and prevents caller Authorization override
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        await expect(
+            client.requestWithRetry(
+                { method: "GET", path: "a.md" },
+                false,
+                "https://evil.example.com/remote.php/dav/files/alice/Vault/a.md"
+            )
+        ).rejects.toThrow(/origin/i);
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        let capturedHeaders: Record<string, string> | undefined = undefined;
+        requestSpy.mockImplementationOnce(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                capturedHeaders = param.headers;
+                return createMockResponse(200);
+            }
+        );
+        await client.requestWithRetry(
+            {
+                headers: {
+                    authorization: "Basic ZmFrZQ==",
+                    "X-Custom": "ok"
+                },
+                method: "GET",
+                path: "a.md"
+            },
+            false
+        );
+        expect(capturedHeaders?.["authorization"]).toBeUndefined();
+        expect(capturedHeaders?.["Authorization"]).toBe(
+            util.encodeBasicAuth(
+                DEFAULT_TEST_SETTINGS.username,
+                DEFAULT_TEST_SETTINGS.appPassword
+            )
+        );
+        expect(capturedHeaders?.["X-Custom"]).toBe("ok");
+
+        // 3. MOVE does not retry transport errors and skips DELETE cleanup; PUT failure cleanup uses single attempt (maxRetries: 0)
+        let moveAttempts: number = 0;
+        let cleanupDeletes: number = 0;
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                if (param.method === "MKCOL") {
+                    return createMockResponse(201);
+                }
+                if (param.method === "PUT") {
+                    return createMockResponse(201);
+                }
+                if (param.method === "MOVE") {
+                    moveAttempts += 1;
+                    return Promise.reject(
+                        new Error("net::ERR_TIMED_OUT")
+                    ) as unknown as RequestUrlResponsePromise;
+                }
+                if (param.method === "DELETE") {
+                    cleanupDeletes += 1;
+                    return createMockResponse(204);
+                }
+                return createMockResponse(500);
+            }
+        );
+        await expect(
+            client.uploadFileChunked(
+                "Notes/Big.bin",
+                new Uint8Array(6).buffer,
+                1000
+            )
+        ).rejects.toThrow(/ERR_TIMED_OUT/);
+        expect(moveAttempts).toBe(1);
+        expect(cleanupDeletes).toBe(0);
+
+        cleanupDeletes = 0;
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        try {
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    if (param.method === "MKCOL") {
+                        return createMockResponse(201);
+                    }
+                    if (param.method === "PUT") {
+                        return createMockResponse(500);
+                    }
+                    if (param.method === "DELETE") {
+                        cleanupDeletes += 1;
+                        return createMockResponse(503);
+                    }
+                    return createMockResponse(500);
+                }
+            );
+            await expect(
+                client.uploadFileChunked(
+                    "Notes/CleanupOnce.bin",
+                    new Uint8Array(6).buffer,
+                    1000
+                )
+            ).rejects.toThrow(/500/);
+            expect(cleanupDeletes).toBe(1);
+        } finally {
+            warnSpy.mockRestore();
+        }
+
+        // 4. Stalled GET aborts immediately when signal fires asynchronously
+        const stalledController: AbortController = new AbortController();
+        requestSpy.mockImplementationOnce(
+            (): RequestUrlResponsePromise =>
+                new Promise<never>(
+                    () => undefined
+                ) as unknown as RequestUrlResponsePromise
+        );
+        const stalledStart: number = performance.now();
+        const stalledPromise: Promise<ArrayBuffer> = client.downloadFile(
+            "Notes/Stalled.md",
+            stalledController.signal
+        );
+        setTimeout(() => stalledController.abort(), 10);
+        await expect(stalledPromise).rejects.toThrow(SyncCancelledError);
+        expect(performance.now() - stalledStart).toBeLessThan(500);
+
+        // 5. Weak ETag is not sent as strong If-Match in deleteItem()
+        let sawDeleteIfMatch: string | undefined = undefined;
+        let statCalledForWeak: boolean = false;
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                if (param.method === "PROPFIND") {
+                    statCalledForWeak = true;
+                    return createMockResponse(
+                        207,
+                        `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/Weak.md</d:href><d:propstat><d:prop><d:getetag>W/"weak-etag"</d:getetag><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+                    );
+                }
+                if (param.method === "DELETE") {
+                    sawDeleteIfMatch = param.headers?.["If-Match"];
+                    return createMockResponse(204);
+                }
+                return createMockResponse(500);
+            }
+        );
+        await client.deleteItem("Weak.md", false, undefined, 'W/"weak-etag"');
+        expect(statCalledForWeak).toBe(true);
+        expect(sawDeleteIfMatch).toBeUndefined();
+
+        // 6. createDirectory rejects 405 when target is an existing file
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                if (param.method === "MKCOL") {
+                    return createMockResponse(405);
+                }
+                if (param.method === "PROPFIND") {
+                    return createMockResponse(
+                        207,
+                        `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/ExistingFile</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+                    );
+                }
+                return createMockResponse(500);
+            }
+        );
+        await expect(client.createDirectory("ExistingFile")).rejects.toThrow(
+            /not a directory/i
+        );
+
+        // 7. downloadFileChunked succeeds when chunk 1 returns full 200 OK even if chunk 2 rejects
+        const fullDataBuffer: ArrayBuffer = new ArrayBuffer(12);
+        const fullData: Uint8Array = new Uint8Array(fullDataBuffer);
+        fullData.set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let rejectChunk2: ((err: Error) => void) | null = null;
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const range: string = param.headers?.["Range"] ?? "";
+                if (range === "bytes=0-3") {
+                    return createMockResponse(
+                        206,
+                        "",
+                        { "Content-Range": "bytes 0-3/12" },
+                        fullDataBuffer.slice(0, 4)
+                    );
+                }
+                if (range === "bytes=4-7") {
+                    return new Promise<RequestUrlResponse>((resolve) => {
+                        setTimeout(() => {
+                            resolve({
+                                arrayBuffer: fullDataBuffer.slice(0),
+                                headers: {},
+                                json: {},
+                                status: 200,
+                                text: ""
+                            });
+                            rejectChunk2?.(new Error("late chunk 2 error"));
+                        }, 5);
+                    }) as unknown as RequestUrlResponsePromise;
+                }
+                return new Promise<RequestUrlResponse>((_resolve, reject) => {
+                    rejectChunk2 = reject;
+                }) as unknown as RequestUrlResponsePromise;
+            }
+        );
+        const downloaded: ArrayBuffer = await client.downloadFileChunked(
+            "Notes/Chunk200.bin",
+            fullData.byteLength
+        );
+        expect(new Uint8Array(downloaded)).toEqual(fullData);
+    });
 });
 

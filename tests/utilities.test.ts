@@ -2527,4 +2527,98 @@ describe("skipped-path diagnostic helpers", () => {
             ).toBeNull();
         }
     });
+
+    it("handles non-files /remote.php/dav/ subpaths, empty ports, CR ignore lines, year-9999 conflict round-trips, mtime clamps, Basic auth validation, BiDi escaping, and origin-checked HREFs", () => {
+        // Non-files /remote.php/dav/* URL stripping
+        expect(
+            util.buildNextcloudWebDavBaseUrl(
+                "https://cloud.example.com/remote.php/dav/uploads/alice",
+                "alice",
+                "Vault"
+            )
+        ).toBe("https://cloud.example.com/remote.php/dav/files/alice/Vault");
+        expect(
+            util.buildNextcloudWebDavBaseUrl(
+                "https://cloud.example.com/nc/remote.php/dav/calendars/alice/",
+                "alice",
+                "Vault"
+            )
+        ).toBe("https://cloud.example.com/nc/remote.php/dav/files/alice/Vault");
+
+        // Reject trailing empty port
+        expect(() => util.normalizeServerUrl("https://cloud.example.com:")).toThrow(
+            /Invalid Nextcloud server URL/i
+        );
+        expect(() =>
+            util.normalizeServerUrl("https://cloud.example.com:/nextcloud")
+        ).toThrow(/Invalid Nextcloud server URL/i);
+
+        // Classic CR line endings in .vaultdavignore
+        const crWarnings: string[] = [];
+        const crRules: ReadonlyArray<CompiledIgnoreRule> = compileIgnorePatterns(
+            ["*.pdf\rAssets/"],
+            crWarnings
+        );
+        expect(crWarnings).toEqual([]);
+        expect(crRules).toHaveLength(2);
+        expect(util.isExcludedPath("report.pdf", "", crRules)).toBe(true);
+        expect(util.isExcludedPath("Assets/img.png", "", crRules)).toBe(true);
+
+        // Year > 9999 conflict path falls back cleanly and round-trips; invalid calendar dates rejected
+        const extremeConflict: string = util.getConflictPath(
+            "Note.md",
+            8_640_000_000_000_000
+        );
+        expect(extremeConflict).toBe("Note.conflict-19700101-000000.md");
+        expect(util.parseConflictCopyPath(extremeConflict)).toEqual({
+            originalPath: "Note.md",
+            timestampUtc: "1970-01-01 00:00:00 UTC"
+        });
+        expect(
+            util.parseConflictCopyPath("Note.conflict-20269999-999999.md")
+        ).toBeNull();
+        expect(
+            util.parseConflictCopyPath("Note.conflict-20260230-120000.md")
+        ).toBeNull();
+        expect(
+            util.parseConflictCopyPath("Note.conflict-20261231-240000.md")
+        ).toBeNull();
+
+        // Extreme finite mtimes clamped to avoid scientific notation
+        expect(util.toSecondPrecision(1e24)).toBe(0);
+        expect(util.toSecondPrecision(1_700_000_000_999)).toBe(
+            1_700_000_000_000
+        );
+
+        // encodeBasicAuth rejects ':' in username and control characters
+        expect(() => util.encodeBasicAuth("ali:ce", "pw")).toThrow();
+        expect(() => util.encodeBasicAuth("alice\n", "pw")).toThrow();
+        expect(() => util.encodeBasicAuth("alice", "pw\r")).toThrow();
+
+        // BiDi override escaping in formatSkippedPathForLog
+        expect(formatSkippedPathForLog("Notes/\u202edoc.md")).toBe(
+            "Notes/\\u202edoc.md"
+        );
+        expect(formatSkippedPathForLog("Notes/\u2066doc.md")).toBe(
+            "Notes/\\u2066doc.md"
+        );
+
+        // Optional expectedOrigin check on absolute WebDAV hrefs
+        expect(
+            util.decodeWebDavHref(
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault/note.md",
+                "alice",
+                "Vault",
+                "https://cloud.example.com"
+            )
+        ).toBe("note.md");
+        expect(
+            util.decodeWebDavHref(
+                "https://evil.example.com/remote.php/dav/files/alice/Vault/note.md",
+                "alice",
+                "Vault",
+                "https://cloud.example.com"
+            )
+        ).toBeNull();
+    });
 });

@@ -142,15 +142,16 @@ function appendMyersBacktrackLines(
         if (prevV === undefined) {
             break;
         }
-        const prevOffset: number = editDist - 1;
         const diag: number = x - y;
+        const rightPrevIdx: number = (diag + editDist) >> 1;
+        const leftPrevIdx: number = rightPrevIdx - 1;
         const cameFromInsert: boolean =
             diag === -editDist ||
             (diag !== editDist &&
-                (prevV[diag - 1 + prevOffset] ?? 0) <
-                    (prevV[diag + 1 + prevOffset] ?? 0));
+                (prevV[leftPrevIdx] ?? 0) < (prevV[rightPrevIdx] ?? 0));
         const prevDiag: number = cameFromInsert ? diag + 1 : diag - 1;
-        const prevX: number = prevV[prevDiag + prevOffset] ?? 0;
+        const prevX: number =
+            prevV[cameFromInsert ? rightPrevIdx : leftPrevIdx] ?? 0;
         const prevY: number = prevX - prevDiag;
         const afterSnake: MyersPoint = pushReverseSnake(
             reversed,
@@ -257,13 +258,17 @@ export function computeLineDiff(
         remoteLines.length - suffixLen
     );
 
-    if (localMid.length === 0 || remoteMid.length === 0) {
+    const maxEditDistance: number = Math.min(
+        MAX_DIFF_EDIT_DISTANCE,
+        localMid.length + remoteMid.length
+    );
+    if (
+        localMid.length === 0 ||
+        remoteMid.length === 0 ||
+        Math.abs(localMid.length - remoteMid.length) > maxEditDistance
+    ) {
         appendFallbackMiddleLines(output, localMid, remoteMid, prefixLen);
     } else {
-        const maxEditDistance: number = Math.min(
-            MAX_DIFF_EDIT_DISTANCE,
-            localMid.length + remoteMid.length
-        );
         const trace: Int32Array[] | null = findMyersTrace(
             localMid,
             remoteMid,
@@ -300,18 +305,17 @@ function computeMyersStep(
 ): MyersStepResult {
     const localLen: number = localMid.length;
     const remoteLen: number = remoteMid.length;
-    const prevOffset: number = editDist - 1;
-    const vector: Int32Array = new Int32Array(editDist * 2 + 1);
+    const vector: Int32Array = new Int32Array(editDist + 1);
 
-    for (let diag: number = -editDist; diag <= editDist; diag += 2) {
+    for (let slot: number = 0; slot <= editDist; slot += 1) {
+        const diag: number = slot * 2 - editDist;
         const moveDown: boolean =
-            diag === -editDist ||
-            (diag !== editDist &&
-                (prevV[diag - 1 + prevOffset] ?? 0) <
-                    (prevV[diag + 1 + prevOffset] ?? 0));
+            slot === 0 ||
+            (slot !== editDist &&
+                (prevV[slot - 1] ?? 0) < (prevV[slot] ?? 0));
         const startX: number = moveDown
-            ? (prevV[diag + 1 + prevOffset] ?? 0)
-            : (prevV[diag - 1 + prevOffset] ?? 0) + 1;
+            ? (prevV[slot] ?? 0)
+            : (prevV[slot - 1] ?? 0) + 1;
         const startY: number = startX - diag;
         const endX: number = advanceMyersSnake(
             localMid,
@@ -319,7 +323,7 @@ function computeMyersStep(
             startX,
             startY
         );
-        vector[diag + editDist] = endX;
+        vector[slot] = endX;
         if (endX === localLen && endX - diag === remoteLen) {
             return { reachedEnd: true, vector };
         }
@@ -339,11 +343,8 @@ export function decodeTextIfValid(
         return null;
     }
     const view: Uint8Array = new Uint8Array(buffer);
-    const checkLen: number = Math.min(view.byteLength, BINARY_CHECK_BYTES);
-    for (let i: number = 0; i < checkLen; i += 1) {
-        if (view[i] === 0x00) {
-            return null;
-        }
+    if (view.indexOf(0) !== -1) {
+        return null;
     }
     try {
         return UTF8_DECODER.decode(view);

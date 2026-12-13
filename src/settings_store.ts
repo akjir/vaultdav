@@ -1,0 +1,361 @@
+import type { SecretStorage } from "obsidian";
+import { log } from "./log";
+import {
+    DEFAULT_APP_PASSWORD_SECRET_ID,
+    hasEmbeddedUrlCredentials,
+    hasServerUrlQueryOrHash,
+    resolveRemoteBaseDir,
+    sanitizeAppPassword,
+    sanitizeSecretId,
+    sanitizeSettings
+} from "./settings_schema";
+import type { VaultDavSettings, WebDavClientConfig } from "./types";
+
+export interface ActiveCredentialsResult {
+    appPassword: string;
+    failureState: AutoConfigFailureState | null;
+}
+
+export type AutoConfigFailureState =
+    | "missing_app_password"
+    | "missing_secret_storage"
+    | "unconfigured";
+
+export interface SettingsStoreHost {
+    getConfigDir: () => string;
+    getLifecycleVersion: () => number;
+    getSecretStorage: () => SecretStorage | null | undefined;
+    getVaultName: () => string;
+    isUnloaded: () => boolean;
+    loadData: () => Promise<unknown>;
+    saveData: (data: VaultDavSettings) => Promise<void>;
+}
+
+const MAX_MIGRATION_SECRET_ATTEMPTS: number = 1000;
+
+export class SettingsStore {
+    private readonly host: SettingsStoreHost;
+    private saveSettingsPromise: Promise<void> = Promise.resolve();
+
+    public constructor(host: SettingsStoreHost) {
+        this.host = host;
+    }
+
+    public getAppPassword(settings: VaultDavSettings): string {
+        const secretId: string = sanitizeSecretId(settings.appPasswordSecret);
+        if (secretId === "") {
+            return "";
+        }
+        const storage: SecretStorage | null = this.getSecretStorage();
+        if (storage === null) {
+            return "";
+        }
+        return this.readSecretPassword(storage, secretId);
+    }
+
+    public getResolvedClientConfig(
+        resolvedSettings: VaultDavSettings,
+        appPassword: string
+    ): WebDavClientConfig {
+        return {
+            appPassword,
+            chunkSizeMB: resolvedSettings.chunkSizeMB,
+            chunkingThresholdMB: resolvedSettings.chunkingThresholdMB,
+            remoteBaseDir: resolvedSettings.remoteBaseDir,
+            url: resolvedSettings.url,
+            username: resolvedSettings.username
+        };
+    }
+
+    public getResolvedSettings(settings: VaultDavSettings): VaultDavSettings {
+        const configDir: string = this.host.getConfigDir();
+        const sanitized: VaultDavSettings = sanitizeSettings(
+            settings,
+            configDir
+        );
+        const fallbackBaseDir: string = resolveRemoteBaseDir(
+            sanitized.remoteBaseDir,
+            this.host.getVaultName(),
+            configDir
+        );
+        return {
+            ...sanitized,
+            remoteBaseDir: fallbackBaseDir
+        };
+    }
+
+    private getSecretStorage(): SecretStorage | null {
+        const storage: SecretStorage | null | undefined =
+            this.host.getSecretStorage();
+        if (
+            storage === undefined ||
+            storage === null ||
+            typeof storage.getSecret !== "function" ||
+            typeof storage.setSecret !== "function"
+        ) {
+            return null;
+        }
+        return storage;
+    }
+
+    public hasSecretStorage(): boolean {
+        return this.getSecretStorage() !== null;
+    }
+
+    public isConfigured(settings: VaultDavSettings): boolean {
+        return this.resolveActiveCredentials(settings).failureState === null;
+    }
+
+    public async loadSettings(
+        applySettings: (settings: VaultDavSettings) => void
+    ): Promise<void> {
+        const loadVersion: number = this.host.getLifecycleVersion();
+        const loaded: unknown = await this.host.loadData();
+        if (
+            this.host.isUnloaded() ||
+            this.host.getLifecycleVersion() !== loadVersion
+        ) {
+            return;
+        }
+        const record: Record<string, unknown> =
+            typeof loaded === "object" && loaded !== null
+                ? (loaded as Record<string, unknown>)
+                : {};
+        const configDir: string = this.host.getConfigDir();
+        const sanitized: VaultDavSettings = sanitizeSettings(record, configDir);
+
+        const rawUrl: string =
+            Object.hasOwn(record, "url") && typeof record.url === "string"
+                ? record.url
+                : "";
+        const hadEmbeddedUrlCredentials: boolean =
+            rawUrl !== "" && hasEmbeddedUrlCredentials(rawUrl);
+        const hadQueryOrHashUrl: boolean =
+            rawUrl !== "" && hasServerUrlQueryOrHash(rawUrl);
+
+        const hasLegacyPasswordField: boolean = Object.hasOwn(
+            record,
+            "appPassword"
+        );
+        const legacyAppPassword: string =
+            hasLegacyPasswordField && typeof record.appPassword === "string"
+                ? sanitizeAppPassword(record.appPassword)
+                : "";
+        let shouldPersistScrubbedSettings: boolean =
+            hadEmbeddedUrlCredentials || hadQueryOrHashUrl;
+        let migratedSecretId: string | null = null;
+
+        if (hasLegacyPasswordField) {
+            if (legacyAppPassword === "") {
+                shouldPersistScrubbedSettings = true;
+            } else {
+                migratedSecretId = this.migrateLegacyAppPassword(
+                    legacyAppPassword,
+                    sanitized.appPasswordSecret
+                );
+                if (migratedSecretId !== null) {
+                    sanitized.appPasswordSecret = migratedSecretId;
+                    shouldPersistScrubbedSettings = true;
+                }
+            }
+        }
+
+        const legacyMigrationFailed: boolean =
+            hasLegacyPasswordField &&
+            legacyAppPassword !== "" &&
+            migratedSecretId === null;
+
+        applySettings(sanitized);
+
+        if (legacyMigrationFailed) {
+            if (shouldPersistScrubbedSettings) {
+                log.warn(
+                    "Preserving plugin data without scrubbing URL parameters because legacy app password migration failed."
+                );
+            }
+            return;
+        }
+
+        if (
+            shouldPersistScrubbedSettings &&
+            !this.host.isUnloaded() &&
+            this.host.getLifecycleVersion() === loadVersion
+        ) {
+            try {
+                await this.persistSettingsData(sanitized);
+            } catch (err: unknown) {
+                log.error(
+                    "Failed to remove legacy plaintext credentials from plugin data:",
+                    err
+                );
+            }
+        }
+    }
+
+    private migrateLegacyAppPassword(
+        legacyAppPassword: string,
+        existingSecretId: string
+    ): string | null {
+        const storage: SecretStorage | null = this.getSecretStorage();
+        if (storage === null) {
+            log.warn(
+                "Obsidian 1.13.2 or newer is required to migrate the stored app password into secret storage."
+            );
+            return null;
+        }
+        try {
+            const resolved: { secretId: string; shouldWrite: boolean } | null =
+                this.resolveMigrationSecretId(
+                    storage,
+                    existingSecretId,
+                    legacyAppPassword
+                );
+            if (resolved === null) {
+                log.warn(
+                    "Unable to allocate an unused secret ID for legacy app password migration."
+                );
+                return null;
+            }
+            if (resolved.shouldWrite) {
+                storage.setSecret(resolved.secretId, legacyAppPassword);
+                const verified: string | null = storage.getSecret(
+                    resolved.secretId
+                );
+                if (
+                    typeof verified !== "string" ||
+                    sanitizeAppPassword(verified) !== legacyAppPassword
+                ) {
+                    log.error(
+                        "Failed to verify migrated app password in secret storage."
+                    );
+                    return null;
+                }
+            }
+            return resolved.secretId;
+        } catch (err: unknown) {
+            log.error(
+                "Failed to migrate legacy app password to secret storage:",
+                err
+            );
+            return null;
+        }
+    }
+
+    public persistSettingsData(settings: VaultDavSettings): Promise<void> {
+        const snapshot: VaultDavSettings = sanitizeSettings(
+            settings,
+            this.host.getConfigDir()
+        );
+        const writeTask = async (): Promise<void> => {
+            await this.host.saveData(snapshot);
+        };
+        const nextPromise: Promise<void> = this.saveSettingsPromise.then(
+            writeTask,
+            writeTask
+        );
+        this.saveSettingsPromise = nextPromise.catch(() => undefined);
+        return nextPromise;
+    }
+
+    private readSecretPassword(
+        storage: SecretStorage,
+        secretId: string
+    ): string {
+        try {
+            const storedSecret: string | null = storage.getSecret(secretId);
+            if (typeof storedSecret !== "string") {
+                return "";
+            }
+            return sanitizeAppPassword(storedSecret);
+        } catch (err: unknown) {
+            log.warn("Failed to read app password from secret storage:", err);
+            return "";
+        }
+    }
+
+    public resolveActiveCredentials(
+        settings: VaultDavSettings
+    ): ActiveCredentialsResult {
+        const storage: SecretStorage | null = this.getSecretStorage();
+        if (storage === null) {
+            return {
+                appPassword: "",
+                failureState: "missing_secret_storage"
+            };
+        }
+        const secretId: string = sanitizeSecretId(settings.appPasswordSecret);
+        if (
+            settings.url.trim() === "" ||
+            settings.username.trim() === "" ||
+            secretId === ""
+        ) {
+            return {
+                appPassword: "",
+                failureState: "unconfigured"
+            };
+        }
+        const appPassword: string = this.readSecretPassword(storage, secretId);
+        if (appPassword === "") {
+            return {
+                appPassword: "",
+                failureState: "missing_app_password"
+            };
+        }
+        return {
+            appPassword,
+            failureState: null
+        };
+    }
+
+    private resolveMigrationSecretId(
+        storage: SecretStorage,
+        existingSecretId: string,
+        legacyAppPassword: string
+    ): { secretId: string; shouldWrite: boolean } | null {
+        if (existingSecretId !== "") {
+            const existingSecret: string | null =
+                storage.getSecret(existingSecretId);
+            if (
+                typeof existingSecret === "string" &&
+                sanitizeAppPassword(existingSecret) !== ""
+            ) {
+                return { secretId: existingSecretId, shouldWrite: false };
+            }
+            return { secretId: existingSecretId, shouldWrite: true };
+        }
+
+        const rawList: unknown =
+            typeof storage.listSecrets === "function"
+                ? storage.listSecrets()
+                : [];
+        const listedIds: ReadonlySet<string> = new Set<string>(
+            Array.isArray(rawList)
+                ? rawList.filter(
+                      (entry: unknown): entry is string =>
+                          typeof entry === "string"
+                  )
+                : []
+        );
+        for (
+            let attempt: number = 1;
+            attempt <= MAX_MIGRATION_SECRET_ATTEMPTS;
+            attempt += 1
+        ) {
+            const candidate: string =
+                attempt === 1
+                    ? DEFAULT_APP_PASSWORD_SECRET_ID
+                    : `${DEFAULT_APP_PASSWORD_SECRET_ID}-${attempt}`;
+            const existingValue: string | null = storage.getSecret(candidate);
+            if (
+                typeof existingValue === "string" &&
+                sanitizeAppPassword(existingValue) === legacyAppPassword
+            ) {
+                return { secretId: candidate, shouldWrite: false };
+            }
+            if (!listedIds.has(candidate) && existingValue === null) {
+                return { secretId: candidate, shouldWrite: true };
+            }
+        }
+        return null;
+    }
+}

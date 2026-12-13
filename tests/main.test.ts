@@ -18,9 +18,11 @@ import {
     DEFAULT_SETTINGS,
     VaultDavSettingTab
 } from "../src/settings";
+import { MAX_DIFF_TEXT_BYTES } from "../src/sync/diff";
 import { SyncEngine } from "../src/sync/engine";
 import { createEmptyRunSummary, SyncHistoryStore } from "../src/sync/history";
-import { MAX_PENDING_WATCHER_EVENTS } from "../src/sync/watcher";
+import { SyncStateStore } from "../src/sync/state";
+import { MAX_PENDING_WATCHER_EVENTS, VaultWatcher } from "../src/sync/watcher";
 import {
     type ActiveConflictItem,
     type BatteryManagerLike,
@@ -3515,9 +3517,11 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             expect(getBatterySpy).toHaveBeenCalledTimes(1);
             expect(plugin.isSyncing).toBe(false);
 
-            // Second overlapping auto and real-time triggers skip immediately without a second probe
-            expect(await plugin.triggerSync("auto")).toBeNull();
-            expect(await plugin.triggerTargetedSync(sampleEvents)).toBeNull();
+            // Second overlapping auto and real-time triggers join the single-flight probe without a second getBattery() call
+            const overlappingAutoPromise: Promise<SyncResult | null> =
+                plugin.triggerSync("auto");
+            const overlappingTargetedPromise: Promise<SyncResult | null> =
+                plugin.triggerTargetedSync(sampleEvents);
             expect(getBatterySpy).toHaveBeenCalledTimes(1);
 
             // Manual sync is NOT blocked by pending eligibility probe and sets isSyncing synchronously
@@ -3526,9 +3530,11 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             expect(plugin.isSyncing).toBe(true);
             expect(runSyncSpy).toHaveBeenCalledTimes(1);
 
-            // Battery probe resolves healthy while manual sync is running -> auto sync aborts safely
+            // Battery probe resolves healthy while manual sync is running -> all pending auto/targeted triggers abort safely
             resolveBattery({ charging: true, level: 0.9 });
             expect(await autoProbePromise).toBeNull();
+            expect(await overlappingAutoPromise).toBeNull();
+            expect(await overlappingTargetedPromise).toBeNull();
             expect(runSyncSpy).toHaveBeenCalledTimes(1);
             expect(runTargetedSpy).not.toHaveBeenCalled();
 
@@ -3653,13 +3659,15 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             expect(await staleAutoPromise).toBeNull();
             expect(runSyncSpy).not.toHaveBeenCalled();
 
-            // Fresh probe lock must remain held while fresh probe is still pending
-            expect(await plugin.triggerSync("auto")).toBeNull();
+            // Fresh probe lock must remain held while fresh probe is still pending (joins single-flight without 3rd probe)
+            const overlappingFreshAuto: Promise<SyncResult | null> =
+                plugin.triggerSync("auto");
             expect(getBatterySpy).toHaveBeenCalledTimes(2);
 
             // Fresh probe resolves healthy: starts exactly one sync
             batteryResolvers[1]?.({ charging: true, level: 1 });
             expect(await freshAutoPromise).not.toBeNull();
+            expect(await overlappingFreshAuto).toBeNull();
             expect(runSyncSpy).toHaveBeenCalledTimes(1);
             plugin.onunload();
         }
@@ -6941,7 +6949,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             "Failed to apply conflict resolution."
         );
 
-        // 10. Mismatched TFile path from getAbstractFileByPath is ignored so wrong file is never trashed
+        // 10. Mismatched TFile path from getAbstractFileByPath fails closed without falling back to adapter deletion
         files.set(item.originalPath, toBuffer("orig"));
         files.set(item.conflictPath, toBuffer("copy"));
         const wrongFile: MockTFile = new MockTFile();
@@ -6949,15 +6957,21 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         indexedAbstractFile = wrongFile as unknown as TAbstractFile;
         trashFileMock.mockClear();
         trashLocalMock.mockClear();
+        removeMock.mockClear();
         const wrongIndexedPromise: Promise<boolean> =
             plugin.resolveActiveConflict(item);
         await vi.waitFor(() => {
             expect(MockModal.instances.length).toBe(11);
         });
         MockSetting.instances[10]?.buttons[0]?.buttonEl.click();
-        await expect(wrongIndexedPromise).resolves.toBe(true);
+        await expect(wrongIndexedPromise).resolves.toBe(false);
         expect(trashFileMock).not.toHaveBeenCalled();
-        expect(trashLocalMock).toHaveBeenCalledWith(item.conflictPath);
+        expect(trashLocalMock).not.toHaveBeenCalled();
+        expect(removeMock).not.toHaveBeenCalled();
+        expect(files.has(item.conflictPath)).toBe(true);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Failed to apply conflict resolution."
+        );
     });
 
     it("enforces mutual exclusion between conflict resolution and sync triggers, and aborts open resolution modals on onunload() with zero mutations", async () => {
@@ -7556,14 +7570,25 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         await vi.waitFor(() => {
             expect(MockModal.instances.length).toBe(3);
         });
-        statMock.mockResolvedValueOnce({
-            ctime: 1000,
-            mtime: 2000,
-            size: 0,
-            type: "folder"
+        const defaultStatImpl = statMock.getMockImplementation();
+        statMock.mockImplementation(async (path: string) => {
+            if (path === textItem.conflictPath) {
+                return {
+                    ctime: 1000,
+                    mtime: 2000,
+                    size: 0,
+                    type: "folder"
+                };
+            }
+            return defaultStatImpl !== undefined
+                ? await defaultStatImpl(path)
+                : null;
         });
         MockSetting.instances[2]?.buttons[0]?.buttonEl.click();
         await expect(folderOnTrashPromise).resolves.toBe(false);
+        if (defaultStatImpl !== undefined) {
+            statMock.mockImplementation(defaultStatImpl);
+        }
         expect(trashLocalMock).not.toHaveBeenCalled();
         expect(warnSpy).toHaveBeenCalled();
         expect(notifySpy).toHaveBeenLastCalledWith(
@@ -7661,5 +7686,863 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(notifySpy).toHaveBeenLastCalledWith("Resolved 1 conflict copy.");
 
         Object.assign(app.vault, { getFiles: originalGetFiles });
+    });
+
+    it("prevents unload-then-reload stale sync races from clobbering newer session locks, status bar, history, or notices in triggerSync() and triggerTargetedSync()", async () => {
+        const createResult = (): SyncResult => ({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: 1_700_000_100_000,
+            uploaded: 1
+        });
+        const { plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        const statusBarEl: HTMLElement = document.createElement("div");
+        statusBarEl.setText = (val: string): void => {
+            statusBarEl.textContent = val;
+        };
+        vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+        vi.spyOn(plugin, "loadData").mockResolvedValue(
+            createConfiguredSettings({ enableRealtimeSync: true })
+        );
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const recordRunSpy = vi
+            .spyOn(SyncHistoryStore.prototype, "recordRun")
+            .mockResolvedValue([]);
+        const refreshSpy = vi.spyOn(plugin, "refreshSyncLogViews");
+
+        // 1. Stale full triggerSync() settling after onunload() + onload() + fresh sync must not clobber Session 2
+        await plugin.onload();
+        let resolveStaleRun!: (res: SyncResult) => void;
+        let resolveFreshRun!: (res: SyncResult) => void;
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockImplementationOnce(
+                (): Promise<SyncResult> =>
+                    new Promise<SyncResult>((resolve) => {
+                        resolveStaleRun = resolve;
+                    })
+            )
+            .mockImplementationOnce(
+                (): Promise<SyncResult> =>
+                    new Promise<SyncResult>((resolve) => {
+                        resolveFreshRun = resolve;
+                    })
+            );
+
+        const stalePromise: Promise<SyncResult | null> =
+            plugin.triggerSync("manual");
+        expect(plugin.isSyncing).toBe(true);
+
+        plugin.onunload();
+        expect(plugin.isSyncing).toBe(false);
+        await plugin.onload();
+        const freshPromise: Promise<SyncResult | null> =
+            plugin.triggerSync("manual");
+        expect(plugin.isSyncing).toBe(true);
+        plugin.reportProgress("Session 2 progress");
+        notifySpy.mockClear();
+        recordRunSpy.mockClear();
+        refreshSpy.mockClear();
+
+        // Stale Session 1 resolves while Session 2 is still running
+        resolveStaleRun(createResult());
+        expect(await stalePromise).toBeNull();
+        expect(plugin.isSyncing).toBe(true);
+        expect(statusBarEl.textContent).toBe("Session 2 progress");
+        expect(recordRunSpy).not.toHaveBeenCalled();
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(refreshSpy).not.toHaveBeenCalled();
+
+        resolveFreshRun(createResult());
+        expect(await freshPromise).not.toBeNull();
+        expect(plugin.isSyncing).toBe(false);
+        expect(runSyncSpy).toHaveBeenCalledTimes(2);
+
+        // 2. Stale triggerTargetedSync() rejecting after onunload() + onload() + fresh targeted sync must not clobber Session 2
+        let rejectStaleTargeted!: (err: unknown) => void;
+        let resolveFreshTargeted!: (res: SyncResult) => void;
+        vi.spyOn(SyncEngine.prototype, "runTargetedSync")
+            .mockImplementationOnce(
+                (): Promise<SyncResult> =>
+                    new Promise<SyncResult>((_resolve, reject) => {
+                        rejectStaleTargeted = reject;
+                    })
+            )
+            .mockImplementationOnce(
+                (): Promise<SyncResult> =>
+                    new Promise<SyncResult>((resolve) => {
+                        resolveFreshTargeted = resolve;
+                    })
+            );
+
+        const eventBatch: QueuedVaultEvent[] = [
+            {
+                isDirectory: false,
+                path: "Notes/a.md",
+                timestamp: 1000,
+                type: "modify"
+            }
+        ];
+        const staleTargeted: Promise<SyncResult | null> =
+            plugin.triggerTargetedSync(eventBatch);
+        expect(plugin.isSyncing).toBe(true);
+
+        plugin.onunload();
+        expect(plugin.isSyncing).toBe(false);
+        await plugin.onload();
+        const freshTargeted: Promise<SyncResult | null> =
+            plugin.triggerTargetedSync(eventBatch);
+        expect(plugin.isSyncing).toBe(true);
+        notifySpy.mockClear();
+        recordRunSpy.mockClear();
+
+        rejectStaleTargeted(new Error("Stale boom"));
+        expect(await staleTargeted).toBeNull();
+        expect(plugin.isSyncing).toBe(true);
+        expect(recordRunSpy).not.toHaveBeenCalled();
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        resolveFreshTargeted(createResult());
+        expect(await freshTargeted).not.toBeNull();
+        expect(plugin.isSyncing).toBe(false);
+        plugin.onunload();
+    });
+
+    it("preserves legacy plaintext appPassword in data.json when migration fails even if url has embedded credentials or query/hash, and tolerates non-array listSecrets()", async () => {
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+
+        // 1. Embedded URL credentials + failing setSecret must NOT overwrite data.json
+        const { plugin, secretStorage } = createTestPlugin();
+        const saveDataSpy = vi
+            .spyOn(plugin, "saveData")
+            .mockResolvedValue(undefined);
+        vi.spyOn(secretStorage, "setSecret").mockImplementationOnce(() => {
+            throw new Error("Keychain unavailable");
+        });
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            appPassword: "precious-legacy-password",
+            url: "https://alice:pw@cloud.example.com",
+            username: "alice"
+        });
+        await plugin.loadSettings();
+        expect(saveDataSpy).not.toHaveBeenCalled();
+        expect(plugin.settings.appPasswordSecret).toBe("");
+        expect(plugin.settings.url).toBe("https://cloud.example.com");
+        expect(warnSpy).toHaveBeenCalledWith(
+            "Preserving plugin data without scrubbing URL parameters because legacy app password migration failed."
+        );
+
+        // 2. Query/hash URL + missing SecretStorage must NOT overwrite data.json
+        const { plugin: oldPlugin } = createTestPlugin("MyVault", ".obsidian", false);
+        const oldSaveSpy = vi
+            .spyOn(oldPlugin, "saveData")
+            .mockResolvedValue(undefined);
+        vi.spyOn(oldPlugin, "loadData").mockResolvedValueOnce({
+            appPassword: "precious-legacy-password",
+            url: "https://cloud.example.com?token=abc",
+            username: "alice"
+        });
+        await oldPlugin.loadSettings();
+        expect(oldSaveSpy).not.toHaveBeenCalled();
+        expect(oldPlugin.settings.url).toBe("");
+        expect(oldPlugin.settings.appPasswordSecret).toBe("");
+
+        // 3. Non-array storage.listSecrets() return does not break legacy migration
+        vi.spyOn(secretStorage, "listSecrets").mockReturnValueOnce(
+            null as unknown as string[]
+        );
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            appPassword: "recovered-password",
+            url: "https://cloud.example.com",
+            username: "alice"
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.appPasswordSecret).toBe(
+            DEFAULT_APP_PASSWORD_SECRET_ID
+        );
+        expect(secretStorage.getSecret(DEFAULT_APP_PASSWORD_SECRET_ID)).toBe(
+            "recovered-password"
+        );
+        expect(saveDataSpy).toHaveBeenCalledTimes(1);
+
+        warnSpy.mockRestore();
+        errorSpy.mockRestore();
+    });
+
+    it("preserves resume cooldown and defers real-time watcher flushes during conflict resolution and async battery probes without dropping edits, and avoids resetting watcher timers on unrelated setting edits", async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date("2026-12-13T12:00:00.000Z"));
+        const listeners: Map<string, Set<(...args: unknown[]) => void>> =
+            new Map();
+        const emitVaultEvent = (name: string, ...args: unknown[]): void => {
+            for (const cb of [...(listeners.get(name) ?? [])]) {
+                cb(...args);
+            }
+        };
+        const layoutCallbacks: Array<() => void> = [];
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        Object.assign(app.vault, {
+            on: (name: string, cb: (...args: unknown[]) => void): EventRef => {
+                let bucket: Set<(...args: unknown[]) => void> | undefined =
+                    listeners.get(name);
+                if (bucket === undefined) {
+                    bucket = new Set<(...args: unknown[]) => void>();
+                    listeners.set(name, bucket);
+                }
+                bucket.add(cb);
+                return {
+                    off: (): void => {
+                        bucket?.delete(cb);
+                    }
+                } as unknown as EventRef;
+            }
+        });
+        Object.assign(app, {
+            workspace: {
+                onLayoutReady: (cb: () => void): void => {
+                    layoutCallbacks.push(cb);
+                }
+            }
+        });
+
+        const encoder: TextEncoder = new TextEncoder();
+        const files: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+        const origBuf: ArrayBuffer = encoder.encode("orig").buffer;
+        const copyBuf: ArrayBuffer = encoder.encode("copy").buffer;
+        files.set("Notes/A.md", origBuf);
+        files.set("Notes/A.conflict-20261213-100000.md", copyBuf);
+        Object.assign(app.vault.adapter, {
+            exists: vi.fn(async (p: string): Promise<boolean> => files.has(p)),
+            readBinary: vi.fn(async (p: string): Promise<ArrayBuffer> => {
+                const buf: ArrayBuffer | undefined = files.get(p);
+                if (buf === undefined) {
+                    throw new Error(`ENOENT: ${p}`);
+                }
+                return buf;
+            }),
+            remove: vi.fn(async (p: string): Promise<void> => {
+                files.delete(p);
+            }),
+            stat: vi.fn(async (p: string) => {
+                const buf: ArrayBuffer | undefined = files.get(p);
+                return buf !== undefined
+                    ? {
+                          ctime: 1000,
+                          mtime: 2000,
+                          size: buf.byteLength,
+                          type: "file" as const
+                      }
+                    : null;
+            }),
+            writeBinary: vi.fn(
+                async (p: string, data: ArrayBuffer): Promise<void> => {
+                    files.set(p, data);
+                }
+            )
+        });
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+            createConfiguredSettings({
+                enableRealtimeSync: true,
+                pauseAutoSyncOnLowBattery: false,
+                realtimeDebounceSeconds: 5,
+                resumeSyncCooldownSeconds: 60,
+                syncOnResume: true
+            })
+        );
+        vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+        const createOk = (): SyncResult => ({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockResolvedValue(createOk());
+        const targetedSpy = vi
+            .spyOn(SyncEngine.prototype, "runTargetedSync")
+            .mockResolvedValue(createOk());
+
+        await plugin.onload();
+        layoutCallbacks[0]?.();
+
+        // 1. Bug #5: Unrelated setting edit does NOT recompile ignore matchers or reset live debounce timer
+        const compileSpy = vi.spyOn(util, "compileIgnorePatterns");
+        const setDebounceSpy = vi.spyOn(
+            VaultWatcher.prototype,
+            "setDebounceSeconds"
+        );
+        const setMatchersSpy = vi.spyOn(
+            VaultWatcher.prototype,
+            "setCustomIgnoreMatchers"
+        );
+        const editedFile: MockTFile = new MockTFile();
+        editedFile.path = "Notes/live.md";
+        emitVaultEvent("modify", editedFile as unknown as TAbstractFile);
+        await vi.advanceTimersByTimeAsync(3000);
+
+        plugin.settings.syncLogRetentionDays = 45;
+        await plugin.saveSettings();
+        expect(compileSpy).not.toHaveBeenCalled();
+        expect(setDebounceSpy).not.toHaveBeenCalled();
+        expect(setMatchersSpy).not.toHaveBeenCalled();
+
+        // Fires on original 5s schedule (remaining 2s), NOT reset to 5s+3s
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(targetedSpy).toHaveBeenCalledTimes(1);
+        compileSpy.mockRestore();
+        setDebounceSpy.mockRestore();
+        setMatchersSpy.mockRestore();
+
+        // 2. Bug #3 & Bug #4a: During active conflict resolution, resume does not consume cooldown AND watcher defers flush instead of dropping edits
+        plugin.settings.realtimeDebounceSeconds = 1;
+        await plugin.saveSettings();
+        const conflictItem: ActiveConflictItem = {
+            conflictPath: "Notes/A.conflict-20261213-100000.md",
+            mtime: 2000,
+            originalPath: "Notes/A.md",
+            size: 4,
+            timestampUtc: "20261213-100000"
+        };
+        const resolvePromise: Promise<boolean> =
+            plugin.resolveActiveConflict(conflictItem);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(1);
+        });
+
+        // Resume event while resolving conflict must NOT consume 60s cooldown
+        window.dispatchEvent(new Event("focus"));
+        expect(runSyncSpy).not.toHaveBeenCalled();
+
+        // Vault edit during conflict resolution is queued and deferred (not dropped)
+        emitVaultEvent("modify", editedFile as unknown as TAbstractFile);
+        await vi.advanceTimersByTimeAsync(2500);
+        expect(targetedSpy).toHaveBeenCalledTimes(1);
+
+        // Close conflict modal -> immediate focus triggers resume sync (cooldown unconsumed) AND deferred edit flushes
+        MockSetting.instances[0]?.buttons[2]?.buttonEl.click();
+        await resolvePromise;
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(targetedSpy).toHaveBeenCalledTimes(2);
+
+        window.dispatchEvent(new Event("focus"));
+        await vi.waitFor(() => {
+            expect(runSyncSpy).toHaveBeenCalledTimes(1);
+            expect(plugin.isSyncing).toBe(false);
+        });
+
+        // 3. Bug #4b & Post-probe sync re-check: Watcher defers during pending getBattery(), single-flight probe lets second caller proceed when first aborts, and mid-probe offline change blocks sync
+        let resolveBattery!: (battery: BatteryManagerLike) => void;
+        let onlineFlag: boolean = true;
+        const getBatterySpy = vi.fn(
+            (): Promise<BatteryManagerLike> =>
+                new Promise<BatteryManagerLike>((resolve) => {
+                    resolveBattery = resolve;
+                })
+        );
+        vi.stubGlobal("navigator", {
+            getBattery: getBatterySpy,
+            get onLine(): boolean {
+                return onlineFlag;
+            }
+        });
+        plugin.settings.pauseAutoSyncOnLowBattery = true;
+
+        // First caller (targeted) + second caller (auto) share one battery probe; disabling realtime mid-probe lets auto proceed
+        const targetedFirst: Promise<SyncResult | null> =
+            plugin.triggerTargetedSync([
+                {
+                    isDirectory: false,
+                    path: "Notes/shared.md",
+                    timestamp: Date.now(),
+                    type: "modify"
+                }
+            ]);
+        const autoSecond: Promise<SyncResult | null> =
+            plugin.triggerSync("auto");
+        expect(getBatterySpy).toHaveBeenCalledTimes(1);
+        plugin.settings.enableRealtimeSync = false;
+        resolveBattery({ charging: true, level: 0.9 });
+        expect(await targetedFirst).toBeNull();
+        expect(await autoSecond).not.toBeNull();
+        expect(runSyncSpy).toHaveBeenCalledTimes(2);
+
+        // Mid-probe connectivity drop caught by post-probe checkAutoSyncEligibilitySync
+        plugin.settings.enableRealtimeSync = true;
+        await plugin.saveSettings();
+        const offlineDropAuto: Promise<SyncResult | null> =
+            plugin.triggerSync("auto");
+        emitVaultEvent("modify", editedFile as unknown as TAbstractFile);
+        await vi.advanceTimersByTimeAsync(1000);
+        // Deferred during pending battery probe (not dropped!)
+        expect(targetedSpy).toHaveBeenCalledTimes(2);
+
+        onlineFlag = false;
+        resolveBattery({ charging: true, level: 0.95 });
+        expect(await offlineDropAuto).toBeNull();
+        expect(runSyncSpy).toHaveBeenCalledTimes(2);
+
+        // Connectivity returns -> deferred watcher flush executes queued edit
+        onlineFlag = true;
+        const flushPromise: Promise<unknown> = vi.advanceTimersByTimeAsync(1000);
+        await vi.waitFor(() => {
+            expect(getBatterySpy).toHaveBeenCalledTimes(3);
+        });
+        resolveBattery({ charging: true, level: 0.95 });
+        await flushPromise;
+        await vi.waitFor(() => {
+            expect(targetedSpy).toHaveBeenCalledTimes(3);
+        });
+
+        plugin.onunload();
+    });
+
+    it("enforces Bug #8 TOCTOU guards, fail-closed trash checks, and lazy >1 MB binary reading in active conflict resolution", async () => {
+        const encoder: TextEncoder = new TextEncoder();
+        const decoder: TextDecoder = new TextDecoder("utf-8");
+        const toBuffer = (text: string): ArrayBuffer => {
+            const bytes: Uint8Array = encoder.encode(text);
+            const buf: ArrayBuffer = new ArrayBuffer(bytes.byteLength);
+            new Uint8Array(buf).set(bytes);
+            return buf;
+        };
+
+        const { app, plugin } = createTestPlugin();
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+
+        const files: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+        const mtimes: Map<string, number> = new Map<string, number>();
+        const statSizes: Map<string, number> = new Map<string, number>();
+        const statTypes: Map<string, string> = new Map<string, string>();
+        let indexedCandidate: TAbstractFile | null = null;
+
+        const readBinaryMock = vi.fn(
+            async (path: string): Promise<ArrayBuffer> => {
+                const buf: ArrayBuffer | undefined = files.get(path);
+                if (buf === undefined) {
+                    throw new Error(`ENOENT: ${path}`);
+                }
+                return buf;
+            }
+        );
+        const writeBinaryMock = vi.fn(
+            async (path: string, data: ArrayBuffer): Promise<void> => {
+                files.set(path, data);
+                statSizes.set(path, data.byteLength);
+            }
+        );
+        const trashFileMock = vi.fn(async (file: TAbstractFile): Promise<void> => {
+            files.delete(file.path);
+        });
+        const trashLocalMock = vi.fn(async (path: string): Promise<void> => {
+            files.delete(path);
+        });
+        const removeMock = vi.fn(async (path: string): Promise<void> => {
+            files.delete(path);
+        });
+        const existsMock = vi.fn(
+            async (path: string): Promise<boolean> =>
+                files.has(path) || statSizes.has(path)
+        );
+        const statMock = vi.fn(async (path: string) => {
+            if (!files.has(path) && !statSizes.has(path)) {
+                return null;
+            }
+            return {
+                ctime: 1000,
+                mtime: mtimes.get(path) ?? 2000,
+                size: statSizes.get(path) ?? files.get(path)?.byteLength ?? 0,
+                type: (statTypes.get(path) ?? "file") as "file" | "folder"
+            };
+        });
+
+        Object.assign(app.vault.adapter, {
+            exists: existsMock,
+            readBinary: readBinaryMock,
+            remove: removeMock,
+            stat: statMock,
+            trashLocal: trashLocalMock,
+            writeBinary: writeBinaryMock
+        });
+        Object.assign(app.vault, {
+            getAbstractFileByPath: vi.fn(
+                (): TAbstractFile | null => indexedCandidate
+            )
+        });
+        Object.assign(app, {
+            fileManager: {
+                trashFile: trashFileMock
+            } as unknown as FileManager
+        });
+
+        const item: ActiveConflictItem = {
+            conflictPath: "Notes/Doc.conflict-20261213-100000.md",
+            mtime: 2000,
+            originalPath: "Notes/Doc.md",
+            size: 10,
+            timestampUtc: "20261213-100000"
+        };
+
+        // 1. TOCTOU overwrite race: original mtime changes while modal is open -> aborts before writeBinary or trash
+        files.set(item.originalPath, toBuffer("original v1"));
+        files.set(item.conflictPath, toBuffer("conflict v2"));
+        mtimes.set(item.originalPath, 2000);
+        mtimes.set(item.conflictPath, 2000);
+        const toctouOverwritePromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(1);
+        });
+        mtimes.set(item.originalPath, 9999);
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        await expect(toctouOverwritePromise).resolves.toBe(false);
+        expect(writeBinaryMock).not.toHaveBeenCalled();
+        expect(trashLocalMock).not.toHaveBeenCalled();
+        expect(files.has(item.conflictPath)).toBe(true);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Original file changed while modal was open; conflict resolution aborted."
+        );
+
+        // 2. TOCTOU delete race on Keep original: original disappears while modal is open -> aborts before trashing conflict copy
+        mtimes.set(item.originalPath, 2000);
+        const toctouDeletePromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(2);
+        });
+        files.delete(item.originalPath);
+        statSizes.delete(item.originalPath);
+        MockSetting.instances[1]?.buttons[0]?.buttonEl.click();
+        await expect(toctouDeletePromise).resolves.toBe(false);
+        expect(trashLocalMock).not.toHaveBeenCalled();
+        expect(files.has(item.conflictPath)).toBe(true);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Original file no longer exists; conflict resolution aborted."
+        );
+
+        // 3. trashResolvedConflictCopy() returns cleanly when targetStat === null (vanished between exists and stat)
+        files.set(item.originalPath, toBuffer("original v1"));
+        files.set(item.conflictPath, toBuffer("conflict v2"));
+        const vanishBetweenExistsAndStatPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(3);
+        });
+        existsMock.mockResolvedValueOnce(true);
+        const baseStat = statMock.getMockImplementation();
+        statMock.mockImplementationOnce(async (p: string) =>
+            p === item.originalPath && baseStat !== undefined
+                ? await baseStat(p)
+                : null
+        );
+        statMock.mockResolvedValueOnce(null);
+        MockSetting.instances[2]?.buttons[0]?.buttonEl.click();
+        await expect(vanishBetweenExistsAndStatPromise).resolves.toBe(true);
+        expect(trashLocalMock).not.toHaveBeenCalled();
+
+        // 4. trashResolvedConflictCopy() fails closed on non-"file" stat type (e.g. symlink) and non-TFile indexed entry
+        statTypes.set(item.conflictPath, "file");
+        const symlinkPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(4);
+        });
+        statTypes.set(item.conflictPath, "symlink");
+        MockSetting.instances[3]?.buttons[0]?.buttonEl.click();
+        await expect(symlinkPromise).resolves.toBe(false);
+        expect(trashLocalMock).not.toHaveBeenCalled();
+        statTypes.delete(item.conflictPath);
+
+        indexedCandidate = {
+            path: item.conflictPath
+        } as unknown as TAbstractFile;
+        const nonTFilePromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(5);
+        });
+        MockSetting.instances[4]?.buttons[0]?.buttonEl.click();
+        await expect(nonTFilePromise).resolves.toBe(false);
+        expect(trashFileMock).not.toHaveBeenCalled();
+        expect(trashLocalMock).not.toHaveBeenCalled();
+        expect(removeMock).not.toHaveBeenCalled();
+        indexedCandidate = null;
+
+        // 5. Lazy binary read for >1 MB active conflicts: zero upfront readBinary calls; Keep original reads 0 bytes; Keep conflict copy lazily reads conflict only
+        const largeItem: ActiveConflictItem = {
+            conflictPath: "Media/Big.conflict-20261213-100000.bin",
+            mtime: 3000,
+            originalPath: "Media/Big.bin",
+            size: MAX_DIFF_TEXT_BYTES + 4096,
+            timestampUtc: "20261213-100000"
+        };
+        const lazyPayload: ArrayBuffer = toBuffer("lazy-conflict-bytes");
+        files.set(largeItem.originalPath, toBuffer("lazy-original-bytes"));
+        files.set(largeItem.conflictPath, lazyPayload);
+        statSizes.set(largeItem.originalPath, MAX_DIFF_TEXT_BYTES + 2048);
+        statSizes.set(largeItem.conflictPath, MAX_DIFF_TEXT_BYTES + 4096);
+        mtimes.set(largeItem.originalPath, 3000);
+        mtimes.set(largeItem.conflictPath, 3000);
+
+        readBinaryMock.mockClear();
+        trashLocalMock.mockClear();
+        const largeKeepOrigPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(largeItem);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(6);
+        });
+        expect(readBinaryMock).not.toHaveBeenCalled();
+        expect(
+            MockSetting.instances[5]?.buttons.map((b) => b.buttonEl.textContent)
+        ).toEqual(["Keep original", "Keep conflict copy", "Cancel"]);
+        MockSetting.instances[5]?.buttons[0]?.buttonEl.click();
+        await expect(largeKeepOrigPromise).resolves.toBe(true);
+        expect(readBinaryMock).not.toHaveBeenCalled();
+        expect(trashLocalMock).toHaveBeenCalledWith(largeItem.conflictPath);
+
+        files.set(largeItem.conflictPath, lazyPayload);
+        statSizes.set(largeItem.conflictPath, MAX_DIFF_TEXT_BYTES + 4096);
+        readBinaryMock.mockClear();
+        writeBinaryMock.mockClear();
+        const largeKeepCopyPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(largeItem);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(7);
+        });
+        expect(readBinaryMock).not.toHaveBeenCalled();
+        MockSetting.instances[6]?.buttons[1]?.buttonEl.click();
+        await expect(largeKeepCopyPromise).resolves.toBe(true);
+        expect(readBinaryMock).toHaveBeenCalledTimes(1);
+        expect(readBinaryMock).toHaveBeenCalledWith(largeItem.conflictPath);
+        expect(decoder.decode(files.get(largeItem.originalPath))).toBe(
+            "lazy-conflict-bytes"
+        );
+        expect(warnSpy).toHaveBeenCalled();
+    });
+
+    it("enforces settings sanitization on save/resolve, single getSecret() per targeted sync, cached SyncStateStore, testConnection/clearSyncHistory/openSyncLogView unload guards, aligned cancelled targeted status bar, and statusBarMode caching", async () => {
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        const statusBarEl: HTMLElement = document.createElement("div");
+        statusBarEl.setText = (val: string): void => {
+            statusBarEl.textContent = val;
+        };
+        vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+
+        // 1. Bug #7: saveSettings() and getResolvedSettings() sanitize ALL fields (including chunkSizeMB/username/remoteBaseDir)
+        const saveDataSpy = vi
+            .spyOn(plugin, "saveData")
+            .mockResolvedValue(undefined);
+        plugin.settings = createConfiguredSettings({
+            chunkSizeMB: 9999,
+            chunkingThresholdMB: -5,
+            enableRealtimeSync: true,
+            remoteBaseDir: ".obsidian/bad",
+            syncInterval: 999999,
+            username: "alice."
+        });
+        await plugin.saveSettings();
+        expect(saveDataSpy).toHaveBeenCalledWith(
+            expect.objectContaining({
+                chunkSizeMB: 512,
+                chunkingThresholdMB: 90,
+                remoteBaseDir: "",
+                syncInterval: 10080,
+                username: ""
+            })
+        );
+
+        // 2. Single SecretStorage.getSecret() lookup per targeted sync & aligned mid-plan cancelled status bar (no red error bar)
+        await plugin.onload();
+        plugin.settings = createConfiguredSettings({ enableRealtimeSync: true });
+        const getSecretSpy = vi.spyOn(secretStorage, "getSecret");
+        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+        vi.spyOn(SyncEngine.prototype, "runTargetedSync").mockResolvedValueOnce({
+            cancelled: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: ["Notes/x.md: HTTP 500"],
+            events: [],
+            summary: { ...createEmptyRunSummary(), errors: 1 },
+            timestamp: 1_700_000_000_000,
+            uploaded: 0
+        });
+        await plugin.triggerTargetedSync([
+            {
+                isDirectory: false,
+                path: "Notes/x.md",
+                timestamp: 1000,
+                type: "modify"
+            }
+        ]);
+        expect(getSecretSpy).toHaveBeenCalledTimes(1);
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            false
+        );
+        expect(statusBarEl.textContent).toBe("");
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Sync cancelled with 1 error(s) (up: 0, down: 0)."
+        );
+
+        // 3. statusBarMode cache avoids repeat setAttribute/classList DOM churn on consecutive progress ticks
+        const setAttrSpy = vi.spyOn(statusBarEl, "setAttribute");
+        const classListRemoveSpy = vi.spyOn(statusBarEl.classList, "remove");
+        plugin.reportProgress("Uploading a.md (1/3)");
+        expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
+        setAttrSpy.mockClear();
+        classListRemoveSpy.mockClear();
+        plugin.reportProgress("Uploading a.md (2/3)");
+        plugin.reportProgress("Uploading a.md (3/3)");
+        expect(setAttrSpy).not.toHaveBeenCalled();
+        expect(classListRemoveSpy).not.toHaveBeenCalled();
+        expect(statusBarEl.textContent).toBe("Uploading a.md (3/3)");
+        plugin.reportProgress("");
+        setAttrSpy.mockRestore();
+        classListRemoveSpy.mockRestore();
+
+        // 4. Cached SyncStateStore reused across sync runs even when onload() has not created it yet
+        const { plugin: freshPlugin, secretStorage: freshSecrets } =
+            createTestPlugin();
+        freshSecrets.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        freshPlugin.settings = createConfiguredSettings();
+        const observedStores: SyncStateStore[] = [];
+        vi.spyOn(SyncEngine.prototype, "runSync").mockImplementation(
+            async function (this: SyncEngine): Promise<SyncResult> {
+                const engineStore: SyncStateStore = (
+                    this as unknown as { stateStore: SyncStateStore }
+                ).stateStore;
+                observedStores.push(engineStore);
+                return {
+                    conflictsResolved: 0,
+                    deletedLocal: 0,
+                    deletedRemote: 0,
+                    downloaded: 0,
+                    errors: [],
+                    events: [],
+                    summary: createEmptyRunSummary(),
+                    timestamp: Date.now(),
+                    uploaded: 0
+                };
+            }
+        );
+        await freshPlugin.triggerSync("manual");
+        await freshPlugin.triggerSync("manual");
+        expect(observedStores).toHaveLength(2);
+        expect(observedStores[0]).toBeInstanceOf(SyncStateStore);
+        expect(observedStores[0]).toBe(observedStores[1]);
+
+        // 5. testConnection() aborts on onunload() and suppresses post-unload notices
+        let probeSignal: AbortSignal | undefined = undefined;
+        let resolveProbe!: (res: ConnectionCheckResult) => void;
+        vi.spyOn(WebDavClient.prototype, "probeConnection").mockImplementationOnce(
+            (signal?: AbortSignal): Promise<ConnectionCheckResult> => {
+                probeSignal = signal;
+                return new Promise<ConnectionCheckResult>((resolve) => {
+                    resolveProbe = resolve;
+                });
+            }
+        );
+        notifySpy.mockClear();
+        const probePromise: Promise<boolean> = plugin.testConnection();
+        expect(probeSignal).toBeDefined();
+        expect(probeSignal!.aborted).toBe(false);
+        plugin.onunload();
+        expect(probeSignal!.aborted).toBe(true);
+        resolveProbe({ baseDirExists: true, ok: true });
+        await expect(probePromise).resolves.toBe(false);
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        // 6. clearSyncHistory() guards against unload during store.clear()
+        await plugin.onload();
+        let resolveClear!: () => void;
+        vi.spyOn(SyncHistoryStore.prototype, "clear").mockImplementationOnce(
+            (): Promise<void> =>
+                new Promise<void>((resolve) => {
+                    resolveClear = resolve;
+                })
+        );
+        const reportSpy = vi.spyOn(plugin, "reportProgress");
+        const clearPromise: Promise<void> = plugin.clearSyncHistory();
+        plugin.onunload();
+        reportSpy.mockClear();
+        resolveClear();
+        await clearPromise;
+        expect(reportSpy).not.toHaveBeenCalled();
+
+        // 7. openSyncLogView() catches workspace errors without unhandled rejection and aborts revealLeaf on unload
+        await plugin.onload();
+        const failingLeaf: MockWorkspaceLeaf = new MockWorkspaceLeaf(app);
+        vi.spyOn(failingLeaf, "setViewState").mockRejectedValueOnce(
+            new Error("Workspace detached")
+        );
+        Object.assign(app, {
+            workspace: {
+                getLeavesOfType: (): MockWorkspaceLeaf[] => [],
+                getRightLeaf: (): MockWorkspaceLeaf => failingLeaf,
+                revealLeaf: vi.fn().mockResolvedValue(undefined)
+            }
+        });
+        await expect(plugin.openSyncLogView()).resolves.toBeUndefined();
+        expect(warnSpy).toHaveBeenCalledWith(
+            "Failed to open sync log view:",
+            expect.any(Error)
+        );
+
+        let resolveSetView!: () => void;
+        const slowLeaf: MockWorkspaceLeaf = new MockWorkspaceLeaf(app);
+        vi.spyOn(slowLeaf, "setViewState").mockImplementationOnce(
+            (): Promise<void> =>
+                new Promise<void>((resolve) => {
+                    resolveSetView = resolve;
+                })
+        );
+        const revealSpy = vi.fn().mockResolvedValue(undefined);
+        Object.assign(app, {
+            workspace: {
+                getLeavesOfType: (): MockWorkspaceLeaf[] => [],
+                getRightLeaf: (): MockWorkspaceLeaf => slowLeaf,
+                revealLeaf: revealSpy
+            }
+        });
+        const openPromise: Promise<void> = plugin.openSyncLogView();
+        plugin.onunload();
+        resolveSetView();
+        await openPromise;
+        expect(revealSpy).not.toHaveBeenCalled();
     });
 });

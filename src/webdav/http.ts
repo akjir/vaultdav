@@ -1,0 +1,390 @@
+import {
+    requestUrl,
+    type RequestUrlParam,
+    type RequestUrlResponse
+} from "obsidian";
+import { log } from "../log";
+import {
+    isSyncCancelledError,
+    isWebDavTimeoutError,
+    SyncCancelledError,
+    type WebDavRequestOptions,
+    WebDavTimeoutError
+} from "../types";
+import { util } from "../utilities";
+
+export interface HttpRetryContext {
+    readonly authHeader: string;
+    readonly buildResourceUrl: (path: string, isDirectory: boolean) => string;
+    readonly expectedOrigin: string;
+    readonly retryBaseMs: number;
+}
+
+export const DEFAULT_MAX_RETRIES: number = 3;
+export const DEFAULT_REQUEST_TIMEOUT_MS: number = 30000;
+export const DEFAULT_RETRY_BASE_MS: number = 500;
+export const MAX_RETRY_AFTER_MS: number = 60000;
+
+const MAX_RETRY_AFTER_HEADER_LENGTH: number = 128;
+const RETRYABLE_STATUS_CODES: ReadonlySet<number> = new Set<number>([
+    423,
+    425,
+    429,
+    502,
+    503,
+    504
+]);
+const RETRY_AFTER_HTTP_DATE_REGEX: RegExp =
+    /^(?:[A-Za-z]{3,9}, +\d{1,2}[- ][A-Za-z]{3}[- ]\d{2,4} +\d{2}:\d{2}:\d{2} +(?:GMT|UTC)|[A-Za-z]{3} +[A-Za-z]{3} +\d{1,2} +\d{2}:\d{2}:\d{2} +\d{4})$/i;
+const RETRY_AFTER_SECONDS_REGEX: RegExp = /^\d+$/;
+const RETRY_JITTER_MIN: number = 0.75;
+const RETRY_JITTER_SPAN: number = 0.5;
+const STATUS_ERROR_LABELS: ReadonlyMap<number, string> = new Map<
+    number,
+    string
+>([
+    [401, "401 Unauthorized"],
+    [403, "403 Forbidden"],
+    [404, "404 Not Found"],
+    [409, "409 Conflict"],
+    [412, "412 Precondition Failed"],
+    [423, "423 Locked"],
+    [425, "425 Too Early"],
+    [429, "429 Too Many Requests"],
+    [502, "502 Bad Gateway"],
+    [503, "503 Service Unavailable"],
+    [504, "504 Gateway Timeout"],
+    [507, "507 Insufficient Storage"]
+]);
+
+function assertUrlMatchesOrigin(url: string, expectedOrigin: string): void {
+    let parsedOrigin: string = "";
+    try {
+        parsedOrigin = new URL(url).origin;
+    } catch {
+        throw new Error("WebDAV request URL is invalid");
+    }
+    if (parsedOrigin.toLowerCase() !== expectedOrigin.toLowerCase()) {
+        throw new Error(
+            "WebDAV request refused: target origin does not match configured server"
+        );
+    }
+}
+
+function buildRequestHeaders(
+    authHeader: string,
+    extraHeaders?: Record<string, string>,
+    depth?: "0" | "1"
+): Record<string, string> {
+    const headers: Record<string, string> = {
+        "Cache-Control": "no-cache"
+    };
+    if (extraHeaders !== undefined) {
+        for (const [key, value] of Object.entries(extraHeaders)) {
+            if (key.toLowerCase() === "authorization") {
+                continue;
+            }
+            Object.defineProperty(headers, key, {
+                configurable: true,
+                enumerable: true,
+                value,
+                writable: true
+            });
+        }
+    }
+    headers["Authorization"] = authHeader;
+    if (depth !== undefined) {
+        headers["Depth"] = depth;
+    }
+    return headers;
+}
+
+export function computeRetryDelayMs(
+    retryBaseMs: number,
+    attempt: number,
+    headers?: Record<string, string> | null,
+    nowMs: number = Date.now()
+): number {
+    const safeAttempt: number =
+        Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 0;
+    const rawBaseDelay: number =
+        retryBaseMs > 0 ? retryBaseMs * Math.pow(2, safeAttempt) : 0;
+    let jitteredDelay: number = 0;
+    if (rawBaseDelay > 0) {
+        const multiplier: number =
+            RETRY_JITTER_MIN + Math.random() * RETRY_JITTER_SPAN;
+        const rawJittered: number = rawBaseDelay * multiplier;
+        jitteredDelay = Number.isFinite(rawJittered)
+            ? Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(rawJittered)))
+            : MAX_RETRY_AFTER_MS;
+    }
+    const retryAfterMs: number | null = parseRetryAfterMs(headers, nowMs);
+    return retryAfterMs !== null
+        ? Math.min(MAX_RETRY_AFTER_MS, Math.max(jitteredDelay, retryAfterMs))
+        : jitteredDelay;
+}
+
+async function executeRequest(
+    param: RequestUrlParam,
+    method: string,
+    path: string,
+    timeoutMs?: number,
+    signal?: AbortSignal
+): Promise<RequestUrlResponse> {
+    const hasTimeout: boolean =
+        timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0;
+    const reqPromise: Promise<RequestUrlResponse> = requestUrl(param);
+    const shouldRaceAbort: boolean = signal !== undefined && !signal.aborted;
+    if (!hasTimeout && !shouldRaceAbort) {
+        return await reqPromise;
+    }
+
+    let timerId: number | null = null;
+    let onAbort: (() => void) | null = null;
+    try {
+        const competitors: Array<Promise<RequestUrlResponse>> = [reqPromise];
+        if (hasTimeout && timeoutMs !== undefined) {
+            competitors.push(
+                new Promise<never>(
+                    (_resolve, reject: (reason?: unknown) => void): void => {
+                        timerId = window.setTimeout((): void => {
+                            reject(
+                                new WebDavTimeoutError(
+                                    `WebDAV ${method} ${path} timed out after ${timeoutMs}ms`
+                                )
+                            );
+                        }, timeoutMs);
+                    }
+                )
+            );
+        }
+        if (shouldRaceAbort && signal !== undefined) {
+            competitors.push(
+                new Promise<never>(
+                    (_resolve, reject: (reason?: unknown) => void): void => {
+                        onAbort = (): void => {
+                            reject(new SyncCancelledError());
+                        };
+                        signal.addEventListener("abort", onAbort, {
+                            once: true
+                        });
+                    }
+                )
+            );
+        }
+        return await Promise.race(competitors);
+    } finally {
+        if (timerId !== null) {
+            window.clearTimeout(timerId);
+        }
+        if (signal !== undefined && onAbort !== null) {
+            signal.removeEventListener("abort", onAbort);
+        }
+    }
+}
+
+export function extractHeaderEtag(
+    headers: Record<string, string> | null | undefined
+): string {
+    if (headers === null || headers === undefined) {
+        return "";
+    }
+    for (const [key, value] of Object.entries(headers)) {
+        const lower: string = key.toLowerCase();
+        if (lower === "etag" || lower === "oc-etag") {
+            const normalized: string = util.normalizeEtag(value);
+            if (normalized !== "") {
+                return normalized;
+            }
+        }
+    }
+    return "";
+}
+
+export function extractHeaderValue(
+    headers: Record<string, string> | null | undefined,
+    lowerName: string
+): string {
+    if (headers === null || headers === undefined) {
+        return "";
+    }
+    for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() === lowerName) {
+            return typeof value === "string" ? value.trim() : "";
+        }
+    }
+    return "";
+}
+
+export function formatStatusError(
+    method: string,
+    path: string,
+    status: number
+): Error {
+    const displayPath: string = path === "" ? "/" : path;
+    const statusLabel: string =
+        STATUS_ERROR_LABELS.get(status) ?? `HTTP ${status}`;
+    return new Error(`WebDAV ${method} ${displayPath} failed (${statusLabel})`);
+}
+
+export function parseRetryAfterMs(
+    headers: Record<string, string> | null | undefined,
+    nowMs: number = Date.now()
+): number | null {
+    const raw: string = extractHeaderValue(headers, "retry-after");
+    if (
+        raw === "" ||
+        raw.length > MAX_RETRY_AFTER_HEADER_LENGTH ||
+        util.hasControlChars(raw)
+    ) {
+        return null;
+    }
+    if (RETRY_AFTER_SECONDS_REGEX.test(raw)) {
+        const seconds: number = Number(raw);
+        const delayMs: number = seconds * 1000;
+        if (!Number.isFinite(seconds) || !Number.isFinite(delayMs)) {
+            return MAX_RETRY_AFTER_MS;
+        }
+        return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(delayMs)));
+    }
+    if (!RETRY_AFTER_HTTP_DATE_REGEX.test(raw)) {
+        return null;
+    }
+    const upper: string = raw.toUpperCase();
+    const dateInput: string =
+        upper.endsWith(" GMT") || upper.endsWith(" UTC")
+            ? raw
+            : `${raw} GMT`;
+    const parsedDateMs: number = Date.parse(dateInput);
+    if (!Number.isFinite(parsedDateMs)) {
+        return null;
+    }
+    const safeNowMs: number = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const deltaMs: number = parsedDateMs - safeNowMs;
+    if (!Number.isFinite(deltaMs)) {
+        return null;
+    }
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(deltaMs)));
+}
+
+export async function requestWithRetry(
+    ctx: HttpRetryContext,
+    options: WebDavRequestOptions,
+    isDirectory: boolean,
+    urlOverride?: string
+): Promise<RequestUrlResponse> {
+    if (urlOverride !== undefined) {
+        assertUrlMatchesOrigin(urlOverride, ctx.expectedOrigin);
+    }
+    const url: string =
+        urlOverride ?? ctx.buildResourceUrl(options.path, isDirectory);
+    const headers: Record<string, string> = buildRequestHeaders(
+        ctx.authHeader,
+        options.headers,
+        options.depth
+    );
+    const param: RequestUrlParam = {
+        body: options.body,
+        contentType: options.contentType,
+        headers,
+        method: options.method,
+        throw: false,
+        url
+    };
+
+    const effectiveTimeoutMs: number =
+        options.timeoutMs !== undefined &&
+        Number.isFinite(options.timeoutMs) &&
+        options.timeoutMs > 0
+            ? options.timeoutMs
+            : DEFAULT_REQUEST_TIMEOUT_MS;
+    const maxRetries: number =
+        options.maxRetries !== undefined &&
+        Number.isFinite(options.maxRetries) &&
+        options.maxRetries >= 0
+            ? Math.min(DEFAULT_MAX_RETRIES, Math.floor(options.maxRetries))
+            : DEFAULT_MAX_RETRIES;
+
+    for (let attempt: number = 0; attempt <= maxRetries; attempt += 1) {
+        util.throwIfAborted(options.signal);
+        try {
+            const response: RequestUrlResponse = await executeRequest(
+                param,
+                options.method,
+                options.path,
+                effectiveTimeoutMs,
+                options.signal
+            );
+            const isRetryableStatus: boolean =
+                RETRYABLE_STATUS_CODES.has(response.status) &&
+                !(response.status === 504 && options.retryOnTimeout === false);
+            if (isRetryableStatus) {
+                util.throwIfAborted(options.signal);
+                if (attempt < maxRetries) {
+                    const waitMs: number = computeRetryDelayMs(
+                        ctx.retryBaseMs,
+                        attempt,
+                        response.headers
+                    );
+                    log.debug(
+                        `Retrying ${options.method} ${options.path} after HTTP ${response.status} (${waitMs}ms)`
+                    );
+                    await util.delay(waitMs, options.signal);
+                    continue;
+                }
+            }
+            return response;
+        } catch (err: unknown) {
+            if (isSyncCancelledError(err)) {
+                throw err;
+            }
+            util.throwIfAborted(options.signal);
+            const isMockError: boolean =
+                err instanceof Error &&
+                err.message.includes("requestUrl must be mocked");
+            const isTimeoutError: boolean =
+                isWebDavTimeoutError(err) ||
+                (err instanceof Error &&
+                    err.message.includes("timed out after"));
+            const allowRetry: boolean =
+                !isMockError &&
+                options.retryOnNetworkError !== false &&
+                (!isTimeoutError || options.retryOnTimeout !== false);
+            if (allowRetry && attempt < maxRetries) {
+                const waitMs: number = computeRetryDelayMs(
+                    ctx.retryBaseMs,
+                    attempt
+                );
+                log.debug(
+                    `Retrying ${options.method} ${options.path} after request error (${waitMs}ms)`
+                );
+                await util.delay(waitMs, options.signal);
+                continue;
+            }
+            throw err;
+        }
+    }
+    throw new Error(
+        `WebDAV ${options.method} ${options.path} exhausted retry attempts`
+    );
+}
+
+export function sanitizeIfMatchEtag(rawEtag?: string): string {
+    if (typeof rawEtag !== "string") {
+        return "";
+    }
+    const trimmed: string = rawEtag.trim();
+    if (trimmed.startsWith("W/") || trimmed.startsWith("w/")) {
+        return "";
+    }
+    const normalized: string = util.normalizeEtag(trimmed);
+    if (
+        normalized === "" ||
+        normalized === "*" ||
+        util.hasControlChars(normalized) ||
+        normalized.includes('"')
+    ) {
+        return "";
+    }
+    return normalized;
+}

@@ -19,6 +19,8 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 - Prevent connection tests from creating missing remote base directories on Nextcloud, and report when the target folder will be created on first sync.
 - Prevent sync history cards from clipping or overflowing on touch devices and allow the sync history list to expand into available vertical space while sharing height and scrolling cleanly alongside run details and active conflicts.
+- Harden synchronization, WebDAV transport, real-time watching, local state persistence, conflict resolution, and log redaction against race conditions, stale state, case-only rename orphans, custom-ignore bypasses, weak ETag preconditions, and memory spikes on large diffs or files.
+- Preserve keyboard focus, scroll positions, active event filters, and mobile touch targets in the sync log and confirmation dialogs.
 
 ## [1.5.0] - 2026-12-13
 

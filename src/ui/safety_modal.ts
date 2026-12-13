@@ -1,13 +1,40 @@
-import { type App, Modal, Setting } from "obsidian";
+import { type App, Setting } from "obsidian";
+import { redactSensitiveText } from "../log";
 import type { MassDeletionSummary } from "../types";
+import { AbortableModal } from "./ui_utils";
 
 export const MAX_PREVIEW_PATHS: number = 20;
+
+export function confirmMassDeletionModal(
+    app: App,
+    summary: MassDeletionSummary,
+    signal?: AbortSignal
+): Promise<boolean> {
+    if (signal?.aborted === true) {
+        return Promise.resolve(false);
+    }
+    return new Promise<boolean>(
+        (resolve: (confirmed: boolean) => void): void => {
+            const modal: MassDeletionModal = new MassDeletionModal(
+                app,
+                summary,
+                resolve,
+                signal
+            );
+            modal.open();
+        }
+    );
+}
 
 function buildSummaryText(summary: MassDeletionSummary): string {
     const safeTotal: number = sanitizeNonNegativeInt(summary.totalDeletions);
     const safeLocal: number = sanitizeNonNegativeInt(summary.deleteLocalCount);
-    const safeRemote: number = sanitizeNonNegativeInt(summary.deleteRemoteCount);
-    const safeTracked: number = sanitizeNonNegativeInt(summary.totalTrackedFiles);
+    const safeRemote: number = sanitizeNonNegativeInt(
+        summary.deleteRemoteCount
+    );
+    const safeTracked: number = sanitizeNonNegativeInt(
+        summary.totalTrackedFiles
+    );
     const fileLabel: string =
         safeTotal === 1 ? "1 file" : `${safeTotal} files`;
     if (safeTracked > 0) {
@@ -19,30 +46,15 @@ function buildSummaryText(summary: MassDeletionSummary): string {
     return `Synchronization plans to delete ${fileLabel} (${safeLocal} local, ${safeRemote} on Nextcloud). Do you want to proceed?`;
 }
 
-export function confirmMassDeletionModal(
-    app: App,
-    summary: MassDeletionSummary,
-    signal?: AbortSignal
-): Promise<boolean> {
-    if (signal?.aborted === true) {
-        return Promise.resolve(false);
-    }
-    return new Promise<boolean>((resolve: (confirmed: boolean) => void): void => {
-        const modal: MassDeletionModal = new MassDeletionModal(
-            app,
-            summary,
-            resolve,
-            signal
-        );
-        modal.open();
-    });
-}
-
 function formatDeletionPercentage(percentage: number): string {
     if (!Number.isFinite(percentage) || percentage <= 0) {
         return "0";
     }
-    const rounded: number = Math.round(percentage * 10) / 10;
+    const clamped: number = Math.min(100, percentage);
+    const rounded: number = Math.round(clamped * 10) / 10;
+    if (!Number.isFinite(rounded) || rounded <= 0) {
+        return "0";
+    }
     return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
 }
 
@@ -50,11 +62,7 @@ function sanitizeNonNegativeInt(value: number): number {
     return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
 
-export class MassDeletionModal extends Modal {
-    private abortHandler: (() => void) | null = null;
-    private readonly onResolve: (confirmed: boolean) => void;
-    private settled: boolean = false;
-    private readonly signal: AbortSignal | undefined;
+export class MassDeletionModal extends AbortableModal<boolean> {
     private readonly summary: MassDeletionSummary;
 
     public constructor(
@@ -63,43 +71,16 @@ export class MassDeletionModal extends Modal {
         onResolve: (confirmed: boolean) => void,
         signal?: AbortSignal
     ) {
-        super(app);
+        super(app, false, onResolve, signal);
         this.summary = summary;
-        this.onResolve = onResolve;
-        this.signal = signal;
     }
 
-    private detachAbortListener(): void {
-        if (this.signal !== undefined && this.abortHandler !== null) {
-            this.signal.removeEventListener("abort", this.abortHandler);
-            this.abortHandler = null;
-        }
-    }
-
-    public onClose(): void {
-        this.detachAbortListener();
+    protected cleanupOnClose(): void {
         this.contentEl.removeClass("vaultdav-safety-modal");
-        this.contentEl.empty();
-        this.settle(false);
     }
 
-    public onOpen(): void {
-        this.detachAbortListener();
-        if (this.signal?.aborted === true) {
-            this.settle(false);
-            this.close();
-            return;
-        }
-        if (this.signal !== undefined) {
-            const handleAbort = (): void => {
-                this.close();
-            };
-            this.abortHandler = handleAbort;
-            this.signal.addEventListener("abort", handleAbort, { once: true });
-        }
-
+    protected renderContent(): void {
         this.setTitle("Confirm mass deletion");
-        this.contentEl.empty();
         this.contentEl.addClass("vaultdav-safety-modal");
 
         this.contentEl.createEl("p", {
@@ -109,14 +90,19 @@ export class MassDeletionModal extends Modal {
 
         const previewPaths: ReadonlyArray<string> =
             this.summary.affectedPaths.slice(0, MAX_PREVIEW_PATHS);
-        const listEl: HTMLUListElement = this.contentEl.createEl("ul", {
-            cls: "vaultdav-safety-list"
-        });
-        for (const path of previewPaths) {
-            listEl.createEl("li", {
-                cls: "vaultdav-safety-path",
-                text: path
+        if (previewPaths.length > 0) {
+            const listEl: HTMLUListElement = this.contentEl.createEl("ul", {
+                cls: "vaultdav-safety-list"
             });
+            listEl.setAttribute("tabindex", "0");
+            listEl.setAttribute("role", "region");
+            listEl.setAttribute("aria-label", "Files scheduled for deletion");
+            for (const path of previewPaths) {
+                listEl.createEl("li", {
+                    cls: "vaultdav-safety-path",
+                    text: redactSensitiveText(path)
+                });
+            }
         }
 
         const remainingCount: number =
@@ -134,8 +120,7 @@ export class MassDeletionModal extends Modal {
         actionsSetting.addButton((button) => {
             focusTargets.push(button.buttonEl);
             return button.setButtonText("Cancel").onClick((): void => {
-                this.settle(false);
-                this.close();
+                this.settleAndClose(false);
             });
         });
         actionsSetting.addButton((button) =>
@@ -143,8 +128,7 @@ export class MassDeletionModal extends Modal {
                 .setButtonText("Delete files")
                 .setDestructive()
                 .onClick((): void => {
-                    this.settle(true);
-                    this.close();
+                    this.settleAndClose(true);
                 })
         );
 
@@ -155,13 +139,5 @@ export class MassDeletionModal extends Modal {
         ) {
             cancelButtonEl.focus();
         }
-    }
-
-    private settle(confirmed: boolean): void {
-        if (this.settled) {
-            return;
-        }
-        this.settled = true;
-        this.onResolve(confirmed);
     }
 }

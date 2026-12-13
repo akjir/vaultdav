@@ -73,8 +73,8 @@ describe("ConflictResolutionModal and resolveConflictModal", () => {
             path: "Notes/<script>alert(1)</script>.md",
             remoteContent: encodeUtf8("shared\n<svg onload=alert(1)>\nend")
         });
-        context.localSize = context.localContent.byteLength;
-        context.remoteSize = context.remoteContent.byteLength;
+        context.localSize = context.localContent?.byteLength ?? 0;
+        context.remoteSize = context.remoteContent?.byteLength ?? 0;
         const onResolve = vi.fn();
         const modal: ConflictResolutionModal = new ConflictResolutionModal(
             app,
@@ -635,5 +635,90 @@ describe("ConflictResolutionModal and resolveConflictModal", () => {
             "Keep both",
             "Save merged"
         ]);
+    });
+
+    it("supports metadata-only omitted buffers, paginates large diffs via DocumentFragment, redacts unsafe fallback paths, adds diff ARIA attributes, and settles before close on abort", async () => {
+        const app: App = createMockApp();
+
+        // 1. Omitted buffers (lazy >1 MB conflict path) render metadata-only notice without throwing
+        const lazyModal: ConflictResolutionModal = new ConflictResolutionModal(
+            app,
+            {
+                localMtime: 1700000000000,
+                localSize: 2 * 1024 * 1024,
+                path: "https://alice:secret@cloud.example.com/file.bin",
+                remoteMtime: 1700000060000,
+                remoteSize: 2 * 1024 * 1024
+            },
+            vi.fn()
+        );
+        lazyModal.open();
+        const pathEl: HTMLElement | null = lazyModal.contentEl.querySelector(
+            ".vaultdav-conflict-path"
+        );
+        expect(pathEl?.textContent).not.toContain("secret");
+        expect(
+            lazyModal.contentEl.querySelector(".vaultdav-conflict-notice")
+                ?.textContent
+        ).toContain("1 MB visual diff limit");
+        expect(
+            lazyModal.contentEl.querySelector(".vaultdav-conflict-editor")
+        ).toBeNull();
+
+        // 2. Paginated diff renders initial window and appends more lines on click
+        const manyLinesLocal: string = Array.from(
+            { length: 400 },
+            (_u: unknown, i: number): string => `line-${i}`
+        ).join("\n");
+        const manyLinesRemote: string = Array.from(
+            { length: 400 },
+            (_u: unknown, i: number): string =>
+                i === 0 ? "changed-0" : `line-${i}`
+        ).join("\n");
+        const bigModal: ConflictResolutionModal = new ConflictResolutionModal(
+            app,
+            createTextContext({
+                localContent: encodeUtf8(manyLinesLocal),
+                remoteContent: encodeUtf8(manyLinesRemote)
+            }),
+            vi.fn()
+        );
+        bigModal.open();
+        const diffEl: HTMLElement | null = bigModal.contentEl.querySelector(
+            ".vaultdav-conflict-diff"
+        );
+        expect(diffEl?.getAttribute("tabindex")).toBe("0");
+        expect(diffEl?.getAttribute("role")).toBe("region");
+        expect(diffEl?.getAttribute("aria-label")).toBe("Visual diff");
+        expect(
+            bigModal.contentEl.querySelectorAll(".vaultdav-conflict-diff-line")
+                .length
+        ).toBe(300);
+        const moreBtn: HTMLButtonElement | null =
+            bigModal.contentEl.querySelector(
+                ".vaultdav-conflict-diff-pager button"
+            );
+        expect(moreBtn).not.toBeNull();
+        moreBtn?.click();
+        expect(
+            bigModal.contentEl.querySelectorAll(".vaultdav-conflict-diff-line")
+                .length
+        ).toBe(401);
+        expect(
+            bigModal.contentEl.querySelector(".vaultdav-conflict-diff-pager")
+        ).toBeNull();
+
+        // 3. Abort settles promise even if modal.close() is a no-op
+        const controller: AbortController = new AbortController();
+        const promise: Promise<ConflictResolutionDecision> =
+            resolveConflictModal(app, createTextContext(), controller.signal);
+        const modalInstance: MockModal | undefined =
+            MockModal.instances[MockModal.instances.length - 1];
+        expect(modalInstance).toBeDefined();
+        vi.spyOn(modalInstance as MockModal, "close").mockImplementation(
+            (): void => undefined
+        );
+        controller.abort();
+        await expect(promise).resolves.toEqual({ choice: "keep_both" });
     });
 });

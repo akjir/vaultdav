@@ -23,6 +23,7 @@ export interface BatteryManagerLike {
 
 export interface CompiledIgnoreRule {
     readonly anchored: boolean;
+    readonly hasWildcard?: ReadonlyArray<boolean>;
     readonly segments: ReadonlyArray<string>;
 }
 
@@ -30,12 +31,12 @@ export interface ConflictModalContext {
     keepBothLabel?: string;
     keepLocalLabel?: string;
     keepRemoteLabel?: string;
-    localContent: ArrayBuffer;
+    localContent?: ArrayBuffer;
     localLabel?: string;
     localMtime: number;
     localSize: number;
     path: string;
-    remoteContent: ArrayBuffer;
+    remoteContent?: ArrayBuffer;
     remoteLabel?: string;
     remoteMtime: number;
     remoteSize: number;
@@ -116,6 +117,7 @@ export interface MultiStatusParseOptions {
     configDir?: string;
     customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>;
     emitSummary?: boolean;
+    expectedOrigin?: string;
     tracker?: SkippedPathWarningTracker;
     warnings?: SyncLogEvent[];
 }
@@ -346,8 +348,10 @@ export interface WebDavRequestOptions {
     contentType?: string;
     depth?: "0" | "1";
     headers?: Record<string, string>;
+    maxRetries?: number;
     method: WebDavMethod;
     path: string;
+    retryOnNetworkError?: boolean;
     retryOnTimeout?: boolean;
     signal?: AbortSignal;
     timeoutMs?: number;
@@ -361,9 +365,24 @@ export class SyncCancelledError extends Error {
     }
 }
 
+export class WebDavTimeoutError extends Error {
+    public constructor(message: string) {
+        super(message);
+        this.name = "WebDavTimeoutError";
+        Object.setPrototypeOf(this, new.target.prototype);
+    }
+}
+
 export function isSyncCancelledError(err: unknown): err is SyncCancelledError {
     return (
         err instanceof SyncCancelledError ||
         (err instanceof Error && err.name === "SyncCancelledError")
+    );
+}
+
+export function isWebDavTimeoutError(err: unknown): err is WebDavTimeoutError {
+    return (
+        err instanceof WebDavTimeoutError ||
+        (err instanceof Error && err.name === "WebDavTimeoutError")
     );
 }

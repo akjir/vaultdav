@@ -8,6 +8,7 @@ import type {
     SettingGroup as ObsidianSettingGroup
 } from "obsidian";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { log } from "../src/log";
 import VaultDavPlugin from "../src/main";
 import {
     DEFAULT_SETTINGS,
@@ -40,11 +41,13 @@ import {
     sanitizeResumeSyncCooldownSeconds,
     sanitizeSecretId,
     sanitizeServerUrl,
+    sanitizeSettings,
     sanitizeStartupSyncDelaySeconds,
     sanitizeSyncOnlyOnWifi,
     sanitizeSyncOnReconnect,
     sanitizeSyncOnResume,
     sanitizeSyncOnStartup,
+    sanitizeUsername,
     VaultDavSettingTab
 } from "../src/settings";
 import { MAX_IGNORE_FILE_BYTES } from "../src/utilities";
@@ -640,7 +643,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             }
         ]);
 
-        expect(cleanups.length).toBe(4);
+        expect(cleanups.length).toBe(5);
         for (const cleanup of cleanups) {
             cleanup();
         }
@@ -1606,5 +1609,249 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(plugin.settings.maxFileSizeMB).toBe(0);
 
         expect(saveSpy).toHaveBeenCalledTimes(7);
+    });
+
+    it("delegates sanitizeUsername() to util.normalizeUsername() and rejects WebDAV-invalid usernames", () => {
+        for (const invalidUsername of [
+            "",
+            "   ",
+            ".",
+            "..",
+            "...",
+            "alice.",
+            "alice..",
+            "__proto__",
+            "constructor",
+            "prototype",
+            "PROTOTYPE",
+            "alice:bob",
+            "alice/bob",
+            "alice\\bob",
+            "alice\x00bob",
+            "alice\r\nbob"
+        ]) {
+            expect(
+                sanitizeUsername(invalidUsername),
+                `expected "${invalidUsername}" to be rejected`
+            ).toBe("");
+        }
+
+        expect(sanitizeUsername("  stefan  ")).toBe("stefan");
+        expect(sanitizeUsername("user.name")).toBe("user.name");
+        expect(sanitizeUsername("cafe\u0301")).toBe("caf\u00e9");
+
+        for (const badPreviewUser of ["..", "alice.", "__proto__"]) {
+            expect(
+                resolveWebDavUrlPreview(
+                    "example.com",
+                    badPreviewUser,
+                    "Vault",
+                    "Vault",
+                    ".obsidian"
+                )
+            ).toEqual({
+                isError: true,
+                isReady: false,
+                text: "Username must not contain colons, slashes, or control characters."
+            });
+        }
+    });
+
+    it("sanitizes all fields consistently in sanitizeSettings() and prevents UTF-16 surrogate bisection in sanitizeIgnorePatterns()", () => {
+        expect(sanitizeSettings(null, ".obsidian")).toEqual(DEFAULT_SETTINGS);
+        expect(sanitizeSettings("invalid", ".obsidian")).toEqual(
+            DEFAULT_SETTINGS
+        );
+
+        const rawPayload: Record<string, unknown> = Object.create({
+            url: "https://inherited.example.com"
+        }) as Record<string, unknown>;
+        Object.assign(rawPayload, {
+            appPasswordSecret: "  vaultdav-secret-1  ",
+            chunkSizeMB: 9999,
+            chunkingThresholdMB: -10,
+            conflictStrategy: "interactive",
+            enableRealtimeSync: true,
+            ignorePatterns: "Assets/**\r\n*.tmp\x00",
+            massDeleteFileThreshold: 20000,
+            massDeletePercentThreshold: -1,
+            maxFileSizeMB: 5000,
+            pauseAutoSyncOnLowBattery: true,
+            realtimeDebounceSeconds: 12.8,
+            remoteBaseDir: "custom-cfg/subdir",
+            resumeSyncCooldownSeconds: 5,
+            startupSyncDelaySeconds: 400,
+            syncInterval: 20000,
+            syncLogRetentionDays: 999,
+            syncOnReconnect: "yes",
+            syncOnResume: true,
+            syncOnStartup: 1,
+            syncOnlyOnWifi: true,
+            username: "alice."
+        });
+
+        expect(sanitizeSettings(rawPayload, "custom-cfg")).toEqual({
+            appPasswordSecret: "vaultdav-secret-1",
+            chunkSizeMB: MAX_CHUNK_SIZE_MB,
+            chunkingThresholdMB: DEFAULT_SETTINGS.chunkingThresholdMB,
+            conflictStrategy: "interactive",
+            enableRealtimeSync: true,
+            ignorePatterns: "Assets/**\n*.tmp",
+            massDeleteFileThreshold: MAX_MASS_DELETE_FILE_THRESHOLD,
+            massDeletePercentThreshold:
+                DEFAULT_SETTINGS.massDeletePercentThreshold,
+            maxFileSizeMB: MAX_USER_FILE_SIZE_MB,
+            pauseAutoSyncOnLowBattery: true,
+            realtimeDebounceSeconds: 12,
+            remoteBaseDir: "",
+            resumeSyncCooldownSeconds:
+                DEFAULT_SETTINGS.resumeSyncCooldownSeconds,
+            startupSyncDelaySeconds: MAX_STARTUP_SYNC_DELAY_SECONDS,
+            syncInterval: MAX_SYNC_INTERVAL_MINUTES,
+            syncLogRetentionDays: MAX_SYNC_LOG_RETENTION_DAYS,
+            syncOnReconnect: false,
+            syncOnResume: true,
+            syncOnStartup: false,
+            syncOnlyOnWifi: true,
+            url: "",
+            username: ""
+        });
+
+        // High-surrogate pair straddling MAX_IGNORE_FILE_BYTES must not be bisected
+        const straddlingInput: string = `${"a".repeat(MAX_IGNORE_FILE_BYTES - 1)}\u{1F600}`;
+        const truncatedStraddling: string =
+            sanitizeIgnorePatterns(straddlingInput);
+        expect(truncatedStraddling.length).toBe(MAX_IGNORE_FILE_BYTES - 1);
+        const lastCodeUnit: number = truncatedStraddling.charCodeAt(
+            truncatedStraddling.length - 1
+        );
+        expect(lastCodeUnit < 0xd800 || lastCodeUnit > 0xdbff).toBe(true);
+
+        // Surrogate pair fitting exactly within MAX_IGNORE_FILE_BYTES is preserved intact
+        const exactFitInput: string = `${"a".repeat(MAX_IGNORE_FILE_BYTES - 2)}\u{1F600}`;
+        const exactFitOutput: string = sanitizeIgnorePatterns(exactFitInput);
+        expect(exactFitOutput.length).toBe(MAX_IGNORE_FILE_BYTES);
+        expect(exactFitOutput.endsWith("\u{1F600}")).toBe(true);
+
+        // Lone high surrogate right at boundary is dropped before truncation
+        const loneSurrogateInput: string = `${"a".repeat(MAX_IGNORE_FILE_BYTES - 1)}\ud83d`;
+        expect(sanitizeIgnorePatterns(loneSurrogateInput).length).toBe(
+            MAX_IGNORE_FILE_BYTES - 1
+        );
+    });
+
+    it("catches async onChange save failures, clears stale drafts on external setControlValue(), and aborts in-flight testConnection on tab cleanup/hide", async () => {
+        const { app, plugin } = createTestPlugin();
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+        const saveSpy = vi
+            .spyOn(plugin, "saveSettings")
+            .mockRejectedValueOnce(new Error("Disk full"))
+            .mockResolvedValue(undefined);
+
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+        const { cleanups } = renderDeclarativeTab(tab);
+
+        const urlSetting: MockSetting = getSettingByName("Server URL");
+        const userSetting: MockSetting = getSettingByName("Username");
+        const dirSetting: MockSetting = getSettingByName("Remote base directory");
+        const previewEl: HTMLElement | null = getSettingByName(
+            "Resolved WebDAV URL"
+        ).descEl.querySelector(".vaultdav-settings-endpoint-preview");
+
+        // 1. Rejected saveSettings() inside text onChange is logged without unhandled rejection
+        await expect(
+            urlSetting.textOnChange?.("ftp://bad.example.com")
+        ).resolves.toBeUndefined();
+        expect(errorSpy).toHaveBeenCalledWith(
+            'Failed to save setting "url":',
+            expect.any(Error)
+        );
+        expect(previewEl?.textContent).toBe(
+            "Server URL must use http:// or https://."
+        );
+
+        // 2. External setControlValue() clears stale draftUrl / draftUsername / draftRemoteBaseDir
+        await tab.setControlValue("url", "https://good.example.com");
+        await userSetting.textOnChange?.("alice:bad");
+        expect(previewEl?.textContent).toBe(
+            "Username must not contain colons, slashes, or control characters."
+        );
+        await tab.setControlValue("username", "alice");
+        expect(previewEl?.textContent).toBe(
+            "https://good.example.com/remote.php/dav/files/alice/MyVault/"
+        );
+
+        await dirSetting.textOnChange?.(".obsidian");
+        expect(previewEl?.textContent).toBe(
+            "Remote base directory cannot use excluded or invalid paths."
+        );
+        await tab.setControlValue("remoteBaseDir", "Notes");
+        expect(previewEl?.textContent).toBe(
+            "https://good.example.com/remote.php/dav/files/alice/Notes/"
+        );
+        expect(saveSpy).toHaveBeenCalled();
+
+        // 3. Closing tab via render cleanup aborts active testConnection probe and skips mutating detached button
+        let capturedSignal: AbortSignal | undefined = undefined;
+        let resolveTest: (ok: boolean) => void = (): void => undefined;
+        vi.spyOn(plugin, "testConnection").mockImplementationOnce(
+            (signal?: AbortSignal): Promise<boolean> => {
+                capturedSignal = signal;
+                return new Promise<boolean>((resolve) => {
+                    resolveTest = resolve;
+                });
+            }
+        );
+
+        const testSetting: MockSetting = getSettingByName("Test connection");
+        const buttonComp = testSetting.buttonComponent;
+        const clickPromise: Promise<unknown> = Promise.resolve(
+            testSetting.buttonOnClick?.()
+        );
+        expect(capturedSignal).toBeDefined();
+        expect(capturedSignal!.aborted).toBe(false);
+        expect(buttonComp?.disabled).toBe(true);
+        expect(buttonComp?.buttonEl.textContent).toBe("Testing...");
+
+        for (const cleanup of cleanups) {
+            cleanup();
+        }
+        expect(capturedSignal!.aborted).toBe(true);
+
+        resolveTest(false);
+        await clickPromise;
+        // Detached button must NOT be mutated back after cleanup
+        expect(buttonComp?.disabled).toBe(true);
+        expect(buttonComp?.buttonEl.textContent).toBe("Testing...");
+
+        // 4. hide() also aborts an active testConnection probe when cleanups were not run directly
+        MockSetting.instances.length = 0;
+        renderDeclarativeTab(tab);
+        const hideSignals: Array<AbortSignal | undefined> = [];
+        let resolveHideTest: (ok: boolean) => void = (): void => undefined;
+        vi.spyOn(plugin, "testConnection").mockImplementationOnce(
+            (signal?: AbortSignal): Promise<boolean> => {
+                hideSignals.push(signal);
+                return new Promise<boolean>((resolve) => {
+                    resolveHideTest = resolve;
+                });
+            }
+        );
+        const testSetting2: MockSetting = getSettingByName("Test connection");
+        const buttonComp2 = testSetting2.buttonComponent;
+        const clickPromise2: Promise<unknown> = Promise.resolve(
+            testSetting2.buttonOnClick?.()
+        );
+        expect(hideSignals[0]?.aborted).toBe(false);
+        tab.hide();
+        expect(hideSignals[0]?.aborted).toBe(true);
+        resolveHideTest(false);
+        await clickPromise2;
+        expect(buttonComp2?.disabled).toBe(true);
+        expect(buttonComp2?.buttonEl.textContent).toBe("Testing...");
+
+        errorSpy.mockRestore();
     });
 });

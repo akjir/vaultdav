@@ -1,6 +1,6 @@
 ---
 name: release
-description: Executes the end-to-end VaultDAV release workflow (pre-release typecheck, tests, build, and eslint-plugin-obsidianmd scan, version alignment, changelog finalization without empty Unreleased section, git commit/tag/push without v prefix, and attested GitHub Release verification via gh). Triggered when the user types `/release <version>`, `/release v<version>`, or asks to release a version.
+description: Executes the end-to-end VaultDAV release workflow (verification, version alignment, changelog, tag/push, attested GitHub Release). Triggered by /release <version>.
 ---
 
 # VaultDAV Release Workflow (`/release`)
@@ -31,7 +31,7 @@ If any check fails, abort the release immediately and report the exact failure.
 Set all version-bearing files to `"X.Y.Z"` (4-space indentation):
 1. **`package.json`:** Set `"version": "X.Y.Z"`.
 2. **`package-lock.json`:** Set root `"version": "X.Y.Z"` and `packages[""].version` to `"X.Y.Z"`.
-3. **`manifest.json`:** Set `"version": "X.Y.Z"`. Verify `validate-manifest` compliance (`"isDesktopOnly": false`, required `"author"`, compliant `"description"` <= 250 chars starting with an action verb, ending with `.`, without `"Obsidian"`/`"plugin"`/emojis, no unused `"fundingUrl"`) and note `"minAppVersion"`.
+3. **`manifest.json`:** Set `"version": "X.Y.Z"`, verify `AGENTS.md` `validate-manifest` compliance (`isDesktopOnly: false`), and note `"minAppVersion"`.
 4. **`versions.json`:** Add or update `"X.Y.Z": "<minAppVersion>"` matching `minAppVersion` from `manifest.json`.
 
 ## 4. Changelog Finalization (`CHANGELOG.md`)

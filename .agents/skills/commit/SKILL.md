@@ -1,6 +1,6 @@
 ---
 name: commit
-description: Stages and commits open changes after running the VaultDAV verification gate (or immediately with force), and optionally pushes to origin. Triggered by /commit [force] [push] [<message>].
+description: Runs the VaultDAV verification gate (unless force is set), stages, commits, and optionally pushes changes. Triggered by /commit [force] [push] [<message>].
 ---
 
 # Commit Workflow

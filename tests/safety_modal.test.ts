@@ -430,4 +430,59 @@ describe("MassDeletionModal and confirmMassDeletionModal", () => {
         controller.abort();
         expect(closeSpy).toHaveBeenCalledTimes(1);
     });
+
+    it("omits empty path list, redacts displayed paths, clamps extreme percentages, adds ARIA attributes, and settles on abort even if close() is a no-op", async () => {
+        const app: App = createMockApp();
+
+        const emptyModal: MassDeletionModal = new MassDeletionModal(
+            app,
+            createSummary({
+                affectedPaths: [],
+                deletionPercentage: 1e308
+            }),
+            vi.fn()
+        );
+        emptyModal.open();
+        expect(
+            emptyModal.contentEl.querySelector(".vaultdav-safety-list")
+        ).toBeNull();
+        expect(
+            emptyModal.contentEl.querySelector(".vaultdav-safety-summary")
+                ?.textContent
+        ).toContain("100% of tracked files");
+
+        const redactedModal: MassDeletionModal = new MassDeletionModal(
+            app,
+            createSummary({
+                affectedPaths: [
+                    "https://alice:topsecret@cloud.example.com/a.md"
+                ]
+            }),
+            vi.fn()
+        );
+        redactedModal.open();
+        const listEl: HTMLElement | null = redactedModal.contentEl.querySelector(
+            ".vaultdav-safety-list"
+        );
+        expect(listEl?.getAttribute("tabindex")).toBe("0");
+        expect(listEl?.getAttribute("role")).toBe("region");
+        expect(listEl?.getAttribute("aria-label")).toBe(
+            "Files scheduled for deletion"
+        );
+        expect(listEl?.textContent).not.toContain("topsecret");
+
+        const controller: AbortController = new AbortController();
+        const promise: Promise<boolean> = confirmMassDeletionModal(
+            app,
+            createSummary(),
+            controller.signal
+        );
+        const modalInstance: MockModal | undefined =
+            MockModal.instances[MockModal.instances.length - 1];
+        vi.spyOn(modalInstance as MockModal, "close").mockImplementation(
+            (): void => undefined
+        );
+        controller.abort();
+        await expect(promise).resolves.toBe(false);
+    });
 });

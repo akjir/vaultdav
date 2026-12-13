@@ -1,0 +1,449 @@
+import type { CompiledIgnoreRule } from "../types";
+import {
+    BACKSLASH_REGEX,
+    DOTS_ONLY_REGEX,
+    hasControlChars,
+    LEADING_SLASHES_REGEX,
+    normalizeVaultPath,
+    TRAILING_SLASHES_REGEX
+} from "./paths";
+
+export const MAX_IGNORE_COMPILE_WARNINGS: number = 10;
+export const MAX_IGNORE_FILE_BYTES: number = 64 * 1024;
+export const MAX_IGNORE_PATTERN_LENGTH: number = 256;
+export const MAX_IGNORE_PATTERNS: number = 500;
+export const VAULTDAV_IGNORE_FILE_PATH: string = ".vaultdavignore";
+
+const CONSECUTIVE_SLASHES_REGEX: RegExp = /\/{2,}/g;
+const FNV1A_32_OFFSET_A: number = 0x811c9dc5;
+const FNV1A_32_OFFSET_B: number = 0x9e3779b9;
+const FNV1A_32_PRIME: number = 0x01000193;
+const IGNORED_SEGMENTS_LOWER: ReadonlySet<string> = new Set<string>([
+    "desktop.ini",
+    "node_modules",
+    "thumbs.db"
+]);
+const LINE_SPLIT_REGEX: RegExp = /\r\n?|\n/;
+const MULTI_STAR_REGEX: RegExp = /\*{2,}/g;
+const PATH_SEPARATOR_REGEX: RegExp = /[/\\]/;
+
+function checkSegmentsExcluded(
+    joinedLower: string,
+    segments: ReadonlyArray<string>,
+    configDir: string,
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): boolean {
+    if (configDir !== "") {
+        const normalizedConfigDir: string =
+            normalizeVaultPath(configDir).toLowerCase();
+        if (normalizedConfigDir === "") {
+            return true;
+        }
+        if (
+            joinedLower === normalizedConfigDir ||
+            (joinedLower.length > normalizedConfigDir.length &&
+                joinedLower.charCodeAt(normalizedConfigDir.length) === 47 &&
+                joinedLower.startsWith(normalizedConfigDir))
+        ) {
+            return true;
+        }
+    }
+
+    for (const segment of segments) {
+        if (
+            segment.startsWith(".") ||
+            IGNORED_SEGMENTS_LOWER.has(segment)
+        ) {
+            return true;
+        }
+    }
+    if (customMatchers !== undefined && customMatchers.length > 0) {
+        for (const rule of customMatchers) {
+            if (matchesCompiledIgnoreRule(rule, segments)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function compileIgnoreInputChunk(
+    rawInput: string,
+    compiled: CompiledIgnoreRule[],
+    warnings: string[] | undefined,
+    warningState: { rejectionCount: number; truncationWarned: boolean }
+): boolean {
+    const withoutBom: string = rawInput.startsWith("\uFEFF")
+        ? rawInput.slice(1)
+        : rawInput;
+    const lines: string[] = withoutBom.split(LINE_SPLIT_REGEX);
+    for (const rawLine of lines) {
+        const trimmed: string = rawLine.trim();
+        if (trimmed === "" || trimmed.startsWith("#")) {
+            continue;
+        }
+        if (compiled.length >= MAX_IGNORE_PATTERNS) {
+            if (!warningState.truncationWarned) {
+                warningState.truncationWarned = true;
+                warnings?.push(
+                    `Ignore rules exceeded maximum limit of ${MAX_IGNORE_PATTERNS}; remaining patterns were ignored.`
+                );
+            }
+            return true;
+        }
+        const parsed: { error?: string; rule?: CompiledIgnoreRule } =
+            compileSingleIgnoreLine(trimmed);
+        if (parsed.rule !== undefined) {
+            compiled.push(parsed.rule);
+        } else if (
+            parsed.error !== undefined &&
+            warningState.rejectionCount < MAX_IGNORE_COMPILE_WARNINGS
+        ) {
+            warningState.rejectionCount += 1;
+            warnings?.push(parsed.error);
+        }
+    }
+    return false;
+}
+
+export function compileIgnorePatterns(
+    rawInputs: ReadonlyArray<string>,
+    warnings?: string[]
+): ReadonlyArray<CompiledIgnoreRule> {
+    const compiled: CompiledIgnoreRule[] = [];
+    const warningState: { rejectionCount: number; truncationWarned: boolean } = {
+        rejectionCount: 0,
+        truncationWarned: false
+    };
+    for (const rawInput of rawInputs) {
+        if (typeof rawInput !== "string" || rawInput === "") {
+            continue;
+        }
+        const truncated: boolean = compileIgnoreInputChunk(
+            rawInput,
+            compiled,
+            warnings,
+            warningState
+        );
+        if (truncated) {
+            break;
+        }
+    }
+    return Object.freeze(compiled);
+}
+
+function compileSingleIgnoreLine(
+    trimmed: string
+): { error?: string; rule?: CompiledIgnoreRule } {
+    if (trimmed.length > MAX_IGNORE_PATTERN_LENGTH) {
+        return {
+            error: `Skipped ignore pattern exceeding ${MAX_IGNORE_PATTERN_LENGTH} characters.`
+        };
+    }
+    const nfcLine: string = trimmed.normalize("NFC");
+    if (nfcLine.length > MAX_IGNORE_PATTERN_LENGTH) {
+        return {
+            error: `Skipped ignore pattern exceeding ${MAX_IGNORE_PATTERN_LENGTH} characters.`
+        };
+    }
+    if (hasControlChars(nfcLine)) {
+        return {
+            error: "Skipped ignore pattern containing control characters."
+        };
+    }
+    const slashed: string = nfcLine.replace(BACKSLASH_REGEX, "/");
+    const hasSlash: boolean = slashed.includes("/");
+    const collapsed: string = slashed
+        .replace(CONSECUTIVE_SLASHES_REGEX, "/")
+        .replace(LEADING_SLASHES_REGEX, "")
+        .replace(TRAILING_SLASHES_REGEX, "");
+    if (collapsed === "") {
+        return {
+            error: "Skipped empty ignore pattern."
+        };
+    }
+    const rawSegments: string[] = collapsed.split("/");
+    const normalizedSegments: string[] = [];
+    const wildcardFlags: boolean[] = [];
+    for (const rawSegment of rawSegments) {
+        const trimmedSegment: string = rawSegment.trim();
+        if (
+            rawSegment === "" ||
+            DOTS_ONLY_REGEX.test(rawSegment) ||
+            DOTS_ONLY_REGEX.test(trimmedSegment)
+        ) {
+            return {
+                error: "Skipped ignore pattern containing an invalid traversal segment."
+            };
+        }
+        const lowerSegment: string = rawSegment.toLowerCase();
+        const normalizedSegment: string =
+            lowerSegment === "**"
+                ? "**"
+                : lowerSegment.replace(MULTI_STAR_REGEX, "*");
+        if (
+            normalizedSegment === "**" &&
+            normalizedSegments[normalizedSegments.length - 1] === "**"
+        ) {
+            continue;
+        }
+        normalizedSegments.push(normalizedSegment);
+        wildcardFlags.push(
+            normalizedSegment.includes("*") || normalizedSegment.includes("?")
+        );
+    }
+    if (
+        normalizedSegments.length > 1 &&
+        normalizedSegments[normalizedSegments.length - 1] === "**"
+    ) {
+        normalizedSegments.pop();
+        wildcardFlags.pop();
+    }
+    return {
+        rule: Object.freeze<CompiledIgnoreRule>({
+            anchored: hasSlash,
+            hasWildcard: Object.freeze(wildcardFlags),
+            segments: Object.freeze(normalizedSegments)
+        })
+    };
+}
+
+export function computeIgnoreRulesSignature(
+    matchers: ReadonlyArray<CompiledIgnoreRule>
+): string {
+    if (matchers.length === 0) {
+        return "";
+    }
+    const tuples: string[] = [];
+    for (const rule of matchers) {
+        const prefix: string = rule.anchored ? "A:" : "U:";
+        tuples.push(`${prefix}${rule.segments.join("/")}`);
+    }
+    const canonical: string = tuples.join("\n");
+    const hexA: string = fnv1a32HashForward(canonical)
+        .toString(16)
+        .padStart(8, "0");
+    const hexB: string = fnv1a32HashReverse(canonical)
+        .toString(16)
+        .padStart(8, "0");
+    return `v1:${matchers.length}:${hexA}${hexB}`;
+}
+
+function fnv1a32HashForward(text: string): number {
+    let hash: number = FNV1A_32_OFFSET_A;
+    for (let i: number = 0; i < text.length; i += 1) {
+        const code: number = text.charCodeAt(i);
+        hash ^= code & 0xff;
+        hash = Math.imul(hash, FNV1A_32_PRIME) >>> 0;
+        hash ^= (code >>> 8) & 0xff;
+        hash = Math.imul(hash, FNV1A_32_PRIME) >>> 0;
+    }
+    return hash >>> 0;
+}
+
+function fnv1a32HashReverse(text: string): number {
+    let hash: number = FNV1A_32_OFFSET_B;
+    for (let i: number = text.length - 1; i >= 0; i -= 1) {
+        const code: number = text.charCodeAt(i);
+        hash ^= (code >>> 8) & 0xff;
+        hash = Math.imul(hash, FNV1A_32_PRIME) >>> 0;
+        hash ^= code & 0xff;
+        hash = Math.imul(hash, FNV1A_32_PRIME) >>> 0;
+    }
+    return hash >>> 0;
+}
+
+export function isExcludedNormalizedPath(
+    normalizedPath: string,
+    normalizedConfigDirLower: string = "",
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): boolean {
+    if (normalizedPath === "") {
+        return true;
+    }
+    const lower: string = normalizedPath.toLowerCase();
+    if (
+        normalizedConfigDirLower !== "" &&
+        (lower === normalizedConfigDirLower ||
+            (lower.length > normalizedConfigDirLower.length &&
+                lower.charCodeAt(normalizedConfigDirLower.length) === 47 &&
+                lower.startsWith(normalizedConfigDirLower)))
+    ) {
+        return true;
+    }
+    const segments: string[] = lower.split("/");
+    for (const segment of segments) {
+        if (
+            segment.startsWith(".") ||
+            IGNORED_SEGMENTS_LOWER.has(segment)
+        ) {
+            return true;
+        }
+    }
+    if (customMatchers !== undefined && customMatchers.length > 0) {
+        for (const rule of customMatchers) {
+            if (matchesCompiledIgnoreRule(rule, segments)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+export function isExcludedPath(
+    path: string,
+    configDir: string = "",
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): boolean {
+    if (hasControlChars(path)) {
+        return true;
+    }
+    const normalized: string = normalizeVaultPath(path);
+    if (normalized === "") {
+        return true;
+    }
+    const lower: string = normalized.toLowerCase();
+    return checkSegmentsExcluded(lower, lower.split("/"), configDir, customMatchers);
+}
+
+export function isRawPathExcluded(
+    rawPath: string,
+    configDir: string = "",
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): boolean {
+    const segments: string[] = [];
+    for (const part of rawPath.split(PATH_SEPARATOR_REGEX)) {
+        if (part !== "") {
+            segments.push(part.normalize("NFC").toLowerCase());
+        }
+    }
+    if (segments.length === 0) {
+        return true;
+    }
+    return checkSegmentsExcluded(
+        segments.join("/"),
+        segments,
+        configDir,
+        customMatchers
+    );
+}
+
+function matchAnchoredRule(
+    rule: CompiledIgnoreRule,
+    pathSegments: ReadonlyArray<string>
+): boolean {
+    const ruleSegments: ReadonlyArray<string> = rule.segments;
+    const wildcardFlags: ReadonlyArray<boolean> | undefined = rule.hasWildcard;
+    const ruleLen: number = ruleSegments.length;
+    const pathLen: number = pathSegments.length;
+    if (ruleLen === 0) {
+        return false;
+    }
+    let ruleIndex: number = 0;
+    let pathIndex: number = 0;
+    let starRuleIndex: number = -1;
+    let starPathIndex: number = 0;
+
+    while (pathIndex < pathLen) {
+        if (ruleIndex === ruleLen) {
+            return true;
+        }
+        const ruleSegment: string = ruleSegments[ruleIndex] ?? "";
+        if (ruleSegment === "**") {
+            starRuleIndex = ruleIndex;
+            starPathIndex = pathIndex;
+            ruleIndex += 1;
+            if (ruleIndex === ruleLen) {
+                return true;
+            }
+        } else if (
+            matchGlobSegment(
+                ruleSegment,
+                pathSegments[pathIndex] ?? "",
+                wildcardFlags?.[ruleIndex]
+            )
+        ) {
+            ruleIndex += 1;
+            pathIndex += 1;
+            if (ruleIndex === ruleLen) {
+                return true;
+            }
+        } else if (starRuleIndex !== -1) {
+            ruleIndex = starRuleIndex + 1;
+            starPathIndex += 1;
+            pathIndex = starPathIndex;
+        } else {
+            return false;
+        }
+    }
+    while (ruleIndex < ruleLen && ruleSegments[ruleIndex] === "**") {
+        ruleIndex += 1;
+    }
+    return ruleIndex === ruleLen;
+}
+
+function matchesCompiledIgnoreRule(
+    rule: CompiledIgnoreRule,
+    pathSegments: ReadonlyArray<string>
+): boolean {
+    if (rule.segments.length === 0) {
+        return false;
+    }
+    if (!rule.anchored) {
+        const patternSegment: string = rule.segments[0] ?? "";
+        const hasWildcard: boolean | undefined = rule.hasWildcard?.[0];
+        for (const segment of pathSegments) {
+            if (matchGlobSegment(patternSegment, segment, hasWildcard)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return matchAnchoredRule(rule, pathSegments);
+}
+
+function matchGlobSegment(
+    pattern: string,
+    text: string,
+    knownWildcard?: boolean
+): boolean {
+    const hasWildcard: boolean =
+        knownWildcard !== undefined
+            ? knownWildcard
+            : pattern.includes("*") || pattern.includes("?");
+    if (!hasWildcard) {
+        return pattern === text;
+    }
+    let patternIndex: number = 0;
+    let textIndex: number = 0;
+    let starPatternIndex: number = -1;
+    let starTextIndex: number = 0;
+    const patternLen: number = pattern.length;
+    const textLen: number = text.length;
+
+    while (textIndex < textLen) {
+        const patternChar: string =
+            patternIndex < patternLen ? pattern.charAt(patternIndex) : "";
+        if (patternChar === "*") {
+            starPatternIndex = patternIndex;
+            starTextIndex = textIndex;
+            patternIndex += 1;
+        } else if (
+            patternIndex < patternLen &&
+            (patternChar === "?" || patternChar === text.charAt(textIndex))
+        ) {
+            patternIndex += 1;
+            textIndex += 1;
+        } else if (starPatternIndex !== -1) {
+            patternIndex = starPatternIndex + 1;
+            starTextIndex += 1;
+            textIndex = starTextIndex;
+        } else {
+            return false;
+        }
+    }
+    while (patternIndex < patternLen && pattern.charAt(patternIndex) === "*") {
+        patternIndex += 1;
+    }
+    return patternIndex === patternLen;
+}

@@ -14,6 +14,7 @@ interface SourceFileEntry {
 }
 
 const ADD_COMMAND_BLOCK_REGEX: RegExp = /\.addCommand\(\s*\{([\s\S]*?)\}\s*\)/g;
+const ADD_COMMAND_BLOCK_NAME_REGEX: RegExp = /\bname:\s*["']([^"']+)["']/;
 const ADD_COMMAND_ID_REGEX: RegExp = /\bid:\s*["']([^"']+)["']/;
 const ADD_COMMAND_NAME_REGEX: RegExp =
     /\.addCommand\(\s*\{[\s\S]*?\bname:\s*["']([^"']+)["']/g;
@@ -65,6 +66,7 @@ const DIRECT_CALL_SET_HEADING_REGEX: RegExp =
 const EXPLICIT_ANY_REGEX: RegExp =
     /(:\s*any\b|\bas\s+any\b|<any\b|,\s*any\b|\bany\s*\[\])/;
 const FORBIDDEN_CONSOLE_REGEX: RegExp = /\bconsole\.(log|info)\s*\(/;
+const FORBIDDEN_DETACH_LEAVES_REGEX: RegExp = /\bdetachLeavesOfType\s*\(/;
 const FORBIDDEN_DOM_HTML_REGEX: RegExp = /\.(innerHTML|outerHTML|insertAdjacentHTML)\b/;
 const FORBIDDEN_GLOBAL_DOCUMENT_REGEX: RegExp =
     /(?:^|[^.\w$])document\b|\b(?:window|globalThis)\.document\b/;
@@ -95,6 +97,7 @@ const SET_TITLE_REGEX: RegExp = /\.setTitle\(\s*["']([^"']+)["']\s*\)/g;
 const SETTING_DEF_DESC_REGEX: RegExp = /\bdesc:\s*["']([^"']+)["']/g;
 const SETTING_DEF_HEADING_REGEX: RegExp = /\bheading:\s*["']([^"']+)["']/g;
 const SETTING_DEF_NAME_REGEX: RegExp = /\bname:\s*["']([^"']+)["']/g;
+const SRC_VAULTDAV_CLASS_TOKEN_REGEX: RegExp = /\b(vaultdav-[a-z0-9-]+)\b/g;
 const SUPPRESSION_DIRECTIVE_REGEX: RegExp =
     /(?:@ts-(?:ignore|expect-error|nocheck)\b|\beslint-disable\b)/;
 const TFILE_TFOLDER_CAST_REGEX: RegExp = /\bas\s+T(?:File|Folder)\b/;
@@ -344,9 +347,20 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(cssClasses.has("vaultdav-safety-path")).toBe(true);
         expect(cssClasses.has("vaultdav-safety-more")).toBe(true);
         expect(cssClasses.has("vaultdav-safety-actions")).toBe(true);
+        const referencedClasses: Set<string> = new Set<string>();
+        SRC_VAULTDAV_CLASS_TOKEN_REGEX.lastIndex = 0;
+        let srcClassMatch: RegExpExecArray | null =
+            SRC_VAULTDAV_CLASS_TOKEN_REGEX.exec(allSrcContent);
+        while (srcClassMatch !== null) {
+            const token: string = srcClassMatch[1] ?? "";
+            if (token !== "") {
+                referencedClasses.add(token);
+            }
+            srcClassMatch = SRC_VAULTDAV_CLASS_TOKEN_REGEX.exec(allSrcContent);
+        }
         for (const className of cssClasses) {
             expect(
-                allSrcContent.includes(className),
+                referencedClasses.has(className),
                 `styles.css defines dead class '.${className}' not referenced in src/`
             ).toBe(true);
         }
@@ -508,6 +522,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(coarseMediaCss).toContain('.vaultdav-log-run-item[type="button"]');
         expect(coarseMediaCss).toContain('.vaultdav-log-chip[type="button"]');
         expect(coarseMediaCss).toContain('.vaultdav-log-mini-btn[type="button"]');
+        expect(coarseMediaCss).toContain('.vaultdav-log-path-link[type="button"]');
     });
 
     it("enforces accessible labels on UI inputs and native button click handlers in src/ui/", () => {
@@ -627,9 +642,18 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         }
     });
 
-    it("prohibits detachLeavesOfType inside onunload (detach-leaves)", () => {
+    it("prohibits detachLeavesOfType across src/ (detach-leaves)", () => {
         for (const file of sourceFiles) {
-            const match: RegExpExecArray | null = ONUNLOAD_BLOCK_REGEX.exec(file.content);
+            const stripped: string = file.content.replace(
+                CSS_BLOCK_COMMENT_REGEX,
+                " "
+            );
+            expect(
+                FORBIDDEN_DETACH_LEAVES_REGEX.test(stripped),
+                `${file.relativePath} must not call detachLeavesOfType`
+            ).toBe(false);
+            const match: RegExpExecArray | null =
+                ONUNLOAD_BLOCK_REGEX.exec(stripped);
             if (match !== null) {
                 const body: string = match[1] ?? "";
                 expect(
@@ -776,10 +800,17 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 const block: string = match[1] ?? "";
                 const idMatch: RegExpExecArray | null = ADD_COMMAND_ID_REGEX.exec(block);
                 const commandId: string = idMatch?.[1] ?? "";
+                const nameMatch: RegExpExecArray | null =
+                    ADD_COMMAND_BLOCK_NAME_REGEX.exec(block);
+                const commandName: string = nameMatch?.[1] ?? "";
                 commandIds.push(commandId);
                 expect(
                     commandId.toLowerCase().includes("vaultdav"),
                     `${file.relativePath} command id "${commandId}" must not contain plugin id`
+                ).toBe(false);
+                expect(
+                    commandName.toLowerCase().includes("vaultdav"),
+                    `${file.relativePath} command name "${commandName}" must not contain plugin name`
                 ).toBe(false);
                 expect(
                     HOTKEYS_PROP_REGEX.test(block),

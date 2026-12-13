@@ -311,4 +311,56 @@ describe("log", () => {
             (loggedError as unknown as Record<string, unknown>).password
         ).toBe("[REDACTED]");
     });
+
+    it("redacts AggregateError nested errors, Error.name, URLSearchParams, Bearer tokens, and guards TypedArrays and JSON-embedded URLs", () => {
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+        const nestedSecret: Error = new Error("Authorization: Basic c2VjcmV0OnB3");
+        nestedSecret.name = "Bearer tok_nested_123";
+        const agg: AggregateError = new AggregateError(
+            [nestedSecret],
+            "outer Bearer tok_outer_456"
+        );
+        const params: URLSearchParams = new URLSearchParams({
+            safe: "ok",
+            token: "secret-query-token"
+        });
+        const binaryChunk: Uint8Array = new Uint8Array([1, 2, 3, 4]);
+        const throwingObj: Record<string, unknown> = {};
+        Object.defineProperty(throwingObj, "boom", {
+            enumerable: true,
+            get(): never {
+                throw new Error("getter failed");
+            }
+        });
+
+        expect(
+            redactSensitiveText(
+                '{"url":"https://cloud.example.com","email":"alice@example.com"}'
+            )
+        ).toBe('{"url":"https://cloud.example.com","email":"alice@example.com"}');
+        expect(redactSensitiveText("Authorization: Bearer abc.def_123")).toBe(
+            "Authorization: Bearer [REDACTED]"
+        );
+
+        log.error("Audit log", agg, params, binaryChunk, throwingObj);
+
+        const loggedAgg: unknown = errorSpy.mock.calls[0]?.[1];
+        expect(loggedAgg).toBeInstanceOf(AggregateError);
+        const typedAgg: AggregateError = loggedAgg as AggregateError;
+        expect(typedAgg.message).toBe("outer Bearer [REDACTED]");
+        expect(typedAgg.errors).toHaveLength(1);
+        expect((typedAgg.errors[0] as Error).message).toBe(
+            "Authorization: Basic [REDACTED]"
+        );
+        expect((typedAgg.errors[0] as Error).name).toBe("Bearer [REDACTED]");
+
+        const loggedParams: unknown = errorSpy.mock.calls[0]?.[2];
+        expect(loggedParams).toBeInstanceOf(URLSearchParams);
+        expect((loggedParams as URLSearchParams).get("token")).toBe("[REDACTED]");
+        expect((loggedParams as URLSearchParams).get("safe")).toBe("ok");
+
+        expect(errorSpy.mock.calls[0]?.[3]).toBe("[Binary]");
+        expect(errorSpy.mock.calls[0]?.[4]).toBe("[Unreadable]");
+    });
 });

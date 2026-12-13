@@ -1,5 +1,6 @@
 import type { DataAdapter } from "obsidian";
 import { describe, expect, it, vi } from "vitest";
+import { log } from "../src/log";
 import { MAX_SYNCS_SINCE_FULL_WALK, SyncStateStore } from "../src/sync/state";
 import type { CompiledIgnoreRule, SyncStateData, SyncStateRecord } from "../src/types";
 import { util } from "../src/utilities";
@@ -1246,5 +1247,121 @@ describe("SyncStateStore", () => {
             "https://cloud.example.com/remote.php/dav/files/alice/VaultB"
         );
         expect(reloaded.getMaxFileSizeMB()).toBe(0);
+    });
+
+    it("serializes load()/clear()/save(), recovers from parent-dir deletion, rejects future schema versions, and exposes non-cloning queries", async () => {
+        const { adapter, dirs, files } = createMockAdapter();
+        const readGate: { release: (() => void) | null } = { release: null };
+        const originalRead = adapter.read.bind(adapter);
+        let pauseNextRead: boolean = false;
+        adapter.read = vi.fn(async (targetPath: string): Promise<string> => {
+            if (pauseNextRead) {
+                pauseNextRead = false;
+                await new Promise<void>((resolve) => {
+                    readGate.release = resolve;
+                });
+            }
+            return originalRead(targetPath);
+        });
+
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+        store.upsertRecord({
+            etag: "e1",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: "Notes/A.md",
+            remoteMtime: 1000,
+            size: 10
+        });
+        await store.save();
+
+        // 1. Overlapping load() then clear() executes FIFO so stale load never clobbers clear
+        pauseNextRead = true;
+        const loadPromise: Promise<SyncStateData> = store.load();
+        await Promise.resolve();
+        await Promise.resolve();
+        const clearPromise: Promise<void> = store.clear();
+        await Promise.resolve();
+        readGate.release?.();
+        await Promise.all([loadPromise, clearPromise]);
+        expect(store.getAll()).toEqual({});
+
+        // 2. External removal of plugin dir resets parentDir cache on write failure so next save recreates dir
+        const originalWrite = adapter.write.bind(adapter);
+        let failOnceOnMissingDir: boolean = true;
+        adapter.write = vi.fn(
+            async (targetPath: string, data: string): Promise<void> => {
+                if (
+                    failOnceOnMissingDir &&
+                    !dirs.has(`${TEST_CONFIG_DIR}/plugins/vaultdav`)
+                ) {
+                    failOnceOnMissingDir = false;
+                    throw new Error("ENOENT: parent dir missing");
+                }
+                return originalWrite(targetPath, data);
+            }
+        );
+        dirs.delete(`${TEST_CONFIG_DIR}/plugins/vaultdav`);
+        store.upsertRecord({
+            etag: "dir-e1",
+            isDirectory: true,
+            lastSyncTime: 2000,
+            localMtime: 2000,
+            path: "Notes",
+            remoteMtime: 2000,
+            size: 0
+        });
+        store.upsertRecord({
+            etag: "e2",
+            isDirectory: false,
+            lastSyncTime: 2000,
+            localMtime: 2000,
+            path: "Notes/B.md",
+            remoteMtime: 2000,
+            size: 20
+        });
+        await expect(store.save()).rejects.toThrow(/ENOENT/);
+        await store.save();
+        expect(dirs.has(`${TEST_CONFIG_DIR}/plugins/vaultdav`)).toBe(true);
+
+        // 3. Non-cloning query helpers
+        expect(store.hasDescendants("Notes")).toBe(true);
+        expect(store.hasDescendants("Other")).toBe(false);
+        expect(store.clearDirectoryEtag("Notes")).toBe(true);
+        expect(store.getRecord("Notes")?.etag).toBe("");
+        expect(store.clearDirectoryEtag("Notes")).toBe(false);
+
+        // 4. Future incompatible schema version resets cleanly
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        try {
+            files.set(
+                SYNC_STATE_FILE_PATH,
+                JSON.stringify({
+                    records: {
+                        "Notes/Future.md": {
+                            etag: "f1",
+                            isDirectory: false,
+                            lastSyncTime: 1000,
+                            localMtime: 1000,
+                            path: "Notes/Future.md",
+                            remoteMtime: 1000,
+                            size: 1
+                        }
+                    },
+                    version: 99
+                })
+            );
+            const futureLoaded: SyncStateData = await store.load();
+            expect(futureLoaded.records).toEqual({});
+        } finally {
+            warnSpy.mockRestore();
+        }
     });
 });

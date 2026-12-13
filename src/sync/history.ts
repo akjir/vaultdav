@@ -1,850 +1,61 @@
-import type { DataAdapter, Stat } from "obsidian";
-import { log, redactSensitiveText } from "../log";
-import type {
-    ConflictResolutionMode,
-    SyncEventKind,
-    SyncHistoryData,
-    SyncLogEvent,
-    SyncRunRecord,
-    SyncRunStatus,
-    SyncRunSummary,
-    SyncRunTrigger
-} from "../types";
+import type { DataAdapter } from "obsidian";
+import { log } from "../log";
+import type { SyncHistoryData, SyncRunRecord } from "../types";
 import { util } from "../utilities";
 import {
-    ensureStoreParentDirectory,
-    MAX_SAFE_TIMESTAMP_MS,
-    resolvePluginStoreFilePath,
-    sanitizePositiveTimestamp,
-    stripNullPadding
+    capRunEvents,
+    clampSafeNonNegativeAdd,
+    cloneRunRecord,
+    computeRetentionCutoffMs,
+    createEmptyRunSummary,
+    CURRENT_HISTORY_VERSION,
+    DEFAULT_HISTORY_RETENTION_DAYS,
+    isCriticalRun,
+    isNoopRun,
+    MAX_EVENT_MESSAGE_LENGTH,
+    MAX_EVENTS_PER_RUN,
+    MAX_HISTORY_BYTES,
+    MAX_HISTORY_FILE_BYTES,
+    MAX_HISTORY_RETENTION_DAYS,
+    MAX_HISTORY_RUNS,
+    MIN_HISTORY_RETENTION_DAYS,
+    pruneHistoryRuns,
+    sanitizeRunRecord
+} from "./history_retention";
+import {
+    AsyncOperationQueue,
+    isPlainRecord,
+    ParentDirEnsurer,
+    readBoundedJsonStoreFile,
+    readOwn,
+    resolvePluginStoreFilePath
 } from "./storage";
 
-export const CURRENT_HISTORY_VERSION: number = 1;
-export const DEFAULT_HISTORY_RETENTION_DAYS: number = 30;
-export const MAX_EVENTS_PER_RUN: number = 500;
-export const MAX_EVENT_MESSAGE_LENGTH: number = 500;
-export const MAX_HISTORY_BYTES: number = 1024 * 1024;
-export const MAX_HISTORY_FILE_BYTES: number = MAX_HISTORY_BYTES * 4;
-export const MAX_HISTORY_RETENTION_DAYS: number = 365;
-export const MAX_HISTORY_RUNS: number = 100;
-export const MIN_HISTORY_RETENTION_DAYS: number = 1;
+export {
+    capRunEvents,
+    createEmptyRunSummary,
+    CURRENT_HISTORY_VERSION,
+    DEFAULT_HISTORY_RETENTION_DAYS,
+    isCriticalRun,
+    isNoopRun,
+    MAX_EVENT_MESSAGE_LENGTH,
+    MAX_EVENTS_PER_RUN,
+    MAX_HISTORY_BYTES,
+    MAX_HISTORY_FILE_BYTES,
+    MAX_HISTORY_RETENTION_DAYS,
+    MAX_HISTORY_RUNS,
+    MIN_HISTORY_RETENTION_DAYS,
+    pruneHistoryRuns
+};
 
-const EVENT_PRIORITIES: Readonly<Record<SyncEventKind, number>> = Object.freeze({
-    conflict: 1,
-    create_local_dir: 5,
-    create_remote_dir: 5,
-    delete_local: 3,
-    delete_remote: 3,
-    download: 4,
-    error: 1,
-    upload: 4,
-    warning: 2
-});
-const MAX_EVENT_PRIORITY: number = 5;
-const MAX_RAW_EVENT_MESSAGE_LENGTH: number = 16_384;
-const MS_PER_DAY: number = 86_400_000;
-const TEXT_ENCODER: TextEncoder = new TextEncoder();
-const HISTORY_ENVELOPE_BYTES: number = TEXT_ENCODER.encode(
-    JSON.stringify({
-        runs: [],
-        version: CURRENT_HISTORY_VERSION
-    })
-).byteLength;
-const VALID_EVENT_KINDS: ReadonlySet<string> = new Set<SyncEventKind>([
-    "conflict",
-    "create_local_dir",
-    "create_remote_dir",
-    "delete_local",
-    "delete_remote",
-    "download",
-    "error",
-    "upload",
-    "warning"
-]);
-const VALID_RESOLUTIONS: ReadonlySet<string> = new Set<ConflictResolutionMode>([
-    "identical",
-    "interactive_local",
-    "interactive_merged",
-    "interactive_remote",
-    "keep_both",
-    "newest_wins_local",
-    "newest_wins_remote"
-]);
-const VALID_RUN_STATUSES: ReadonlySet<string> = new Set<SyncRunStatus>([
-    "cancelled",
-    "failed",
-    "partial",
-    "success"
-]);
-const VALID_RUN_TRIGGERS: ReadonlySet<string> = new Set<SyncRunTrigger>([
-    "auto",
-    "manual"
-]);
-const WHITESPACE_CHAR_REGEX: RegExp = /\s/;
-
-function appendBucketItems(
-    target: SyncLogEvent[],
-    bucket: ReadonlyArray<SyncLogEvent>,
-    limit: number
-): void {
-    const count: number = Math.min(bucket.length, limit);
-    for (let i: number = 0; i < count; i += 1) {
-        const item: SyncLogEvent | undefined = bucket[i];
-        if (item !== undefined) {
-            target.push(item);
-        }
-    }
-}
-
-export function capRunEvents(
-    events: ReadonlyArray<SyncLogEvent>,
-    maxEvents: number = MAX_EVENTS_PER_RUN
-): { events: SyncLogEvent[]; omittedEvents: number } {
-    const safeMax: number =
-        Number.isFinite(maxEvents) && maxEvents >= 0
-            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(maxEvents))
-            : MAX_EVENTS_PER_RUN;
-    if (safeMax === 0) {
-        return {
-            events: [],
-            omittedEvents: events.length
-        };
-    }
-    if (events.length <= safeMax) {
-        return {
-            events: events.map((event: SyncLogEvent) => cloneLogEvent(event)),
-            omittedEvents: 0
-        };
-    }
-    const buckets: SyncLogEvent[][] = [[], [], [], [], []];
-    for (const event of events) {
-        const priority: number = getEventPriority(event.kind);
-        const bucket: SyncLogEvent[] | undefined = buckets[priority - 1];
-        if (bucket !== undefined && bucket.length < safeMax) {
-            bucket.push(cloneLogEvent(event));
-        }
-    }
-    const kept: SyncLogEvent[] = drainPriorityBuckets(buckets, safeMax);
-    return {
-        events: kept,
-        omittedEvents: events.length - kept.length
-    };
-}
-
-function clampSafeNonNegativeAdd(a: number, b: number): number {
-    const safeA: number =
-        Number.isFinite(a) && a > 0
-            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(a))
-            : 0;
-    const safeB: number =
-        Number.isFinite(b) && b > 0
-            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(b))
-            : 0;
-    if (safeA >= Number.MAX_SAFE_INTEGER - safeB) {
-        return Number.MAX_SAFE_INTEGER;
-    }
-    return safeA + safeB;
-}
-
-function cloneLogEvent(event: SyncLogEvent): SyncLogEvent {
-    const copy: SyncLogEvent = {
-        kind: event.kind
-    };
-    if (event.path !== undefined) {
-        copy.path = event.path;
-    }
-    if (event.conflictCopyPath !== undefined) {
-        copy.conflictCopyPath = event.conflictCopyPath;
-    }
-    if (event.isDirectory !== undefined) {
-        copy.isDirectory = event.isDirectory;
-    }
-    if (event.message !== undefined) {
-        copy.message = event.message;
-    }
-    if (event.resolution !== undefined) {
-        copy.resolution = event.resolution;
-    }
-    if (event.size !== undefined) {
-        copy.size = event.size;
-    }
-    return copy;
-}
-
-function cloneRunRecord(run: SyncRunRecord): SyncRunRecord {
-    const copy: SyncRunRecord = {
-        collapsedCount: run.collapsedCount,
-        detailsPruned: run.detailsPruned,
-        durationMs: run.durationMs,
-        events: run.events.map((event: SyncLogEvent) => cloneLogEvent(event)),
-        finishedAt: run.finishedAt,
-        id: run.id,
-        omittedEvents: run.omittedEvents,
-        startedAt: run.startedAt,
-        status: run.status,
-        summary: cloneRunSummary(run.summary),
-        trigger: run.trigger
-    };
-    if (run.firstCollapsedAt !== undefined) {
-        copy.firstCollapsedAt = run.firstCollapsedAt;
-    }
-    return copy;
-}
-
-function cloneRunSummary(summary: SyncRunSummary): SyncRunSummary {
-    return {
-        bytesDownloaded: summary.bytesDownloaded,
-        bytesUploaded: summary.bytesUploaded,
-        conflictsIdentical: summary.conflictsIdentical,
-        conflictsInteractive: summary.conflictsInteractive,
-        conflictsKeepBoth: summary.conflictsKeepBoth,
-        conflictsNewestWins: summary.conflictsNewestWins,
-        conflictsResolved: summary.conflictsResolved,
-        deletedLocal: summary.deletedLocal,
-        deletedLocalDirs: summary.deletedLocalDirs,
-        deletedRemote: summary.deletedRemote,
-        deletedRemoteDirs: summary.deletedRemoteDirs,
-        dirsCreatedLocal: summary.dirsCreatedLocal,
-        dirsCreatedRemote: summary.dirsCreatedRemote,
-        downloaded: summary.downloaded,
-        errors: summary.errors,
-        uploaded: summary.uploaded,
-        warnings: summary.warnings
-    };
-}
-
-export function createEmptyRunSummary(): SyncRunSummary {
-    return {
-        bytesDownloaded: 0,
-        bytesUploaded: 0,
-        conflictsIdentical: 0,
-        conflictsInteractive: 0,
-        conflictsKeepBoth: 0,
-        conflictsNewestWins: 0,
-        conflictsResolved: 0,
-        deletedLocal: 0,
-        deletedLocalDirs: 0,
-        deletedRemote: 0,
-        deletedRemoteDirs: 0,
-        dirsCreatedLocal: 0,
-        dirsCreatedRemote: 0,
-        downloaded: 0,
-        errors: 0,
-        uploaded: 0,
-        warnings: 0
-    };
-}
-
-function drainPriorityBuckets(
-    buckets: ReadonlyArray<ReadonlyArray<SyncLogEvent>>,
-    maxCount: number
-): SyncLogEvent[] {
-    const kept: SyncLogEvent[] = [];
-    for (const bucket of buckets) {
-        const remaining: number = maxCount - kept.length;
-        if (remaining <= 0) {
-            break;
-        }
-        appendBucketItems(kept, bucket, remaining);
-        if (bucket.length > remaining) {
-            break;
-        }
-    }
-    return kept;
-}
-
-function getEventPriority(kind: unknown): number {
-    if (!isSyncEventKind(kind)) {
-        return MAX_EVENT_PRIORITY;
-    }
-    return EVENT_PRIORITIES[kind];
-}
-
-function isConflictResolutionMode(
-    value: unknown
-): value is ConflictResolutionMode {
-    return typeof value === "string" && VALID_RESOLUTIONS.has(value);
-}
-
-export function isCriticalRun(run: SyncRunRecord): boolean {
-    return (
-        run.status === "failed" ||
-        run.status === "partial" ||
-        run.summary.conflictsResolved > 0 ||
-        run.summary.errors > 0 ||
-        run.summary.warnings > 0
-    );
-}
-
-export function isNoopRun(run: SyncRunRecord): boolean {
-    const summary: SyncRunSummary = run.summary;
-    return (
-        run.status === "success" &&
-        summary.bytesDownloaded === 0 &&
-        summary.bytesUploaded === 0 &&
-        summary.uploaded === 0 &&
-        summary.downloaded === 0 &&
-        summary.conflictsResolved === 0 &&
-        summary.deletedLocal === 0 &&
-        summary.deletedLocalDirs === 0 &&
-        summary.deletedRemote === 0 &&
-        summary.deletedRemoteDirs === 0 &&
-        summary.dirsCreatedLocal === 0 &&
-        summary.dirsCreatedRemote === 0 &&
-        summary.errors === 0 &&
-        summary.warnings === 0 &&
-        run.events.length === 0 &&
-        run.omittedEvents === 0
-    );
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isSyncEventKind(value: unknown): value is SyncEventKind {
-    return typeof value === "string" && VALID_EVENT_KINDS.has(value);
-}
-
-function isSyncRunStatus(value: unknown): value is SyncRunStatus {
-    return typeof value === "string" && VALID_RUN_STATUSES.has(value);
-}
-
-function isSyncRunTrigger(value: unknown): value is SyncRunTrigger {
-    return typeof value === "string" && VALID_RUN_TRIGGERS.has(value);
-}
-
-function measureRunBytes(run: SyncRunRecord): number {
-    return TEXT_ENCODER.encode(JSON.stringify(run)).byteLength;
-}
-
-function measureRunsTotalBytes(runBytes: ReadonlyArray<number>): number {
-    if (runBytes.length === 0) {
-        return HISTORY_ENVELOPE_BYTES;
-    }
-    let total: number = HISTORY_ENVELOPE_BYTES + runBytes.length - 1;
-    for (let i: number = 0; i < runBytes.length; i += 1) {
-        total += runBytes[i] ?? 0;
-    }
-    return total;
-}
-
-export function pruneHistoryRuns(
-    runs: ReadonlyArray<SyncRunRecord>,
-    now: number,
-    retentionDays: number = DEFAULT_HISTORY_RETENTION_DAYS,
-    maxRuns: number = MAX_HISTORY_RUNS,
-    maxBytes: number = MAX_HISTORY_BYTES
-): SyncRunRecord[] {
-    const safeNow: number =
-        Number.isFinite(now) && now > 0 && now <= MAX_SAFE_TIMESTAMP_MS
-            ? Math.floor(now)
-            : 0;
-    const safeRetentionDays: number = sanitizeRetentionDays(retentionDays);
-    const safeMaxRuns: number =
-        Number.isFinite(maxRuns) && maxRuns >= 1
-            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(maxRuns))
-            : MAX_HISTORY_RUNS;
-    const safeMaxBytes: number =
-        Number.isFinite(maxBytes) && maxBytes >= 1024
-            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(maxBytes))
-            : MAX_HISTORY_BYTES;
-    const cutoffMs: number =
-        safeNow > 0 ? Math.max(0, safeNow - safeRetentionDays * MS_PER_DAY) : 0;
-
-    let working: SyncRunRecord[] = [];
-    for (const run of runs) {
-        const cloned: SyncRunRecord = cloneRunRecord(run);
-        if (cutoffMs > 0 && cloned.finishedAt > 0 && cloned.finishedAt < cutoffMs) {
-            continue;
-        }
-        working.push(cloned);
-    }
-
-    working.sort((a: SyncRunRecord, b: SyncRunRecord): number => {
-        const aFin: number = Number.isFinite(a.finishedAt) ? a.finishedAt : 0;
-        const bFin: number = Number.isFinite(b.finishedAt) ? b.finishedAt : 0;
-        if (bFin !== aFin) {
-            return bFin - aFin;
-        }
-        const aStart: number = Number.isFinite(a.startedAt) ? a.startedAt : 0;
-        const bStart: number = Number.isFinite(b.startedAt) ? b.startedAt : 0;
-        return bStart - aStart;
-    });
-
-    if (working.length > safeMaxRuns) {
-        let toEvict: number = working.length - safeMaxRuns;
-        const evicted: Uint8Array = new Uint8Array(working.length);
-        for (
-            let i: number = working.length - 1;
-            i >= 0 && toEvict > 0;
-            i -= 1
-        ) {
-            const candidate: SyncRunRecord | undefined = working[i];
-            if (candidate !== undefined && !isCriticalRun(candidate)) {
-                evicted[i] = 1;
-                toEvict -= 1;
-            }
-        }
-        for (
-            let i: number = working.length - 1;
-            i >= 0 && toEvict > 0;
-            i -= 1
-        ) {
-            if (evicted[i] === 0) {
-                evicted[i] = 1;
-                toEvict -= 1;
-            }
-        }
-        const retained: SyncRunRecord[] = [];
-        for (let i: number = 0; i < working.length; i += 1) {
-            const run: SyncRunRecord | undefined = working[i];
-            if (evicted[i] === 0 && run !== undefined) {
-                retained.push(run);
-            }
-        }
-        working = retained;
-    }
-
-    if (working.length === 0) {
-        return working;
-    }
-
-    const runBytes: number[] = working.map((run: SyncRunRecord) =>
-        measureRunBytes(run)
-    );
-    let totalBytes: number = measureRunsTotalBytes(runBytes);
-    if (totalBytes <= safeMaxBytes) {
-        return working;
-    }
-
-    // Phase A1: compact oldest non-critical runs (keep summary totals, drop events)
-    for (let i: number = working.length - 1; i >= 1; i -= 1) {
-        const run: SyncRunRecord | undefined = working[i];
-        if (run !== undefined && !isCriticalRun(run) && run.events.length > 0) {
-            const oldBytes: number = runBytes[i] ?? 0;
-            run.omittedEvents = clampSafeNonNegativeAdd(
-                run.omittedEvents,
-                run.events.length
-            );
-            run.events = [];
-            run.detailsPruned = true;
-            const newBytes: number = measureRunBytes(run);
-            runBytes[i] = newBytes;
-            totalBytes += newBytes - oldBytes;
-            if (totalBytes <= safeMaxBytes) {
-                return working;
-            }
-        }
-    }
-
-    // Phase A2: compact oldest critical runs except latest run
-    for (let i: number = working.length - 1; i >= 1; i -= 1) {
-        const run: SyncRunRecord | undefined = working[i];
-        if (run !== undefined && run.events.length > 0) {
-            const oldBytes: number = runBytes[i] ?? 0;
-            run.omittedEvents = clampSafeNonNegativeAdd(
-                run.omittedEvents,
-                run.events.length
-            );
-            run.events = [];
-            run.detailsPruned = true;
-            const newBytes: number = measureRunBytes(run);
-            runBytes[i] = newBytes;
-            totalBytes += newBytes - oldBytes;
-            if (totalBytes <= safeMaxBytes) {
-                return working;
-            }
-        }
-    }
-
-    // Phase B: evict oldest runs while preserving the most recent run
-    if (working.length > 1 && totalBytes > safeMaxBytes) {
-        const evicted: Uint8Array = new Uint8Array(working.length);
-        for (
-            let i: number = working.length - 1;
-            i >= 1 && totalBytes > safeMaxBytes;
-            i -= 1
-        ) {
-            const candidate: SyncRunRecord | undefined = working[i];
-            if (candidate !== undefined && !isCriticalRun(candidate)) {
-                evicted[i] = 1;
-                totalBytes -= (runBytes[i] ?? 0) + 1;
-            }
-        }
-        for (
-            let i: number = working.length - 1;
-            i >= 1 && totalBytes > safeMaxBytes;
-            i -= 1
-        ) {
-            if (evicted[i] === 0) {
-                evicted[i] = 1;
-                totalBytes -= (runBytes[i] ?? 0) + 1;
-            }
-        }
-        const retained: SyncRunRecord[] = [];
-        for (let i: number = 0; i < working.length; i += 1) {
-            const run: SyncRunRecord | undefined = working[i];
-            if (evicted[i] === 0 && run !== undefined) {
-                retained.push(run);
-            }
-        }
-        working = retained;
-    }
-
-    // Phase C: if the latest run alone still exceeds maxBytes, trim its lower-priority events
-    const latest: SyncRunRecord | undefined = working[0];
-    if (latest !== undefined && totalBytes > safeMaxBytes) {
-        latest.events = sortEventsByPriority(latest.events);
-        totalBytes = HISTORY_ENVELOPE_BYTES + measureRunBytes(latest);
-        while (latest.events.length > 0 && totalBytes > safeMaxBytes) {
-            const dropCount: number = Math.max(
-                1,
-                Math.floor(latest.events.length / 2)
-            );
-            latest.events.splice(latest.events.length - dropCount, dropCount);
-            latest.omittedEvents = clampSafeNonNegativeAdd(
-                latest.omittedEvents,
-                dropCount
-            );
-            if (latest.events.length === 0) {
-                latest.detailsPruned = true;
-            }
-            totalBytes = HISTORY_ENVELOPE_BYTES + measureRunBytes(latest);
-        }
-    }
-
-    return working;
-}
-
-function promoteEventsToPriorityBuckets(
-    orderedEvents: ReadonlyArray<SyncLogEvent>
-): SyncLogEvent[][] {
-    const buckets: SyncLogEvent[][] = [[], [], [], [], []];
-    for (const existing of orderedEvents) {
-        const existingBucket: SyncLogEvent[] | undefined =
-            buckets[getEventPriority(existing.kind) - 1];
-        if (
-            existingBucket !== undefined &&
-            existingBucket.length < MAX_EVENTS_PER_RUN
-        ) {
-            existingBucket.push(existing);
-        }
-    }
-    return buckets;
-}
-
-function redactTruncatedUrlAuthority(text: string): string {
-    const lastSchemeSep: number = text.lastIndexOf("://");
-    if (lastSchemeSep === -1) {
-        return text;
-    }
-    const authorityStart: number = lastSchemeSep + 3;
-    for (let i: number = authorityStart; i < text.length; i += 1) {
-        const code: number = text.charCodeAt(i);
-        if (
-            code === 47 ||
-            code === 63 ||
-            code === 35 ||
-            code === 32 ||
-            (code >= 9 && code <= 13) ||
-            (code >= 128 && WHITESPACE_CHAR_REGEX.test(text.charAt(i)))
-        ) {
-            return text;
-        }
-    }
-    return `${text.slice(0, authorityStart)}[REDACTED]`;
-}
-
-function sanitizeEventMessage(raw: unknown): string | undefined {
-    if (typeof raw !== "string") {
-        return undefined;
-    }
-    const wasBounded: boolean = raw.length > MAX_RAW_EVENT_MESSAGE_LENGTH;
-    const boundedRaw: string = wasBounded
-        ? raw.slice(0, MAX_RAW_EVENT_MESSAGE_LENGTH)
-        : raw;
-    let redacted: string = redactSensitiveText(boundedRaw);
-    if (wasBounded) {
-        redacted = redactTruncatedUrlAuthority(redacted);
-    }
-    const trimmed: string = redacted.trim();
-    if (trimmed === "") {
-        return undefined;
-    }
-    if (trimmed.length > MAX_EVENT_MESSAGE_LENGTH) {
-        return `${trimmed.slice(0, MAX_EVENT_MESSAGE_LENGTH - 3)}...`;
-    }
-    return trimmed;
-}
-
-function sanitizeLogEvent(raw: unknown): SyncLogEvent | null {
-    if (!isPlainRecord(raw)) {
-        return null;
-    }
-    if (!isSyncEventKind(raw.kind)) {
-        return null;
-    }
-    const event: SyncLogEvent = {
-        kind: raw.kind
-    };
-    if (typeof raw.path === "string") {
-        const normPath: string = util.normalizeVaultPath(raw.path);
-        if (normPath !== "") {
-            event.path = normPath;
-        }
-    }
-    if (typeof raw.conflictCopyPath === "string") {
-        const normConflictPath: string = util.normalizeVaultPath(
-            raw.conflictCopyPath
-        );
-        if (normConflictPath !== "") {
-            event.conflictCopyPath = normConflictPath;
-        }
-    }
-    if (typeof raw.isDirectory === "boolean") {
-        event.isDirectory = raw.isDirectory;
-    }
-    const safeMessage: string | undefined = sanitizeEventMessage(raw.message);
-    if (safeMessage !== undefined) {
-        event.message = safeMessage;
-    }
-    if (isConflictResolutionMode(raw.resolution)) {
-        event.resolution = raw.resolution;
-    }
-    if (
-        typeof raw.size === "number" &&
-        Number.isFinite(raw.size) &&
-        raw.size >= 0 &&
-        raw.size <= Number.MAX_SAFE_INTEGER
-    ) {
-        event.size = Math.floor(raw.size);
-    }
-    return event;
-}
-
-function sanitizeNonNegativeInt(value: unknown, fallback: number = 0): number {
-    if (
-        typeof value !== "number" ||
-        !Number.isFinite(value) ||
-        value < 0 ||
-        value > Number.MAX_SAFE_INTEGER
-    ) {
-        return fallback;
-    }
-    return Math.floor(value);
-}
-
-function sanitizeRetentionDays(value: unknown): number {
-    if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= MIN_HISTORY_RETENTION_DAYS
-    ) {
-        return Math.min(MAX_HISTORY_RETENTION_DAYS, Math.floor(value));
-    }
-    return DEFAULT_HISTORY_RETENTION_DAYS;
-}
-
-function sanitizeRunRecord(raw: unknown): SyncRunRecord | null {
-    if (!isPlainRecord(raw)) {
-        return null;
-    }
-    const rawId: string = typeof raw.id === "string" ? raw.id.trim() : "";
-    const startedAt: number = sanitizePositiveTimestamp(raw.startedAt);
-    const finishedAt: number = sanitizePositiveTimestamp(raw.finishedAt);
-    if (rawId === "" || util.hasControlChars(rawId) || finishedAt === 0) {
-        return null;
-    }
-    const safeStartedAt: number = startedAt > 0 ? startedAt : finishedAt;
-    const status: SyncRunStatus = isSyncRunStatus(raw.status)
-        ? raw.status
-        : "success";
-    const trigger: SyncRunTrigger = isSyncRunTrigger(raw.trigger)
-        ? raw.trigger
-        : "manual";
-    const rawSummaryObj: Record<string, unknown> | null = isPlainRecord(
-        raw.summary
-    )
-        ? raw.summary
-        : null;
-    const hasExplicitBytesUploaded: boolean =
-        rawSummaryObj !== null && Object.hasOwn(rawSummaryObj, "bytesUploaded");
-    const hasExplicitBytesDownloaded: boolean =
-        rawSummaryObj !== null &&
-        Object.hasOwn(rawSummaryObj, "bytesDownloaded");
-    const summary: SyncRunSummary = sanitizeRunSummary(raw.summary);
-    const rawEvents: unknown[] = Array.isArray(raw.events) ? raw.events : [];
-    let orderedEvents: SyncLogEvent[] = [];
-    let buckets: SyncLogEvent[][] | null = null;
-    let validEventCount: number = 0;
-    let legacyBytesUploaded: number = 0;
-    let legacyBytesDownloaded: number = 0;
-
-    for (const item of rawEvents) {
-        if (!isPlainRecord(item) || !isSyncEventKind(item.kind)) {
-            continue;
-        }
-        const rawKind: SyncEventKind = item.kind;
-        validEventCount += 1;
-        if (!hasExplicitBytesUploaded || !hasExplicitBytesDownloaded) {
-            const eventBytes: number = sanitizeNonNegativeInt(item.size, 0);
-            if (eventBytes > 0) {
-                if (rawKind === "upload") {
-                    legacyBytesUploaded = clampSafeNonNegativeAdd(
-                        legacyBytesUploaded,
-                        eventBytes
-                    );
-                } else if (rawKind === "download") {
-                    legacyBytesDownloaded = clampSafeNonNegativeAdd(
-                        legacyBytesDownloaded,
-                        eventBytes
-                    );
-                } else if (rawKind === "conflict") {
-                    const rawRes: unknown = item.resolution;
-                    if (
-                        rawRes === "interactive_local" ||
-                        rawRes === "interactive_merged" ||
-                        rawRes === "keep_both" ||
-                        rawRes === "newest_wins_local"
-                    ) {
-                        legacyBytesUploaded = clampSafeNonNegativeAdd(
-                            legacyBytesUploaded,
-                            eventBytes
-                        );
-                    } else if (
-                        rawRes === "identical" ||
-                        rawRes === "interactive_remote" ||
-                        rawRes === "newest_wins_remote"
-                    ) {
-                        legacyBytesDownloaded = clampSafeNonNegativeAdd(
-                            legacyBytesDownloaded,
-                            eventBytes
-                        );
-                    }
-                }
-            }
-        }
-        if (buckets === null) {
-            if (validEventCount <= MAX_EVENTS_PER_RUN) {
-                const sanitizedEvent: SyncLogEvent | null =
-                    sanitizeLogEvent(item);
-                if (sanitizedEvent !== null) {
-                    orderedEvents.push(sanitizedEvent);
-                }
-                continue;
-            }
-            buckets = promoteEventsToPriorityBuckets(orderedEvents);
-            orderedEvents = [];
-        }
-        const priority: number = getEventPriority(rawKind);
-        const targetBucket: SyncLogEvent[] | undefined = buckets[priority - 1];
-        if (
-            targetBucket !== undefined &&
-            targetBucket.length < MAX_EVENTS_PER_RUN
-        ) {
-            const sanitizedEvent: SyncLogEvent | null = sanitizeLogEvent(item);
-            if (sanitizedEvent !== null) {
-                targetBucket.push(sanitizedEvent);
-            }
-        }
-    }
-
-    if (!hasExplicitBytesUploaded) {
-        summary.bytesUploaded = legacyBytesUploaded;
-    }
-    if (!hasExplicitBytesDownloaded) {
-        summary.bytesDownloaded = legacyBytesDownloaded;
-    }
-
-    const keptEvents: SyncLogEvent[] =
-        buckets === null
-            ? orderedEvents
-            : drainPriorityBuckets(buckets, MAX_EVENTS_PER_RUN);
-    const newlyOmitted: number = Math.max(
-        0,
-        validEventCount - keptEvents.length
-    );
-    const existingOmitted: number = sanitizeNonNegativeInt(
-        raw.omittedEvents,
-        0
-    );
-    const collapsedCount: number = Math.max(
-        1,
-        sanitizeNonNegativeInt(raw.collapsedCount, 1)
-    );
-    const durationMs: number = sanitizeNonNegativeInt(
-        raw.durationMs,
-        Math.max(0, finishedAt - safeStartedAt)
-    );
-    const run: SyncRunRecord = {
-        collapsedCount,
-        detailsPruned: Boolean(raw.detailsPruned),
-        durationMs,
-        events: keptEvents,
-        finishedAt,
-        id: rawId.slice(0, 64),
-        omittedEvents: clampSafeNonNegativeAdd(existingOmitted, newlyOmitted),
-        startedAt: safeStartedAt,
-        status,
-        summary,
-        trigger
-    };
-    const firstCollapsedAt: number = sanitizePositiveTimestamp(
-        raw.firstCollapsedAt
-    );
-    if (collapsedCount > 1 && firstCollapsedAt > 0) {
-        run.firstCollapsedAt = firstCollapsedAt;
-    }
-    return run;
-}
-
-function sanitizeRunSummary(raw: unknown): SyncRunSummary {
-    if (!isPlainRecord(raw)) {
-        return createEmptyRunSummary();
-    }
-    return {
-        bytesDownloaded: sanitizeNonNegativeInt(raw.bytesDownloaded),
-        bytesUploaded: sanitizeNonNegativeInt(raw.bytesUploaded),
-        conflictsIdentical: sanitizeNonNegativeInt(raw.conflictsIdentical),
-        conflictsInteractive: sanitizeNonNegativeInt(raw.conflictsInteractive),
-        conflictsKeepBoth: sanitizeNonNegativeInt(raw.conflictsKeepBoth),
-        conflictsNewestWins: sanitizeNonNegativeInt(raw.conflictsNewestWins),
-        conflictsResolved: sanitizeNonNegativeInt(raw.conflictsResolved),
-        deletedLocal: sanitizeNonNegativeInt(raw.deletedLocal),
-        deletedLocalDirs: sanitizeNonNegativeInt(raw.deletedLocalDirs),
-        deletedRemote: sanitizeNonNegativeInt(raw.deletedRemote),
-        deletedRemoteDirs: sanitizeNonNegativeInt(raw.deletedRemoteDirs),
-        dirsCreatedLocal: sanitizeNonNegativeInt(raw.dirsCreatedLocal),
-        dirsCreatedRemote: sanitizeNonNegativeInt(raw.dirsCreatedRemote),
-        downloaded: sanitizeNonNegativeInt(raw.downloaded),
-        errors: sanitizeNonNegativeInt(raw.errors),
-        uploaded: sanitizeNonNegativeInt(raw.uploaded),
-        warnings: sanitizeNonNegativeInt(raw.warnings)
-    };
-}
-
-function sortEventsByPriority(
-    events: ReadonlyArray<SyncLogEvent>
-): SyncLogEvent[] {
-    const buckets: SyncLogEvent[][] = [[], [], [], [], []];
-    for (const event of events) {
-        const priority: number = getEventPriority(event.kind);
-        const bucket: SyncLogEvent[] | undefined = buckets[priority - 1];
-        if (bucket !== undefined) {
-            bucket.push(cloneLogEvent(event));
-        }
-    }
-    return drainPriorityBuckets(buckets, events.length);
-}
+const MAX_PARSED_HISTORY_RUNS: number = 50_000;
 
 export class SyncHistoryStore {
     private readonly adapter: DataAdapter;
-    private ensureParentDirPromise: Promise<void> | null = null;
     private readonly historyFilePath: string;
     private isLoaded: boolean = false;
-    private isParentDirEnsured: boolean = false;
-    private operationPromise: Promise<void> = Promise.resolve();
+    private readonly parentDirEnsurer: ParentDirEnsurer;
+    private readonly queue: AsyncOperationQueue = new AsyncOperationQueue();
     private runs: SyncRunRecord[] = [];
 
     public constructor(
@@ -860,46 +71,22 @@ export class SyncHistoryStore {
             util.getSyncHistoryFilePath,
             "sync history"
         );
+        this.parentDirEnsurer = new ParentDirEnsurer(
+            this.adapter,
+            this.historyFilePath
+        );
     }
 
     public clear(): Promise<void> {
-        return this.enqueueOperation(async (): Promise<void> => {
+        return this.queue.enqueue(async (): Promise<void> => {
             this.runs = [];
             this.isLoaded = true;
-            await this.writeSnapshotInternal([]);
+            await this.writeSnapshotInternal(this.runs);
         });
     }
 
-    private enqueueOperation<T>(task: () => Promise<T>): Promise<T> {
-        const nextPromise: Promise<T> = this.operationPromise.then(task, task);
-        this.operationPromise = nextPromise.then(
-            () => undefined,
-            () => undefined
-        );
-        return nextPromise;
-    }
-
-    public async ensureParentDirectory(): Promise<void> {
-        if (this.isParentDirEnsured === true) {
-            return;
-        }
-        if (this.ensureParentDirPromise !== null) {
-            await this.ensureParentDirPromise;
-            return;
-        }
-        const task = async (): Promise<void> => {
-            await ensureStoreParentDirectory(this.adapter, this.historyFilePath);
-            this.isParentDirEnsured = true;
-        };
-        const promise: Promise<void> = task();
-        this.ensureParentDirPromise = promise;
-        try {
-            await promise;
-        } finally {
-            if (this.ensureParentDirPromise === promise) {
-                this.ensureParentDirPromise = null;
-            }
-        }
+    public ensureParentDirectory(): Promise<void> {
+        return this.parentDirEnsurer.ensure();
     }
 
     public getRuns(): SyncRunRecord[] {
@@ -910,84 +97,65 @@ export class SyncHistoryStore {
         retentionDays: number = DEFAULT_HISTORY_RETENTION_DAYS,
         now: number = Date.now()
     ): Promise<SyncHistoryData> {
-        return this.enqueueOperation((): Promise<SyncHistoryData> =>
-            this.loadInternal(retentionDays, now)
-        );
+        return this.queue.enqueue(async (): Promise<SyncHistoryData> => {
+            await this.loadStateInternal(retentionDays, now);
+            return {
+                runs: this.getRuns(),
+                version: CURRENT_HISTORY_VERSION
+            };
+        });
     }
 
-    private async loadInternal(
+    private async loadStateInternal(
         retentionDays: number,
         now: number
-    ): Promise<SyncHistoryData> {
-        const exists: boolean = await this.adapter.exists(this.historyFilePath);
-        if (!exists) {
+    ): Promise<void> {
+        const sanitizedRaw: string | null = await readBoundedJsonStoreFile(
+            this.adapter,
+            this.historyFilePath,
+            MAX_HISTORY_FILE_BYTES,
+            "sync history"
+        );
+        if (sanitizedRaw === null) {
             this.runs = [];
             this.isLoaded = true;
-            return {
-                runs: [],
-                version: CURRENT_HISTORY_VERSION
-            };
-        }
-
-        if (typeof this.adapter.stat === "function") {
-            const fileStat: Stat | null = await this.adapter.stat(
-                this.historyFilePath
-            );
-            if (
-                fileStat !== null &&
-                Number.isFinite(fileStat.size) &&
-                fileStat.size > MAX_HISTORY_FILE_BYTES
-            ) {
-                log.warn(
-                    "Sync history file exceeds maximum allowed size; resetting history."
-                );
-                this.runs = [];
-                this.isLoaded = true;
-                return {
-                    runs: [],
-                    version: CURRENT_HISTORY_VERSION
-                };
-            }
-        }
-
-        const raw: string = await this.adapter
-            .read(this.historyFilePath)
-            .catch((err: unknown): never => {
-                log.error("Failed to read sync history file:", err);
-                throw err;
-            });
-
-        if (raw.length > MAX_HISTORY_FILE_BYTES) {
-            log.warn(
-                "Sync history file exceeds maximum allowed size; resetting history."
-            );
-            this.runs = [];
-            this.isLoaded = true;
-            return {
-                runs: [],
-                version: CURRENT_HISTORY_VERSION
-            };
+            return;
         }
 
         try {
-            const sanitizedRaw: string = stripNullPadding(raw).trim();
             const parsed: unknown = JSON.parse(sanitizedRaw);
-            if (isPlainRecord(parsed) && Object.hasOwn(parsed, "runs")) {
-                const parsedRuns: unknown = parsed.runs;
+            if (isPlainRecord(parsed)) {
+                const rawVersion: unknown = readOwn(parsed, "version");
+                if (
+                    typeof rawVersion === "number" &&
+                    Number.isFinite(rawVersion) &&
+                    rawVersion > CURRENT_HISTORY_VERSION
+                ) {
+                    log.warn(
+                        `Unsupported sync history schema version (${rawVersion}); resetting history.`
+                    );
+                    this.runs = [];
+                    this.isLoaded = true;
+                    return;
+                }
+                const parsedRuns: unknown = readOwn(parsed, "runs");
                 if (Array.isArray(parsedRuns)) {
+                    const limit: number = Math.min(
+                        parsedRuns.length,
+                        MAX_PARSED_HISTORY_RUNS
+                    );
                     const validated: SyncRunRecord[] = [];
-                    for (const item of parsedRuns) {
-                        const run: SyncRunRecord | null = sanitizeRunRecord(item);
+                    for (let i: number = 0; i < limit; i += 1) {
+                        const run: SyncRunRecord | null = sanitizeRunRecord(
+                            parsedRuns[i]
+                        );
                         if (run !== null) {
                             validated.push(run);
                         }
                     }
                     this.runs = pruneHistoryRuns(validated, now, retentionDays);
                     this.isLoaded = true;
-                    return {
-                        runs: this.getRuns(),
-                        version: CURRENT_HISTORY_VERSION
-                    };
+                    return;
                 }
             }
         } catch (err: unknown) {
@@ -999,10 +167,6 @@ export class SyncHistoryStore {
 
         this.runs = [];
         this.isLoaded = true;
-        return {
-            runs: [],
-            version: CURRENT_HISTORY_VERSION
-        };
     }
 
     public recordRun(
@@ -1010,20 +174,34 @@ export class SyncHistoryStore {
         retentionDays: number = DEFAULT_HISTORY_RETENTION_DAYS,
         now: number = Date.now()
     ): Promise<SyncRunRecord[]> {
-        return this.enqueueOperation(async (): Promise<SyncRunRecord[]> => {
+        return this.queue.enqueue(async (): Promise<SyncRunRecord[]> => {
             if (!this.isLoaded) {
-                await this.loadInternal(retentionDays, now);
+                await this.loadStateInternal(retentionDays, now);
             }
             const sanitized: SyncRunRecord | null = sanitizeRunRecord(run);
             if (sanitized === null) {
                 return this.getRuns();
             }
+            const cutoffMs: number = computeRetentionCutoffMs(
+                now,
+                retentionDays
+            );
             const latest: SyncRunRecord | undefined = this.runs[0];
+            const latestWithinWindow: boolean =
+                latest !== undefined &&
+                (cutoffMs === 0 ||
+                    latest.finishedAt === 0 ||
+                    latest.finishedAt >= cutoffMs);
             if (
                 latest !== undefined &&
+                latestWithinWindow &&
                 isNoopRun(sanitized) &&
                 isNoopRun(latest)
             ) {
+                const earliestStart: number = Math.min(
+                    latest.firstCollapsedAt ?? latest.startedAt,
+                    sanitized.firstCollapsedAt ?? sanitized.startedAt
+                );
                 const folded: SyncRunRecord = {
                     ...cloneRunRecord(latest),
                     collapsedCount: clampSafeNonNegativeAdd(
@@ -1031,10 +209,11 @@ export class SyncHistoryStore {
                         sanitized.collapsedCount
                     ),
                     durationMs: sanitized.durationMs,
-                    finishedAt: Math.max(latest.finishedAt, sanitized.finishedAt),
-                    firstCollapsedAt:
-                        latest.firstCollapsedAt ??
-                        Math.min(latest.startedAt, sanitized.startedAt),
+                    finishedAt: Math.max(
+                        latest.finishedAt,
+                        sanitized.finishedAt
+                    ),
+                    firstCollapsedAt: earliestStart,
                     id: sanitized.id,
                     startedAt: sanitized.startedAt,
                     trigger: sanitized.trigger
@@ -1045,16 +224,9 @@ export class SyncHistoryStore {
             }
 
             this.runs = pruneHistoryRuns(this.runs, now, retentionDays);
-            const snapshot: SyncRunRecord[] = this.getRuns();
-            await this.writeSnapshotInternal(snapshot);
-            return snapshot;
+            await this.writeSnapshotInternal(this.runs);
+            return this.getRuns();
         });
-    }
-
-    public save(): Promise<void> {
-        return this.enqueueOperation((): Promise<void> =>
-            this.writeSnapshotInternal(this.getRuns())
-        );
     }
 
     private async writeSnapshotInternal(
@@ -1066,6 +238,11 @@ export class SyncHistoryStore {
             version: CURRENT_HISTORY_VERSION
         };
         const serialized: string = JSON.stringify(payload);
-        await this.adapter.write(this.historyFilePath, serialized);
+        try {
+            await this.adapter.write(this.historyFilePath, serialized);
+        } catch (err: unknown) {
+            this.parentDirEnsurer.reset();
+            throw err;
+        }
     }
 }

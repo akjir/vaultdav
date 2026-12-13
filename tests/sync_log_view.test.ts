@@ -2352,4 +2352,121 @@ describe("SyncLogView and formatting helpers", () => {
         expect(() => partialResolveBtn?.click()).not.toThrow();
         await Promise.resolve();
     });
+
+    it("preserves event filters when a filtered-out run completes, keeps run-chip button identity in place, and resets confirmingClear on empty history", async () => {
+        const changeRun: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    kind: "error",
+                    message: "Disk full",
+                    path: "Notes/Fail.md"
+                },
+                {
+                    kind: "upload",
+                    path: "Notes/Ok.md",
+                    size: 10
+                }
+            ],
+            finishedAt: 1_760_000_001_000,
+            id: "run-changes-1",
+            startedAt: 1_760_000_000_000,
+            status: "partial",
+            summary: {
+                ...createEmptyRunSummary(),
+                errors: 1,
+                uploaded: 1
+            }
+        });
+        const noopRun: SyncRunRecord = createSampleRun({
+            events: [],
+            finishedAt: 1_760_000_005_000,
+            id: "run-noop-2",
+            startedAt: 1_760_000_004_000,
+            status: "success"
+        });
+        let currentRuns: SyncRunRecord[] = [changeRun];
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFiles: (): TFile[] => []
+            },
+            workspace: {
+                getLeaf: vi.fn(),
+                openLinkText: vi.fn()
+            }
+        } as unknown as App;
+        const plugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => currentRuns,
+            isSyncing: false,
+            loadSyncHistory: vi.fn(async (): Promise<SyncRunRecord[]> => currentRuns),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            plugin
+        );
+        await view.onOpen();
+
+        // Filter runs to "Changes" (button instance must stay in DOM after click)
+        const changesChip: HTMLButtonElement | undefined = Array.from(
+            view.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-history-section .vaultdav-log-filters button"
+            )
+        ).find((btn: HTMLButtonElement) =>
+            (btn.textContent ?? "").startsWith("Changes")
+        );
+        expect(changesChip).toBeDefined();
+        changesChip?.click();
+        expect(view.contentEl.contains(changesChip ?? null)).toBe(true);
+        expect(changesChip?.getAttribute("aria-pressed")).toBe("true");
+
+        // Filter details events to "Errors"
+        const errorsEventChip: HTMLButtonElement | undefined = Array.from(
+            view.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-details-section .vaultdav-log-filters button"
+            )
+        ).find((btn: HTMLButtonElement) =>
+            (btn.textContent ?? "").startsWith("Errors")
+        );
+        expect(errorsEventChip).toBeDefined();
+        errorsEventChip?.click();
+        expect(
+            view.contentEl.querySelectorAll(".vaultdav-log-event-row").length
+        ).toBe(1);
+
+        // Background no-op run arrives (filtered out by "Changes"): event filter on changeRun must survive
+        currentRuns = [noopRun, changeRun];
+        view.refresh();
+        expect(
+            view.contentEl.querySelectorAll(".vaultdav-log-event-row").length
+        ).toBe(1);
+
+        // Start clear confirmation, then history empties and later gets a run: confirmingClear must have reset
+        const clearBtn: HTMLButtonElement | undefined = Array.from(
+            view.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-toolbar button"
+            )
+        ).find((btn: HTMLButtonElement) => btn.textContent === "Clear history");
+        clearBtn?.click();
+        expect(
+            Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>(
+                    ".vaultdav-log-toolbar button"
+                )
+            ).some((btn) => btn.textContent === "Confirm clear")
+        ).toBe(true);
+
+        currentRuns = [];
+        view.refresh();
+        currentRuns = [changeRun];
+        view.refresh();
+        expect(
+            Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>(
+                    ".vaultdav-log-toolbar button"
+                )
+            ).some((btn) => btn.textContent === "Confirm clear")
+        ).toBe(false);
+    });
 });

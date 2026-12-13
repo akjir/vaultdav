@@ -23,11 +23,17 @@
     min-height: 28px;
 }
 
-.vaultdav-log-run-item:focus-visible,
 .vaultdav-log-chip:focus-visible,
 .vaultdav-log-path-link:focus-visible {
     outline: 2px solid var(--background-modifier-border-focus);
     outline-offset: 2px;
+}
+
+.vaultdav-log-run-item:focus-visible,
+.vaultdav-conflict-diff:focus-visible,
+.vaultdav-safety-list:focus-visible {
+    outline: 2px solid var(--background-modifier-border-focus);
+    outline-offset: -2px;
 }
 
 .vaultdav-log-workspace {
@@ -71,11 +77,6 @@
 
 .vaultdav-log > .vaultdav-log-section:last-child {
     margin-bottom: var(--size-4-3);
-}
-
-.vaultdav-log-conflicts-empty,
-.vaultdav-log-conflicts-active {
-    flex-shrink: 0;
 }
 
 .vaultdav-log-conflicts-empty {
@@ -157,7 +158,9 @@
     display: inline-flex;
     align-items: center;
     padding: var(--size-2-1) var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
     border-radius: var(--radius-s);
+    background-color: var(--background-primary);
     font-size: var(--font-ui-smaller);
     font-weight: var(--font-medium);
     line-height: 1.3;
@@ -165,33 +168,23 @@
 }
 
 .vaultdav-log-badge-success {
-    background-color: var(--background-primary);
     color: var(--text-success);
-    border: var(--border-width) solid var(--background-modifier-border);
 }
 
 .vaultdav-log-badge-info {
-    background-color: var(--background-primary);
     color: var(--text-accent);
-    border: var(--border-width) solid var(--background-modifier-border);
 }
 
 .vaultdav-log-badge-warning {
-    background-color: var(--background-primary);
     color: var(--text-warning);
-    border: var(--border-width) solid var(--background-modifier-border);
 }
 
 .vaultdav-log-badge-danger {
-    background-color: var(--background-primary);
     color: var(--text-error);
-    border: var(--border-width) solid var(--background-modifier-border);
 }
 
 .vaultdav-log-badge-muted {
-    background-color: var(--background-primary);
     color: var(--text-muted);
-    border: var(--border-width) solid var(--background-modifier-border);
 }
 
 .vaultdav-log-conflict-list,
@@ -219,6 +212,7 @@
 
 .vaultdav-log-conflict-footer:empty,
 .vaultdav-log-run-footer:empty,
+.vaultdav-safety-list:empty,
 .vaultdav-status:empty {
     display: none;
 }
@@ -454,20 +448,20 @@
     cursor: pointer;
 }
 
-.vaultdav-status-error {
-    color: var(--text-error);
+.vaultdav-status-error,
+.vaultdav-status-paused {
     cursor: pointer;
 }
 
-.vaultdav-status-error:hover {
-    text-decoration: underline;
+.vaultdav-status-error {
+    color: var(--text-error);
 }
 
 .vaultdav-status-paused {
     color: var(--text-muted);
-    cursor: pointer;
 }
 
+.vaultdav-status-error:hover,
 .vaultdav-status-paused:hover {
     text-decoration: underline;
 }
@@ -495,21 +489,21 @@
     word-break: break-all;
 }
 
-.vaultdav-settings-endpoint-preview.is-placeholder {
+.vaultdav-settings-endpoint-preview.is-placeholder,
+.vaultdav-settings-endpoint-preview.is-error {
     font-family: var(--font-interface);
-    color: var(--text-muted);
     user-select: none;
     -webkit-user-select: none;
     overflow-wrap: break-word;
 }
 
+.vaultdav-settings-endpoint-preview.is-placeholder {
+    color: var(--text-muted);
+}
+
 .vaultdav-settings-endpoint-preview.is-error {
-    font-family: var(--font-interface);
     border-color: var(--text-error);
     color: var(--text-error);
-    user-select: none;
-    -webkit-user-select: none;
-    overflow-wrap: break-word;
 }
 
 .vaultdav-safety-modal {
@@ -550,12 +544,6 @@
     font-size: var(--font-ui-smaller);
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
-}
-
-.vaultdav-safety-actions {
-    border-top: var(--border-width) solid var(--background-modifier-border);
-    padding-top: var(--size-4-3);
-    margin-top: var(--size-4-1);
 }
 
 .vaultdav-conflict-modal-shell {
@@ -640,6 +628,17 @@
     font-size: var(--font-ui-smaller);
 }
 
+.vaultdav-conflict-diff-pager {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: var(--size-4-2);
+    font-size: var(--font-ui-smaller);
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+}
+
 .vaultdav-conflict-diff-line {
     display: grid;
     grid-template-columns: 4.5ch 4.5ch 2ch minmax(0, 1fr);
@@ -652,18 +651,17 @@
     color: var(--text-normal);
 }
 
-.vaultdav-conflict-diff-line.is-add {
-    border-inline-start: 3px solid var(--text-success);
+.vaultdav-conflict-diff-line.is-add,
+.vaultdav-conflict-diff-line.is-remove {
     background-color: var(--background-secondary);
+}
+
+.vaultdav-conflict-diff-line.is-add {
+    border-inline-start-color: var(--text-success);
 }
 
 .vaultdav-conflict-diff-line.is-remove {
-    border-inline-start: 3px solid var(--text-error);
-    background-color: var(--background-secondary);
-}
-
-.vaultdav-conflict-diff-line.is-context {
-    border-inline-start: 3px solid transparent;
+    border-inline-start-color: var(--text-error);
 }
 
 .vaultdav-conflict-line-num {
@@ -725,16 +723,19 @@
     overflow-wrap: break-word;
 }
 
+.vaultdav-safety-actions,
 .vaultdav-conflict-actions {
     border-top: var(--border-width) solid var(--background-modifier-border);
     padding-top: var(--size-4-3);
     margin-top: var(--size-4-1);
 }
 
+.vaultdav-safety-actions .setting-item-info,
 .vaultdav-conflict-actions .setting-item-info {
     display: none;
 }
 
+.vaultdav-safety-actions .setting-item-control,
 .vaultdav-conflict-actions .setting-item-control {
     flex-wrap: wrap;
     gap: var(--size-4-2);
@@ -752,6 +753,10 @@
         grid-template-columns: minmax(250px, 320px) minmax(0, 1fr);
         grid-template-rows: minmax(0, 1fr) var(--size-4-1);
         align-items: start;
+    }
+
+    .vaultdav-log-workspace-grid:has(.vaultdav-log-run-item) {
+        min-height: 260px;
     }
 
     .vaultdav-log-workspace-grid:has(.vaultdav-log-run-item:nth-of-type(2)),
@@ -793,13 +798,16 @@
         padding: var(--size-4-1) var(--size-4-3);
     }
 
+    .vaultdav-log-path-link[type="button"] {
+        display: inline-flex;
+        align-items: center;
+        min-height: 36px;
+        padding: var(--size-4-1) 0;
+    }
+
     .vaultdav-log-run-item[type="button"] {
         min-height: 44px;
         padding: var(--size-4-2);
-    }
-
-    .vaultdav-log-run-item[type="button"].is-selected {
-        padding-inline-start: calc(var(--size-4-2) - 3px + var(--border-width));
     }
 
     .vaultdav-safety-actions button,

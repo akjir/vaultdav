@@ -6,7 +6,20 @@ import type {
     SkippedPathWarningTracker,
     SyncLogEvent
 } from "../types";
-import { util } from "../utilities";
+import { type ParsedWebDavScope, util } from "../utilities";
+
+interface ExtractedPropValues {
+    etag: string;
+    isDirectory: boolean;
+    isWeakEtag: boolean;
+    rawLastModified: string;
+    rawSize: string;
+}
+
+export interface ParsedSingleStatResult {
+    isWeakEtag: boolean;
+    item: RemoteItem | null;
+}
 
 export const MAX_XML_BODY_LENGTH: number = 10 * 1024 * 1024;
 
@@ -31,13 +44,22 @@ export function buildPropfindBody(): string {
 }
 
 function collectOkPropElements(responseEl: Element): Element[] {
-    const propstats: Element[] = findChildrenByLocalName(responseEl, "propstat");
+    const propstats: Element[] = findChildrenByLocalName(
+        responseEl,
+        "propstat"
+    );
     const okPropEls: Element[] = [];
     for (const propstatEl of propstats) {
-        const statusEl: Element | null = findChildByLocalName(propstatEl, "status");
+        const statusEl: Element | null = findChildByLocalName(
+            propstatEl,
+            "status"
+        );
         const statusText: string = (statusEl?.textContent ?? "").trim();
         if (STATUS_OK_REGEX.test(statusText)) {
-            const propEl: Element | null = findChildByLocalName(propstatEl, "prop");
+            const propEl: Element | null = findChildByLocalName(
+                propstatEl,
+                "prop"
+            );
             if (propEl !== null) {
                 okPropEls.push(propEl);
             }
@@ -46,7 +68,62 @@ function collectOkPropElements(responseEl: Element): Element[] {
     return okPropEls;
 }
 
-export function findChildByLocalName(
+function extractPropValues(
+    propElements: ReadonlyArray<Element>
+): ExtractedPropValues {
+    let etag: string = "";
+    let isDirectory: boolean = false;
+    let isWeakEtag: boolean = false;
+    let rawLastModified: string = "";
+    let rawSize: string = "";
+
+    for (const propEl of propElements) {
+        const children: HTMLCollection = propEl.children;
+        for (let i: number = 0; i < children.length; i += 1) {
+            const child: Element | undefined = children[i];
+            if (child === undefined) {
+                continue;
+            }
+            const name: string = getElementLocalName(child);
+            if (name === "resourcetype") {
+                if (
+                    !isDirectory &&
+                    findChildByLocalName(child, "collection") !== null
+                ) {
+                    isDirectory = true;
+                }
+            } else if (name === "getetag") {
+                if (etag === "") {
+                    const rawEtagText: string = (child.textContent ?? "").trim();
+                    const normalized: string = util.normalizeEtag(rawEtagText);
+                    if (normalized !== "") {
+                        etag = normalized;
+                        isWeakEtag =
+                            rawEtagText.startsWith("W/") ||
+                            rawEtagText.startsWith("w/");
+                    }
+                }
+            } else if (name === "getlastmodified") {
+                if (rawLastModified === "") {
+                    const text: string = (child.textContent ?? "").trim();
+                    if (text !== "") {
+                        rawLastModified = text;
+                    }
+                }
+            } else if (name === "getcontentlength") {
+                if (rawSize === "") {
+                    const text: string = (child.textContent ?? "").trim();
+                    if (text !== "") {
+                        rawSize = text;
+                    }
+                }
+            }
+        }
+    }
+    return { etag, isDirectory, isWeakEtag, rawLastModified, rawSize };
+}
+
+function findChildByLocalName(
     parent: Document | Element,
     localName: string
 ): Element | null {
@@ -65,14 +142,17 @@ export function findChildByLocalName(
 
     for (let i: number = 0; i < children.length; i += 1) {
         const element: Element | undefined = children[i];
-        if (element !== undefined && getElementLocalName(element) === targetLower) {
+        if (
+            element !== undefined &&
+            getElementLocalName(element) === targetLower
+        ) {
             return element;
         }
     }
     return null;
 }
 
-export function findChildrenByLocalName(
+function findChildrenByLocalName(
     parent: Document | Element,
     localName: string
 ): Element[] {
@@ -93,51 +173,32 @@ export function findChildrenByLocalName(
 
     for (let i: number = 0; i < children.length; i += 1) {
         const element: Element | undefined = children[i];
-        if (element !== undefined && getElementLocalName(element) === targetLower) {
+        if (
+            element !== undefined &&
+            getElementLocalName(element) === targetLower
+        ) {
             matched.push(element);
         }
     }
     return matched;
 }
 
-function findEtagInElements(propElements: ReadonlyArray<Element>): string {
-    for (const propEl of propElements) {
-        const children: Element[] = findChildrenByLocalName(propEl, "getetag");
-        for (const child of children) {
-            const normalized: string = util.normalizeEtag(child.textContent);
-            if (normalized !== "") {
-                return normalized;
-            }
-        }
-    }
-    return "";
-}
-
 function findParserError(doc: Document): Element | null {
-    const allElements: HTMLCollectionOf<Element> = doc.getElementsByTagName("*");
-    for (let i: number = 0; i < allElements.length; i += 1) {
-        const element: Element | undefined = allElements[i];
-        if (element !== undefined && getElementLocalName(element) === "parsererror") {
-            return element;
+    const direct: Element | undefined =
+        doc.getElementsByTagName("parsererror")[0];
+    if (direct !== undefined) {
+        return direct;
+    }
+    if (typeof doc.getElementsByTagNameNS === "function") {
+        const namespaced: Element | undefined = doc.getElementsByTagNameNS(
+            "*",
+            "parsererror"
+        )[0];
+        if (namespaced !== undefined) {
+            return namespaced;
         }
     }
     return null;
-}
-
-function findPropertyTextInElements(
-    propElements: ReadonlyArray<Element>,
-    localName: string
-): string {
-    for (const propEl of propElements) {
-        const children: Element[] = findChildrenByLocalName(propEl, localName);
-        for (const child of children) {
-            const text: string = (child.textContent ?? "").trim();
-            if (text !== "") {
-                return text;
-            }
-        }
-    }
-    return "";
 }
 
 function getElementLocalName(element: Element): string {
@@ -150,12 +211,14 @@ function hasCollectionResourceType(
     propElements: ReadonlyArray<Element>
 ): boolean {
     for (const propEl of propElements) {
-        const resourceTypes: Element[] = findChildrenByLocalName(
-            propEl,
-            "resourcetype"
-        );
-        for (const resourceTypeEl of resourceTypes) {
-            if (findChildByLocalName(resourceTypeEl, "collection") !== null) {
+        const children: HTMLCollection = propEl.children;
+        for (let i: number = 0; i < children.length; i += 1) {
+            const child: Element | undefined = children[i];
+            if (
+                child !== undefined &&
+                getElementLocalName(child) === "resourcetype" &&
+                findChildByLocalName(child, "collection") !== null
+            ) {
                 return true;
             }
         }
@@ -167,27 +230,39 @@ export function isRemoteDirectoryEmpty(
     xmlText: string,
     username: string,
     remoteBaseDir: string,
-    queriedDirPath: string
+    queriedDirPath: string,
+    expectedOrigin?: string
 ): boolean {
     const doc: Document = parseXmlDocument(xmlText);
     const normalizedBase: string = util.normalizeVaultPath(remoteBaseDir);
     if (normalizedBase === "" && !util.isExplicitRootPath(remoteBaseDir)) {
         throw new Error("Invalid WebDAV remote base directory path");
     }
-    const normalizedQueriedDir: string = util.normalizeVaultPath(queriedDirPath);
-    if (normalizedQueriedDir === "" && !util.isExplicitRootPath(queriedDirPath)) {
+    const normalizedQueriedDir: string =
+        util.normalizeVaultPath(queriedDirPath);
+    if (
+        normalizedQueriedDir === "" &&
+        !util.isExplicitRootPath(queriedDirPath)
+    ) {
         throw new Error("Invalid WebDAV queried directory path");
     }
+    const scope: ParsedWebDavScope | null = util.createWebDavScope(
+        username,
+        remoteBaseDir
+    );
     const lowerQueriedDir: string = normalizedQueriedDir.toLowerCase();
     const responses: Element[] = findChildrenByLocalName(doc, "response");
     let selfCount: number = 0;
 
     for (const responseEl of responses) {
-        const parsed: RemoteItem | null = parseResponseElement(
-            responseEl,
-            username,
-            remoteBaseDir
-        );
+        const parsed: RemoteItem | null =
+            scope !== null
+                ? parseResponseElementWithScope(
+                      responseEl,
+                      scope,
+                      expectedOrigin
+                  )
+                : null;
         if (parsed === null) {
             return false;
         }
@@ -242,10 +317,18 @@ export function parseMultiStatusWithSelf(
     if (normalizedBase === "" && !util.isExplicitRootPath(remoteBaseDir)) {
         throw new Error("Invalid WebDAV remote base directory path");
     }
-    const normalizedQueriedDir: string = util.normalizeVaultPath(queriedDirPath);
-    if (normalizedQueriedDir === "" && !util.isExplicitRootPath(queriedDirPath)) {
+    const normalizedQueriedDir: string =
+        util.normalizeVaultPath(queriedDirPath);
+    if (
+        normalizedQueriedDir === "" &&
+        !util.isExplicitRootPath(queriedDirPath)
+    ) {
         throw new Error("Invalid WebDAV queried directory path");
     }
+    const scope: ParsedWebDavScope | null = util.createWebDavScope(
+        username,
+        remoteBaseDir
+    );
     const lowerQueriedDir: string = normalizedQueriedDir.toLowerCase();
     const responses: Element[] = findChildrenByLocalName(doc, "response");
     const seenPaths: Set<string> = new Set<string>();
@@ -272,17 +355,23 @@ export function parseMultiStatusWithSelf(
     let inScopeCount: number = 0;
 
     for (const responseEl of responses) {
-        const parsed: RemoteItem | null = parseResponseElement(
-            responseEl,
-            username,
-            remoteBaseDir
-        );
+        const parsed: RemoteItem | null =
+            scope !== null
+                ? parseResponseElementWithScope(
+                      responseEl,
+                      scope,
+                      options?.expectedOrigin
+                  )
+                : null;
         if (parsed === null) {
-            if (stagedTracker !== null && seenSkippedLower !== null) {
+            if (
+                scope !== null &&
+                stagedTracker !== null &&
+                seenSkippedLower !== null
+            ) {
                 recordInvalidResponseWarning(
                     responseEl,
-                    username,
-                    remoteBaseDir,
+                    scope,
                     normalizedQueriedDir,
                     stagedTracker,
                     seenSkippedLower,
@@ -308,7 +397,7 @@ export function parseMultiStatusWithSelf(
             inScopeCount += 1;
             continue;
         }
-        const parentPath: string = util.getParentPath(parsed.path);
+        const parentPath: string = util.getParentPathNormalized(parsed.path);
         if (
             parsed.path === "" ||
             (parentPath !== normalizedQueriedDir &&
@@ -345,26 +434,21 @@ export function parseMultiStatusWithSelf(
     return { items, self };
 }
 
-export function parseResponseElement(
+function parseResponseElementDetailed(
     responseEl: Element,
-    username: string,
-    remoteBaseDir: string
-): RemoteItem | null {
-    const normalizedBase: string = util.normalizeVaultPath(remoteBaseDir);
-    if (normalizedBase === "" && !util.isExplicitRootPath(remoteBaseDir)) {
-        return null;
-    }
-
+    scope: ParsedWebDavScope,
+    expectedOrigin?: string
+): ParsedSingleStatResult | null {
     const hrefEl: Element | null = findChildByLocalName(responseEl, "href");
     if (hrefEl === null || hrefEl.textContent === null) {
         return null;
     }
 
     const href: string = hrefEl.textContent.trim();
-    const decodedPath: string | null = util.decodeWebDavHref(
+    const decodedPath: string | null = util.decodeWebDavHrefWithScope(
         href,
-        username,
-        remoteBaseDir
+        scope,
+        expectedOrigin
     );
     if (decodedPath === null) {
         return null;
@@ -375,30 +459,20 @@ export function parseResponseElement(
         return null;
     }
 
-    const isDirectory: boolean = hasCollectionResourceType(okPropEls);
-    const etag: string = findEtagInElements(okPropEls);
-
-    const rawLastModified: string = findPropertyTextInElements(
-        okPropEls,
-        "getlastmodified"
-    );
+    const props: ExtractedPropValues = extractPropValues(okPropEls);
     const parsedTime: number =
-        rawLastModified !== "" ? Date.parse(rawLastModified) : 0;
+        props.rawLastModified !== "" ? Date.parse(props.rawLastModified) : 0;
     const mtime: number =
         Number.isFinite(parsedTime) && parsedTime > 0
             ? util.toSecondPrecision(parsedTime)
             : 0;
 
-    const rawSize: string = findPropertyTextInElements(
-        okPropEls,
-        "getcontentlength"
-    );
-    const hasDigitsSize: boolean = DIGITS_ONLY_REGEX.test(rawSize);
+    const hasDigitsSize: boolean = DIGITS_ONLY_REGEX.test(props.rawSize);
     const parsedSize: number = hasDigitsSize
-        ? Number.parseInt(rawSize, 10)
+        ? Number.parseInt(props.rawSize, 10)
         : 0;
     let size: number = 0;
-    if (!isDirectory && hasDigitsSize) {
+    if (!props.isDirectory && hasDigitsSize) {
         size =
             Number.isSafeInteger(parsedSize) && parsedSize >= 0
                 ? parsedSize
@@ -406,51 +480,83 @@ export function parseResponseElement(
     }
 
     return {
-        etag,
-        href,
-        isDirectory,
-        mtime,
-        path: decodedPath,
-        size
+        isWeakEtag: props.isWeakEtag,
+        item: {
+            etag: props.etag,
+            href,
+            isDirectory: props.isDirectory,
+            mtime,
+            path: decodedPath,
+            size
+        }
     };
+}
+
+function parseResponseElementWithScope(
+    responseEl: Element,
+    scope: ParsedWebDavScope,
+    expectedOrigin?: string
+): RemoteItem | null {
+    return (
+        parseResponseElementDetailed(responseEl, scope, expectedOrigin)?.item ??
+        null
+    );
 }
 
 export function parseSingleStat(
     xmlText: string,
     username: string,
     remoteBaseDir: string,
-    targetPath: string
+    targetPath: string,
+    expectedOrigin?: string
 ): RemoteItem | null {
+    return parseSingleStatDetailed(
+        xmlText,
+        username,
+        remoteBaseDir,
+        targetPath,
+        expectedOrigin
+    ).item;
+}
+
+export function parseSingleStatDetailed(
+    xmlText: string,
+    username: string,
+    remoteBaseDir: string,
+    targetPath: string,
+    expectedOrigin?: string
+): ParsedSingleStatResult {
     const doc: Document = parseXmlDocument(xmlText);
-    const normalizedBase: string = util.normalizeVaultPath(remoteBaseDir);
-    if (normalizedBase === "" && !util.isExplicitRootPath(remoteBaseDir)) {
-        return null;
+    const scope: ParsedWebDavScope | null = util.createWebDavScope(
+        username,
+        remoteBaseDir
+    );
+    if (scope === null) {
+        return { isWeakEtag: false, item: null };
     }
     const normalizedTarget: string = util.normalizeVaultPath(targetPath);
     if (normalizedTarget === "" && !util.isExplicitRootPath(targetPath)) {
-        return null;
+        return { isWeakEtag: false, item: null };
     }
     const lowerTarget: string = normalizedTarget.toLowerCase();
     const responses: Element[] = findChildrenByLocalName(doc, "response");
 
     for (const responseEl of responses) {
-        const parsed: RemoteItem | null = parseResponseElement(
-            responseEl,
-            username,
-            remoteBaseDir
-        );
+        const parsed: ParsedSingleStatResult | null =
+            parseResponseElementDetailed(responseEl, scope, expectedOrigin);
         if (
             parsed !== null &&
-            (parsed.path === normalizedTarget ||
-                parsed.path.toLowerCase() === lowerTarget)
+            parsed.item !== null &&
+            (parsed.item.path === normalizedTarget ||
+                parsed.item.path.toLowerCase() === lowerTarget)
         ) {
             return parsed;
         }
     }
-    return null;
+    return { isWeakEtag: false, item: null };
 }
 
-export function parseXmlDocument(xmlText: string): Document {
+function parseXmlDocument(xmlText: string): Document {
     if (xmlText.length > MAX_XML_BODY_LENGTH) {
         throw new Error(
             `Invalid WebDAV XML response: payload exceeds maximum length (${MAX_XML_BODY_LENGTH} characters)`
@@ -469,17 +575,23 @@ export function parseXmlDocument(xmlText: string): Document {
     const doc: Document = parser.parseFromString(xmlText, "application/xml");
     const parserError: Element | null = findParserError(doc);
     if (parserError !== null) {
-        const rawError: string = (parserError.textContent ?? "parse error").trim();
+        const rawError: string = (
+            parserError.textContent ?? "parse error"
+        ).trim();
         const boundedError: string =
             rawError.length > MAX_PARSER_ERROR_LENGTH
                 ? `${rawError.slice(0, MAX_PARSER_ERROR_LENGTH)}...`
                 : rawError;
-        throw new Error(`Invalid WebDAV XML response: ${boundedError}`);
+        throw new Error(
+            `Invalid WebDAV XML response: ${redactSensitiveText(boundedError)}`
+        );
     }
 
     const rootEl: Element | null = doc.documentElement;
     if (rootEl === null || getElementLocalName(rootEl) !== "multistatus") {
-        throw new Error("Invalid WebDAV XML response: missing multistatus root element");
+        throw new Error(
+            "Invalid WebDAV XML response: missing multistatus root element"
+        );
     }
 
     return doc;
@@ -487,8 +599,7 @@ export function parseXmlDocument(xmlText: string): Document {
 
 function recordInvalidResponseWarning(
     responseEl: Element,
-    username: string,
-    remoteBaseDir: string,
+    scope: ParsedWebDavScope,
     normalizedQueriedDir: string,
     tracker: SkippedPathWarningTracker,
     seenSkippedLower: Set<string>,
@@ -504,11 +615,11 @@ function recordInvalidResponseWarning(
         return;
     }
     const href: string = hrefEl.textContent.trim();
-    const rawRelPath: string | null = util.inspectInvalidWebDavHref(
+    const rawRelPath: string | null = util.inspectInvalidWebDavHrefWithScope(
         href,
-        username,
-        remoteBaseDir,
-        normalizedQueriedDir
+        scope,
+        normalizedQueriedDir,
+        options?.expectedOrigin
     );
     if (rawRelPath === null) {
         return;
@@ -525,20 +636,19 @@ function recordInvalidResponseWarning(
         return;
     }
     seenSkippedLower.add(lowerSkipped);
+    if (tracker.emitted >= tracker.maxWarnings) {
+        tracker.omitted += 1;
+        return;
+    }
     const isDirectory: boolean = hasCollectionResourceType(okPropEls);
     const safeDisplay: string = redactSensitiveText(
         util.formatSkippedPathForLog(rawRelPath)
     );
     const msg: string = `Skipping invalid remote ${isDirectory ? "folder" : "file"} path: ${safeDisplay}`;
-    if (tracker.emitted < tracker.maxWarnings) {
-        tracker.emitted += 1;
-        stagedWarnings?.push({
-            isDirectory,
-            kind: "warning",
-            message: msg
-        });
-    } else {
-        tracker.omitted += 1;
-    }
+    tracker.emitted += 1;
+    stagedWarnings?.push({
+        isDirectory,
+        kind: "warning",
+        message: msg
+    });
 }
-

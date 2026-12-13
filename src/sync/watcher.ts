@@ -5,14 +5,21 @@ import type {
     WatcherEventType
 } from "../types";
 import { util } from "../utilities";
+import { MAX_SAFE_TIMESTAMP_MS } from "./storage";
 
 export interface VaultWatcherOptions {
     configDir: string;
     customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>;
     debounceSeconds: number;
+    isFlushDeferred?: () => boolean;
     isSyncing: () => boolean;
     onFlush: (events: QueuedVaultEvent[]) => void | Promise<void>;
     onOverflow?: () => void | Promise<void>;
+}
+
+interface OverwrittenTarget {
+    isDirectory: boolean;
+    path: string;
 }
 
 export const LOCAL_MUTATION_SUPPRESSION_MS: number = 2000;
@@ -23,19 +30,45 @@ const DEFAULT_REALTIME_DEBOUNCE_SECONDS: number = 5;
 const MAX_REALTIME_DEBOUNCE_SECONDS: number = 300;
 const MIN_REALTIME_DEBOUNCE_SECONDS: number = 1;
 
+function clampDebounceSeconds(seconds: number): number {
+    if (
+        typeof seconds === "number" &&
+        Number.isFinite(seconds) &&
+        seconds >= MIN_REALTIME_DEBOUNCE_SECONDS
+    ) {
+        return Math.min(MAX_REALTIME_DEBOUNCE_SECONDS, Math.floor(seconds));
+    }
+    return DEFAULT_REALTIME_DEBOUNCE_SECONDS;
+}
+
+function resolveSafeTimestamp(timestamp: number): number {
+    if (
+        Number.isFinite(timestamp) &&
+        timestamp > 0 &&
+        timestamp <= MAX_SAFE_TIMESTAMP_MS - LOCAL_MUTATION_SUPPRESSION_MS
+    ) {
+        return timestamp;
+    }
+    return Date.now();
+}
+
 export class VaultWatcher {
     private active: boolean = true;
-    private readonly configDir: string;
+    private readonly configDirLower: string;
     private customIgnoreMatchers: ReadonlyArray<CompiledIgnoreRule>;
     private debounceSeconds: number;
     private readonly ignoredLocalMutationExpiryByLower: Map<string, number> =
         new Map<string, number>();
+    private readonly isFlushDeferredFn: (() => boolean) | undefined;
     private readonly isSyncingFn: () => boolean;
+    private lastSuppressionNow: number = 0;
     private readonly onFlush: (
         events: QueuedVaultEvent[]
     ) => void | Promise<void>;
     private readonly onOverflow: (() => void | Promise<void>) | undefined;
     private overflowed: boolean = false;
+    private readonly overwrittenTargetByKey: Map<string, OverwrittenTarget> =
+        new Map<string, OverwrittenTarget>();
     private readonly pendingEvents: Map<string, QueuedVaultEvent> = new Map<
         string,
         QueuedVaultEvent
@@ -52,15 +85,16 @@ export class VaultWatcher {
                     `Invalid Obsidian configDir: ${options.configDir}`
                 );
             }
-            this.configDir = normalizedConfigDir;
+            this.configDirLower = normalizedConfigDir.toLowerCase();
         } else {
-            this.configDir = "";
+            this.configDirLower = "";
         }
         this.customIgnoreMatchers =
             options.customIgnoreMatchers !== undefined
                 ? [...options.customIgnoreMatchers]
                 : [];
         this.debounceSeconds = clampDebounceSeconds(options.debounceSeconds);
+        this.isFlushDeferredFn = options.isFlushDeferred;
         this.isSyncingFn = options.isSyncing;
         this.onFlush = options.onFlush;
         this.onOverflow = options.onOverflow;
@@ -85,6 +119,23 @@ export class VaultWatcher {
         }
         switch (existing.type) {
             case "delete":
+                if (
+                    existing.path !== path &&
+                    existing.isDirectory === isDirectory
+                ) {
+                    const renameEvent: QueuedVaultEvent = {
+                        isDirectory,
+                        oldPath: existing.path,
+                        path,
+                        timestamp,
+                        type: "rename"
+                    };
+                    if (!isDirectory) {
+                        renameEvent.hasLocalModification = true;
+                    }
+                    this.setPendingEvent(key, renameEvent);
+                    return;
+                }
                 this.setPendingEvent(key, {
                     isDirectory,
                     path,
@@ -101,16 +152,20 @@ export class VaultWatcher {
                     type: existing.type
                 });
                 return;
-            case "rename":
-                this.setPendingEvent(key, {
-                    hasLocalModification: true,
+            case "rename": {
+                const nextEvent: QueuedVaultEvent = {
                     isDirectory,
                     oldPath: existing.oldPath,
                     path,
                     timestamp,
                     type: "rename"
-                });
+                };
+                if (!isDirectory) {
+                    nextEvent.hasLocalModification = true;
+                }
+                this.setPendingEvent(key, nextEvent);
                 return;
+            }
             default: {
                 const exhaustive: never = existing.type;
                 return exhaustive;
@@ -137,6 +192,23 @@ export class VaultWatcher {
         }
         switch (existing.type) {
             case "create":
+                if (
+                    existing.path !== path &&
+                    existing.isDirectory === isDirectory
+                ) {
+                    const renameEvent: QueuedVaultEvent = {
+                        isDirectory,
+                        oldPath: path,
+                        path: existing.path,
+                        timestamp,
+                        type: "rename"
+                    };
+                    if (!isDirectory) {
+                        renameEvent.hasLocalModification = true;
+                    }
+                    this.setPendingEvent(key, renameEvent);
+                    return;
+                }
                 this.pendingEvents.delete(key);
                 return;
             case "modify":
@@ -150,6 +222,7 @@ export class VaultWatcher {
                 return;
             case "rename": {
                 this.pendingEvents.delete(key);
+                this.restoreOverwrittenTarget(key, timestamp);
                 const origPath: string | undefined = existing.oldPath;
                 if (origPath !== undefined) {
                     this.applyDelete(origPath, existing.isDirectory, timestamp);
@@ -306,7 +379,8 @@ export class VaultWatcher {
             return;
         }
         const orig: string = existing.oldPath ?? oldPath;
-        const modified: boolean = existing.hasLocalModification === true;
+        const modified: boolean =
+            existing.hasLocalModification === true && !isDirectory;
         if (orig === newPath) {
             if (modified) {
                 this.setPendingEvent(key, {
@@ -346,19 +420,25 @@ export class VaultWatcher {
         if (priorAtOld !== undefined) {
             this.pendingEvents.delete(oldKey);
         }
+        const overwrittenAtOld: OverwrittenTarget | undefined =
+            this.overwrittenTargetByKey.get(oldKey);
+        if (overwrittenAtOld !== undefined) {
+            this.overwrittenTargetByKey.delete(oldKey);
+        }
 
         let resolvedOldPath: string = oldPath;
         let resolvedHasLocalMod: boolean = false;
         if (priorAtOld?.type === "create") {
             this.applyCreate(newPath, isDirectory, timestamp);
+            this.emitOverwrittenTarget(overwrittenAtOld, timestamp);
             return;
         }
         if (priorAtOld?.type === "modify") {
-            resolvedHasLocalMod = true;
+            resolvedHasLocalMod = !isDirectory;
         } else if (priorAtOld?.type === "rename") {
             const orig: string = priorAtOld.oldPath ?? oldPath;
             const modified: boolean =
-                priorAtOld.hasLocalModification === true;
+                priorAtOld.hasLocalModification === true && !isDirectory;
             if (orig === newPath) {
                 this.evictOverwrittenRenameSource(
                     newKey,
@@ -375,6 +455,7 @@ export class VaultWatcher {
                 } else {
                     this.pendingEvents.delete(newKey);
                 }
+                this.emitOverwrittenTarget(overwrittenAtOld, timestamp);
                 return;
             }
             resolvedOldPath = orig;
@@ -386,6 +467,17 @@ export class VaultWatcher {
             resolvedOldPath.toLowerCase(),
             timestamp
         );
+        const priorAtNew: QueuedVaultEvent | undefined =
+            this.pendingEvents.get(newKey);
+        if (
+            priorAtNew !== undefined &&
+            (priorAtNew.type === "delete" || priorAtNew.type === "modify")
+        ) {
+            this.overwrittenTargetByKey.set(newKey, {
+                isDirectory: priorAtNew.isDirectory,
+                path: priorAtNew.path
+            });
+        }
 
         const resolvedEvent: QueuedVaultEvent = {
             isDirectory,
@@ -398,6 +490,7 @@ export class VaultWatcher {
             resolvedEvent.hasLocalModification = true;
         }
         this.setPendingEvent(newKey, resolvedEvent);
+        this.emitOverwrittenTarget(overwrittenAtOld, timestamp);
     }
 
     private cancelTimer(): void {
@@ -411,8 +504,19 @@ export class VaultWatcher {
         this.active = false;
         this.cancelTimer();
         this.pendingEvents.clear();
+        this.overwrittenTargetByKey.clear();
         this.overflowed = false;
         this.ignoredLocalMutationExpiryByLower.clear();
+        this.lastSuppressionNow = 0;
+    }
+
+    private emitOverwrittenTarget(
+        target: OverwrittenTarget | undefined,
+        timestamp: number
+    ): void {
+        if (target !== undefined) {
+            this.applyDelete(target.path, target.isDirectory, timestamp);
+        }
     }
 
     public enqueueEvent(
@@ -428,68 +532,7 @@ export class VaultWatcher {
         const safeNow: number = resolveSafeTimestamp(now);
 
         if (type === "rename") {
-            const normalizedNew: string = util.normalizeVaultPath(path);
-            const normalizedOld: string =
-                typeof oldPath === "string"
-                    ? util.normalizeVaultPath(oldPath)
-                    : "";
-            const newExcluded: boolean =
-                normalizedNew === "" ||
-                util.isExcludedPath(
-                    normalizedNew,
-                    this.configDir,
-                    this.customIgnoreMatchers
-                );
-            const oldExcluded: boolean =
-                normalizedOld === "" ||
-                util.isExcludedPath(
-                    normalizedOld,
-                    this.configDir,
-                    this.customIgnoreMatchers
-                );
-
-            if (oldExcluded && newExcluded) {
-                return;
-            }
-            if (!oldExcluded && !newExcluded && normalizedOld === normalizedNew) {
-                return;
-            }
-            if (oldExcluded) {
-                if (this.isPathSuppressed(normalizedNew, safeNow)) {
-                    return;
-                }
-                if (this.overflowed) {
-                    this.scheduleFlush();
-                    return;
-                }
-                this.applyCreate(normalizedNew, isDirectory, safeNow);
-                this.updateTimerAfterMutation();
-                return;
-            }
-            if (newExcluded) {
-                if (this.isPathSuppressed(normalizedOld, safeNow)) {
-                    return;
-                }
-                if (this.overflowed) {
-                    this.scheduleFlush();
-                    return;
-                }
-                this.applyDelete(normalizedOld, isDirectory, safeNow);
-                this.updateTimerAfterMutation();
-                return;
-            }
-            if (
-                this.isPathSuppressed(normalizedOld, safeNow) &&
-                this.isPathSuppressed(normalizedNew, safeNow)
-            ) {
-                return;
-            }
-            if (this.overflowed) {
-                this.scheduleFlush();
-                return;
-            }
-            this.applyRename(normalizedOld, normalizedNew, isDirectory, safeNow);
-            this.updateTimerAfterMutation();
+            this.enqueueRenameEvent(path, isDirectory, oldPath, safeNow);
             return;
         }
 
@@ -497,21 +540,13 @@ export class VaultWatcher {
             return;
         }
         const normalizedPath: string = util.normalizeVaultPath(path);
-        if (
-            normalizedPath === "" ||
-            util.isExcludedPath(
-                normalizedPath,
-                this.configDir,
-                this.customIgnoreMatchers
-            )
-        ) {
+        if (normalizedPath === "" || this.isExcluded(normalizedPath)) {
             return;
         }
         if (this.isPathSuppressed(normalizedPath, safeNow)) {
             return;
         }
-        if (this.overflowed) {
-            this.scheduleFlush();
+        if (this.rearmIfOverflowed()) {
             return;
         }
         switch (type) {
@@ -529,6 +564,61 @@ export class VaultWatcher {
                 return exhaustive;
             }
         }
+        this.updateTimerAfterMutation();
+    }
+
+    private enqueueRenameEvent(
+        path: string,
+        isDirectory: boolean,
+        oldPath: string | undefined,
+        safeNow: number
+    ): void {
+        const normalizedNew: string = util.normalizeVaultPath(path);
+        const normalizedOld: string =
+            typeof oldPath === "string" ? util.normalizeVaultPath(oldPath) : "";
+        const newExcluded: boolean =
+            normalizedNew === "" || this.isExcluded(normalizedNew);
+        const oldExcluded: boolean =
+            normalizedOld === "" || this.isExcluded(normalizedOld);
+
+        if (oldExcluded && newExcluded) {
+            return;
+        }
+        if (!oldExcluded && !newExcluded && normalizedOld === normalizedNew) {
+            return;
+        }
+        if (oldExcluded) {
+            if (this.isPathSuppressed(normalizedNew, safeNow)) {
+                return;
+            }
+            if (this.rearmIfOverflowed()) {
+                return;
+            }
+            this.applyCreate(normalizedNew, isDirectory, safeNow);
+            this.updateTimerAfterMutation();
+            return;
+        }
+        if (newExcluded) {
+            if (this.isPathSuppressed(normalizedOld, safeNow)) {
+                return;
+            }
+            if (this.rearmIfOverflowed()) {
+                return;
+            }
+            this.applyDelete(normalizedOld, isDirectory, safeNow);
+            this.updateTimerAfterMutation();
+            return;
+        }
+        if (
+            this.isPathSuppressed(normalizedOld, safeNow) &&
+            this.isPathSuppressed(normalizedNew, safeNow)
+        ) {
+            return;
+        }
+        if (this.rearmIfOverflowed()) {
+            return;
+        }
+        this.applyRename(normalizedOld, normalizedNew, isDirectory, safeNow);
         this.updateTimerAfterMutation();
     }
 
@@ -561,13 +651,14 @@ export class VaultWatcher {
         if (!this.active) {
             return;
         }
-        if (this.isSyncingFn()) {
+        if (this.isSyncingFn() || this.isFlushDeferredFn?.() === true) {
             this.scheduleFlush();
             return;
         }
         if (this.overflowed) {
             this.overflowed = false;
             this.pendingEvents.clear();
+            this.overwrittenTargetByKey.clear();
             if (this.onOverflow !== undefined) {
                 try {
                     void Promise.resolve(this.onOverflow()).catch(
@@ -591,6 +682,7 @@ export class VaultWatcher {
             this.pendingEvents.values()
         );
         this.pendingEvents.clear();
+        this.overwrittenTargetByKey.clear();
         try {
             void Promise.resolve(this.onFlush(batch)).catch(
                 (err: unknown): void => {
@@ -610,6 +702,14 @@ export class VaultWatcher {
         return this.active;
     }
 
+    private isExcluded(normalizedPath: string): boolean {
+        return util.isExcludedNormalizedPath(
+            normalizedPath,
+            this.configDirLower,
+            this.customIgnoreMatchers
+        );
+    }
+
     private isPathSuppressed(normalizedPath: string, now: number): boolean {
         const lowerPath: string = normalizedPath.toLowerCase();
         const expiry: number | undefined =
@@ -624,34 +724,40 @@ export class VaultWatcher {
         return false;
     }
 
-    private pruneExpiredSuppressions(now: number): void {
+    private pruneExpiredSuppressions(now: number, monotonic: boolean): void {
         for (const [
             lowerPath,
             expiry
         ] of this.ignoredLocalMutationExpiryByLower.entries()) {
             if (expiry < now) {
                 this.ignoredLocalMutationExpiryByLower.delete(lowerPath);
+            } else if (monotonic) {
+                break;
             }
         }
     }
 
+    private rearmIfOverflowed(): boolean {
+        if (!this.overflowed) {
+            return false;
+        }
+        this.scheduleFlush();
+        return true;
+    }
+
     private rebuildPendingEventForNewMatchers(event: QueuedVaultEvent): void {
         if (event.type === "rename" && event.oldPath !== undefined) {
-            const oldExcluded: boolean = util.isExcludedPath(
-                event.oldPath,
-                this.configDir,
-                this.customIgnoreMatchers
-            );
-            const newExcluded: boolean = util.isExcludedPath(
-                event.path,
-                this.configDir,
-                this.customIgnoreMatchers
-            );
+            const oldExcluded: boolean = this.isExcluded(event.oldPath);
+            const newExcluded: boolean = this.isExcluded(event.path);
             if (oldExcluded && newExcluded) {
                 return;
             }
             if (oldExcluded) {
-                this.applyCreate(event.path, event.isDirectory, event.timestamp);
+                this.applyCreate(
+                    event.path,
+                    event.isDirectory,
+                    event.timestamp
+                );
                 return;
             }
             if (newExcluded) {
@@ -665,13 +771,7 @@ export class VaultWatcher {
             this.setPendingEvent(event.path.toLowerCase(), event);
             return;
         }
-        if (
-            util.isExcludedPath(
-                event.path,
-                this.configDir,
-                this.customIgnoreMatchers
-            )
-        ) {
+        if (this.isExcluded(event.path)) {
             return;
         }
         if (event.type === "create") {
@@ -683,6 +783,19 @@ export class VaultWatcher {
             if (!this.pendingEvents.has(key)) {
                 this.setPendingEvent(key, event);
             }
+        }
+    }
+
+    private restoreOverwrittenTarget(key: string, timestamp: number): void {
+        const overwritten: OverwrittenTarget | undefined =
+            this.overwrittenTargetByKey.get(key);
+        if (overwritten !== undefined) {
+            this.overwrittenTargetByKey.delete(key);
+            this.applyDelete(
+                overwritten.path,
+                overwritten.isDirectory,
+                timestamp
+            );
         }
     }
 
@@ -707,6 +820,7 @@ export class VaultWatcher {
             this.pendingEvents.values()
         );
         this.pendingEvents.clear();
+        this.overwrittenTargetByKey.clear();
         for (const event of snapshot) {
             this.rebuildPendingEventForNewMatchers(event);
         }
@@ -730,6 +844,7 @@ export class VaultWatcher {
         ) {
             this.overflowed = true;
             this.pendingEvents.clear();
+            this.overwrittenTargetByKey.clear();
             return;
         }
         this.pendingEvents.set(key, event);
@@ -740,18 +855,15 @@ export class VaultWatcher {
             return;
         }
         const normalized: string = util.normalizeVaultPath(path);
-        if (
-            normalized === "" ||
-            util.isExcludedPath(
-                normalized,
-                this.configDir,
-                this.customIgnoreMatchers
-            )
-        ) {
+        if (normalized === "" || this.isExcluded(normalized)) {
             return;
         }
         const safeNow: number = resolveSafeTimestamp(now);
-        this.pruneExpiredSuppressions(safeNow);
+        const monotonic: boolean = safeNow >= this.lastSuppressionNow;
+        if (monotonic) {
+            this.lastSuppressionNow = safeNow;
+        }
+        this.pruneExpiredSuppressions(safeNow, monotonic);
         const lowerPath: string = normalized.toLowerCase();
         if (this.ignoredLocalMutationExpiryByLower.has(lowerPath)) {
             this.ignoredLocalMutationExpiryByLower.delete(lowerPath);
@@ -778,19 +890,4 @@ export class VaultWatcher {
             this.cancelTimer();
         }
     }
-}
-
-function clampDebounceSeconds(seconds: number): number {
-    if (
-        typeof seconds === "number" &&
-        Number.isFinite(seconds) &&
-        seconds >= MIN_REALTIME_DEBOUNCE_SECONDS
-    ) {
-        return Math.min(MAX_REALTIME_DEBOUNCE_SECONDS, Math.floor(seconds));
-    }
-    return DEFAULT_REALTIME_DEBOUNCE_SECONDS;
-}
-
-function resolveSafeTimestamp(timestamp: number): number {
-    return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : Date.now();
 }

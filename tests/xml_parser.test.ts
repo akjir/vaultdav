@@ -1244,5 +1244,45 @@ describe("webdav xml_parser", () => {
         expect(tracker.emitted).toBe(util.MAX_SKIPPED_PATH_WARNINGS);
         expect(tracker.omitted).toBe(5);
     });
+
+    it("redacts embedded credentials in DOMParser parsererror snippets and enforces expectedOrigin on absolute HREFs", () => {
+        const leakyBrokenXml: string =
+            '<d:multistatus xmlns:d="DAV:"><d:href>https://alice:topsecret@cloud.example.com/dav</d:broken>';
+        expect(() =>
+            parseMultiStatus(leakyBrokenXml, "alice", "Vault")
+        ).toThrow();
+        try {
+            parseMultiStatus(leakyBrokenXml, "alice", "Vault");
+        } catch (err: unknown) {
+            const msg: string = err instanceof Error ? err.message : String(err);
+            expect(msg).not.toContain("topsecret");
+        }
+
+        const crossOriginXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>https://evil.example.com/remote.php/dav/files/alice/Vault/spoof.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const items: RemoteItem[] = parseMultiStatus(
+            crossOriginXml,
+            "alice",
+            "Vault",
+            "",
+            { expectedOrigin: "https://cloud.example.com" }
+        );
+        expect(items).toEqual([]);
+    });
 });
 

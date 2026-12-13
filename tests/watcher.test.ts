@@ -801,4 +801,79 @@ describe("VaultWatcher event coalescing, suppression, and debounce", () => {
             ).toThrow(/Invalid Obsidian configDir/);
         }
     });
+
+    it("preserves overwritten delete targets on rename, coalesces case-different delete+create into rename, keeps directory round-trips valid, and supports flush-only deferral", () => {
+        const flushed: QueuedVaultEvent[][] = [];
+        let deferred: boolean = false;
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 2,
+            isFlushDeferred: (): boolean => deferred,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushed.push(events);
+            }
+        });
+
+        // 1. delete(B) -> rename(A -> B) -> delete(B) preserves both delete(A) and delete(B)
+        watcher.enqueueEvent("delete", "Notes/b.md", false, undefined, 1000);
+        watcher.enqueueEvent("rename", "Notes/b.md", false, "Notes/a.md", 1100);
+        watcher.enqueueEvent("delete", "Notes/b.md", false, undefined, 1200);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(1);
+        expect(
+            flushed[0]
+                ?.map((evt: QueuedVaultEvent) => `${evt.type}:${evt.path}`)
+                .sort()
+        ).toEqual(["delete:Notes/a.md", "delete:Notes/b.md"]);
+
+        // 2. delete(B) -> rename(A -> B) -> rename(B -> A) still emits delete(B)
+        watcher.enqueueEvent("delete", "Notes/b.md", false, undefined, 2000);
+        watcher.enqueueEvent("rename", "Notes/b.md", false, "Notes/a.md", 2100);
+        watcher.enqueueEvent("rename", "Notes/a.md", false, "Notes/b.md", 2200);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(2);
+        expect(flushed[1]).toEqual([
+            expect.objectContaining({
+                isDirectory: false,
+                path: "Notes/b.md",
+                type: "delete"
+            })
+        ]);
+
+        // 3. Case-different delete(note.md) -> create(NOTE.md) coalesces to rename with modification
+        watcher.enqueueEvent("delete", "note.md", false, undefined, 3000);
+        watcher.enqueueEvent("create", "NOTE.md", false, undefined, 3100);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(3);
+        expect(flushed[2]).toEqual([
+            expect.objectContaining({
+                hasLocalModification: true,
+                isDirectory: false,
+                oldPath: "note.md",
+                path: "NOTE.md",
+                type: "rename"
+            })
+        ]);
+
+        // 4. Directory round-trip after create never emits directory modify
+        watcher.enqueueEvent("rename", "DirB", true, "DirA", 4000);
+        watcher.enqueueEvent("create", "DirB", true, undefined, 4100);
+        watcher.enqueueEvent("rename", "DirA", true, "DirB", 4200);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(3);
+
+        // 5. Flush-only deferral keeps queuing events while delaying flush until cleared
+        deferred = true;
+        watcher.enqueueEvent("modify", "Notes/Deferred.md", false, undefined, 5000);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(3);
+        expect(watcher.getPendingCount()).toBe(1);
+        deferred = false;
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(4);
+        expect(flushed[3]?.[0]?.path).toBe("Notes/Deferred.md");
+
+        watcher.dispose();
+    });
 });

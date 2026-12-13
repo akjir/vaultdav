@@ -1,6 +1,6 @@
 ---
 name: proposal-workflow
-description: Creates, reviews, updates, and archives architectural and feature proposals in .agents/proposals/. Use when the user asks to plan a complex feature, draft a proposal, evaluate architectural changes, or change the status of an existing proposal.
+description: Creates, reviews, updates, and archives VaultDAV technical proposals in .agents/proposals/. Use for feature planning or proposal status changes.
 ---
 
 # Proposal Workflow

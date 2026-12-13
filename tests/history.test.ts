@@ -18,6 +18,7 @@ import type {
     SyncRunRecord,
     SyncRunSummary
 } from "../src/types";
+import { util } from "../src/utilities";
 
 interface MockHistoryFs {
     adapter: DataAdapter;
@@ -1228,5 +1229,105 @@ describe("SyncHistoryStore and Hybrid Tiered Retention", () => {
         expect(legacyLoaded.runs[0]?.summary.conflictsInteractive).toBe(0);
         expect(legacyLoaded.runs[0]?.summary.bytesUploaded).toBe(350);
         expect(legacyLoaded.runs[0]?.summary.bytesDownloaded).toBe(400);
+    });
+
+    it("prevents folding expired no-op runs, clamps clock-skew firstCollapsedAt, recovers from missing parent dir, flattens control chars, and rejects future schema versions", async () => {
+        const { adapter, files } = createMockHistoryAdapter();
+        const historyPath: string = ".obsidian/plugins/vaultdav/sync-history.json";
+        const store: SyncHistoryStore = new SyncHistoryStore(
+            adapter,
+            historyPath,
+            ".obsidian"
+        );
+        const dayMs: number = 86_400_000;
+        const oldNow: number = 1_760_000_000_000;
+
+        // 1. Expired no-op run must not be resurrected by folding a fresh no-op run
+        await store.recordRun(
+            makeRun({
+                finishedAt: oldNow,
+                id: "expired-noop",
+                startedAt: oldNow - 500
+            }),
+            7,
+            oldNow
+        );
+        const freshNow: number = oldNow + 10 * dayMs;
+        const afterFresh: SyncRunRecord[] = await store.recordRun(
+            makeRun({
+                finishedAt: freshNow,
+                id: "fresh-noop",
+                startedAt: freshNow - 200
+            }),
+            7,
+            freshNow
+        );
+        expect(afterFresh).toHaveLength(1);
+        expect(afterFresh[0]?.id).toBe("fresh-noop");
+        expect(afterFresh[0]?.collapsedCount).toBe(1);
+        expect(afterFresh[0]?.firstCollapsedAt).toBeUndefined();
+
+        // 2. Clock regression does not produce firstCollapsedAt > startedAt
+        const regressed: SyncRunRecord[] = await store.recordRun(
+            makeRun({
+                finishedAt: freshNow - 5000,
+                id: "regressed-noop",
+                startedAt: freshNow - 5500
+            }),
+            7,
+            freshNow
+        );
+        expect(regressed[0]?.collapsedCount).toBe(2);
+        expect(
+            (regressed[0]?.firstCollapsedAt ?? Number.POSITIVE_INFINITY) <=
+                (regressed[0]?.startedAt ?? 0)
+        ).toBe(true);
+
+        // 3. Control characters in event messages are flattened and secrets in run.id redacted
+        const sanitizedRuns: SyncRunRecord[] = await store.recordRun(
+            makeRun({
+                events: [
+                    {
+                        kind: "error",
+                        message: "line1\n\x1b[31mred\x00line2",
+                        path: "Notes/A.md"
+                    }
+                ],
+                finishedAt: freshNow + 1000,
+                id: "Basic c2VjcmV0OnB3",
+                startedAt: freshNow + 900,
+                status: "failed",
+                summary: { ...createEmptyRunSummary(), errors: 1 }
+            }),
+            7,
+            freshNow + 1000
+        );
+        expect(sanitizedRuns[0]?.id).not.toContain("c2VjcmV0OnB3");
+        const msg: string = sanitizedRuns[0]?.events[0]?.message ?? "";
+        expect(util.hasControlChars(msg)).toBe(false);
+
+        // 4. Future schema version resets safely
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        try {
+            files.set(
+                historyPath,
+                JSON.stringify({
+                    runs: [
+                        makeRun({
+                            finishedAt: freshNow + 2000,
+                            id: "future-run",
+                            startedAt: freshNow + 1900
+                        })
+                    ],
+                    version: 99
+                })
+            );
+            const loadedFuture = await store.load(30, freshNow + 2000);
+            expect(loadedFuture.runs).toEqual([]);
+        } finally {
+            warnSpy.mockRestore();
+        }
     });
 });

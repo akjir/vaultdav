@@ -524,4 +524,35 @@ describe("Zero-dependency line diff engine (src/sync/diff.ts)", () => {
             );
         }
     });
+
+    it("rejects binary buffers with null bytes beyond BINARY_CHECK_BYTES and fast-falls back on length-divergent diffs", () => {
+        const paddedBuffer: ArrayBuffer = new ArrayBuffer(
+            BINARY_CHECK_BYTES + 64
+        );
+        const paddedBytes: Uint8Array = new Uint8Array(paddedBuffer);
+        paddedBytes.fill(0x61); // 'a'
+        paddedBytes[BINARY_CHECK_BYTES + 10] = 0x00;
+        expect(decodeTextIfValid(paddedBuffer)).toBeNull();
+        expect(
+            analyzeConflictBuffers(paddedBuffer, encodeUtf8("plain"))
+        ).toEqual({
+            isTextDiff: false,
+            reason: "binary"
+        });
+
+        const longLocal: string = Array.from(
+            { length: 4000 },
+            (_u: unknown, i: number): string => `L-${i}`
+        ).join("\n");
+        const shortRemote: string = Array.from(
+            { length: 100 },
+            (_u: unknown, i: number): string => `R-${i}`
+        ).join("\n");
+        const startMs: number = performance.now();
+        const diff: DiffLine[] | null = computeLineDiff(longLocal, shortRemote);
+        const elapsedMs: number = performance.now() - startMs;
+        expect(diff).not.toBeNull();
+        expect(diff?.length).toBe(4100);
+        expect(elapsedMs).toBeLessThan(100);
+    });
 });

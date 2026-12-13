@@ -1,4 +1,5 @@
-import type { DataAdapter } from "obsidian";
+import type { DataAdapter, Stat } from "obsidian";
+import { log } from "../log";
 import { util } from "../utilities";
 
 export const MAX_SAFE_TIMESTAMP_MS: number = 8_640_000_000_000_000;
@@ -13,6 +14,19 @@ const FORBIDDEN_STORE_SEGMENTS_LOWER: ReadonlySet<string> = new Set<string>([
     "thumbs.db"
 ]);
 
+export function defineOwnProperty<T>(
+    target: Record<string, T>,
+    key: string,
+    value: T
+): void {
+    Object.defineProperty(target, key, {
+        configurable: true,
+        enumerable: true,
+        value,
+        writable: true
+    });
+}
+
 export async function ensureStoreParentDirectory(
     adapter: DataAdapter,
     filePath: string
@@ -21,9 +35,105 @@ export async function ensureStoreParentDirectory(
     for (const folder of levels) {
         const exists: boolean = await adapter.exists(folder);
         if (!exists) {
-            await adapter.mkdir(folder);
+            try {
+                await adapter.mkdir(folder);
+            } catch (err: unknown) {
+                const existsAfterError: boolean = await adapter
+                    .exists(folder)
+                    .catch(() => false);
+                if (!existsAfterError) {
+                    throw err;
+                }
+            }
         }
     }
+}
+
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function measureUtf8ByteLength(text: string): number {
+    let bytes: number = 0;
+    for (let i: number = 0; i < text.length; i += 1) {
+        const code: number = text.charCodeAt(i);
+        if (code < 0x80) {
+            bytes += 1;
+        } else if (code < 0x800) {
+            bytes += 2;
+        } else if (code >= 0xd800 && code <= 0xdbff) {
+            const next: number =
+                i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                bytes += 4;
+                i += 1;
+            } else {
+                bytes += 3;
+            }
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+export async function readBoundedJsonStoreFile(
+    adapter: DataAdapter,
+    filePath: string,
+    maxBytes: number,
+    storeLabel: string
+): Promise<string | null> {
+    const exists: boolean = await adapter.exists(filePath);
+    if (!exists) {
+        return null;
+    }
+
+    if (typeof adapter.stat === "function") {
+        let fileStat: Stat | null = null;
+        try {
+            fileStat = await adapter.stat(filePath);
+        } catch (err: unknown) {
+            log.error(`Failed to read ${storeLabel} file:`, err);
+            throw err;
+        }
+        if (fileStat !== null) {
+            if (fileStat.type !== undefined && fileStat.type !== "file") {
+                log.warn(
+                    `Expected file for ${storeLabel} store; resetting ${storeLabel}.`
+                );
+                return null;
+            }
+            if (Number.isFinite(fileStat.size) && fileStat.size > maxBytes) {
+                log.warn(
+                    `${capitalizeFirst(storeLabel)} file exceeds maximum allowed size; resetting ${storeLabel}.`
+                );
+                return null;
+            }
+        }
+    }
+
+    const raw: string = await adapter
+        .read(filePath)
+        .catch((err: unknown): never => {
+            log.error(`Failed to read ${storeLabel} file:`, err);
+            throw err;
+        });
+
+    if (raw.length > maxBytes || measureUtf8ByteLength(raw) > maxBytes) {
+        log.warn(
+            `${capitalizeFirst(storeLabel)} file exceeds maximum allowed size; resetting ${storeLabel}.`
+        );
+        return null;
+    }
+
+    return stripNullPadding(raw).trim();
+}
+
+export function readOwn(
+    record: Readonly<Record<string, unknown>>,
+    key: string
+): unknown {
+    return Object.hasOwn(record, key) ? record[key] : undefined;
 }
 
 export function resolvePluginStoreFilePath(
@@ -38,10 +148,11 @@ export function resolvePluginStoreFilePath(
         throw new Error(`Invalid ${storeLabel} file path: ${filePath}`);
     }
     const lower: string = normalized.toLowerCase();
-    const expectedSuffix: string = `/${relativePath}`;
+    const expectedSuffix: string = `/${relativePath.toLowerCase()}`;
 
     if (rawConfigDir !== "") {
-        const normalizedConfigDir: string = util.normalizeVaultPath(rawConfigDir);
+        const normalizedConfigDir: string =
+            util.normalizeVaultPath(rawConfigDir);
         if (normalizedConfigDir === "") {
             throw new Error(`Invalid ${storeLabel} file path: ${filePath}`);
         }
@@ -53,16 +164,14 @@ export function resolvePluginStoreFilePath(
                 throw new Error(`Invalid ${storeLabel} file path: ${filePath}`);
             }
         }
-        const expectedPathLower: string = buildExpectedPath(
-            normalizedConfigDir
-        ).toLowerCase();
+        const expectedPath: string = buildExpectedPath(normalizedConfigDir);
         if (
-            lower !== expectedPathLower ||
+            lower !== expectedPath.toLowerCase() ||
             !util.isExcludedPath(normalized, normalizedConfigDir)
         ) {
             throw new Error(`Invalid ${storeLabel} file path: ${filePath}`);
         }
-        return normalized;
+        return expectedPath;
     }
 
     if (!lower.endsWith(expectedSuffix)) {
@@ -109,4 +218,63 @@ export function stripNullPadding(raw: string): string {
         return raw;
     }
     return raw.slice(start, end);
+}
+
+function capitalizeFirst(value: string): string {
+    if (value === "") {
+        return value;
+    }
+    return `${value.charAt(0).toUpperCase()}${value.slice(1)}`;
+}
+
+export class AsyncOperationQueue {
+    private tail: Promise<void> = Promise.resolve();
+
+    public enqueue<T>(task: () => Promise<T>): Promise<T> {
+        const nextPromise: Promise<T> = this.tail.then(task, task);
+        this.tail = nextPromise.then(
+            () => undefined,
+            () => undefined
+        );
+        return nextPromise;
+    }
+}
+
+export class ParentDirEnsurer {
+    private readonly adapter: DataAdapter;
+    private ensured: boolean = false;
+    private readonly filePath: string;
+    private inFlight: Promise<void> | null = null;
+
+    public constructor(adapter: DataAdapter, filePath: string) {
+        this.adapter = adapter;
+        this.filePath = filePath;
+    }
+
+    public async ensure(): Promise<void> {
+        if (this.ensured) {
+            return;
+        }
+        if (this.inFlight !== null) {
+            await this.inFlight;
+            return;
+        }
+        const task = async (): Promise<void> => {
+            await ensureStoreParentDirectory(this.adapter, this.filePath);
+            this.ensured = true;
+        };
+        const promise: Promise<void> = task();
+        this.inFlight = promise;
+        try {
+            await promise;
+        } finally {
+            if (this.inFlight === promise) {
+                this.inFlight = null;
+            }
+        }
+    }
+
+    public reset(): void {
+        this.ensured = false;
+    }
 }

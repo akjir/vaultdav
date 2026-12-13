@@ -2,65 +2,117 @@ import {
     type App,
     PluginSettingTab,
     type Setting,
-    type SettingDefinitionItem
+    type SettingDefinitionItem,
+    type TextComponent
 } from "obsidian";
+import { log } from "./log";
 import type VaultDavPlugin from "./main";
-import type { ConflictStrategy, VaultDavSettings } from "./types";
-import { util } from "./utilities";
+import {
+    DEFAULT_APP_PASSWORD_SECRET_ID,
+    DEFAULT_SETTINGS,
+    hasEmbeddedUrlCredentials,
+    hasServerUrlQueryOrHash,
+    MAX_CHUNKING_THRESHOLD_MB,
+    MAX_CHUNK_SIZE_MB,
+    MAX_MASS_DELETE_FILE_THRESHOLD,
+    MAX_MASS_DELETE_PERCENT_THRESHOLD,
+    MAX_REALTIME_DEBOUNCE_SECONDS,
+    MAX_RESUME_SYNC_COOLDOWN_SECONDS,
+    MAX_SECRET_ID_LENGTH,
+    MAX_STARTUP_SYNC_DELAY_SECONDS,
+    MAX_SYNC_INTERVAL_MINUTES,
+    MAX_SYNC_LOG_RETENTION_DAYS,
+    MAX_USER_FILE_SIZE_MB,
+    MIN_REALTIME_DEBOUNCE_SECONDS,
+    MIN_RESUME_SYNC_COOLDOWN_SECONDS,
+    MIN_STARTUP_SYNC_DELAY_SECONDS,
+    MIN_SYNC_LOG_RETENTION_DAYS,
+    resolveRemoteBaseDir,
+    resolveWebDavUrlPreview,
+    sanitizeAppPassword,
+    sanitizeChunkingThresholdMB,
+    sanitizeChunkSizeMB,
+    sanitizeConflictStrategy,
+    sanitizeEnableRealtimeSync,
+    sanitizeIgnorePatterns,
+    sanitizeMassDeleteFileThreshold,
+    sanitizeMassDeletePercentThreshold,
+    sanitizeMaxFileSizeMB,
+    sanitizePauseAutoSyncOnLowBattery,
+    sanitizeRealtimeDebounceSeconds,
+    sanitizeRemoteBaseDir,
+    sanitizeResumeSyncCooldownSeconds,
+    sanitizeSecretId,
+    sanitizeServerUrl,
+    sanitizeSettings,
+    sanitizeStartupSyncDelaySeconds,
+    sanitizeSyncInterval,
+    sanitizeSyncLogRetentionDays,
+    sanitizeSyncOnlyOnWifi,
+    sanitizeSyncOnReconnect,
+    sanitizeSyncOnResume,
+    sanitizeSyncOnStartup,
+    sanitizeUsername,
+    type WebDavUrlPreview
+} from "./settings_schema";
+import type { VaultDavSettings } from "./types";
 
-export interface WebDavUrlPreview {
-    isError: boolean;
-    isReady: boolean;
-    text: string;
+export {
+    DEFAULT_APP_PASSWORD_SECRET_ID,
+    DEFAULT_SETTINGS,
+    hasEmbeddedUrlCredentials,
+    hasServerUrlQueryOrHash,
+    MAX_CHUNKING_THRESHOLD_MB,
+    MAX_CHUNK_SIZE_MB,
+    MAX_MASS_DELETE_FILE_THRESHOLD,
+    MAX_MASS_DELETE_PERCENT_THRESHOLD,
+    MAX_REALTIME_DEBOUNCE_SECONDS,
+    MAX_RESUME_SYNC_COOLDOWN_SECONDS,
+    MAX_SECRET_ID_LENGTH,
+    MAX_STARTUP_SYNC_DELAY_SECONDS,
+    MAX_SYNC_INTERVAL_MINUTES,
+    MAX_SYNC_LOG_RETENTION_DAYS,
+    MAX_USER_FILE_SIZE_MB,
+    MIN_REALTIME_DEBOUNCE_SECONDS,
+    MIN_RESUME_SYNC_COOLDOWN_SECONDS,
+    MIN_STARTUP_SYNC_DELAY_SECONDS,
+    MIN_SYNC_LOG_RETENTION_DAYS,
+    resolveRemoteBaseDir,
+    resolveWebDavUrlPreview,
+    sanitizeAppPassword,
+    sanitizeChunkingThresholdMB,
+    sanitizeChunkSizeMB,
+    sanitizeConflictStrategy,
+    sanitizeEnableRealtimeSync,
+    sanitizeIgnorePatterns,
+    sanitizeMassDeleteFileThreshold,
+    sanitizeMassDeletePercentThreshold,
+    sanitizeMaxFileSizeMB,
+    sanitizePauseAutoSyncOnLowBattery,
+    sanitizeRealtimeDebounceSeconds,
+    sanitizeRemoteBaseDir,
+    sanitizeResumeSyncCooldownSeconds,
+    sanitizeSecretId,
+    sanitizeServerUrl,
+    sanitizeSettings,
+    sanitizeStartupSyncDelaySeconds,
+    sanitizeSyncInterval,
+    sanitizeSyncLogRetentionDays,
+    sanitizeSyncOnlyOnWifi,
+    sanitizeSyncOnReconnect,
+    sanitizeSyncOnResume,
+    sanitizeSyncOnStartup,
+    sanitizeUsername,
+    type WebDavUrlPreview
+};
+
+type DraftSettingKey = "remoteBaseDir" | "url" | "username";
+
+interface TextSettingControlOptions {
+    configureText: (text: TextComponent) => void;
+    isUrl?: boolean;
+    onBlur?: (inputEl: HTMLInputElement) => void;
 }
-
-export const DEFAULT_APP_PASSWORD_SECRET_ID: string = "vaultdav-app-password";
-export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
-    Object.freeze<VaultDavSettings>({
-        appPasswordSecret: "",
-        chunkSizeMB: 10,
-        chunkingThresholdMB: 90,
-        conflictStrategy: "keep_both",
-        enableRealtimeSync: false,
-        ignorePatterns: "",
-        massDeleteFileThreshold: 50,
-        massDeletePercentThreshold: 10,
-        maxFileSizeMB: 0,
-        pauseAutoSyncOnLowBattery: false,
-        realtimeDebounceSeconds: 5,
-        remoteBaseDir: "",
-        resumeSyncCooldownSeconds: 60,
-        startupSyncDelaySeconds: 5,
-        syncInterval: 0,
-        syncLogRetentionDays: 30,
-        syncOnReconnect: false,
-        syncOnResume: false,
-        syncOnStartup: false,
-        syncOnlyOnWifi: false,
-        url: "",
-        username: ""
-    });
-export const MAX_CHUNKING_THRESHOLD_MB: number = 512;
-export const MAX_CHUNK_SIZE_MB: number = 512;
-export const MAX_MASS_DELETE_FILE_THRESHOLD: number = 10000;
-export const MAX_MASS_DELETE_PERCENT_THRESHOLD: number = 100;
-export const MAX_REALTIME_DEBOUNCE_SECONDS: number = 300;
-export const MAX_RESUME_SYNC_COOLDOWN_SECONDS: number = 3600;
-export const MAX_SECRET_ID_LENGTH: number = 64;
-export const MAX_STARTUP_SYNC_DELAY_SECONDS: number = 300;
-export const MAX_SYNC_INTERVAL_MINUTES: number = 10080;
-export const MAX_SYNC_LOG_RETENTION_DAYS: number = 365;
-export const MAX_USER_FILE_SIZE_MB: number = 1024;
-export const MIN_REALTIME_DEBOUNCE_SECONDS: number = 1;
-export const MIN_RESUME_SYNC_COOLDOWN_SECONDS: number = 15;
-export const MIN_STARTUP_SYNC_DELAY_SECONDS: number = 0;
-export const MIN_SYNC_LOG_RETENTION_DAYS: number = 1;
-
-const BARE_URL_USERINFO_REGEX: RegExp = /^[^/?#\\]+@/;
-const HTTP_URL_USERINFO_REGEX: RegExp = /^(https?:\/\/)[^/\s?#\\]+@/i;
-const QUERY_OR_HASH_REGEX: RegExp = /[?#]/;
-const SECRET_ID_REGEX: RegExp = /^[a-z0-9-]+$/;
-const URL_USERINFO_REGEX: RegExp = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#\\]+@/i;
 
 function applyMobileLowercaseInputAttributes(
     inputEl: HTMLInputElement,
@@ -77,16 +129,8 @@ function applyMobileLowercaseInputAttributes(
     }
 }
 
-export function hasEmbeddedUrlCredentials(value: string): boolean {
-    const trimmed: string = value.trim();
-    return (
-        URL_USERINFO_REGEX.test(trimmed) ||
-        BARE_URL_USERINFO_REGEX.test(trimmed)
-    );
-}
-
-export function hasServerUrlQueryOrHash(value: string): boolean {
-    return QUERY_OR_HASH_REGEX.test(value);
+function isSettingsKey(key: string): key is keyof VaultDavSettings {
+    return Object.hasOwn(DEFAULT_SETTINGS, key);
 }
 
 function parseNumericInput(value: unknown): number {
@@ -100,396 +144,14 @@ function parseNumericInput(value: unknown): number {
     return Number.NaN;
 }
 
-export function resolveRemoteBaseDir(
-    remoteBaseDir: string,
-    vaultName: string,
-    configDir: string
-): string {
-    const normalizedRemoteBaseDir: string = sanitizeRemoteBaseDir(
-        remoteBaseDir,
-        configDir
-    );
-    if (normalizedRemoteBaseDir !== "") {
-        return normalizedRemoteBaseDir;
-    }
-    const normalizedVaultName: string = sanitizeRemoteBaseDir(
-        vaultName,
-        configDir
-    );
-    return normalizedVaultName !== "" ? normalizedVaultName : "VaultDAV";
-}
-
-export function resolveWebDavUrlPreview(
-    rawUrl: string,
-    rawUsername: string,
-    rawRemoteBaseDir: string,
-    vaultName: string,
-    configDir: string
-): WebDavUrlPreview {
-    const trimmedUrl: string = rawUrl.trim();
-    if (trimmedUrl === "") {
-        return {
-            isError: false,
-            isReady: false,
-            text: "Enter server URL and username to preview the WebDAV URL."
-        };
-    }
-    if (util.hasControlChars(rawUrl)) {
-        return {
-            isError: true,
-            isReady: false,
-            text: "Enter a valid server URL (http:// or https://)."
-        };
-    }
-    const strippedUrl: string = trimmedUrl.replace(
-        HTTP_URL_USERINFO_REGEX,
-        "$1"
-    );
-    let normalizedUrl: string = "";
-    try {
-        normalizedUrl = util.normalizeServerUrl(strippedUrl);
-    } catch (err: unknown) {
-        const message: string = err instanceof Error ? err.message : "";
-        if (message.includes("HTTP or HTTPS")) {
-            return {
-                isError: true,
-                isReady: false,
-                text: "Server URL must use http:// or https://."
-            };
-        }
-        if (message.includes("query or hash")) {
-            return {
-                isError: true,
-                isReady: false,
-                text: "Server URL must not contain query or hash parameters."
-            };
-        }
-        return {
-            isError: true,
-            isReady: false,
-            text: "Enter a valid server URL (http:// or https://)."
-        };
-    }
-
-    const trimmedUsername: string = rawUsername.trim();
-    if (trimmedUsername === "") {
-        return {
-            isError: false,
-            isReady: false,
-            text: "Enter username to preview the WebDAV URL."
-        };
-    }
-    const safeUsername: string = sanitizeUsername(rawUsername);
-    if (safeUsername === "") {
-        return {
-            isError: true,
-            isReady: false,
-            text: "Username must not contain colons, slashes, or control characters."
-        };
-    }
-
-    const trimmedRemoteBaseDir: string = rawRemoteBaseDir.trim();
-    const sanitizedRemoteBaseDir: string = sanitizeRemoteBaseDir(
-        rawRemoteBaseDir,
-        configDir
-    );
-    if (
-        trimmedRemoteBaseDir !== "" &&
-        trimmedRemoteBaseDir !== "/" &&
-        sanitizedRemoteBaseDir === ""
-    ) {
-        return {
-            isError: true,
-            isReady: false,
-            text: "Remote base directory cannot use excluded or invalid paths."
-        };
-    }
-
-    const effectiveBaseDir: string = resolveRemoteBaseDir(
-        sanitizedRemoteBaseDir,
-        vaultName,
-        configDir
-    );
-    try {
-        const baseUrl: string = util.buildNextcloudWebDavBaseUrl(
-            normalizedUrl,
-            safeUsername,
-            effectiveBaseDir
-        );
-        return {
-            isError: false,
-            isReady: true,
-            text: baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`
-        };
-    } catch (err: unknown) {
-        const message: string = err instanceof Error ? err.message : "";
-        if (message.toLowerCase().includes("username")) {
-            return {
-                isError: true,
-                isReady: false,
-                text: "Enter a valid Nextcloud username."
-            };
-        }
-        return {
-            isError: true,
-            isReady: false,
-            text: "Enter a valid server URL (http:// or https://)."
-        };
-    }
-}
-
-export function sanitizeAppPassword(value: string): string {
-    if (util.hasControlChars(value)) {
-        return "";
-    }
-    return value.trim();
-}
-
-export function sanitizeChunkingThresholdMB(value: unknown): number {
-    if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= 1
-    ) {
-        return Math.min(MAX_CHUNKING_THRESHOLD_MB, Math.floor(value));
-    }
-    return DEFAULT_SETTINGS.chunkingThresholdMB;
-}
-
-export function sanitizeChunkSizeMB(value: unknown): number {
-    if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= 1
-    ) {
-        return Math.min(MAX_CHUNK_SIZE_MB, Math.floor(value));
-    }
-    return DEFAULT_SETTINGS.chunkSizeMB;
-}
-
-export function sanitizeConflictStrategy(value: unknown): ConflictStrategy {
-    if (
-        value === "interactive" ||
-        value === "keep_both" ||
-        value === "newest_wins"
-    ) {
-        return value;
-    }
-    return DEFAULT_SETTINGS.conflictStrategy;
-}
-
-export function sanitizeEnableRealtimeSync(value: unknown): boolean {
-    return value === true;
-}
-
-export function sanitizeIgnorePatterns(value: unknown): string {
-    if (typeof value !== "string") {
-        return DEFAULT_SETTINGS.ignorePatterns;
-    }
-    const maxLen: number = util.MAX_IGNORE_FILE_BYTES;
-    const parts: string[] = [];
-    let outLen: number = 0;
-    let runStart: number = 0;
-    let index: number = 0;
-    while (index < value.length && outLen < maxLen) {
-        const code: number = value.charCodeAt(index);
-        if (code === 0x09 || code === 0x0a || (code > 0x1f && code !== 0x7f)) {
-            outLen += 1;
-            index += 1;
-            continue;
-        }
-        if (index > runStart) {
-            parts.push(value.slice(runStart, index));
-        }
-        if (code === 0x0d) {
-            if (
-                index + 1 < value.length &&
-                value.charCodeAt(index + 1) === 0x0a
-            ) {
-                index += 1;
-            }
-            parts.push("\n");
-            outLen += 1;
-        }
-        index += 1;
-        runStart = index;
-    }
-    if (index > runStart) {
-        if (parts.length === 0) {
-            return value.slice(runStart, index);
-        }
-        parts.push(value.slice(runStart, index));
-    }
-    return parts.join("");
-}
-
-export function sanitizeMassDeleteFileThreshold(value: unknown): number {
-    if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= 0
-    ) {
-        return Math.min(MAX_MASS_DELETE_FILE_THRESHOLD, Math.floor(value));
-    }
-    return DEFAULT_SETTINGS.massDeleteFileThreshold;
-}
-
-export function sanitizeMassDeletePercentThreshold(value: unknown): number {
-    if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= 0
-    ) {
-        return Math.min(MAX_MASS_DELETE_PERCENT_THRESHOLD, Math.floor(value));
-    }
-    return DEFAULT_SETTINGS.massDeletePercentThreshold;
-}
-
-export function sanitizeMaxFileSizeMB(value: unknown): number {
-    if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= 0
-    ) {
-        return Math.min(MAX_USER_FILE_SIZE_MB, Math.floor(value));
-    }
-    return DEFAULT_SETTINGS.maxFileSizeMB;
-}
-
-export function sanitizePauseAutoSyncOnLowBattery(value: unknown): boolean {
-    return value === true;
-}
-
-export function sanitizeRealtimeDebounceSeconds(value: unknown): number {
-    if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= MIN_REALTIME_DEBOUNCE_SECONDS
-    ) {
-        return Math.min(MAX_REALTIME_DEBOUNCE_SECONDS, Math.floor(value));
-    }
-    return DEFAULT_SETTINGS.realtimeDebounceSeconds;
-}
-
-export function sanitizeRemoteBaseDir(value: string, configDir: string): string {
-    const normalized: string = util.normalizeVaultPath(value);
-    return normalized !== "" && util.isExcludedPath(normalized, configDir)
-        ? ""
-        : normalized;
-}
-
-export function sanitizeResumeSyncCooldownSeconds(value: unknown): number {
-    if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= MIN_RESUME_SYNC_COOLDOWN_SECONDS
-    ) {
-        return Math.min(MAX_RESUME_SYNC_COOLDOWN_SECONDS, Math.floor(value));
-    }
-    return DEFAULT_SETTINGS.resumeSyncCooldownSeconds;
-}
-
-export function sanitizeSecretId(value: unknown): string {
-    if (typeof value !== "string" || util.hasControlChars(value)) {
-        return "";
-    }
-    const trimmed: string = value.trim();
-    if (
-        trimmed === "" ||
-        trimmed.length > MAX_SECRET_ID_LENGTH ||
-        !SECRET_ID_REGEX.test(trimmed)
-    ) {
-        return "";
-    }
-    return trimmed;
-}
-
-export function sanitizeServerUrl(value: string): string {
-    if (util.hasControlChars(value)) {
-        return "";
-    }
-    const trimmed: string = value.trim();
-    if (trimmed === "") {
-        return "";
-    }
-    const stripped: string = trimmed.replace(HTTP_URL_USERINFO_REGEX, "$1");
-    try {
-        return util.normalizeServerUrl(stripped);
-    } catch {
-        return "";
-    }
-}
-
-export function sanitizeStartupSyncDelaySeconds(value: unknown): number {
-    if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= MIN_STARTUP_SYNC_DELAY_SECONDS
-    ) {
-        return Math.min(MAX_STARTUP_SYNC_DELAY_SECONDS, Math.floor(value));
-    }
-    return DEFAULT_SETTINGS.startupSyncDelaySeconds;
-}
-
-export function sanitizeSyncInterval(value: unknown): number {
-    if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= 0
-    ) {
-        return Math.min(MAX_SYNC_INTERVAL_MINUTES, Math.floor(value));
-    }
-    return DEFAULT_SETTINGS.syncInterval;
-}
-
-export function sanitizeSyncLogRetentionDays(value: unknown): number {
-    if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= MIN_SYNC_LOG_RETENTION_DAYS
-    ) {
-        return Math.min(MAX_SYNC_LOG_RETENTION_DAYS, Math.floor(value));
-    }
-    return DEFAULT_SETTINGS.syncLogRetentionDays;
-}
-
-export function sanitizeSyncOnlyOnWifi(value: unknown): boolean {
-    return value === true;
-}
-
-export function sanitizeSyncOnReconnect(value: unknown): boolean {
-    return value === true;
-}
-
-export function sanitizeSyncOnResume(value: unknown): boolean {
-    return value === true;
-}
-
-export function sanitizeSyncOnStartup(value: unknown): boolean {
-    return value === true;
-}
-
-export function sanitizeUsername(value: string): string {
-    if (util.hasControlChars(value)) {
-        return "";
-    }
-    const trimmed: string = value.normalize("NFC").trim();
-    if (
-        trimmed.includes(":") ||
-        trimmed.includes("/") ||
-        trimmed.includes("\\")
-    ) {
-        return "";
-    }
-    return trimmed;
-}
-
 export class VaultDavSettingTab extends PluginSettingTab {
+    private draftFromInputKey: DraftSettingKey | null = null;
     private draftRemoteBaseDir: string | null = null;
     private draftUrl: string | null = null;
     private draftUsername: string | null = null;
     private readonly pluginInstance: VaultDavPlugin;
     private resolvedUrlEl: HTMLElement | null = null;
+    private testConnectionCleanup: (() => void) | null = null;
 
     public constructor(app: App, plugin: VaultDavPlugin) {
         super(app, plugin);
@@ -497,20 +159,11 @@ export class VaultDavSettingTab extends PluginSettingTab {
     }
 
     private attachRemoteBaseDirControl(setting: Setting): () => void {
-        this.draftRemoteBaseDir = null;
-        setting.addText((text) => {
-            applyMobileLowercaseInputAttributes(text.inputEl);
-            return text
-                .setPlaceholder(this.app.vault.getName())
-                .setValue(this.pluginInstance.settings.remoteBaseDir)
-                .onChange(async (value: string): Promise<void> => {
-                    this.draftRemoteBaseDir = value;
-                    await this.setControlValue("remoteBaseDir", value);
-                });
+        return this.attachTextSettingControl(setting, "remoteBaseDir", {
+            configureText: (text: TextComponent): void => {
+                text.setPlaceholder(this.app.vault.getName());
+            }
         });
-        return (): void => {
-            this.draftRemoteBaseDir = null;
-        };
     }
 
     private attachResolvedUrlPreview(setting: Setting): () => void {
@@ -528,131 +181,154 @@ export class VaultDavSettingTab extends PluginSettingTab {
     }
 
     private attachServerUrlControl(setting: Setting): () => void {
-        this.draftUrl = null;
-        let inputEl: HTMLInputElement | null = null;
-        const handleBlur = (): void => {
-            if (inputEl === null) {
-                return;
-            }
-            const rawValue: string = inputEl.value;
-            if (rawValue.trim() === "") {
-                this.draftUrl = null;
-                this.refreshResolvedUrlPreview();
-                return;
-            }
-            const normalized: string = sanitizeServerUrl(rawValue);
-            if (normalized !== "") {
-                if (inputEl.value !== normalized) {
-                    inputEl.value = normalized;
+        return this.attachTextSettingControl(setting, "url", {
+            configureText: (text: TextComponent): void => {
+                text.setPlaceholder("https://cloud.example.com");
+            },
+            isUrl: true,
+            onBlur: (inputEl: HTMLInputElement): void => {
+                const rawValue: string = inputEl.value;
+                if (rawValue.trim() === "") {
+                    this.draftUrl = null;
+                    this.refreshResolvedUrlPreview();
+                    return;
                 }
-                this.draftUrl = null;
-                this.refreshResolvedUrlPreview();
+                const normalized: string = sanitizeServerUrl(rawValue);
+                if (normalized !== "") {
+                    if (inputEl.value !== normalized) {
+                        inputEl.value = normalized;
+                    }
+                    this.draftUrl = null;
+                    this.refreshResolvedUrlPreview();
+                }
             }
-        };
-        setting.addText((text) => {
-            inputEl = text.inputEl;
-            applyMobileLowercaseInputAttributes(text.inputEl, true);
-            text.inputEl.addEventListener("blur", handleBlur);
-            return text
-                .setPlaceholder("https://cloud.example.com")
-                .setValue(this.pluginInstance.settings.url)
-                .onChange(async (value: string): Promise<void> => {
-                    this.draftUrl = value;
-                    await this.setControlValue("url", value);
-                });
         });
-        return (): void => {
-            if (inputEl !== null) {
-                inputEl.removeEventListener("blur", handleBlur);
-            }
-            this.draftUrl = null;
-        };
     }
 
-    private attachTestConnectionButton(setting: Setting): void {
+    private attachTestConnectionButton(setting: Setting): () => void {
+        let activeController: AbortController | null = null;
+        let disposed: boolean = false;
+        const cleanup = (): void => {
+            disposed = true;
+            if (this.testConnectionCleanup === cleanup) {
+                this.testConnectionCleanup = null;
+            }
+            if (activeController !== null) {
+                const controller: AbortController = activeController;
+                activeController = null;
+                if (!controller.signal.aborted) {
+                    controller.abort();
+                }
+            }
+        };
+        this.testConnectionCleanup = cleanup;
         setting.addButton((button) =>
             button
                 .setButtonText("Test connection")
                 .setCta()
                 .onClick(async (): Promise<void> => {
+                    if (disposed) {
+                        return;
+                    }
+                    if (
+                        activeController !== null &&
+                        !activeController.signal.aborted
+                    ) {
+                        activeController.abort();
+                    }
+                    const controller: AbortController = new AbortController();
+                    activeController = controller;
                     button.setDisabled(true);
                     button.setButtonText("Testing...");
                     try {
-                        await this.pluginInstance.testConnection();
+                        await this.pluginInstance.testConnection(
+                            controller.signal
+                        );
                     } finally {
-                        button.setDisabled(false);
-                        button.setButtonText("Test connection");
+                        if (activeController === controller) {
+                            activeController = null;
+                        }
+                        if (!disposed) {
+                            button.setDisabled(false);
+                            button.setButtonText("Test connection");
+                        }
                     }
                 })
         );
+        return cleanup;
     }
 
-    private attachUsernameControl(setting: Setting): () => void {
-        this.draftUsername = null;
+    private attachTextSettingControl(
+        setting: Setting,
+        key: DraftSettingKey,
+        options: TextSettingControlOptions
+    ): () => void {
+        this.setDraftValue(key, null);
+        let inputEl: HTMLInputElement | null = null;
+        const blurListener: (() => void) | null =
+            options.onBlur !== undefined
+                ? (): void => {
+                      if (inputEl !== null) {
+                          options.onBlur?.(inputEl);
+                      }
+                  }
+                : null;
+
         setting.addText((text) => {
-            applyMobileLowercaseInputAttributes(text.inputEl);
+            inputEl = text.inputEl;
+            applyMobileLowercaseInputAttributes(
+                text.inputEl,
+                options.isUrl === true
+            );
+            if (blurListener !== null) {
+                text.inputEl.addEventListener("blur", blurListener);
+            }
+            options.configureText(text);
             return text
-                .setPlaceholder("Enter username")
-                .setValue(this.pluginInstance.settings.username)
+                .setValue(this.pluginInstance.settings[key])
                 .onChange(async (value: string): Promise<void> => {
-                    this.draftUsername = value;
-                    await this.setControlValue("username", value);
+                    let pendingSave: Promise<void> = Promise.resolve();
+                    this.draftFromInputKey = key;
+                    this.setDraftValue(key, value);
+                    try {
+                        pendingSave = this.setControlValue(key, value);
+                    } catch (err: unknown) {
+                        log.error(`Failed to update setting "${key}":`, err);
+                        return;
+                    } finally {
+                        if (this.draftFromInputKey === key) {
+                            this.draftFromInputKey = null;
+                        }
+                    }
+                    try {
+                        await pendingSave;
+                    } catch (err: unknown) {
+                        log.error(`Failed to save setting "${key}":`, err);
+                    }
                 });
         });
+
         return (): void => {
-            this.draftUsername = null;
+            if (inputEl !== null && blurListener !== null) {
+                inputEl.removeEventListener("blur", blurListener);
+            }
+            this.setDraftValue(key, null);
         };
     }
 
+    private attachUsernameControl(setting: Setting): () => void {
+        return this.attachTextSettingControl(setting, "username", {
+            configureText: (text: TextComponent): void => {
+                text.setPlaceholder("Enter username");
+            }
+        });
+    }
+
     public getControlValue(key: string): unknown {
-        switch (key) {
-            case "appPasswordSecret":
-                return this.pluginInstance.settings.appPasswordSecret;
-            case "chunkSizeMB":
-                return this.pluginInstance.settings.chunkSizeMB;
-            case "chunkingThresholdMB":
-                return this.pluginInstance.settings.chunkingThresholdMB;
-            case "conflictStrategy":
-                return this.pluginInstance.settings.conflictStrategy;
-            case "enableRealtimeSync":
-                return this.pluginInstance.settings.enableRealtimeSync;
-            case "ignorePatterns":
-                return this.pluginInstance.settings.ignorePatterns;
-            case "massDeleteFileThreshold":
-                return this.pluginInstance.settings.massDeleteFileThreshold;
-            case "massDeletePercentThreshold":
-                return this.pluginInstance.settings.massDeletePercentThreshold;
-            case "maxFileSizeMB":
-                return this.pluginInstance.settings.maxFileSizeMB;
-            case "pauseAutoSyncOnLowBattery":
-                return this.pluginInstance.settings.pauseAutoSyncOnLowBattery;
-            case "realtimeDebounceSeconds":
-                return this.pluginInstance.settings.realtimeDebounceSeconds;
-            case "remoteBaseDir":
-                return this.pluginInstance.settings.remoteBaseDir;
-            case "resumeSyncCooldownSeconds":
-                return this.pluginInstance.settings.resumeSyncCooldownSeconds;
-            case "startupSyncDelaySeconds":
-                return this.pluginInstance.settings.startupSyncDelaySeconds;
-            case "syncInterval":
-                return this.pluginInstance.settings.syncInterval;
-            case "syncLogRetentionDays":
-                return this.pluginInstance.settings.syncLogRetentionDays;
-            case "syncOnlyOnWifi":
-                return this.pluginInstance.settings.syncOnlyOnWifi;
-            case "syncOnReconnect":
-                return this.pluginInstance.settings.syncOnReconnect;
-            case "syncOnResume":
-                return this.pluginInstance.settings.syncOnResume;
-            case "syncOnStartup":
-                return this.pluginInstance.settings.syncOnStartup;
-            case "url":
-                return this.pluginInstance.settings.url;
-            case "username":
-                return this.pluginInstance.settings.username;
-            default:
-                return undefined;
+        if (!isSettingsKey(key)) {
+            return undefined;
         }
+        return this.pluginInstance.settings[key];
     }
 
     public getSettingDefinitions(): SettingDefinitionItem[] {
@@ -816,9 +492,8 @@ export class VaultDavSettingTab extends PluginSettingTab {
                     {
                         desc: "Verify Nextcloud WebDAV credentials and remote directory access.",
                         name: "Test connection",
-                        render: (setting: Setting): void => {
-                            this.attachTestConnectionButton(setting);
-                        }
+                        render: (setting: Setting): (() => void) =>
+                            this.attachTestConnectionButton(setting)
                     }
                 ],
                 type: "group"
@@ -952,6 +627,12 @@ export class VaultDavSettingTab extends PluginSettingTab {
 
     public hide(): void {
         super.hide();
+        if (this.testConnectionCleanup !== null) {
+            const cleanup: () => void = this.testConnectionCleanup;
+            this.testConnectionCleanup = null;
+            cleanup();
+        }
+        this.draftFromInputKey = null;
         this.draftRemoteBaseDir = null;
         this.draftUrl = null;
         this.draftUsername = null;
@@ -1037,6 +718,9 @@ export class VaultDavSettingTab extends PluginSettingTab {
                         typeof value === "string" ? value : "",
                         this.app.vault.configDir
                     );
+                if (this.draftFromInputKey !== "remoteBaseDir") {
+                    this.draftRemoteBaseDir = null;
+                }
                 shouldRefreshPreview = true;
                 break;
             case "resumeSyncCooldownSeconds":
@@ -1081,12 +765,18 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 this.pluginInstance.settings.url = sanitizeServerUrl(
                     typeof value === "string" ? value : ""
                 );
+                if (this.draftFromInputKey !== "url") {
+                    this.draftUrl = null;
+                }
                 shouldRefreshPreview = true;
                 break;
             case "username":
                 this.pluginInstance.settings.username = sanitizeUsername(
                     typeof value === "string" ? value : ""
                 );
+                if (this.draftFromInputKey !== "username") {
+                    this.draftUsername = null;
+                }
                 shouldRefreshPreview = true;
                 break;
             default:
@@ -1096,5 +786,23 @@ export class VaultDavSettingTab extends PluginSettingTab {
             this.refreshResolvedUrlPreview();
         }
         await this.pluginInstance.saveSettings();
+    }
+
+    private setDraftValue(key: DraftSettingKey, value: string | null): void {
+        switch (key) {
+            case "remoteBaseDir":
+                this.draftRemoteBaseDir = value;
+                return;
+            case "url":
+                this.draftUrl = value;
+                return;
+            case "username":
+                this.draftUsername = value;
+                return;
+            default: {
+                const exhaustive: never = key;
+                return exhaustive;
+            }
+        }
     }
 }

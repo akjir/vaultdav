@@ -1,9 +1,6 @@
 import { Notice } from "obsidian";
-import type { ProgressReporter } from "./types";
 
-export type { ProgressReporter };
-
-export interface Logger {
+interface Logger {
     debug: (message: string, ...args: unknown[]) => void;
     debugEnabled: boolean;
     error: (message: string, ...args: unknown[]) => void;
@@ -13,6 +10,7 @@ export interface Logger {
 }
 
 const BASIC_AUTH_REDACT_REGEX: RegExp = /Basic\s+[A-Za-z0-9+/=]+/gi;
+const BEARER_AUTH_REDACT_REGEX: RegExp = /Bearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const DEFAULT_NOTICE_DURATION_MS: number = 4000;
 const LOG_PREFIX: string = "[VaultDAV]";
 const MAX_LOG_SANITIZE_DEPTH: number = 6;
@@ -77,9 +75,16 @@ function isAuthorityDelimiter(
     index: number
 ): boolean {
     if (
-        code === 47 ||
-        code === 63 ||
+        code === 34 ||
         code === 35 ||
+        code === 47 ||
+        code === 60 ||
+        code === 62 ||
+        code === 63 ||
+        code === 92 ||
+        code === 123 ||
+        code === 124 ||
+        code === 125 ||
         code === 32 ||
         (code >= 9 && code <= 13)
     ) {
@@ -110,7 +115,11 @@ export function redactSensitiveText(text: string): string {
         BASIC_AUTH_REDACT_REGEX,
         "Basic [REDACTED]"
     );
-    return redactUrlUserinfo(basicRedacted);
+    const bearerRedacted: string = basicRedacted.replace(
+        BEARER_AUTH_REDACT_REGEX,
+        "Bearer [REDACTED]"
+    );
+    return redactUrlUserinfo(bearerRedacted);
 }
 
 function redactUrlUserinfo(text: string): string {
@@ -187,6 +196,93 @@ function redactUrlUserinfo(text: string): string {
     return parts.join("");
 }
 
+function safeObjectEntries(arg: object): Array<[string, unknown]> | null {
+    try {
+        return Object.entries(arg);
+    } catch {
+        return null;
+    }
+}
+
+function sanitizeErrorValue(
+    arg: Error,
+    seen: WeakSet<object>,
+    depth: number
+): { changed: boolean; value: unknown } {
+    const redactedName: string = redactSensitiveText(arg.name);
+    const redactedMessage: string = redactSensitiveText(arg.message);
+    const redactedStack: string | undefined =
+        typeof arg.stack === "string"
+            ? redactSensitiveText(arg.stack)
+            : undefined;
+    const hasCause: boolean = "cause" in arg && arg.cause !== undefined;
+    const sanitizedCause: { changed: boolean; value: unknown } = hasCause
+        ? sanitizeLogValue(arg.cause, seen, depth + 1)
+        : { changed: false, value: undefined };
+    const isAggregate: boolean =
+        typeof AggregateError !== "undefined" && arg instanceof AggregateError;
+    let aggregateChanged: boolean = false;
+    const sanitizedAggErrors: unknown[] = [];
+    if (
+        typeof AggregateError !== "undefined" &&
+        arg instanceof AggregateError &&
+        Array.isArray(arg.errors)
+    ) {
+        for (const nested of arg.errors) {
+            const sanitizedNested: { changed: boolean; value: unknown } =
+                sanitizeLogValue(nested, seen, depth + 1);
+            if (sanitizedNested.changed) {
+                aggregateChanged = true;
+            }
+            sanitizedAggErrors.push(sanitizedNested.value);
+        }
+    }
+
+    const rawEntries: Array<[string, unknown]> | null = safeObjectEntries(arg);
+    let ownPropsChanged: boolean = rawEntries === null;
+    const sanitizedEntries: Array<[string, unknown]> = [];
+    if (rawEntries !== null) {
+        for (const [key, val] of rawEntries) {
+            if (SENSITIVE_LOG_KEYS_LOWER.has(key.toLowerCase())) {
+                ownPropsChanged = true;
+                sanitizedEntries.push([key, "[REDACTED]"]);
+            } else {
+                const sanitizedVal: { changed: boolean; value: unknown } =
+                    sanitizeLogValue(val, seen, depth + 1);
+                if (sanitizedVal.changed) {
+                    ownPropsChanged = true;
+                }
+                sanitizedEntries.push([key, sanitizedVal.value]);
+            }
+        }
+    }
+
+    const changed: boolean =
+        redactedName !== arg.name ||
+        redactedMessage !== arg.message ||
+        redactedStack !== arg.stack ||
+        sanitizedCause.changed ||
+        aggregateChanged ||
+        ownPropsChanged;
+    if (!changed) {
+        return { changed: false, value: arg };
+    }
+    const sanitizedError: Error = isAggregate
+        ? new AggregateError(sanitizedAggErrors, redactedMessage)
+        : new Error(redactedMessage);
+    sanitizedError.name = redactedName;
+    if (redactedStack !== undefined) {
+        sanitizedError.stack = redactedStack;
+    }
+    if (hasCause) {
+        sanitizedError.cause = sanitizedCause.value;
+    }
+    for (const [key, val] of sanitizedEntries) {
+        defineSafeOwnProperty(sanitizedError, key, val);
+    }
+    return { changed: true, value: sanitizedError };
+}
+
 function sanitizeLogArg(arg: unknown): unknown {
     return sanitizeLogValue(arg, new WeakSet<object>(), 0).value;
 }
@@ -210,11 +306,34 @@ function sanitizeLogValue(
     if (arg instanceof Date || arg instanceof RegExp) {
         return { changed: false, value: arg };
     }
+    if (arg instanceof ArrayBuffer || ArrayBuffer.isView(arg)) {
+        return { changed: true, value: "[Binary]" };
+    }
     if (arg instanceof URL) {
         const redactedHref: string = redactSensitiveText(arg.href);
         return redactedHref !== arg.href
             ? { changed: true, value: redactedHref }
             : { changed: false, value: arg };
+    }
+    if (
+        typeof URLSearchParams !== "undefined" &&
+        arg instanceof URLSearchParams
+    ) {
+        let changed: boolean = false;
+        const sanitizedParams: URLSearchParams = new URLSearchParams();
+        arg.forEach((val: string, key: string): void => {
+            if (SENSITIVE_LOG_KEYS_LOWER.has(key.toLowerCase())) {
+                changed = true;
+                sanitizedParams.append(key, "[REDACTED]");
+            } else {
+                const redactedVal: string = redactSensitiveText(val);
+                if (redactedVal !== val) {
+                    changed = true;
+                }
+                sanitizedParams.append(key, redactedVal);
+            }
+        });
+        return { changed, value: changed ? sanitizedParams : arg };
     }
     if (seen.has(arg)) {
         return { changed: true, value: "[Circular]" };
@@ -289,53 +408,7 @@ function sanitizeLogValue(
         }
 
         if (arg instanceof Error) {
-            const redactedMessage: string = redactSensitiveText(arg.message);
-            const redactedStack: string | undefined =
-                typeof arg.stack === "string"
-                    ? redactSensitiveText(arg.stack)
-                    : undefined;
-            const hasCause: boolean =
-                "cause" in arg && arg.cause !== undefined;
-            const sanitizedCause: { changed: boolean; value: unknown } = hasCause
-                ? sanitizeLogValue(arg.cause, seen, depth + 1)
-                : { changed: false, value: undefined };
-
-            let ownPropsChanged: boolean = false;
-            const sanitizedEntries: Array<[string, unknown]> = [];
-            for (const [key, val] of Object.entries(arg)) {
-                if (SENSITIVE_LOG_KEYS_LOWER.has(key.toLowerCase())) {
-                    ownPropsChanged = true;
-                    sanitizedEntries.push([key, "[REDACTED]"]);
-                } else {
-                    const sanitizedVal: { changed: boolean; value: unknown } =
-                        sanitizeLogValue(val, seen, depth + 1);
-                    if (sanitizedVal.changed) {
-                        ownPropsChanged = true;
-                    }
-                    sanitizedEntries.push([key, sanitizedVal.value]);
-                }
-            }
-
-            const changed: boolean =
-                redactedMessage !== arg.message ||
-                redactedStack !== arg.stack ||
-                sanitizedCause.changed ||
-                ownPropsChanged;
-            if (!changed) {
-                return { changed: false, value: arg };
-            }
-            const sanitizedError: Error = new Error(redactedMessage);
-            sanitizedError.name = arg.name;
-            if (redactedStack !== undefined) {
-                sanitizedError.stack = redactedStack;
-            }
-            if (hasCause) {
-                sanitizedError.cause = sanitizedCause.value;
-            }
-            for (const [key, val] of sanitizedEntries) {
-                defineSafeOwnProperty(sanitizedError, key, val);
-            }
-            return { changed: true, value: sanitizedError };
+            return sanitizeErrorValue(arg, seen, depth);
         }
 
         if (Array.isArray(arg)) {
@@ -352,9 +425,14 @@ function sanitizeLogValue(
             return { changed, value: changed ? sanitizedList : arg };
         }
 
+        const rawEntries: Array<[string, unknown]> | null =
+            safeObjectEntries(arg);
+        if (rawEntries === null) {
+            return { changed: true, value: "[Unreadable]" };
+        }
         let changed: boolean = false;
         const sanitizedRecord: Record<string, unknown> = {};
-        for (const [key, val] of Object.entries(arg)) {
+        for (const [key, val] of rawEntries) {
             if (SENSITIVE_LOG_KEYS_LOWER.has(key.toLowerCase())) {
                 changed = true;
                 defineSafeOwnProperty(sanitizedRecord, key, "[REDACTED]");
