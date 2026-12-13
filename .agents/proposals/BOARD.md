@@ -9,7 +9,7 @@ This directory serves as the collaborative feature roadmap and specification hub
 | ID | Title | Date | Status | Specification |
 | :--- | :--- | :--- | :--- | :--- |
 | `007` | Client-Side End-to-End Encryption | `2026-10-15` | `Draft` | [007-client-side-e2ee.md](007-client-side-e2ee.md) |
-| `018` | Lifecycle Sync Triggers (Startup, Resume, and Reconnect) | `2026-12-13` | `Draft` | [018-lifecycle-sync-triggers.md](018-lifecycle-sync-triggers.md) |
+| `018` | Lifecycle Sync Triggers (Startup, Resume, and Reconnect) | `2026-12-13` | `Approved` | [018-lifecycle-sync-triggers.md](018-lifecycle-sync-triggers.md) |
 | `019` | Temporary Pause for Automatic and Real-Time Sync | `2026-12-13` | `Draft` | [019-temporary-pause-auto-sync.md](019-temporary-pause-auto-sync.md) |
 | `020` | Per-Device Maximum File Size Filter | `2026-12-13` | `Draft` | [020-per-device-max-file-size.md](020-per-device-max-file-size.md) |
 | `021` | Resolve Active Conflict Copies from Sync Log | `2026-12-13` | `Draft` | [021-sync-log-conflict-resolution.md](021-sync-log-conflict-resolution.md) |
