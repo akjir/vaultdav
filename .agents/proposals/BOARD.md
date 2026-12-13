@@ -9,7 +9,6 @@ This directory serves as the collaborative feature roadmap and specification hub
 | ID | Title | Date | Status | Specification |
 | :--- | :--- | :--- | :--- | :--- |
 | `007` | Client-Side End-to-End Encryption | `2026-10-15` | `Draft` | [007-client-side-e2ee.md](007-client-side-e2ee.md) |
-| `015` | Non-Mutating Connection Test Probe | `2026-12-09` | `Approved` | [015-non-mutating-connection-probe.md](015-non-mutating-connection-probe.md) |
 | `016` | Native Obsidian Trash Preference and Skipped-Path Diagnostics | `2026-12-09` | `Draft` | [016-native-trash-and-skipped-path-diagnostics.md](016-native-trash-and-skipped-path-diagnostics.md) |
 | `017` | DevDependency SemVer Pinning and Package Hygiene Guard | `2026-12-09` | `Draft` | [017-dependency-pinning-and-ci-tooling.md](017-dependency-pinning-and-ci-tooling.md) |
 | `018` | Lifecycle Sync Triggers (Startup, Resume, and Reconnect) | `2026-12-13` | `Draft` | [018-lifecycle-sync-triggers.md](018-lifecycle-sync-triggers.md) |
@@ -41,6 +40,7 @@ This directory serves as the collaborative feature roadmap and specification hub
 | `012` | Incremental Folder ETag Pruning for Remote Discovery | `2026-12-09` | `Implemented` | [012-incremental-folder-etag-pruning.md](012-incremental-folder-etag-pruning.md) |
 | `013` | Cancellable Sync and Graceful Abort | `2026-12-09` | `Implemented` | [013-cancellable-sync-and-graceful-abort.md](013-cancellable-sync-and-graceful-abort.md) |
 | `014` | Quiet Auto-Sync Notifications and Discovery Progress | `2026-12-09` | `Implemented` | [014-quiet-auto-sync-and-discovery-progress.md](014-quiet-auto-sync-and-discovery-progress.md) |
+| `015` | Non-Mutating Connection Test Probe | `2026-12-09` | `Implemented` | [015-non-mutating-connection-probe.md](015-non-mutating-connection-probe.md) |
 
 ## Status Lifecycle
 

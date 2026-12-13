@@ -1,6 +1,6 @@
 # Proposal 015: Non-Mutating Connection Test Probe
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-12-09
 - **Scope:** `src/types.ts`, `src/webdav/client.ts`, `src/main.ts`, `tests/client.test.ts`, `tests/main.test.ts`, `tests/obsidian_linter.test.ts`
 

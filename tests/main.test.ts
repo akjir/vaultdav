@@ -3,8 +3,12 @@ import type {
     Command,
     EventRef,
     PluginManifest,
+    RequestUrlParam,
+    RequestUrlResponse,
+    RequestUrlResponsePromise,
     TAbstractFile
 } from "obsidian";
+import * as obsidian from "obsidian";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
 import VaultDavPlugin from "../src/main";
@@ -662,6 +666,70 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(fallbackVaultDavResult).toBe(true);
         expect(capturedBaseUrl).toBe(
             "https://cloud.example.com/remote.php/dav/files/alice/VaultDAV"
+        );
+        expect(probeSpy).toHaveBeenCalledTimes(9);
+
+        // End-to-end non-mutating testConnection() through real WebDavClient.probeConnection()
+        probeSpy.mockRestore();
+        const endToEndCalls: Array<{
+            depth: string | undefined;
+            method: string;
+            url: string;
+        }> = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                endToEndCalls.push({
+                    depth: param.headers?.["Depth"],
+                    method: param.method ?? "GET",
+                    url: param.url
+                });
+                const isRoot: boolean =
+                    param.url ===
+                    "https://cloud.example.com/remote.php/dav/files/alice/";
+                const text: string = isRoot
+                    ? `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+                    : "";
+                const response: RequestUrlResponse = {
+                    arrayBuffer: new ArrayBuffer(0),
+                    headers: {},
+                    json: {},
+                    status: isRoot ? 207 : 404,
+                    text
+                };
+                return Object.assign(Promise.resolve(response), {
+                    arrayBuffer: Promise.resolve(response.arrayBuffer),
+                    json: Promise.resolve(response.json),
+                    text: Promise.resolve(text)
+                });
+            }
+        );
+        const endToEndResult: boolean = await plugin.testConnection();
+        expect(endToEndResult).toBe(true);
+        expect(endToEndCalls).toEqual([
+            {
+                depth: "0",
+                method: "PROPFIND",
+                url: "https://cloud.example.com/remote.php/dav/files/alice/"
+            },
+            {
+                depth: "0",
+                method: "PROPFIND",
+                url: "https://cloud.example.com/remote.php/dav/files/alice/CustomDir/Sub/"
+            }
+        ]);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Connection succeeded; remote base directory will be created on first sync."
         );
     });
 

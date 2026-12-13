@@ -4618,6 +4618,10 @@ ${childrenXml}
                 `root status ${errorCase.status}`
             ).rejects.toThrow(errorCase.expected);
             expect(
+                urls.length,
+                `root status ${errorCase.status} request count`
+            ).toBe(errorCase.status === 503 ? 4 : 1);
+            expect(
                 urls.every(
                     (url: string) =>
                         url ===
@@ -4743,6 +4747,12 @@ ${childrenXml}
         }> = [
             { label: "empty multistatus", xml: emptyMultistatusXml },
             {
+                label: "child-only href without self root",
+                xml: makeCollectionXml(
+                    "/remote.php/dav/files/alice/Vault/SubVault/"
+                )
+            },
+            {
                 label: "mismatched user href",
                 xml: makeCollectionXml("/remote.php/dav/files/bob/")
             },
@@ -4783,6 +4793,19 @@ ${childrenXml}
             {
                 label: "mismatched href",
                 xml: makeCollectionXml("/remote.php/dav/files/alice/OtherDir/")
+            },
+            {
+                label: "404 propstat only",
+                xml: `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 404 Not Found</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
             }
         ];
         for (const payload of unverifiedBasePayloads) {
@@ -4907,10 +4930,12 @@ ${childrenXml}
         // 3. Mid-flight abort during Step 2 PROPFIND throws SyncCancelledError
         for (const status of [207, 404, 500]) {
             const step2Controller: AbortController = new AbortController();
+            const step2Urls: string[] = [];
             requestSpy.mockImplementation(
                 (req: RequestUrlParam | string): RequestUrlResponsePromise => {
                     const param: RequestUrlParam =
                         typeof req === "string" ? { url: req } : req;
+                    step2Urls.push(param.url);
                     if (
                         param.url ===
                         "https://cloud.example.com/remote.php/dav/files/alice/"
@@ -4935,6 +4960,13 @@ ${childrenXml}
                 client.probeConnection(step2Controller.signal),
                 `Step 2 mid-flight abort on status ${status}`
             ).rejects.toThrow(SyncCancelledError);
+            expect(
+                step2Urls,
+                `Step 2 mid-flight abort on status ${status} must reach Step 2`
+            ).toEqual([
+                "https://cloud.example.com/remote.php/dav/files/alice/",
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/"
+            ]);
         }
 
         // 4. checkConnection(signal) delegates to (await probeConnection(signal)).ok without MKCOL
