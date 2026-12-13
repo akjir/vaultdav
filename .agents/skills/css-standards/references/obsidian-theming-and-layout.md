@@ -42,5 +42,5 @@ Obsidian panes can dock into a narrow left/right sidebar (~260px), split into a 
 ## 4. Selector Hygiene and Performance (`P-CSS-NAMESPACE`, `P-CSS-PERF`)
 - Every selector in `styles.css` (including comma-separated lists and rules inside `@container`, `@media`, `@supports`, `@layer`, `@scope`, or `@starting-style`) must begin with `.vaultdav-[a-z0-9-]+`.
 - Prefix every `@keyframes` name with `vaultdav-` and every declared CSS custom property with `--vaultdav-` (never declare variables on `:root` or `body`).
-- Prohibit universal `*`, `#id`, attribute-substring `[class*="..."]`, and deep (`> 3` compound level) descendant selectors.
+- Prohibit universal `*`, `#id`, attribute-substring `[class*="..."]`, `:has()` (toggle explicit `.is-*` state classes instead), and deep (`> 3` compound level) descendant selectors.
 - Keep `styles.css` self-contained without `@import` rules or external font/image `url(...)` references (zero external runtime network requests).

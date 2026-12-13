@@ -6,6 +6,7 @@ import type {
 } from "obsidian";
 
 interface DomElementOptions {
+    attr?: Record<string, string | number | boolean | null>;
     cls?: string | string[];
     text?: string;
 }
@@ -13,15 +14,9 @@ interface DomElementOptions {
 function attachDomHelpers<T extends HTMLElement>(el: T): T {
     const target: HTMLElement & {
         addClass?: (...classes: string[]) => void;
-        createDiv?: (opts?: DomElementOptions | string) => HTMLDivElement;
-        createEl?: <K extends keyof HTMLElementTagNameMap>(
-            tag: K,
-            opts?: DomElementOptions | string
-        ) => HTMLElementTagNameMap[K];
-        createSpan?: (opts?: DomElementOptions | string) => HTMLSpanElement;
         empty?: () => void;
         removeClass?: (...classes: string[]) => void;
-    } = el;
+    } = attachNodeCreateHelpers(el);
 
     if (typeof target.empty !== "function") {
         target.empty = (): void => {
@@ -50,10 +45,33 @@ function attachDomHelpers<T extends HTMLElement>(el: T): T {
             }
         };
     }
+    return el;
+}
+
+function attachNodeCreateHelpers<T extends HTMLElement | DocumentFragment>(
+    node: T
+): T {
+    const target: (HTMLElement | DocumentFragment) & {
+        createDiv?: (
+            opts?: DomElementOptions | string,
+            callback?: (el: HTMLDivElement) => void
+        ) => HTMLDivElement;
+        createEl?: <K extends keyof HTMLElementTagNameMap>(
+            tag: K,
+            opts?: DomElementOptions | string,
+            callback?: (el: HTMLElementTagNameMap[K]) => void
+        ) => HTMLElementTagNameMap[K];
+        createSpan?: (
+            opts?: DomElementOptions | string,
+            callback?: (el: HTMLSpanElement) => void
+        ) => HTMLSpanElement;
+    } = node;
+
     if (typeof target.createEl !== "function") {
         const createElImpl = <K extends keyof HTMLElementTagNameMap>(
             tag: K,
-            opts?: DomElementOptions | string
+            opts?: DomElementOptions | string,
+            callback?: (el: HTMLElementTagNameMap[K]) => void
         ): HTMLElementTagNameMap[K] => {
             const child: HTMLElementTagNameMap[K] = attachDomHelpers(
                 document.createElement(tag)
@@ -73,6 +91,16 @@ function attachDomHelpers<T extends HTMLElement>(el: T): T {
                 if (opts.text !== undefined) {
                     child.textContent = opts.text;
                 }
+                if (opts.attr !== undefined) {
+                    for (const [key, value] of Object.entries(opts.attr)) {
+                        if (value !== null) {
+                            child.setAttribute(key, String(value));
+                        }
+                    }
+                }
+            }
+            if (callback !== undefined) {
+                callback(child);
             }
             target.appendChild(child);
             return child;
@@ -81,15 +109,32 @@ function attachDomHelpers<T extends HTMLElement>(el: T): T {
     }
     const createElFn = target.createEl;
     if (typeof target.createDiv !== "function") {
-        target.createDiv = (opts?: DomElementOptions | string): HTMLDivElement =>
-            createElFn("div", opts);
+        target.createDiv = (
+            opts?: DomElementOptions | string,
+            callback?: (el: HTMLDivElement) => void
+        ): HTMLDivElement => createElFn("div", opts, callback);
     }
     if (typeof target.createSpan !== "function") {
         target.createSpan = (
-            opts?: DomElementOptions | string
-        ): HTMLSpanElement => createElFn("span", opts);
+            opts?: DomElementOptions | string,
+            callback?: (el: HTMLSpanElement) => void
+        ): HTMLSpanElement => createElFn("span", opts, callback);
     }
-    return el;
+    return node;
+}
+
+if (typeof globalThis.createFragment !== "function") {
+    globalThis.createFragment = (
+        callback?: (el: DocumentFragment) => void
+    ): DocumentFragment => {
+        const fragment: DocumentFragment = attachNodeCreateHelpers(
+            document.createDocumentFragment()
+        );
+        if (callback !== undefined) {
+            callback(fragment);
+        }
+        return fragment;
+    };
 }
 
 export class BaseComponent {

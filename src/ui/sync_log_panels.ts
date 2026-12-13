@@ -52,6 +52,7 @@ export interface RunDetailsPanelOptions {
     onOpenPath: (path: string) => void;
     onSearchChange: (query: string) => void;
     onShowMoreEvents: () => void;
+    onVisibleEventsChange: (visibleCount: number) => void;
 }
 
 export interface RunHistorySectionRefs {
@@ -60,7 +61,14 @@ export interface RunHistorySectionRefs {
     runFooterEl: HTMLElement;
     runListEl: HTMLElement;
     runSearchInputEl: HTMLInputElement;
+    sectionEl: HTMLElement;
     totalsBarEl: HTMLElement;
+}
+
+export interface RunListLayoutState {
+    hasMultiRuns: boolean;
+    hasPagination: boolean;
+    hasRuns: boolean;
 }
 
 export interface RunListRenderOptions {
@@ -146,6 +154,7 @@ export function createRunHistorySection(
         runFooterEl,
         runListEl,
         runSearchInputEl,
+        sectionEl: section,
         totalsBarEl
     };
 }
@@ -291,6 +300,7 @@ export function renderRunDetails(
             cls: "vaultdav-log-empty",
             text: "Select a sync run to inspect detailed events."
         });
+        options.onVisibleEventsChange(0);
         return null;
     }
 
@@ -306,6 +316,7 @@ export function renderRunDetails(
     renderRunDetailsMeta(section, selectedRun);
     if (selectedRun.events.length === 0) {
         renderEmptyRunEventsNotice(section, selectedRun);
+        options.onVisibleEventsChange(0);
         return null;
     }
 
@@ -384,7 +395,7 @@ export function renderRunFilterBar(
 export function renderRunList(
     refs: RunHistorySectionRefs,
     options: RunListRenderOptions
-): void {
+): RunListLayoutState {
     const prevScrollTop: number = options.preserveScroll
         ? (options.initialScrollTop ?? refs.runListEl.scrollTop)
         : 0;
@@ -405,12 +416,20 @@ export function renderRunList(
             text: "No sync runs match the current filter."
         });
         refs.runListEl.scrollTop = 0;
-        return;
+        refs.sectionEl.classList.toggle("is-has-runs", false);
+        refs.sectionEl.classList.toggle("is-has-multi-runs", false);
+        refs.sectionEl.classList.toggle("is-has-pagination", false);
+        return {
+            hasMultiRuns: false,
+            hasPagination: false,
+            hasRuns: false
+        };
     }
 
     const visibleCount: number = Math.min(options.filteredRuns.length, options.visibleRunLimit);
     const nowMs: number = Date.now();
     let currentDateGroup: string = "";
+    let renderedCount: number = 0;
 
     for (let i: number = 0; i < visibleCount; i += 1) {
         const run: SyncRunRecord | undefined = options.filteredRuns[i];
@@ -423,7 +442,12 @@ export function renderRunList(
             refs.runListEl.createDiv({ cls: "vaultdav-log-date-group", text: dateGroup });
         }
         renderRunListItem(refs.runListEl, run, options);
+        renderedCount += 1;
     }
+
+    const hasRuns: boolean = renderedCount >= 1;
+    const hasMultiRuns: boolean = renderedCount >= 2;
+    const hasPagination: boolean = hasRuns && options.filteredRuns.length > visibleCount;
 
     if (options.filteredRuns.length > visibleCount) {
         const remaining: number = options.filteredRuns.length - visibleCount;
@@ -435,7 +459,15 @@ export function renderRunList(
         );
     }
 
+    refs.sectionEl.classList.toggle("is-has-runs", hasRuns);
+    refs.sectionEl.classList.toggle("is-has-multi-runs", hasMultiRuns);
+    refs.sectionEl.classList.toggle("is-has-pagination", hasPagination);
     refs.runListEl.scrollTop = prevScrollTop;
+    return {
+        hasMultiRuns,
+        hasPagination,
+        hasRuns
+    };
 }
 
 export function updateChipButtonStates<T extends string>(
@@ -536,6 +568,7 @@ function populateRunEventsList(
         (event: SyncLogEvent): boolean =>
             matchesEventFilter(event, activeFilter, queryLower)
     );
+    let renderedEventCount: number = 0;
     if (filtered.length === 0) {
         eventsList.createDiv({
             cls: "vaultdav-log-empty",
@@ -547,6 +580,7 @@ function populateRunEventsList(
             const event: SyncLogEvent | undefined = filtered[i];
             if (event !== undefined) {
                 renderEventRow(eventsList, event, options);
+                renderedEventCount += 1;
             }
         }
         if (filtered.length > visibleCount) {
@@ -559,6 +593,7 @@ function populateRunEventsList(
             );
         }
     }
+    options.onVisibleEventsChange(renderedEventCount);
 
     if (!selectedRun.detailsPruned && selectedRun.omittedEvents > 0) {
         const omissionText: string = eventStats.hasOmittedCritical

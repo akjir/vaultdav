@@ -45,6 +45,7 @@ import {
     renderRunFilterBar,
     renderRunList,
     type RunHistorySectionRefs,
+    type RunListLayoutState,
     type ToolbarFocusTarget,
     type ToolbarRefs,
     type ToolbarState,
@@ -113,6 +114,7 @@ export class SyncLogView extends ItemView {
     private visibleConflictLimit: number = CONFLICT_PAGE_SIZE;
     private visibleEventLimit: number = EVENT_PAGE_SIZE;
     private visibleRunLimit: number = RUN_PAGE_SIZE;
+    private workspaceGridEl: HTMLElement | null = null;
 
     public constructor(leaf: WorkspaceLeaf, plugin: VaultDavPlugin) {
         super(leaf);
@@ -137,6 +139,7 @@ export class SyncLogView extends ItemView {
         this.runFilterChipButtons = [];
         this.runHistoryRefs = null;
         this.toolbarRefs = null;
+        this.workspaceGridEl = null;
     }
 
     private getActiveConflicts(): ActiveConflictItem[] {
@@ -492,6 +495,7 @@ export class SyncLogView extends ItemView {
 
         const workspace: HTMLElement = container.createDiv({ cls: "vaultdav-log-workspace" });
         const workspaceGrid: HTMLElement = workspace.createDiv({ cls: "vaultdav-log-workspace-grid" });
+        this.workspaceGridEl = workspaceGrid;
         this.runHistoryRefs = createRunHistorySection(
             workspaceGrid,
             this.runSearchQuery,
@@ -576,6 +580,11 @@ export class SyncLogView extends ItemView {
             },
             onShowMoreEvents: (): void => {
                 this.visibleEventLimit += EVENT_PAGE_SIZE;
+            },
+            onVisibleEventsChange: (visibleCount: number): void => {
+                if (this.workspaceGridEl !== null) {
+                    this.workspaceGridEl.classList.toggle("is-has-multi-events", visibleCount >= 2);
+                }
             }
         });
         this.hasRenderedDetails = true;
@@ -586,7 +595,7 @@ export class SyncLogView extends ItemView {
         if (this.runHistoryRefs === null) {
             return;
         }
-        renderRunList(this.runHistoryRefs, {
+        const layoutState: RunListLayoutState = renderRunList(this.runHistoryRefs, {
             filteredRuns: this.filteredRunsCache,
             initialScrollTop,
             onSelectRun: (runId: string): void => {
@@ -602,6 +611,10 @@ export class SyncLogView extends ItemView {
             totalRunsCount: this.runsCache.length,
             visibleRunLimit: this.visibleRunLimit
         });
+        if (this.workspaceGridEl !== null) {
+            this.workspaceGridEl.classList.toggle("is-has-runs", layoutState.hasRuns);
+            this.workspaceGridEl.classList.toggle("is-has-multi-runs", layoutState.hasMultiRuns);
+        }
     }
 
     private renderToolbarSection(container: HTMLElement): void {

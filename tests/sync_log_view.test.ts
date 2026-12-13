@@ -2469,4 +2469,158 @@ describe("SyncLogView and formatting helpers", () => {
             ).some((btn) => btn.textContent === "Confirm clear")
         ).toBe(false);
     });
+
+    it("toggles explicit layout state classes on history section and workspace grid without CSS :has() selectors", async () => {
+        const makeRun = (
+            id: string,
+            finishedAt: number,
+            eventPaths: string[]
+        ): SyncRunRecord =>
+            createSampleRun({
+                events: eventPaths.map((filePath: string) => ({
+                    isDirectory: false,
+                    kind: "upload" as const,
+                    path: filePath,
+                    size: 128
+                })),
+                finishedAt,
+                id,
+                status: "success",
+                summary: {
+                    ...createEmptyRunSummary(),
+                    uploaded: eventPaths.length
+                },
+                trigger: "manual"
+            });
+
+        let currentRuns: SyncRunRecord[] = [
+            makeRun("single-run", 1_760_000_000_000, ["Notes/One.md"])
+        ];
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFiles: (): TFile[] => []
+            },
+            workspace: {
+                getLeaf: vi.fn(),
+                openLinkText: vi.fn()
+            }
+        } as unknown as App;
+        const plugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => currentRuns,
+            isSyncing: false,
+            loadSyncHistory: vi.fn(async (): Promise<SyncRunRecord[]> => currentRuns),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            plugin
+        );
+        await view.onOpen();
+
+        const getLayoutEls = (): {
+            gridEl: HTMLElement;
+            historyEl: HTMLElement;
+        } => {
+            const gridEl: HTMLElement | null = view.contentEl.querySelector(
+                ".vaultdav-log-workspace-grid"
+            );
+            const historyEl: HTMLElement | null = view.contentEl.querySelector(
+                ".vaultdav-log-history-section"
+            );
+            expect(gridEl).not.toBeNull();
+            expect(historyEl).not.toBeNull();
+            return {
+                gridEl: gridEl as HTMLElement,
+                historyEl: historyEl as HTMLElement
+            };
+        };
+
+        // 1 run, 1 event: has-runs only
+        let els = getLayoutEls();
+        expect(els.historyEl.classList.contains("is-has-runs")).toBe(true);
+        expect(els.historyEl.classList.contains("is-has-multi-runs")).toBe(false);
+        expect(els.historyEl.classList.contains("is-has-pagination")).toBe(false);
+        expect(els.gridEl.classList.contains("is-has-runs")).toBe(true);
+        expect(els.gridEl.classList.contains("is-has-multi-runs")).toBe(false);
+        expect(els.gridEl.classList.contains("is-has-multi-events")).toBe(false);
+
+        // 1 run, 2 events: grid gets is-has-multi-events, event search clears and restores it
+        currentRuns = [
+            makeRun("single-run-two-events", 1_760_000_010_000, [
+                "Notes/Alpha.md",
+                "Notes/Beta.md"
+            ])
+        ];
+        view.refresh();
+        els = getLayoutEls();
+        expect(els.gridEl.classList.contains("is-has-multi-runs")).toBe(false);
+        expect(els.gridEl.classList.contains("is-has-multi-events")).toBe(true);
+
+        const eventSearchInput: HTMLInputElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-search-input"
+        );
+        expect(eventSearchInput).not.toBeNull();
+        if (eventSearchInput !== null) {
+            eventSearchInput.value = "Alpha";
+            eventSearchInput.dispatchEvent(new Event("input"));
+        }
+        expect(els.gridEl.classList.contains("is-has-multi-events")).toBe(false);
+        if (eventSearchInput !== null) {
+            eventSearchInput.value = "";
+            eventSearchInput.dispatchEvent(new Event("input"));
+        }
+        expect(els.gridEl.classList.contains("is-has-multi-events")).toBe(true);
+
+        // Paginated runs (RUN_PAGE_SIZE + 2): is-has-pagination toggles off once all runs are expanded
+        currentRuns = Array.from(
+            { length: RUN_PAGE_SIZE + 2 },
+            (_unused: unknown, index: number): SyncRunRecord =>
+                makeRun(
+                    `run-${index}`,
+                    1_760_000_100_000 - index * 1000,
+                    index === 0 ? ["Notes/A.md", "Notes/B.md"] : []
+                )
+        );
+        view.refresh();
+        els = getLayoutEls();
+        expect(els.historyEl.classList.contains("is-has-runs")).toBe(true);
+        expect(els.historyEl.classList.contains("is-has-multi-runs")).toBe(true);
+        expect(els.historyEl.classList.contains("is-has-pagination")).toBe(true);
+        expect(els.gridEl.classList.contains("is-has-runs")).toBe(true);
+        expect(els.gridEl.classList.contains("is-has-multi-runs")).toBe(true);
+        expect(els.gridEl.classList.contains("is-has-multi-events")).toBe(true);
+
+        const showMoreRunsBtn: HTMLButtonElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-run-footer .vaultdav-log-mini-btn"
+        );
+        expect(showMoreRunsBtn).not.toBeNull();
+        showMoreRunsBtn?.click();
+        expect(els.historyEl.classList.contains("is-has-pagination")).toBe(false);
+
+        // Selecting a 0-event run clears is-has-multi-events on grid
+        const secondRunBtn: HTMLButtonElement | undefined = Array.from(
+            view.contentEl.querySelectorAll<HTMLButtonElement>(".vaultdav-log-run-item")
+        )[1];
+        expect(secondRunBtn).toBeDefined();
+        secondRunBtn?.click();
+        expect(els.gridEl.classList.contains("is-has-multi-events")).toBe(false);
+
+        // Filtering runs to 0 matches clears all run and event layout state classes
+        const runSearchInput: HTMLInputElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-run-search-input"
+        );
+        expect(runSearchInput).not.toBeNull();
+        if (runSearchInput !== null) {
+            runSearchInput.value = "no-such-run-match";
+            runSearchInput.dispatchEvent(new Event("input"));
+        }
+        expect(els.historyEl.classList.contains("is-has-runs")).toBe(false);
+        expect(els.historyEl.classList.contains("is-has-multi-runs")).toBe(false);
+        expect(els.historyEl.classList.contains("is-has-pagination")).toBe(false);
+        expect(els.gridEl.classList.contains("is-has-runs")).toBe(false);
+        expect(els.gridEl.classList.contains("is-has-multi-runs")).toBe(false);
+        expect(els.gridEl.classList.contains("is-has-multi-events")).toBe(false);
+    });
 });

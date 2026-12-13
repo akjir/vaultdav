@@ -164,6 +164,10 @@ const TS_FORBIDDEN_SYNTAX_PATTERNS = [
         reason: "forbidden bare timer call (use window.setTimeout/clearTimeout/setInterval/clearInterval)"
     },
     {
+        pattern: /\.(?:createElement(?:NS)?|createDocumentFragment)\s*\(/,
+        reason: "forbidden native DOM creation call (use Obsidian createEl/createDiv/createSpan/createSvg/createFragment helpers)"
+    },
+    {
         pattern: /\bdebugger\b/,
         reason: "forbidden debugger statement"
     }

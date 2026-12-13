@@ -68,47 +68,45 @@ export function resolveConflictModal(
 }
 
 function buildDiffLinesFragment(
-    doc: Document,
     lines: ReadonlyArray<DiffLine>,
     startIndex: number,
     endIndex: number
 ): DocumentFragment {
-    const fragment: DocumentFragment = doc.createDocumentFragment();
-    for (let i: number = startIndex; i < endIndex; i += 1) {
-        const line: DiffLine | undefined = lines[i];
-        if (line === undefined) {
-            continue;
+    return createFragment((fragment: DocumentFragment): void => {
+        for (let i: number = startIndex; i < endIndex; i += 1) {
+            const line: DiffLine | undefined = lines[i];
+            if (line === undefined) {
+                continue;
+            }
+            const rowEl: HTMLDivElement = fragment.createDiv({
+                cls: ["vaultdav-conflict-diff-line", DIFF_LINE_CLASSES[line.type]]
+            });
+            rowEl.createSpan({
+                attr: { "aria-hidden": "true" },
+                cls: "vaultdav-conflict-line-num",
+                text:
+                    line.localLineNumber !== null
+                        ? String(line.localLineNumber)
+                        : ""
+            });
+            rowEl.createSpan({
+                attr: { "aria-hidden": "true" },
+                cls: "vaultdav-conflict-line-num",
+                text:
+                    line.remoteLineNumber !== null
+                        ? String(line.remoteLineNumber)
+                        : ""
+            });
+            rowEl.createSpan({
+                cls: "vaultdav-conflict-line-marker",
+                text: DIFF_LINE_MARKERS[line.type]
+            });
+            rowEl.createSpan({
+                cls: "vaultdav-conflict-line-text",
+                text: line.text
+            });
         }
-        const rowEl: HTMLDivElement = doc.createElement("div");
-        rowEl.className = `vaultdav-conflict-diff-line ${DIFF_LINE_CLASSES[line.type]}`;
-
-        const localNumEl: HTMLSpanElement = doc.createElement("span");
-        localNumEl.className = "vaultdav-conflict-line-num";
-        localNumEl.setAttribute("aria-hidden", "true");
-        localNumEl.textContent =
-            line.localLineNumber !== null ? String(line.localLineNumber) : "";
-        rowEl.appendChild(localNumEl);
-
-        const remoteNumEl: HTMLSpanElement = doc.createElement("span");
-        remoteNumEl.className = "vaultdav-conflict-line-num";
-        remoteNumEl.setAttribute("aria-hidden", "true");
-        remoteNumEl.textContent =
-            line.remoteLineNumber !== null ? String(line.remoteLineNumber) : "";
-        rowEl.appendChild(remoteNumEl);
-
-        const markerEl: HTMLSpanElement = doc.createElement("span");
-        markerEl.className = "vaultdav-conflict-line-marker";
-        markerEl.textContent = DIFF_LINE_MARKERS[line.type];
-        rowEl.appendChild(markerEl);
-
-        const textEl: HTMLSpanElement = doc.createElement("span");
-        textEl.className = "vaultdav-conflict-line-text";
-        textEl.textContent = line.text;
-        rowEl.appendChild(textEl);
-
-        fragment.appendChild(rowEl);
-    }
-    return fragment;
+    });
 }
 
 function encodeUtf8ToArrayBuffer(text: string): ArrayBuffer {
@@ -273,9 +271,8 @@ export class ConflictResolutionModal extends AbortableModal<ConflictResolutionDe
         diffEl.setAttribute("role", "region");
         diffEl.setAttribute("aria-label", "Visual diff");
 
-        const doc: Document = diffEl.ownerDocument;
         let renderedCount: number = Math.min(lines.length, DIFF_PAGE_SIZE);
-        diffEl.appendChild(buildDiffLinesFragment(doc, lines, 0, renderedCount));
+        diffEl.appendChild(buildDiffLinesFragment(lines, 0, renderedCount));
 
         if (lines.length <= renderedCount) {
             return;
@@ -299,7 +296,7 @@ export class ConflictResolutionModal extends AbortableModal<ConflictResolutionDe
                 renderedCount + DIFF_PAGE_SIZE
             );
             diffEl.appendChild(
-                buildDiffLinesFragment(doc, lines, renderedCount, nextCount)
+                buildDiffLinesFragment(lines, renderedCount, nextCount)
             );
             renderedCount = nextCount;
             if (renderedCount >= lines.length) {

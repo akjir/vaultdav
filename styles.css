@@ -92,15 +92,15 @@
     min-height: 0;
 }
 
-.vaultdav-log-history-section:has(.vaultdav-log-run-item) {
+.vaultdav-log-history-section.is-has-runs {
     min-height: 224px;
 }
 
-.vaultdav-log-history-section:has(.vaultdav-log-run-item:nth-of-type(2)) {
+.vaultdav-log-history-section.is-has-multi-runs {
     min-height: 296px;
 }
 
-.vaultdav-log-history-section:has(.vaultdav-log-run-item):has(.vaultdav-log-pagination) {
+.vaultdav-log-history-section.is-has-pagination {
     min-height: 344px;
 }
 
@@ -755,12 +755,12 @@
         align-items: start;
     }
 
-    .vaultdav-log-workspace-grid:has(.vaultdav-log-run-item) {
+    .vaultdav-log-workspace-grid.is-has-runs {
         min-height: 260px;
     }
 
-    .vaultdav-log-workspace-grid:has(.vaultdav-log-run-item:nth-of-type(2)),
-    .vaultdav-log-workspace-grid:has(.vaultdav-log-event-row:nth-of-type(2)) {
+    .vaultdav-log-workspace-grid.is-has-multi-runs,
+    .vaultdav-log-workspace-grid.is-has-multi-events {
         min-height: 352px;
     }
 
@@ -775,9 +775,9 @@
         min-height: 0;
     }
 
-    .vaultdav-log-history-section:has(.vaultdav-log-run-item),
-    .vaultdav-log-history-section:has(.vaultdav-log-run-item:nth-of-type(2)),
-    .vaultdav-log-history-section:has(.vaultdav-log-run-item):has(.vaultdav-log-pagination) {
+    .vaultdav-log-history-section.is-has-runs,
+    .vaultdav-log-history-section.is-has-multi-runs,
+    .vaultdav-log-history-section.is-has-pagination {
         min-height: 0;
     }
 
@@ -816,15 +816,15 @@
     }
 
     @container (max-width: 679.98px) {
-        .vaultdav-log-history-section:has(.vaultdav-log-run-item) {
+        .vaultdav-log-history-section.is-has-runs {
             min-height: 260px;
         }
 
-        .vaultdav-log-history-section:has(.vaultdav-log-run-item:nth-of-type(2)) {
+        .vaultdav-log-history-section.is-has-multi-runs {
             min-height: 344px;
         }
 
-        .vaultdav-log-history-section:has(.vaultdav-log-run-item):has(.vaultdav-log-pagination) {
+        .vaultdav-log-history-section.is-has-pagination {
             min-height: 396px;
         }
     }

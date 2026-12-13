@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Improve multi-window compatibility and layout rendering performance in the conflict dialog and sync log.
+
 ## [1.6.0] - 2026-12-13
 
 ### Added

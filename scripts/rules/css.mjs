@@ -21,6 +21,7 @@ const CSS_COLOR_PROPERTY_REGEX =
 const CSS_CUSTOM_PROP_REF_REGEX = /--[a-zA-Z0-9_-]+/g;
 const CSS_CUSTOM_PROP_VALID_REGEX = /^--vaultdav-[a-z0-9-]+$/i;
 const CSS_EXTERNAL_URL_REGEX = /\burl\(\s*["']?(?:https?:|\/\/)/i;
+const CSS_HAS_PSEUDO_CLASS_REGEX = /:has\s*\(/i;
 const CSS_ID_SELECTOR_REGEX = /#[a-zA-Z_-]/;
 const CSS_IMPORTANT_REGEX = /!important\b/i;
 const CSS_IMPORT_RULE_REGEX = /^@import\b/i;
@@ -515,6 +516,11 @@ function validateCssSelectors(relativePath, lineNumber, rawHeader, errors) {
         if (CSS_ATTR_CLASS_SUBSTRING_REGEX.test(selector)) {
             errors.push(
                 `${relativePath}:${lineNumber}: forbidden attribute-substring [class*=] selector in '${selector}'`
+            );
+        }
+        if (CSS_HAS_PSEUDO_CLASS_REGEX.test(selector)) {
+            errors.push(
+                `${relativePath}:${lineNumber}: forbidden :has() pseudo-class selector in '${selector}' (toggle explicit state classes instead)`
             );
         }
         const depth = countCssSelectorDepth(selector);

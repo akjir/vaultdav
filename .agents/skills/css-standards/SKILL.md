@@ -17,7 +17,7 @@ Load on demand:
 ## 2. Namespace, Specificity, Tokens & Inline Styles (`P-CSS-NAMESPACE`, `P-CSS-NO-IMPORTANT`, `P-CSS-NO-INLINE`, `P-CSS-TOKENS`)
 Load [references/obsidian-theming-and-layout.md](references/obsidian-theming-and-layout.md) for the full variable catalog, allowed structural literals, and selector rules.
 - Prefix every selector with `.vaultdav-[a-z0-9-]+` (across all at-rules), every `@keyframes` with `vaultdav-`, and every plugin CSS variable with `--vaultdav-` (never on `:root`/`body`). Scope child overrides (`.setting-item-*`, `button`) inside a `.vaultdav-*` ancestor; reuse Obsidian `mod-cta` / `mod-warning` when appropriate.
-- Prohibit `!important`, `*`, `#id`, `[class*="..."]`, deep (`> 3` compound) chains, hardcoded colors (hex, color functions, named colors), numeric `z-index >= 10` (use `--layer-*`), `@import`, and external `url(...)`.
+- Prohibit `!important`, `*`, `#id`, `[class*="..."]`, `:has()`, deep (`> 3` compound) chains, hardcoded colors (hex, color functions, named colors), numeric `z-index >= 10` (use `--layer-*`), `@import`, and external `url(...)`.
 - Toggle states via `.is-*` classes (`classList.toggle`/`addClass`). Prohibit static inline styles in `src/` (`.style.* =`, `setAttr("style")`, `setCssStyles`, `attr: { style }`); allow `setCssProps({ "--vaultdav-...": val })` only for runtime-computed values.
 
 ## 3. Responsive Desktop/Mobile, RTL, Accessibility & Performance (`P-CSS-RESPONSIVE`, `P-CSS-A11Y`, `P-CSS-PERF`)

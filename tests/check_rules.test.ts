@@ -252,6 +252,9 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
                 ".vaultdav-panel [class*=\"bad\"] {",
                 "    z-index: 999;",
                 "}",
+                ".vaultdav-panel:has(.vaultdav-item) {",
+                "    min-height: 200px;",
+                "}",
                 ".vaultdav-a .vaultdav-b .vaultdav-c .vaultdav-d {",
                 "    --local-gap: 4px;",
                 "}",
@@ -286,6 +289,7 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
         expect(result.stderr).toContain("forbidden universal '*' selector");
         expect(result.stderr).toContain("forbidden ID selector");
         expect(result.stderr).toContain("forbidden attribute-substring [class*=] selector");
+        expect(result.stderr).toContain("forbidden :has() pseudo-class selector");
         expect(result.stderr).toContain("excessive CSS selector depth");
         expect(result.stderr).toContain("unscoped CSS custom property '--local-gap'");
         expect(result.stderr).toContain("forbidden !important override");
@@ -368,10 +372,12 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
                 ""
             ].join("\n"),
             "src/bad_idioms.ts": [
-                "export function bad(obj: Record<string, unknown>, list: any[]): void {",
+                "export function bad(obj: Record<string, unknown>, list: any[], doc: Document): void {",
                 "    var count = 0;",
                 "    const ctrl = /\\x00/;",
                 "    setTimeout(() => undefined, 10);",
+                "    const el = doc.createElement('div');",
+                "    const frag = doc.createDocumentFragment();",
                 "    if (Object.prototype.hasOwnProperty.call(obj, 'a')) {",
                 "        delete obj.a;",
                 "    }",
@@ -381,6 +387,8 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
                 "    debugger;",
                 "    void ctrl;",
                 "    void count;",
+                "    void el;",
+                "    void frag;",
                 "    void list;",
                 "}",
                 ""
@@ -394,6 +402,7 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
         expect(result.stderr).toContain("forbidden var declaration");
         expect(result.stderr).toContain("forbidden control-character regex literal");
         expect(result.stderr).toContain("forbidden bare timer call");
+        expect(result.stderr).toContain("forbidden native DOM creation call");
         expect(result.stderr).toContain("legacy Object.prototype.hasOwnProperty");
         expect(result.stderr).toContain("forbidden delete operator");
         expect(result.stderr).toContain("forbidden for...in loop");
@@ -412,6 +421,7 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
                 "    return [",
                 '        "Failed to delete item in remote folder",',
                 '        "Use var or debugger only in error messages: setTimeout(x)",',
+                '        "Avoid doc.createElement(\'div\') and doc.createDocumentFragment() in UI code",',
                 '        "for (const key in obj) documentation text"',
                 "    ];",
                 "}",

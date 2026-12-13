@@ -146,10 +146,18 @@ describe("ConflictResolutionModal and resolveConflictModal", () => {
         expect(
             diffRows[0]?.querySelector(".vaultdav-conflict-line-text")?.textContent
         ).toBe("shared");
-        const row0Nums: string[] = Array.from(
+        const row0NumEls: Element[] = Array.from(
             diffRows[0]?.querySelectorAll(".vaultdav-conflict-line-num") ?? []
-        ).map((el: Element): string => el.textContent ?? "");
+        );
+        const row0Nums: string[] = row0NumEls.map(
+            (el: Element): string => el.textContent ?? ""
+        );
         expect(row0Nums).toEqual(["1", "1"]);
+        expect(
+            row0NumEls.every(
+                (el: Element): boolean => el.getAttribute("aria-hidden") === "true"
+            )
+        ).toBe(true);
 
         expect(diffRows[1]?.classList.contains("is-remove")).toBe(true);
         expect(

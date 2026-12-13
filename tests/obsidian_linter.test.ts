@@ -59,6 +59,7 @@ const CSS_CONFLICT_DIFF_GRID_REGEX: RegExp =
     /\.vaultdav-conflict-diff-line\s*\{[^}]*grid-template-columns\s*:\s*([0-9.]+)ch\s+([0-9.]+)ch\b/;
 const CSS_FOCUS_VISIBLE_CLASS_REGEX: RegExp =
     /\.(vaultdav-[a-z0-9-]+)(?:[.:[\]a-zA-Z0-9_-]*):focus-visible\b/g;
+const CSS_HAS_PSEUDO_REGEX: RegExp = /:has\s*\(/i;
 const CSS_RULE_BLOCK_REGEX: RegExp = /([^{}@]+)\{([^{}]+)\}/g;
 const DEPRECATED_BUTTON_SET_WARNING_REGEX: RegExp = /\.setWarning\(\s*\)/;
 const DIRECT_CALL_SET_HEADING_REGEX: RegExp =
@@ -73,6 +74,8 @@ const FORBIDDEN_GLOBAL_DOCUMENT_REGEX: RegExp =
 const FORBIDDEN_GLOBAL_NETWORK_REGEX: RegExp = /\b(fetch\s*\(|XMLHttpRequest\b)/;
 const FORBIDDEN_INLINE_STYLE_REGEX: RegExp =
     /(\.style(?:\.[a-zA-Z_$][a-zA-Z0-9_$]*\s*=|\.(?:setProperty|cssText)\b)|\.setAttribute\(\s*["']style["']|\.setAttr\(\s*["']style["']|\.setCssStyles\s*\(|\battr\s*:\s*\{[^}]*\bstyle\s*:)/;
+const FORBIDDEN_NATIVE_DOM_CREATE_REGEX: RegExp =
+    /\.(?:createElement(?:NS)?|createDocumentFragment)\s*\(/;
 const FORBIDDEN_NODE_IMPORT_REGEX: RegExp =
     /from\s+["'](node:|fs\b|path\b|http\b|https\b|crypto\b)/;
 const FORBIDDEN_PLATFORM_REGEX: RegExp = /\bnavigator\.(platform|userAgent)\b/;
@@ -421,6 +424,10 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             Number.parseFloat(diffGridMatch?.[2] ?? "0"),
             `remote line-number column must fit ${MAX_DIFF_LINES} (>= ${minLineNumCh}ch)`
         ).toBeGreaterThanOrEqual(minLineNumCh);
+        expect(
+            CSS_HAS_PSEUDO_REGEX.test(strippedCss),
+            "styles.css must not use :has() selectors (toggle explicit state classes instead)"
+        ).toBe(false);
     });
 
     it("protects sync log cards against flex shrink overflow, mobile button specificity overrides, and fixed run-list height caps", () => {
@@ -512,6 +519,41 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 /\bflex\s*:\s*0\s+1\s+auto\b/
             ),
             ".vaultdav-log-history-section must size to content and shrink smoothly when details or conflicts take space"
+        ).toBe(true);
+        expect(
+            hasDeclaration(
+                ".vaultdav-log-history-section.is-has-runs",
+                /\bmin-height\s*:\s*224px\b/
+            ),
+            ".vaultdav-log-history-section.is-has-runs must preserve narrow-container min-height without :has()"
+        ).toBe(true);
+        expect(
+            hasDeclaration(
+                ".vaultdav-log-history-section.is-has-multi-runs",
+                /\bmin-height\s*:\s*296px\b/
+            ),
+            ".vaultdav-log-history-section.is-has-multi-runs must preserve multi-run min-height without :has()"
+        ).toBe(true);
+        expect(
+            hasDeclaration(
+                ".vaultdav-log-history-section.is-has-pagination",
+                /\bmin-height\s*:\s*344px\b/
+            ),
+            ".vaultdav-log-history-section.is-has-pagination must preserve paginated min-height without :has()"
+        ).toBe(true);
+        expect(
+            hasDeclaration(
+                ".vaultdav-log-workspace-grid.is-has-runs",
+                /\bmin-height\s*:\s*260px\b/
+            ),
+            ".vaultdav-log-workspace-grid.is-has-runs must preserve wide-grid min-height without :has()"
+        ).toBe(true);
+        expect(
+            hasDeclaration(
+                ".vaultdav-log-workspace-grid.is-has-multi-events",
+                /\bmin-height\s*:\s*352px\b/
+            ),
+            ".vaultdav-log-workspace-grid.is-has-multi-events must preserve wide-grid multi-event min-height without :has()"
         ).toBe(true);
 
         const coarseMediaIndex: number = strippedCss.indexOf(
@@ -606,11 +648,23 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         }
     });
 
-    it("enforces window-prefixed timers and activeDocument in src/ (prefer-window-timers, prefer-active-doc)", () => {
+    it("enforces window-prefixed timers, activeDocument, and Obsidian DOM builders in src/ (prefer-window-timers, prefer-active-doc, prefer-create-el)", () => {
         expect(BARE_TIMER_CALL_REGEX.test("setTimeout(resolve, 10);")).toBe(true);
         expect(BARE_TIMER_CALL_REGEX.test("clearTimeout(timerId);")).toBe(true);
         expect(BARE_TIMER_CALL_REGEX.test("window.setTimeout(resolve, 10);")).toBe(false);
         expect(BARE_TIMER_CALL_REGEX.test("window.clearTimeout(timerId);")).toBe(false);
+        expect(
+            FORBIDDEN_NATIVE_DOM_CREATE_REGEX.test('doc.createElement("div")')
+        ).toBe(true);
+        expect(
+            FORBIDDEN_NATIVE_DOM_CREATE_REGEX.test('doc.createElementNS("http://www.w3.org/2000/svg", "svg")')
+        ).toBe(true);
+        expect(
+            FORBIDDEN_NATIVE_DOM_CREATE_REGEX.test("doc.createDocumentFragment()")
+        ).toBe(true);
+        expect(
+            FORBIDDEN_NATIVE_DOM_CREATE_REGEX.test("createFragment((fragment) => fragment.createDiv())")
+        ).toBe(false);
         expect(
             FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test(
                 'child.registerDomEvent(document, "visibilitychange", fn);'
@@ -638,6 +692,10 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             expect(
                 FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test(file.content),
                 `${file.relativePath} must use activeDocument instead of document (obsidianmd/prefer-active-doc)`
+            ).toBe(false);
+            expect(
+                FORBIDDEN_NATIVE_DOM_CREATE_REGEX.test(file.content),
+                `${file.relativePath} must use Obsidian DOM helpers instead of native createElement/createDocumentFragment (obsidianmd/prefer-create-el)`
             ).toBe(false);
         }
     });
