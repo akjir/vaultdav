@@ -1,6 +1,6 @@
 # Proposal 017: DevDependency SemVer Pinning and Package Hygiene Guard
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-12-09
 - **Scope:** `package.json`, `package-lock.json`, `tests/setup.test.ts`
 
