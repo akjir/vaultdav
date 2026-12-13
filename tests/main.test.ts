@@ -12,7 +12,7 @@ import type {
 import * as obsidian from "obsidian";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
-import VaultDavPlugin from "../src/main";
+import VaultDavPlugin, { RECONNECT_SYNC_DEBOUNCE_MS } from "../src/main";
 import {
     DEFAULT_APP_PASSWORD_SECRET_ID,
     DEFAULT_SETTINGS,
@@ -170,8 +170,13 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
+            resumeSyncCooldownSeconds: 60,
+            startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnReconnect: false,
+            syncOnResume: false,
+            syncOnStartup: false,
             syncOnlyOnWifi: false,
             url: "https://nc.example.com",
             username: "bob"
@@ -4558,5 +4563,690 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(targetedResult).not.toBeNull();
         expect(targetedFileManager).toBe(mockFileManager);
         plugin.onunload();
+    });
+
+    it("loads, sanitizes, and persists lifecycle trigger settings in loadSettings() and saveSettings(), and creates zero lifecycle child components when disabled", async () => {
+        const { app, plugin } = createTestPlugin();
+        const layoutCallbacks: Array<() => void> = [];
+        (
+            app as unknown as {
+                workspace: { onLayoutReady: (cb: () => void) => void };
+            }
+        ).workspace = {
+            onLayoutReady: (cb: () => void): void => {
+                layoutCallbacks.push(cb);
+            }
+        };
+        const saveDataSpy = vi
+            .spyOn(plugin, "saveData")
+            .mockResolvedValue(undefined);
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            resumeSyncCooldownSeconds: 120.9,
+            startupSyncDelaySeconds: 0,
+            syncOnReconnect: true,
+            syncOnResume: true,
+            syncOnStartup: true
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.syncOnStartup).toBe(true);
+        expect(plugin.settings.startupSyncDelaySeconds).toBe(0);
+        expect(plugin.settings.syncOnResume).toBe(true);
+        expect(plugin.settings.resumeSyncCooldownSeconds).toBe(120);
+        expect(plugin.settings.syncOnReconnect).toBe(true);
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            resumeSyncCooldownSeconds: 99999,
+            startupSyncDelaySeconds: 99999,
+            syncOnReconnect: "true",
+            syncOnResume: 1,
+            syncOnStartup: {}
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.syncOnStartup).toBe(false);
+        expect(plugin.settings.startupSyncDelaySeconds).toBe(300);
+        expect(plugin.settings.syncOnResume).toBe(false);
+        expect(plugin.settings.resumeSyncCooldownSeconds).toBe(3600);
+        expect(plugin.settings.syncOnReconnect).toBe(false);
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            resumeSyncCooldownSeconds: 10,
+            startupSyncDelaySeconds: -1,
+            syncOnReconnect: null,
+            syncOnResume: undefined,
+            syncOnStartup: false
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.syncOnStartup).toBe(false);
+        expect(plugin.settings.startupSyncDelaySeconds).toBe(5);
+        expect(plugin.settings.syncOnResume).toBe(false);
+        expect(plugin.settings.resumeSyncCooldownSeconds).toBe(60);
+        expect(plugin.settings.syncOnReconnect).toBe(false);
+
+        plugin.settings.syncOnStartup = true;
+        plugin.settings.startupSyncDelaySeconds = 12;
+        plugin.settings.syncOnResume = true;
+        plugin.settings.resumeSyncCooldownSeconds = 90;
+        plugin.settings.syncOnReconnect = true;
+        await plugin.saveSettings();
+        expect(saveDataSpy).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                resumeSyncCooldownSeconds: 90,
+                startupSyncDelaySeconds: 12,
+                syncOnReconnect: true,
+                syncOnResume: true,
+                syncOnStartup: true
+            })
+        );
+
+        const mutableSettings = plugin.settings as unknown as {
+            resumeSyncCooldownSeconds: unknown;
+            startupSyncDelaySeconds: unknown;
+            syncOnReconnect: unknown;
+            syncOnResume: unknown;
+            syncOnStartup: unknown;
+        };
+        mutableSettings.syncOnStartup = "yes";
+        mutableSettings.startupSyncDelaySeconds = 9999;
+        mutableSettings.syncOnResume = 1;
+        mutableSettings.resumeSyncCooldownSeconds = 5;
+        mutableSettings.syncOnReconnect = "true";
+        await plugin.saveSettings();
+        expect(saveDataSpy).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                resumeSyncCooldownSeconds: 60,
+                startupSyncDelaySeconds: 300,
+                syncOnReconnect: false,
+                syncOnResume: false,
+                syncOnStartup: false
+            })
+        );
+
+        const addChildSpy = vi.spyOn(plugin, "addChild");
+        const docAddSpy = vi.spyOn(document, "addEventListener");
+        const winAddSpy = vi.spyOn(window, "addEventListener");
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+            createConfiguredSettings({
+                syncOnReconnect: false,
+                syncOnResume: false,
+                syncOnStartup: false
+            })
+        );
+        await plugin.onload();
+        for (const callback of layoutCallbacks) {
+            callback();
+        }
+        expect(addChildSpy).not.toHaveBeenCalled();
+        expect(docAddSpy).not.toHaveBeenCalled();
+        expect(winAddSpy).not.toHaveBeenCalled();
+        plugin.onunload();
+    });
+
+    it("schedules startup sync once after onLayoutReady and startupSyncDelaySeconds, guards stale callbacks, and cancels cleanly on disable or unload", async () => {
+        vi.useFakeTimers();
+
+        const setupPlugin = async (
+            overrides: Partial<VaultDavSettings> = {}
+        ) => {
+            const { app, plugin, secretStorage } = createTestPlugin();
+            secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+            const layoutCallbacks: Array<() => void> = [];
+            (
+                app as unknown as {
+                    workspace: { onLayoutReady: (cb: () => void) => void };
+                }
+            ).workspace = {
+                onLayoutReady: (cb: () => void): void => {
+                    layoutCallbacks.push(cb);
+                }
+            };
+            vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
+            vi.spyOn(plugin, "loadData").mockResolvedValue(
+                createConfiguredSettings(overrides)
+            );
+            const triggerSpy = vi
+                .spyOn(plugin, "triggerSync")
+                .mockResolvedValue(null);
+            await plugin.onload();
+            return { layoutCallbacks, plugin, triggerSpy };
+        };
+
+        // 1. Default 5s delay fires once after onLayoutReady and does not re-arm on saveSettings()
+        const run1 = await setupPlugin({
+            startupSyncDelaySeconds: 5,
+            syncOnStartup: true
+        });
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(run1.triggerSpy).not.toHaveBeenCalled();
+
+        run1.layoutCallbacks[0]?.();
+        await vi.advanceTimersByTimeAsync(4_999);
+        expect(run1.triggerSpy).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(run1.triggerSpy).toHaveBeenCalledTimes(1);
+        expect(run1.triggerSpy).toHaveBeenCalledWith("auto");
+
+        await run1.plugin.saveSettings();
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(run1.triggerSpy).toHaveBeenCalledTimes(1);
+        run1.plugin.onunload();
+
+        // 2. 0s delay fires immediately on timer turn
+        const run2 = await setupPlugin({
+            startupSyncDelaySeconds: 0,
+            syncOnStartup: true
+        });
+        run2.layoutCallbacks[0]?.();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(run2.triggerSpy).toHaveBeenCalledTimes(1);
+        expect(run2.triggerSpy).toHaveBeenCalledWith("auto");
+        run2.plugin.onunload();
+
+        // 3. In-memory overflow is sanitized to 300s (300_000 ms)
+        const run3 = await setupPlugin({
+            startupSyncDelaySeconds: 5,
+            syncOnStartup: true
+        });
+        run3.plugin.settings.startupSyncDelaySeconds = 999_999;
+        run3.layoutCallbacks[0]?.();
+        await vi.advanceTimersByTimeAsync(299_999);
+        expect(run3.triggerSpy).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(run3.triggerSpy).toHaveBeenCalledTimes(1);
+        run3.plugin.onunload();
+
+        // 4. Stale onLayoutReady callback after unload/reload is ignored via lifecycleVersion
+        const run4 = await setupPlugin({
+            startupSyncDelaySeconds: 1,
+            syncOnStartup: true
+        });
+        const staleCallback: (() => void) | undefined = run4.layoutCallbacks[0];
+        run4.plugin.onunload();
+        await run4.plugin.onload();
+        staleCallback?.();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(run4.triggerSpy).not.toHaveBeenCalled();
+        run4.layoutCallbacks[1]?.();
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(run4.triggerSpy).toHaveBeenCalledTimes(1);
+        run4.plugin.onunload();
+
+        // 5. Disabling syncOnStartup via saveSettings() before timer fires cancels cleanly
+        const run5 = await setupPlugin({
+            startupSyncDelaySeconds: 5,
+            syncOnStartup: true
+        });
+        run5.layoutCallbacks[0]?.();
+        await vi.advanceTimersByTimeAsync(2_000);
+        run5.plugin.settings.syncOnStartup = false;
+        await run5.plugin.saveSettings();
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(run5.triggerSpy).not.toHaveBeenCalled();
+        run5.plugin.onunload();
+
+        // 6. Calling onunload() before timer fires cancels cleanly
+        const run6 = await setupPlugin({
+            startupSyncDelaySeconds: 5,
+            syncOnStartup: true
+        });
+        run6.layoutCallbacks[0]?.();
+        await vi.advanceTimersByTimeAsync(2_000);
+        run6.plugin.onunload();
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(run6.triggerSpy).not.toHaveBeenCalled();
+
+        // 7. Enabling syncOnStartup via saveSettings() after layout is ready does not fire mid-session
+        const run7 = await setupPlugin({
+            startupSyncDelaySeconds: 0,
+            syncOnStartup: false
+        });
+        run7.layoutCallbacks[0]?.();
+        run7.plugin.settings.syncOnStartup = true;
+        await run7.plugin.saveSettings();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(run7.triggerSpy).not.toHaveBeenCalled();
+        run7.plugin.onunload();
+    });
+
+    it("triggers resume sync on visible visibilitychange and focus with deduplication, cooldown after resume and full syncs, clock-skew recovery, zero listener churn, and clean teardown", async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date("2026-12-13T10:00:00.000Z"));
+
+        const originalVisibilityDescriptor: PropertyDescriptor | undefined =
+            Object.getOwnPropertyDescriptor(document, "visibilityState");
+        let visibilityStateValue: DocumentVisibilityState = "visible";
+        Object.defineProperty(document, "visibilityState", {
+            configurable: true,
+            get: (): DocumentVisibilityState => visibilityStateValue
+        });
+
+        try {
+            const { app, plugin, secretStorage } = createTestPlugin();
+            secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+            const layoutCallbacks: Array<() => void> = [];
+            (
+                app as unknown as {
+                    workspace: { onLayoutReady: (cb: () => void) => void };
+                }
+            ).workspace = {
+                onLayoutReady: (cb: () => void): void => {
+                    layoutCallbacks.push(cb);
+                }
+            };
+            vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
+            vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+                createConfiguredSettings({
+                    resumeSyncCooldownSeconds: 60,
+                    syncOnResume: true
+                })
+            );
+
+            const triggerSpy = vi
+                .spyOn(plugin, "triggerSync")
+                .mockResolvedValue(null);
+
+            await plugin.onload();
+
+            // 1. Events before onLayoutReady do not trigger sync
+            document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("focus"));
+            expect(triggerSpy).not.toHaveBeenCalled();
+
+            // Activate layout
+            layoutCallbacks[0]?.();
+
+            // 2. Hidden visibilitychange is ignored
+            visibilityStateValue = "hidden";
+            document.dispatchEvent(new Event("visibilitychange"));
+            expect(triggerSpy).not.toHaveBeenCalled();
+
+            // 3. Visible visibilitychange triggers sync, and simultaneous focus is deduplicated
+            visibilityStateValue = "visible";
+            document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("focus"));
+            expect(triggerSpy).toHaveBeenCalledTimes(1);
+            expect(triggerSpy).toHaveBeenCalledWith("auto");
+
+            // 4. Cooldown suppresses focus within 60s, allows after 60s
+            vi.advanceTimersByTime(59_000);
+            window.dispatchEvent(new Event("focus"));
+            expect(triggerSpy).toHaveBeenCalledTimes(1);
+
+            vi.advanceTimersByTime(1_000);
+            window.dispatchEvent(new Event("focus"));
+            expect(triggerSpy).toHaveBeenCalledTimes(2);
+
+            // 5. Skips while isSyncing is true (and does not reset cooldown)
+            vi.advanceTimersByTime(60_000);
+            plugin.isSyncing = true;
+            window.dispatchEvent(new Event("focus"));
+            expect(triggerSpy).toHaveBeenCalledTimes(2);
+            plugin.isSyncing = false;
+            window.dispatchEvent(new Event("focus"));
+            expect(triggerSpy).toHaveBeenCalledTimes(3);
+
+            // 6. Unrelated settings edit does not churn DOM listeners or child component
+            const addChildSpy = vi.spyOn(plugin, "addChild");
+            const removeChildSpy = vi.spyOn(plugin, "removeChild");
+            plugin.settings.resumeSyncCooldownSeconds = 30;
+            await plugin.saveSettings();
+            expect(addChildSpy).not.toHaveBeenCalled();
+            expect(removeChildSpy).not.toHaveBeenCalled();
+
+            // 7. Backward clock jump does not lock out resume sync, and immediate follow-up is still deduplicated
+            vi.setSystemTime(Date.now() - 500_000);
+            document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("focus"));
+            expect(triggerSpy).toHaveBeenCalledTimes(4);
+
+            // 8. Real manual and auto full syncs update lastFullSyncFinishedAt, while targeted sync does NOT
+            triggerSpy.mockRestore();
+            const emptyResult = (): SyncResult => ({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+            const runSyncSpy = vi
+                .spyOn(SyncEngine.prototype, "runSync")
+                .mockImplementation(
+                    async (): Promise<SyncResult> => emptyResult()
+                );
+            const runTargetedSpy = vi
+                .spyOn(SyncEngine.prototype, "runTargetedSync")
+                .mockImplementation(
+                    async (): Promise<SyncResult> => emptyResult()
+                );
+            vi.spyOn(
+                SyncHistoryStore.prototype,
+                "recordRun"
+            ).mockResolvedValue([]);
+
+            vi.advanceTimersByTime(60_000);
+            await plugin.triggerSync("manual");
+            expect(runSyncSpy).toHaveBeenCalledTimes(1);
+
+            // Focus within 30s cooldown after manual full sync is suppressed
+            vi.advanceTimersByTime(15_000);
+            window.dispatchEvent(new Event("focus"));
+            await Promise.resolve();
+            expect(runSyncSpy).toHaveBeenCalledTimes(1);
+
+            // Targeted single-file sync does not extend full-sync cooldown
+            plugin.settings.enableRealtimeSync = true;
+            vi.advanceTimersByTime(15_000);
+            await plugin.triggerTargetedSync([
+                {
+                    isDirectory: false,
+                    path: "note.md",
+                    timestamp: Date.now(),
+                    type: "modify"
+                }
+            ]);
+            expect(runTargetedSpy).toHaveBeenCalledTimes(1);
+
+            // Immediately after targeted sync (now 30s past manual full sync), resume sync is allowed
+            window.dispatchEvent(new Event("focus"));
+            await vi.advanceTimersByTimeAsync(0);
+            expect(runSyncSpy).toHaveBeenCalledTimes(2);
+
+            // Completed auto full sync also enforces 30s resume cooldown
+            vi.advanceTimersByTime(60_000);
+            await plugin.triggerSync("auto");
+            expect(runSyncSpy).toHaveBeenCalledTimes(3);
+            vi.advanceTimersByTime(29_000);
+            window.dispatchEvent(new Event("focus"));
+            await Promise.resolve();
+            expect(runSyncSpy).toHaveBeenCalledTimes(3);
+            vi.advanceTimersByTime(1_000);
+            window.dispatchEvent(new Event("focus"));
+            await vi.advanceTimersByTimeAsync(0);
+            expect(runSyncSpy).toHaveBeenCalledTimes(4);
+
+            // 9. Simultaneous visibilitychange + focus during pending async battery probe deduplicates
+            let resolveBattery: (battery: BatteryManagerLike) => void =
+                (): void => undefined;
+            vi.stubGlobal("navigator", {
+                getBattery: (): Promise<BatteryManagerLike> =>
+                    new Promise<BatteryManagerLike>(
+                        (resolve: (value: BatteryManagerLike) => void): void => {
+                            resolveBattery = resolve;
+                        }
+                    ),
+                onLine: true
+            });
+            plugin.settings.pauseAutoSyncOnLowBattery = true;
+            vi.advanceTimersByTime(60_000);
+
+            document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("focus"));
+            resolveBattery({ charging: true, level: 0.9 });
+            await vi.advanceTimersByTimeAsync(0);
+            expect(runSyncSpy).toHaveBeenCalledTimes(5);
+
+            // 10. Disabling syncOnResume cleans up listeners
+            vi.advanceTimersByTime(60_000);
+            plugin.settings.syncOnResume = false;
+            await plugin.saveSettings();
+            document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("focus"));
+            await vi.advanceTimersByTimeAsync(0);
+            expect(runSyncSpy).toHaveBeenCalledTimes(5);
+
+            // 11. Re-enabling and calling onunload() cleans up listeners
+            plugin.settings.syncOnResume = true;
+            await plugin.saveSettings();
+            plugin.onunload();
+            vi.advanceTimersByTime(60_000);
+            document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("focus"));
+            await vi.advanceTimersByTimeAsync(0);
+            expect(runSyncSpy).toHaveBeenCalledTimes(5);
+        } finally {
+            if (originalVisibilityDescriptor !== undefined) {
+                Object.defineProperty(
+                    document,
+                    "visibilityState",
+                    originalVisibilityDescriptor
+                );
+            } else {
+                Reflect.deleteProperty(document, "visibilityState");
+            }
+        }
+    });
+
+    it("triggers reconnect sync after RECONNECT_SYNC_DEBOUNCE_MS on offline-to-online, initial offline boot, and offline skips while cancelling on recurring offline, disable, or unload", async () => {
+        vi.useFakeTimers();
+        expect(RECONNECT_SYNC_DEBOUNCE_MS).toBe(2000);
+
+        const setupReconnectPlugin = async (
+            overrides: Partial<VaultDavSettings> = {},
+            initialOnLine: boolean = true
+        ): Promise<{
+            layoutCallbacks: Array<() => void>;
+            plugin: VaultDavPlugin;
+            setOnlineState: (online: boolean) => void;
+        }> => {
+            let isOnline: boolean = initialOnLine;
+            vi.stubGlobal("navigator", {
+                get onLine(): boolean {
+                    return isOnline;
+                }
+            });
+            const { app, plugin, secretStorage } = createTestPlugin();
+            secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+            const layoutCallbacks: Array<() => void> = [];
+            (
+                app as unknown as {
+                    workspace: { onLayoutReady: (cb: () => void) => void };
+                }
+            ).workspace = {
+                onLayoutReady: (cb: () => void): void => {
+                    layoutCallbacks.push(cb);
+                }
+            };
+            vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
+            vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+                createConfiguredSettings(overrides)
+            );
+            await plugin.onload();
+            return {
+                layoutCallbacks,
+                plugin,
+                setOnlineState: (online: boolean): void => {
+                    isOnline = online;
+                }
+            };
+        };
+
+        // 1. Spurious online without prior offline skips; offline -> online fires after 2000 ms
+        const case1 = await setupReconnectPlugin({ syncOnReconnect: true }, true);
+        const triggerSpy1 = vi
+            .spyOn(case1.plugin, "triggerSync")
+            .mockResolvedValue(null);
+        case1.layoutCallbacks[0]?.();
+
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(triggerSpy1).not.toHaveBeenCalled();
+
+        window.dispatchEvent(new Event("offline"));
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(1_999);
+        expect(triggerSpy1).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(triggerSpy1).toHaveBeenCalledTimes(1);
+        expect(triggerSpy1).toHaveBeenCalledWith("auto");
+
+        // Second immediate online without offline is ignored
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(triggerSpy1).toHaveBeenCalledTimes(1);
+
+        // 2. Recurring offline before debounce elapses cancels pending reconnect sync
+        window.dispatchEvent(new Event("offline"));
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(1_000);
+        window.dispatchEvent(new Event("offline"));
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(triggerSpy1).toHaveBeenCalledTimes(1);
+
+        // Subsequent online re-arms and fires after 2000 ms
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(triggerSpy1).toHaveBeenCalledTimes(2);
+
+        // 3. Disabling syncOnReconnect before debounce fires cancels timer and clears sawOfflineState
+        window.dispatchEvent(new Event("offline"));
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(1_000);
+        case1.plugin.settings.syncOnReconnect = false;
+        await case1.plugin.saveSettings();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(triggerSpy1).toHaveBeenCalledTimes(2);
+
+        // 4. Re-enabling and unloading before debounce fires cancels timer
+        case1.plugin.settings.syncOnReconnect = true;
+        await case1.plugin.saveSettings();
+        window.dispatchEvent(new Event("offline"));
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(1_000);
+        case1.plugin.onunload();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(triggerSpy1).toHaveBeenCalledTimes(2);
+
+        // 5. Initial offline boot probes navigator.onLine and syncs on first online event
+        const case2 = await setupReconnectPlugin(
+            { syncOnReconnect: true },
+            false
+        );
+        const triggerSpy2 = vi
+            .spyOn(case2.plugin, "triggerSync")
+            .mockResolvedValue(null);
+        case2.layoutCallbacks[0]?.();
+
+        case2.setOnlineState(true);
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(triggerSpy2).toHaveBeenCalledTimes(1);
+        expect(triggerSpy2).toHaveBeenCalledWith("auto");
+        case2.plugin.onunload();
+
+        // 6. "Device is offline" eligibility skip arms sawOfflineState only when syncOnReconnect is true
+        const case3 = await setupReconnectPlugin(
+            { enableRealtimeSync: true, syncOnReconnect: false },
+            false
+        );
+        case3.layoutCallbacks[0]?.();
+        await case3.plugin.triggerSync("auto");
+        await case3.plugin.triggerTargetedSync([
+            {
+                isDirectory: false,
+                path: "offline.md",
+                timestamp: Date.now(),
+                type: "modify"
+            }
+        ]);
+        // Enable syncOnReconnect after coming online: prior disabled offline skips must NOT have leaked
+        case3.setOnlineState(true);
+        case3.plugin.settings.syncOnReconnect = true;
+        await case3.plugin.saveSettings();
+        const triggerSpy3 = vi
+            .spyOn(case3.plugin, "triggerSync")
+            .mockResolvedValue(null);
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(triggerSpy3).not.toHaveBeenCalled();
+
+        // Now skip while syncOnReconnect is enabled -> arms sawOfflineState -> online triggers sync
+        triggerSpy3.mockRestore();
+        const runSyncSpy3 = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+        case3.setOnlineState(false);
+        await case3.plugin.triggerSync("auto");
+        expect(runSyncSpy3).not.toHaveBeenCalled();
+
+        case3.setOnlineState(true);
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(runSyncSpy3).toHaveBeenCalledTimes(1);
+
+        // triggerTargetedSync() offline skip while enabled also arms sawOfflineState
+        case3.setOnlineState(false);
+        await case3.plugin.triggerTargetedSync([
+            {
+                isDirectory: false,
+                path: "offline-targeted.md",
+                timestamp: Date.now(),
+                type: "modify"
+            }
+        ]);
+        case3.setOnlineState(true);
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(runSyncSpy3).toHaveBeenCalledTimes(2);
+
+        // awaitAutoSyncEligibility() async offline skip while enabled also arms sawOfflineState
+        const syncEligSpy = vi
+            .spyOn(util, "checkAutoSyncEligibilitySync")
+            .mockReturnValueOnce(null);
+        const asyncEligSpy = vi
+            .spyOn(util, "checkAutoSyncEligibility")
+            .mockResolvedValueOnce({
+                allowed: false,
+                reason: "Device is offline"
+            });
+        await case3.plugin.triggerSync("auto");
+        syncEligSpy.mockRestore();
+        asyncEligSpy.mockRestore();
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(runSyncSpy3).toHaveBeenCalledTimes(3);
+
+        // 7. Reconnect sync respects cellular/low-battery quiet eligibility checks
+        const notifySpy = vi.spyOn(log, "notify");
+        vi.stubGlobal("navigator", {
+            connection: { saveData: false, type: "cellular" },
+            onLine: true
+        });
+        case3.plugin.settings.syncOnlyOnWifi = true;
+        window.dispatchEvent(new Event("offline"));
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(runSyncSpy3).toHaveBeenCalledTimes(3);
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        vi.stubGlobal("navigator", {
+            getBattery: async (): Promise<BatteryManagerLike> => ({
+                charging: false,
+                level: 0.1
+            }),
+            onLine: true
+        });
+        case3.plugin.settings.syncOnlyOnWifi = false;
+        case3.plugin.settings.pauseAutoSyncOnLowBattery = true;
+        window.dispatchEvent(new Event("offline"));
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(runSyncSpy3).toHaveBeenCalledTimes(3);
+        expect(notifySpy).not.toHaveBeenCalled();
+        case3.plugin.onunload();
     });
 });

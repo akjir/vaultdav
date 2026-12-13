@@ -28,8 +28,13 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
         pauseAutoSyncOnLowBattery: false,
         realtimeDebounceSeconds: 5,
         remoteBaseDir: "",
+        resumeSyncCooldownSeconds: 60,
+        startupSyncDelaySeconds: 5,
         syncInterval: 0,
         syncLogRetentionDays: 30,
+        syncOnReconnect: false,
+        syncOnResume: false,
+        syncOnStartup: false,
         syncOnlyOnWifi: false,
         url: "",
         username: ""
@@ -39,10 +44,14 @@ export const MAX_CHUNK_SIZE_MB: number = 512;
 export const MAX_MASS_DELETE_FILE_THRESHOLD: number = 10000;
 export const MAX_MASS_DELETE_PERCENT_THRESHOLD: number = 100;
 export const MAX_REALTIME_DEBOUNCE_SECONDS: number = 300;
+export const MAX_RESUME_SYNC_COOLDOWN_SECONDS: number = 3600;
 export const MAX_SECRET_ID_LENGTH: number = 64;
+export const MAX_STARTUP_SYNC_DELAY_SECONDS: number = 300;
 export const MAX_SYNC_INTERVAL_MINUTES: number = 10080;
 export const MAX_SYNC_LOG_RETENTION_DAYS: number = 365;
 export const MIN_REALTIME_DEBOUNCE_SECONDS: number = 1;
+export const MIN_RESUME_SYNC_COOLDOWN_SECONDS: number = 15;
+export const MIN_STARTUP_SYNC_DELAY_SECONDS: number = 0;
 export const MIN_SYNC_LOG_RETENTION_DAYS: number = 1;
 
 const BARE_URL_USERINFO_REGEX: RegExp = /^[^/?#\\]+@/;
@@ -356,6 +365,17 @@ export function sanitizeRemoteBaseDir(value: string, configDir: string): string 
         : normalized;
 }
 
+export function sanitizeResumeSyncCooldownSeconds(value: unknown): number {
+    if (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        value >= MIN_RESUME_SYNC_COOLDOWN_SECONDS
+    ) {
+        return Math.min(MAX_RESUME_SYNC_COOLDOWN_SECONDS, Math.floor(value));
+    }
+    return DEFAULT_SETTINGS.resumeSyncCooldownSeconds;
+}
+
 export function sanitizeSecretId(value: unknown): string {
     if (typeof value !== "string" || util.hasControlChars(value)) {
         return "";
@@ -387,6 +407,17 @@ export function sanitizeServerUrl(value: string): string {
     }
 }
 
+export function sanitizeStartupSyncDelaySeconds(value: unknown): number {
+    if (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        value >= MIN_STARTUP_SYNC_DELAY_SECONDS
+    ) {
+        return Math.min(MAX_STARTUP_SYNC_DELAY_SECONDS, Math.floor(value));
+    }
+    return DEFAULT_SETTINGS.startupSyncDelaySeconds;
+}
+
 export function sanitizeSyncInterval(value: unknown): number {
     if (
         typeof value === "number" &&
@@ -410,6 +441,18 @@ export function sanitizeSyncLogRetentionDays(value: unknown): number {
 }
 
 export function sanitizeSyncOnlyOnWifi(value: unknown): boolean {
+    return value === true;
+}
+
+export function sanitizeSyncOnReconnect(value: unknown): boolean {
+    return value === true;
+}
+
+export function sanitizeSyncOnResume(value: unknown): boolean {
+    return value === true;
+}
+
+export function sanitizeSyncOnStartup(value: unknown): boolean {
     return value === true;
 }
 
@@ -572,12 +615,22 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 return this.pluginInstance.settings.realtimeDebounceSeconds;
             case "remoteBaseDir":
                 return this.pluginInstance.settings.remoteBaseDir;
+            case "resumeSyncCooldownSeconds":
+                return this.pluginInstance.settings.resumeSyncCooldownSeconds;
+            case "startupSyncDelaySeconds":
+                return this.pluginInstance.settings.startupSyncDelaySeconds;
             case "syncInterval":
                 return this.pluginInstance.settings.syncInterval;
             case "syncLogRetentionDays":
                 return this.pluginInstance.settings.syncLogRetentionDays;
             case "syncOnlyOnWifi":
                 return this.pluginInstance.settings.syncOnlyOnWifi;
+            case "syncOnReconnect":
+                return this.pluginInstance.settings.syncOnReconnect;
+            case "syncOnResume":
+                return this.pluginInstance.settings.syncOnResume;
+            case "syncOnStartup":
+                return this.pluginInstance.settings.syncOnStartup;
             case "url":
                 return this.pluginInstance.settings.url;
             case "username":
@@ -666,6 +719,65 @@ export class VaultDavSettingTab extends PluginSettingTab {
                         },
                         desc: "Seconds to wait after the last local edit before syncing changes (1 to 300).",
                         name: "Real-time debounce delay"
+                    },
+                    {
+                        control: {
+                            defaultValue: DEFAULT_SETTINGS.syncOnStartup,
+                            key: "syncOnStartup",
+                            type: "toggle"
+                        },
+                        desc: "Run an automatic sync shortly after opening the vault (disabled by default).",
+                        name: "Sync on startup"
+                    },
+                    {
+                        control: {
+                            defaultValue:
+                                DEFAULT_SETTINGS.startupSyncDelaySeconds,
+                            disabled: (): boolean =>
+                                !this.pluginInstance.settings.syncOnStartup,
+                            key: "startupSyncDelaySeconds",
+                            max: MAX_STARTUP_SYNC_DELAY_SECONDS,
+                            min: MIN_STARTUP_SYNC_DELAY_SECONDS,
+                            placeholder: "5",
+                            step: 1,
+                            type: "number"
+                        },
+                        desc: "Seconds to wait after vault layout loads before running startup sync (0 to 300).",
+                        name: "Startup sync delay"
+                    },
+                    {
+                        control: {
+                            defaultValue: DEFAULT_SETTINGS.syncOnResume,
+                            key: "syncOnResume",
+                            type: "toggle"
+                        },
+                        desc: "Run an automatic sync when returning to the app after the cooldown elapses (disabled by default).",
+                        name: "Sync on app resume"
+                    },
+                    {
+                        control: {
+                            defaultValue:
+                                DEFAULT_SETTINGS.resumeSyncCooldownSeconds,
+                            disabled: (): boolean =>
+                                !this.pluginInstance.settings.syncOnResume,
+                            key: "resumeSyncCooldownSeconds",
+                            max: MAX_RESUME_SYNC_COOLDOWN_SECONDS,
+                            min: MIN_RESUME_SYNC_COOLDOWN_SECONDS,
+                            placeholder: "60",
+                            step: 1,
+                            type: "number"
+                        },
+                        desc: "Minimum seconds between the previous sync and a resume-triggered sync (15 to 3600).",
+                        name: "Resume sync cooldown"
+                    },
+                    {
+                        control: {
+                            defaultValue: DEFAULT_SETTINGS.syncOnReconnect,
+                            key: "syncOnReconnect",
+                            type: "toggle"
+                        },
+                        desc: "Run an automatic sync shortly after the device regains network connectivity (disabled by default).",
+                        name: "Sync when back online"
                     },
                     {
                         control: {
@@ -895,6 +1007,14 @@ export class VaultDavSettingTab extends PluginSettingTab {
                     );
                 shouldRefreshPreview = true;
                 break;
+            case "resumeSyncCooldownSeconds":
+                this.pluginInstance.settings.resumeSyncCooldownSeconds =
+                    sanitizeResumeSyncCooldownSeconds(parseNumericInput(value));
+                break;
+            case "startupSyncDelaySeconds":
+                this.pluginInstance.settings.startupSyncDelaySeconds =
+                    sanitizeStartupSyncDelaySeconds(parseNumericInput(value));
+                break;
             case "syncInterval":
                 this.pluginInstance.settings.syncInterval =
                     sanitizeSyncInterval(parseNumericInput(value));
@@ -906,6 +1026,24 @@ export class VaultDavSettingTab extends PluginSettingTab {
             case "syncOnlyOnWifi":
                 this.pluginInstance.settings.syncOnlyOnWifi =
                     sanitizeSyncOnlyOnWifi(value);
+                break;
+            case "syncOnReconnect":
+                this.pluginInstance.settings.syncOnReconnect =
+                    sanitizeSyncOnReconnect(value);
+                break;
+            case "syncOnResume":
+                this.pluginInstance.settings.syncOnResume =
+                    sanitizeSyncOnResume(value);
+                if (typeof this.refreshDomState === "function") {
+                    this.refreshDomState();
+                }
+                break;
+            case "syncOnStartup":
+                this.pluginInstance.settings.syncOnStartup =
+                    sanitizeSyncOnStartup(value);
+                if (typeof this.refreshDomState === "function") {
+                    this.refreshDomState();
+                }
                 break;
             case "url":
                 this.pluginInstance.settings.url = sanitizeServerUrl(

@@ -140,7 +140,7 @@ export class Component {
     }
 
     public registerDomEvent(
-        el: HTMLElement,
+        el: Document | HTMLElement | Window,
         type: string,
         callback: (evt: Event) => unknown
     ): void {

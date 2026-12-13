@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Add opt-in automatic sync triggers on vault startup, app resume with configurable cooldown, and network reconnection.
 - Record bounded, sanitized warnings in the sync log when local or remote files or folders are skipped because of invalid cross-platform path names or exceeding the maximum folder depth.
 
 ### Changed

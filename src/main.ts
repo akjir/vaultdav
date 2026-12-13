@@ -25,11 +25,16 @@ import {
     sanitizePauseAutoSyncOnLowBattery,
     sanitizeRealtimeDebounceSeconds,
     sanitizeRemoteBaseDir,
+    sanitizeResumeSyncCooldownSeconds,
     sanitizeSecretId,
     sanitizeServerUrl,
+    sanitizeStartupSyncDelaySeconds,
     sanitizeSyncInterval,
     sanitizeSyncLogRetentionDays,
     sanitizeSyncOnlyOnWifi,
+    sanitizeSyncOnReconnect,
+    sanitizeSyncOnResume,
+    sanitizeSyncOnStartup,
     sanitizeUsername,
     VaultDavSettingTab
 } from "./settings";
@@ -68,7 +73,10 @@ type AutoConfigFailureState =
     | "missing_secret_storage"
     | "unconfigured";
 
+export const RECONNECT_SYNC_DEBOUNCE_MS: number = 2000;
+
 const MAX_MIGRATION_SECRET_ATTEMPTS: number = 1000;
+const OFFLINE_ELIGIBILITY_REASON: string = "Device is offline";
 
 function createFallbackSummary(result: SyncResult): SyncRunSummary {
     if (result.summary !== undefined) {
@@ -98,19 +106,28 @@ function hasVisibleSyncChanges(result: SyncResult): boolean {
 export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private activeSyncAbortController: AbortController | null = null;
     private activeSyncInterval: number = 0;
+    private activeSyncOnReconnect: boolean = false;
+    private activeSyncOnResume: boolean = false;
     private autoSyncComponent: Component | null = null;
+    private hasScheduledStartupSync: boolean = false;
     private historyStore: SyncHistoryStore | null = null;
     private isCheckingAutoSyncEligibility: boolean = false;
     private isLayoutReady: boolean = false;
     public isSyncing: boolean = false;
     private isUnloaded: boolean = false;
     private lastAutoConfigFailureState: AutoConfigFailureState | null = null;
+    private lastFullSyncFinishedAt: number = 0;
+    private lastResumeTriggerAt: number = 0;
+    private lifecycleTriggersComponent: Component | null = null;
     private lifecycleVersion: number = 0;
     private realtimeSyncComponent: Component | null = null;
     private realtimeWatcher: VaultWatcher | null = null;
+    private reconnectSyncTimerId: number | null = null;
     private runIdSequence: number = 0;
     private saveSettingsPromise: Promise<void> = Promise.resolve();
+    private sawOfflineState: boolean = false;
     public settings: VaultDavSettings = { ...DEFAULT_SETTINGS };
+    private startupSyncTimerId: number | null = null;
     private stateStore: SyncStateStore | null = null;
     private statusBarItem: HTMLElement | null = null;
     private syncIntervalId: number | null = null;
@@ -134,6 +151,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 return false;
             }
             if (!eligibility.allowed) {
+                this.noteOfflineEligibilitySkip(eligibility.reason);
                 log.debug(`${skipLogPrefix}: ${eligibility.reason}`);
                 return false;
             }
@@ -172,6 +190,18 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.activeSyncInterval = 0;
     }
 
+    private clearLifecycleTriggers(): void {
+        this.clearStartupSyncTimer();
+        this.clearReconnectSyncTimer();
+        this.removeLifecycleTriggersComponent();
+        this.activeSyncOnReconnect = false;
+        this.activeSyncOnResume = false;
+        this.hasScheduledStartupSync = false;
+        this.lastFullSyncFinishedAt = 0;
+        this.lastResumeTriggerAt = 0;
+        this.sawOfflineState = false;
+    }
+
     private clearRealtimeSync(): void {
         if (this.realtimeSyncComponent !== null) {
             const existing: Component = this.realtimeSyncComponent;
@@ -182,6 +212,20 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             const existingWatcher: VaultWatcher = this.realtimeWatcher;
             this.realtimeWatcher = null;
             existingWatcher.dispose();
+        }
+    }
+
+    private clearReconnectSyncTimer(): void {
+        if (this.reconnectSyncTimerId !== null) {
+            window.clearTimeout(this.reconnectSyncTimerId);
+            this.reconnectSyncTimerId = null;
+        }
+    }
+
+    private clearStartupSyncTimer(): void {
+        if (this.startupSyncTimerId !== null) {
+            window.clearTimeout(this.startupSyncTimerId);
+            this.startupSyncTimerId = null;
         }
     }
 
@@ -225,6 +269,69 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.autoSyncComponent = child;
             this.syncIntervalId = child.registerInterval(id);
         }
+    }
+
+    public configureLifecycleTriggers(): void {
+        if (this.isUnloaded) {
+            this.clearLifecycleTriggers();
+            return;
+        }
+        const enableStartup: boolean = sanitizeSyncOnStartup(
+            this.settings.syncOnStartup
+        );
+        const enableResume: boolean = sanitizeSyncOnResume(
+            this.settings.syncOnResume
+        );
+        const enableReconnect: boolean = sanitizeSyncOnReconnect(
+            this.settings.syncOnReconnect
+        );
+        if (!enableStartup) {
+            this.clearStartupSyncTimer();
+        }
+        if (!enableReconnect) {
+            this.clearReconnectSyncTimer();
+            this.sawOfflineState = false;
+        }
+        if (!this.isLayoutReady) {
+            return;
+        }
+        if (!enableResume && !enableReconnect) {
+            this.removeLifecycleTriggersComponent();
+            this.activeSyncOnResume = false;
+            this.activeSyncOnReconnect = false;
+            return;
+        }
+        if (
+            this.lifecycleTriggersComponent !== null &&
+            this.activeSyncOnResume === enableResume &&
+            this.activeSyncOnReconnect === enableReconnect
+        ) {
+            return;
+        }
+        const wasReconnectEnabled: boolean = this.activeSyncOnReconnect;
+        this.removeLifecycleTriggersComponent();
+        const child: Component = new Component();
+        child.load();
+        this.addChild(child);
+        if (enableResume) {
+            this.registerResumeDomEvents(child);
+        }
+        if (enableReconnect) {
+            this.registerReconnectDomEvents(child);
+        }
+        if (enableReconnect && !wasReconnectEnabled) {
+            const probe: AutoSyncEligibility | null =
+                util.checkAutoSyncEligibilitySync({
+                    pauseAutoSyncOnLowBattery: false,
+                    syncOnlyOnWifi: false
+                });
+            if (probe !== null && !probe.allowed) {
+                this.sawOfflineState = true;
+            }
+        }
+        this.lifecycleTriggersComponent = child;
+        this.activeSyncOnResume = enableResume;
+        this.activeSyncOnReconnect = enableReconnect;
     }
 
     public configureRealtimeSync(): void {
@@ -412,6 +519,75 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         return this.historyStore !== null ? this.historyStore.getRuns() : [];
     }
 
+    private handleOfflineEvent(): void {
+        if (
+            this.isUnloaded ||
+            !this.isLayoutReady ||
+            !sanitizeSyncOnReconnect(this.settings.syncOnReconnect)
+        ) {
+            return;
+        }
+        this.sawOfflineState = true;
+        this.clearReconnectSyncTimer();
+    }
+
+    private handleOnlineEvent(): void {
+        if (
+            this.isUnloaded ||
+            !this.isLayoutReady ||
+            !sanitizeSyncOnReconnect(this.settings.syncOnReconnect) ||
+            !this.sawOfflineState
+        ) {
+            return;
+        }
+        this.sawOfflineState = false;
+        this.clearReconnectSyncTimer();
+        this.reconnectSyncTimerId = window.setTimeout((): void => {
+            this.reconnectSyncTimerId = null;
+            if (
+                this.isUnloaded ||
+                !this.isLayoutReady ||
+                !sanitizeSyncOnReconnect(this.settings.syncOnReconnect)
+            ) {
+                return;
+            }
+            void this.triggerSync("auto");
+        }, RECONNECT_SYNC_DEBOUNCE_MS);
+    }
+
+    private handleResumeEvent(): void {
+        if (
+            this.isUnloaded ||
+            !this.isLayoutReady ||
+            !sanitizeSyncOnResume(this.settings.syncOnResume) ||
+            this.isSyncing ||
+            this.isCheckingAutoSyncEligibility
+        ) {
+            return;
+        }
+        const now: number = Date.now();
+        const cooldownMs: number =
+            sanitizeResumeSyncCooldownSeconds(
+                this.settings.resumeSyncCooldownSeconds
+            ) * 1000;
+        const lastActivityAt: number = Math.max(
+            this.lastResumeTriggerAt,
+            this.lastFullSyncFinishedAt
+        );
+        if (
+            lastActivityAt > 0 &&
+            now >= lastActivityAt &&
+            now - lastActivityAt < cooldownMs
+        ) {
+            return;
+        }
+        if (this.lastFullSyncFinishedAt > now) {
+            this.lastFullSyncFinishedAt = 0;
+        }
+        this.lastResumeTriggerAt = now;
+        void this.triggerSync("auto");
+    }
+
     public hasSecretStorage(): boolean {
         return this.getSecretStorage() !== null;
     }
@@ -476,9 +652,21 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             typeof record.remoteBaseDir === "string"
                 ? sanitizeRemoteBaseDir(record.remoteBaseDir, configDir)
                 : DEFAULT_SETTINGS.remoteBaseDir;
+        const resumeSyncCooldownSeconds: number =
+            sanitizeResumeSyncCooldownSeconds(record.resumeSyncCooldownSeconds);
+        const startupSyncDelaySeconds: number = sanitizeStartupSyncDelaySeconds(
+            record.startupSyncDelaySeconds
+        );
         const syncInterval: number = sanitizeSyncInterval(record.syncInterval);
         const syncLogRetentionDays: number = sanitizeSyncLogRetentionDays(
             record.syncLogRetentionDays
+        );
+        const syncOnReconnect: boolean = sanitizeSyncOnReconnect(
+            record.syncOnReconnect
+        );
+        const syncOnResume: boolean = sanitizeSyncOnResume(record.syncOnResume);
+        const syncOnStartup: boolean = sanitizeSyncOnStartup(
+            record.syncOnStartup
         );
         const syncOnlyOnWifi: boolean = sanitizeSyncOnlyOnWifi(
             record.syncOnlyOnWifi
@@ -534,8 +722,13 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             pauseAutoSyncOnLowBattery,
             realtimeDebounceSeconds,
             remoteBaseDir,
+            resumeSyncCooldownSeconds,
+            startupSyncDelaySeconds,
             syncInterval,
             syncLogRetentionDays,
+            syncOnReconnect,
+            syncOnResume,
+            syncOnStartup,
             syncOnlyOnWifi,
             url,
             username
@@ -613,12 +806,22 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         }
     }
 
+    private noteOfflineEligibilitySkip(reason: string): void {
+        if (
+            sanitizeSyncOnReconnect(this.settings.syncOnReconnect) &&
+            reason === OFFLINE_ELIGIBILITY_REASON
+        ) {
+            this.sawOfflineState = true;
+        }
+    }
+
     public async onload(): Promise<void> {
         this.lifecycleVersion += 1;
         this.isUnloaded = false;
         this.isCheckingAutoSyncEligibility = false;
         this.isLayoutReady = false;
         this.lastAutoConfigFailureState = null;
+        this.clearLifecycleTriggers();
         await this.loadSettings();
         if (this.isUnloaded) {
             return;
@@ -697,12 +900,15 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.app.workspace !== undefined &&
             typeof this.app.workspace.onLayoutReady === "function"
         ) {
+            const loadVersion: number = this.lifecycleVersion;
             this.app.workspace.onLayoutReady((): void => {
-                if (this.isUnloaded) {
+                if (this.isUnloaded || this.lifecycleVersion !== loadVersion) {
                     return;
                 }
                 this.isLayoutReady = true;
                 this.configureRealtimeSync();
+                this.configureLifecycleTriggers();
+                this.scheduleStartupSync();
             });
         }
     }
@@ -715,6 +921,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.cancelActiveSync();
         this.clearAutoSyncTimer();
         this.clearRealtimeSync();
+        this.clearLifecycleTriggers();
         this.reportProgress("");
         this.statusBarItem = null;
     }
@@ -775,8 +982,19 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             ),
             realtimeDebounceSeconds: this.settings.realtimeDebounceSeconds,
             remoteBaseDir: this.settings.remoteBaseDir,
+            resumeSyncCooldownSeconds: sanitizeResumeSyncCooldownSeconds(
+                this.settings.resumeSyncCooldownSeconds
+            ),
+            startupSyncDelaySeconds: sanitizeStartupSyncDelaySeconds(
+                this.settings.startupSyncDelaySeconds
+            ),
             syncInterval: this.settings.syncInterval,
             syncLogRetentionDays: this.settings.syncLogRetentionDays,
+            syncOnReconnect: sanitizeSyncOnReconnect(
+                this.settings.syncOnReconnect
+            ),
+            syncOnResume: sanitizeSyncOnResume(this.settings.syncOnResume),
+            syncOnStartup: sanitizeSyncOnStartup(this.settings.syncOnStartup),
             syncOnlyOnWifi: sanitizeSyncOnlyOnWifi(this.settings.syncOnlyOnWifi),
             url: sanitizeServerUrl(this.settings.url),
             username: this.settings.username
@@ -822,6 +1040,49 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                     leaf.view.refresh();
                 }
             }
+        }
+    }
+
+    private registerReconnectDomEvents(child: Component): void {
+        if (
+            typeof window !== "undefined" &&
+            typeof window.addEventListener === "function"
+        ) {
+            child.registerDomEvent(window, "offline", (): void => {
+                this.handleOfflineEvent();
+            });
+            child.registerDomEvent(window, "online", (): void => {
+                this.handleOnlineEvent();
+            });
+        }
+    }
+
+    private registerResumeDomEvents(child: Component): void {
+        if (
+            typeof document !== "undefined" &&
+            typeof document.addEventListener === "function"
+        ) {
+            child.registerDomEvent(document, "visibilitychange", (): void => {
+                if (document.visibilityState === "visible") {
+                    this.handleResumeEvent();
+                }
+            });
+        }
+        if (
+            typeof window !== "undefined" &&
+            typeof window.addEventListener === "function"
+        ) {
+            child.registerDomEvent(window, "focus", (): void => {
+                this.handleResumeEvent();
+            });
+        }
+    }
+
+    private removeLifecycleTriggersComponent(): void {
+        if (this.lifecycleTriggersComponent !== null) {
+            const existing: Component = this.lifecycleTriggersComponent;
+            this.lifecycleTriggersComponent = null;
+            this.removeChild(existing);
         }
     }
 
@@ -910,6 +1171,33 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         await this.persistSettingsData();
         this.configureAutoSync();
         this.configureRealtimeSync();
+        this.configureLifecycleTriggers();
+    }
+
+    private scheduleStartupSync(): void {
+        if (
+            this.isUnloaded ||
+            !this.isLayoutReady ||
+            this.hasScheduledStartupSync ||
+            !sanitizeSyncOnStartup(this.settings.syncOnStartup)
+        ) {
+            return;
+        }
+        this.hasScheduledStartupSync = true;
+        const delayMs: number =
+            sanitizeStartupSyncDelaySeconds(
+                this.settings.startupSyncDelaySeconds
+            ) * 1000;
+        this.startupSyncTimerId = window.setTimeout((): void => {
+            this.startupSyncTimerId = null;
+            if (
+                this.isUnloaded ||
+                !sanitizeSyncOnStartup(this.settings.syncOnStartup)
+            ) {
+                return;
+            }
+            void this.triggerSync("auto");
+        }, delayMs);
     }
 
     private setStatusBarError(message: string): void {
@@ -1022,6 +1310,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             const syncEligibility: AutoSyncEligibility | null =
                 util.checkAutoSyncEligibilitySync(this.settings);
             if (syncEligibility !== null && !syncEligibility.allowed) {
+                this.noteOfflineEligibilitySkip(syncEligibility.reason);
                 log.debug(`Skipping auto-sync: ${syncEligibility.reason}`);
                 return null;
             }
@@ -1307,6 +1596,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             }
             this.isSyncing = false;
             if (!this.isUnloaded) {
+                this.lastFullSyncFinishedAt = Date.now();
                 this.refreshSyncLogViews(false);
             }
         }
@@ -1326,6 +1616,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         const syncEligibility: AutoSyncEligibility | null =
             util.checkAutoSyncEligibilitySync(this.settings);
         if (syncEligibility !== null && !syncEligibility.allowed) {
+            this.noteOfflineEligibilitySkip(syncEligibility.reason);
             log.debug(`Skipping real-time sync: ${syncEligibility.reason}`);
             return null;
         }

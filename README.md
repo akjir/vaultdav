@@ -33,6 +33,11 @@ Bidirectional Nextcloud WebDAV sync for Obsidian on Desktop, Android, and iOS. R
 | Sync interval | Auto-sync interval in minutes (`0` to `10080`; `0` disables auto-sync). |
 | Real-time sync | Automatically sync local file changes shortly after editing (disabled by default). |
 | Real-time debounce delay | Seconds to wait after the last local edit before syncing changes (`1` to `300`, default `5`). |
+| Sync on startup | Run an automatic sync shortly after opening the vault (disabled by default). |
+| Startup sync delay | Seconds to wait after vault layout loads before running startup sync (`0` to `300`, default `5`). |
+| Sync on app resume | Run an automatic sync when returning to the app after the cooldown elapses (disabled by default). |
+| Resume sync cooldown | Minimum seconds between the previous sync and a resume-triggered sync (`15` to `3600`, default `60`). |
+| Sync when back online | Run an automatic sync shortly after the device regains network connectivity (disabled by default). |
 | Conflict strategy | Concurrent edit handling: `Keep both (create conflict copy)` (default), `Newest wins`, or `Ask me (visual diff)`. |
 | Chunking threshold | File size in MB (`1` to `512`, default `90`) above which uploads use Nextcloud chunked transfer. |
 | Chunk size | Chunk size in MB (`1` to `512`, default `10`) for chunked uploads and parallel range downloads. |
@@ -62,6 +67,7 @@ On desktop, the status bar displays live vault discovery and transfer progress a
 - Transfers files as binary data, using Nextcloud chunked uploads above the configured threshold and parallel range downloads for files larger than 5 MB.
 - Resolves identical concurrent edits without creating copies. For differing edits, `Keep both` creates a `.conflict-*` copy, `Newest wins` keeps the newer file, and `Ask me (visual diff)` opens a unified diff and merge modal during manual syncs (with metadata-only selection for binary, >1 MB, or >5000-line files, and non-interruptive `Keep both` fallback during automatic background and real-time syncs).
 - Supports optional real-time sync (disabled by default) that coalesces rapid local edits, renames, and deletions and syncs only changed paths after the configured debounce delay, falling back to a full sync on large bursts.
+- Supports optional lifecycle sync triggers (all disabled by default): a once-per-load startup sync after vault layout finishes loading, an app resume sync on focus or visibility return bounded by a configurable cooldown across full syncs, and a debounced reconnect sync shortly after regaining connectivity from an offline state. All lifecycle triggers follow the same quiet and network/battery eligibility rules as scheduled background auto-sync.
 - Skips scheduled background and real-time syncs quietly while offline, and optionally pauses them on cellular, metered, data-saver, or low-battery conditions (failing open on platforms such as iOS/WebKit where network-type or battery APIs are unavailable), while keeping manual sync available at all times.
 - Runs scheduled background auto-syncs quietly when already syncing or when no files or conflicts change (still recording runs in sync history), avoids repeating identical configuration warnings until settings or the condition change, and notifies when files or conflicts change, a sync is cancelled, or errors occur.
 - Protects against accidental bulk deletions via configurable file-count and percentage thresholds (percentage checks require at least 10 tracked files). Automatic background and real-time syncs abort fail-closed without deleting files when a threshold is reached, while manual syncs pause before applying changes and prompt for confirmation.

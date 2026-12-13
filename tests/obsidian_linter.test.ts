@@ -874,6 +874,26 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain(
             "Seconds to wait after the last local edit before syncing changes (1 to 300)."
         );
+        expect(extractedLiterals).toContain("Sync on startup");
+        expect(extractedLiterals).toContain(
+            "Run an automatic sync shortly after opening the vault (disabled by default)."
+        );
+        expect(extractedLiterals).toContain("Startup sync delay");
+        expect(extractedLiterals).toContain(
+            "Seconds to wait after vault layout loads before running startup sync (0 to 300)."
+        );
+        expect(extractedLiterals).toContain("Sync on app resume");
+        expect(extractedLiterals).toContain(
+            "Run an automatic sync when returning to the app after the cooldown elapses (disabled by default)."
+        );
+        expect(extractedLiterals).toContain("Resume sync cooldown");
+        expect(extractedLiterals).toContain(
+            "Minimum seconds between the previous sync and a resume-triggered sync (15 to 3600)."
+        );
+        expect(extractedLiterals).toContain("Sync when back online");
+        expect(extractedLiterals).toContain(
+            "Run an automatic sync shortly after the device regains network connectivity (disabled by default)."
+        );
         expect(extractedLiterals).toContain("Ignore patterns");
         expect(extractedLiterals).toContain(
             "Newline-separated glob patterns or folder paths to exclude from synchronization (for example, assets/** or *.pdf)."
@@ -928,6 +948,6 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain(
             "Connection failed: remote folder could not be verified."
         );
-        expect(extractedLiterals.length).toBeGreaterThanOrEqual(56);
+        expect(extractedLiterals.length).toBeGreaterThanOrEqual(66);
     });
 });

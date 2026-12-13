@@ -17,10 +17,14 @@ import {
     MAX_MASS_DELETE_FILE_THRESHOLD,
     MAX_MASS_DELETE_PERCENT_THRESHOLD,
     MAX_REALTIME_DEBOUNCE_SECONDS,
+    MAX_RESUME_SYNC_COOLDOWN_SECONDS,
     MAX_SECRET_ID_LENGTH,
+    MAX_STARTUP_SYNC_DELAY_SECONDS,
     MAX_SYNC_INTERVAL_MINUTES,
     MAX_SYNC_LOG_RETENTION_DAYS,
     MIN_REALTIME_DEBOUNCE_SECONDS,
+    MIN_RESUME_SYNC_COOLDOWN_SECONDS,
+    MIN_STARTUP_SYNC_DELAY_SECONDS,
     MIN_SYNC_LOG_RETENTION_DAYS,
     resolveRemoteBaseDir,
     resolveWebDavUrlPreview,
@@ -31,9 +35,14 @@ import {
     sanitizeMassDeletePercentThreshold,
     sanitizePauseAutoSyncOnLowBattery,
     sanitizeRealtimeDebounceSeconds,
+    sanitizeResumeSyncCooldownSeconds,
     sanitizeSecretId,
     sanitizeServerUrl,
+    sanitizeStartupSyncDelaySeconds,
     sanitizeSyncOnlyOnWifi,
+    sanitizeSyncOnReconnect,
+    sanitizeSyncOnResume,
+    sanitizeSyncOnStartup,
     VaultDavSettingTab
 } from "../src/settings";
 import { MAX_IGNORE_FILE_BYTES } from "../src/utilities";
@@ -144,8 +153,13 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             "pauseAutoSyncOnLowBattery",
             "realtimeDebounceSeconds",
             "remoteBaseDir",
+            "resumeSyncCooldownSeconds",
+            "startupSyncDelaySeconds",
             "syncInterval",
             "syncLogRetentionDays",
+            "syncOnReconnect",
+            "syncOnResume",
+            "syncOnStartup",
             "syncOnlyOnWifi",
             "url",
             "username"
@@ -162,8 +176,13 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
+            resumeSyncCooldownSeconds: 60,
+            startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
+            syncOnReconnect: false,
+            syncOnResume: false,
+            syncOnStartup: false,
             syncOnlyOnWifi: false,
             url: "",
             username: ""
@@ -205,6 +224,11 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                     "Sync interval",
                     "Real-time sync",
                     "Real-time debounce delay",
+                    "Sync on startup",
+                    "Startup sync delay",
+                    "Sync on app resume",
+                    "Resume sync cooldown",
+                    "Sync when back online",
                     "Conflict strategy"
                 ],
                 type: "group"
@@ -369,6 +393,110 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         plugin.settings.enableRealtimeSync = false;
 
         expect(syncItems[3]).toEqual({
+            control: {
+                defaultValue: false,
+                key: "syncOnStartup",
+                type: "toggle"
+            },
+            desc: "Run an automatic sync shortly after opening the vault (disabled by default).",
+            name: "Sync on startup"
+        });
+        const startupDelayItem = syncItems[4] as
+            | {
+                  control?: {
+                      defaultValue?: number;
+                      disabled?: () => boolean;
+                      key?: string;
+                      max?: number;
+                      min?: number;
+                      placeholder?: string;
+                      step?: number;
+                      type?: string;
+                  };
+                  desc?: string;
+                  name?: string;
+              }
+            | undefined;
+        expect(startupDelayItem?.name).toBe("Startup sync delay");
+        expect(startupDelayItem?.desc).toBe(
+            "Seconds to wait after vault layout loads before running startup sync (0 to 300)."
+        );
+        expect(startupDelayItem?.control?.key).toBe("startupSyncDelaySeconds");
+        expect(startupDelayItem?.control?.type).toBe("number");
+        expect(startupDelayItem?.control?.defaultValue).toBe(5);
+        expect(startupDelayItem?.control?.min).toBe(
+            MIN_STARTUP_SYNC_DELAY_SECONDS
+        );
+        expect(startupDelayItem?.control?.max).toBe(
+            MAX_STARTUP_SYNC_DELAY_SECONDS
+        );
+        expect(startupDelayItem?.control?.placeholder).toBe("5");
+        expect(startupDelayItem?.control?.step).toBe(1);
+        expect(typeof startupDelayItem?.control?.disabled).toBe("function");
+        expect(startupDelayItem?.control?.disabled?.()).toBe(true);
+        plugin.settings.syncOnStartup = true;
+        expect(startupDelayItem?.control?.disabled?.()).toBe(false);
+        plugin.settings.syncOnStartup = false;
+
+        expect(syncItems[5]).toEqual({
+            control: {
+                defaultValue: false,
+                key: "syncOnResume",
+                type: "toggle"
+            },
+            desc: "Run an automatic sync when returning to the app after the cooldown elapses (disabled by default).",
+            name: "Sync on app resume"
+        });
+        const resumeCooldownItem = syncItems[6] as
+            | {
+                  control?: {
+                      defaultValue?: number;
+                      disabled?: () => boolean;
+                      key?: string;
+                      max?: number;
+                      min?: number;
+                      placeholder?: string;
+                      step?: number;
+                      type?: string;
+                  };
+                  desc?: string;
+                  name?: string;
+              }
+            | undefined;
+        expect(resumeCooldownItem?.name).toBe("Resume sync cooldown");
+        expect(resumeCooldownItem?.desc).toBe(
+            "Minimum seconds between the previous sync and a resume-triggered sync (15 to 3600)."
+        );
+        expect(resumeCooldownItem?.control?.key).toBe(
+            "resumeSyncCooldownSeconds"
+        );
+        expect(resumeCooldownItem?.control?.type).toBe("number");
+        expect(resumeCooldownItem?.control?.defaultValue).toBe(60);
+        expect(resumeCooldownItem?.control?.min).toBe(
+            MIN_RESUME_SYNC_COOLDOWN_SECONDS
+        );
+        expect(resumeCooldownItem?.control?.max).toBe(
+            MAX_RESUME_SYNC_COOLDOWN_SECONDS
+        );
+        expect(resumeCooldownItem?.control?.placeholder).toBe("60");
+        expect(resumeCooldownItem?.control?.step).toBe(1);
+        expect(typeof resumeCooldownItem?.control?.disabled).toBe("function");
+        expect(resumeCooldownItem?.control?.disabled?.()).toBe(true);
+        plugin.settings.syncOnResume = true;
+        expect(resumeCooldownItem?.control?.disabled?.()).toBe(false);
+        plugin.settings.syncOnResume = false;
+
+        expect(syncItems[7]).toEqual({
+            control: {
+                defaultValue: false,
+                key: "syncOnReconnect",
+                type: "toggle"
+            },
+            desc: "Run an automatic sync shortly after the device regains network connectivity (disabled by default).",
+            name: "Sync when back online"
+        });
+
+        expect(syncItems[8]).toEqual({
             control: {
                 defaultValue: "keep_both",
                 key: "conflictStrategy",
@@ -1276,5 +1404,135 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(tab.getControlValue("pauseAutoSyncOnLowBattery")).toBe(false);
 
         expect(saveSpy).toHaveBeenCalledTimes(4);
+    });
+
+    it("sanitizes lifecycle trigger settings, enforces numeric bounds, persists via getControlValue/setControlValue, and refreshes DOM state on dependent toggles", async () => {
+        expect(MIN_STARTUP_SYNC_DELAY_SECONDS).toBe(0);
+        expect(MAX_STARTUP_SYNC_DELAY_SECONDS).toBe(300);
+        expect(MIN_RESUME_SYNC_COOLDOWN_SECONDS).toBe(15);
+        expect(MAX_RESUME_SYNC_COOLDOWN_SECONDS).toBe(3600);
+
+        for (const sanitizer of [
+            sanitizeSyncOnStartup,
+            sanitizeSyncOnResume,
+            sanitizeSyncOnReconnect
+        ]) {
+            expect(sanitizer(true)).toBe(true);
+            expect(sanitizer(false)).toBe(false);
+            expect(sanitizer(undefined)).toBe(false);
+            expect(sanitizer(null)).toBe(false);
+            expect(sanitizer("true")).toBe(false);
+            expect(sanitizer(1)).toBe(false);
+            expect(sanitizer({})).toBe(false);
+        }
+
+        expect(sanitizeStartupSyncDelaySeconds(0)).toBe(0);
+        expect(sanitizeStartupSyncDelaySeconds(5)).toBe(5);
+        expect(sanitizeStartupSyncDelaySeconds(12.9)).toBe(12);
+        expect(sanitizeStartupSyncDelaySeconds(300)).toBe(300);
+        expect(sanitizeStartupSyncDelaySeconds(999)).toBe(300);
+        expect(sanitizeStartupSyncDelaySeconds(-0.1)).toBe(5);
+        expect(sanitizeStartupSyncDelaySeconds(-10)).toBe(5);
+        expect(sanitizeStartupSyncDelaySeconds(Number.NaN)).toBe(5);
+        expect(sanitizeStartupSyncDelaySeconds(Number.POSITIVE_INFINITY)).toBe(
+            5
+        );
+        expect(sanitizeStartupSyncDelaySeconds(Number.NEGATIVE_INFINITY)).toBe(
+            5
+        );
+        expect(sanitizeStartupSyncDelaySeconds("10")).toBe(5);
+        expect(sanitizeStartupSyncDelaySeconds(null)).toBe(5);
+        expect(sanitizeStartupSyncDelaySeconds(undefined)).toBe(5);
+
+        expect(sanitizeResumeSyncCooldownSeconds(15)).toBe(15);
+        expect(sanitizeResumeSyncCooldownSeconds(60)).toBe(60);
+        expect(sanitizeResumeSyncCooldownSeconds(125.9)).toBe(125);
+        expect(sanitizeResumeSyncCooldownSeconds(3600)).toBe(3600);
+        expect(sanitizeResumeSyncCooldownSeconds(9999)).toBe(3600);
+        expect(sanitizeResumeSyncCooldownSeconds(14.9)).toBe(60);
+        expect(sanitizeResumeSyncCooldownSeconds(14)).toBe(60);
+        expect(sanitizeResumeSyncCooldownSeconds(0)).toBe(60);
+        expect(sanitizeResumeSyncCooldownSeconds(-5)).toBe(60);
+        expect(sanitizeResumeSyncCooldownSeconds(Number.NaN)).toBe(60);
+        expect(
+            sanitizeResumeSyncCooldownSeconds(Number.POSITIVE_INFINITY)
+        ).toBe(60);
+        expect(
+            sanitizeResumeSyncCooldownSeconds(Number.NEGATIVE_INFINITY)
+        ).toBe(60);
+        expect(sanitizeResumeSyncCooldownSeconds("60")).toBe(60);
+        expect(sanitizeResumeSyncCooldownSeconds(null)).toBe(60);
+        expect(sanitizeResumeSyncCooldownSeconds(undefined)).toBe(60);
+
+        const { app, plugin } = createTestPlugin();
+        const saveSpy = vi
+            .spyOn(plugin, "saveSettings")
+            .mockResolvedValue(undefined);
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+        const refreshSpy = vi.spyOn(tab, "refreshDomState");
+
+        expect(tab.getControlValue("syncOnStartup")).toBe(false);
+        expect(tab.getControlValue("startupSyncDelaySeconds")).toBe(5);
+        expect(tab.getControlValue("syncOnResume")).toBe(false);
+        expect(tab.getControlValue("resumeSyncCooldownSeconds")).toBe(60);
+        expect(tab.getControlValue("syncOnReconnect")).toBe(false);
+
+        await tab.setControlValue("syncOnStartup", true);
+        expect(plugin.settings.syncOnStartup).toBe(true);
+        expect(tab.getControlValue("syncOnStartup")).toBe(true);
+        expect(refreshSpy).toHaveBeenCalledTimes(1);
+
+        await tab.setControlValue("syncOnStartup", "true");
+        expect(plugin.settings.syncOnStartup).toBe(false);
+        expect(tab.getControlValue("syncOnStartup")).toBe(false);
+        expect(refreshSpy).toHaveBeenCalledTimes(2);
+
+        await tab.setControlValue("startupSyncDelaySeconds", "0");
+        expect(plugin.settings.startupSyncDelaySeconds).toBe(0);
+        expect(tab.getControlValue("startupSyncDelaySeconds")).toBe(0);
+        await tab.setControlValue("startupSyncDelaySeconds", "20.8");
+        expect(plugin.settings.startupSyncDelaySeconds).toBe(20);
+        await tab.setControlValue("startupSyncDelaySeconds", "500");
+        expect(plugin.settings.startupSyncDelaySeconds).toBe(300);
+        await tab.setControlValue("startupSyncDelaySeconds", "-1");
+        expect(plugin.settings.startupSyncDelaySeconds).toBe(5);
+        await tab.setControlValue("startupSyncDelaySeconds", "   ");
+        expect(plugin.settings.startupSyncDelaySeconds).toBe(5);
+        await tab.setControlValue("startupSyncDelaySeconds", "abc");
+        expect(plugin.settings.startupSyncDelaySeconds).toBe(5);
+
+        await tab.setControlValue("syncOnResume", true);
+        expect(plugin.settings.syncOnResume).toBe(true);
+        expect(tab.getControlValue("syncOnResume")).toBe(true);
+        expect(refreshSpy).toHaveBeenCalledTimes(3);
+
+        await tab.setControlValue("syncOnResume", 1);
+        expect(plugin.settings.syncOnResume).toBe(false);
+        expect(tab.getControlValue("syncOnResume")).toBe(false);
+        expect(refreshSpy).toHaveBeenCalledTimes(4);
+
+        await tab.setControlValue("resumeSyncCooldownSeconds", "15");
+        expect(plugin.settings.resumeSyncCooldownSeconds).toBe(15);
+        expect(tab.getControlValue("resumeSyncCooldownSeconds")).toBe(15);
+        await tab.setControlValue("resumeSyncCooldownSeconds", "120.7");
+        expect(plugin.settings.resumeSyncCooldownSeconds).toBe(120);
+        await tab.setControlValue("resumeSyncCooldownSeconds", "9999");
+        expect(plugin.settings.resumeSyncCooldownSeconds).toBe(3600);
+        await tab.setControlValue("resumeSyncCooldownSeconds", "10");
+        expect(plugin.settings.resumeSyncCooldownSeconds).toBe(60);
+        await tab.setControlValue("resumeSyncCooldownSeconds", "   ");
+        expect(plugin.settings.resumeSyncCooldownSeconds).toBe(60);
+        await tab.setControlValue("resumeSyncCooldownSeconds", "abc");
+        expect(plugin.settings.resumeSyncCooldownSeconds).toBe(60);
+
+        await tab.setControlValue("syncOnReconnect", true);
+        expect(plugin.settings.syncOnReconnect).toBe(true);
+        expect(tab.getControlValue("syncOnReconnect")).toBe(true);
+        await tab.setControlValue("syncOnReconnect", "yes");
+        expect(plugin.settings.syncOnReconnect).toBe(false);
+        expect(tab.getControlValue("syncOnReconnect")).toBe(false);
+
+        expect(refreshSpy).toHaveBeenCalledTimes(4);
+        expect(saveSpy).toHaveBeenCalledTimes(18);
     });
 });

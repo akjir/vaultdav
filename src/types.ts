@@ -301,9 +301,14 @@ export interface VaultDavSettings {
     pauseAutoSyncOnLowBattery: boolean;
     realtimeDebounceSeconds: number;
     remoteBaseDir: string;
+    resumeSyncCooldownSeconds: number;
+    startupSyncDelaySeconds: number;
     syncInterval: number;
     syncLogRetentionDays: number;
     syncOnlyOnWifi: boolean;
+    syncOnReconnect: boolean;
+    syncOnResume: boolean;
+    syncOnStartup: boolean;
     url: string;
     username: string;
 }
