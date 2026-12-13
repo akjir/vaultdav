@@ -22,6 +22,7 @@ import {
     sanitizeIgnorePatterns,
     sanitizeMassDeleteFileThreshold,
     sanitizeMassDeletePercentThreshold,
+    sanitizeMaxFileSizeMB,
     sanitizePauseAutoSyncOnLowBattery,
     sanitizeRealtimeDebounceSeconds,
     sanitizeRemoteBaseDir,
@@ -525,6 +526,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             massDeletePercentThreshold: sanitizeMassDeletePercentThreshold(
                 this.settings.massDeletePercentThreshold
             ),
+            maxFileSizeMB: sanitizeMaxFileSizeMB(this.settings.maxFileSizeMB),
             remoteBaseDir: fallbackBaseDir
         };
     }
@@ -684,6 +686,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             sanitizeMassDeletePercentThreshold(
                 record.massDeletePercentThreshold
             );
+        const maxFileSizeMB: number = sanitizeMaxFileSizeMB(
+            record.maxFileSizeMB
+        );
         const pauseAutoSyncOnLowBattery: boolean =
             sanitizePauseAutoSyncOnLowBattery(
                 record.pauseAutoSyncOnLowBattery
@@ -762,6 +767,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             ignorePatterns,
             massDeleteFileThreshold,
             massDeletePercentThreshold,
+            maxFileSizeMB,
             pauseAutoSyncOnLowBattery,
             realtimeDebounceSeconds,
             remoteBaseDir,
@@ -1034,6 +1040,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             massDeletePercentThreshold: sanitizeMassDeletePercentThreshold(
                 this.settings.massDeletePercentThreshold
             ),
+            maxFileSizeMB: sanitizeMaxFileSizeMB(this.settings.maxFileSizeMB),
             pauseAutoSyncOnLowBattery: sanitizePauseAutoSyncOnLowBattery(
                 this.settings.pauseAutoSyncOnLowBattery
             ),

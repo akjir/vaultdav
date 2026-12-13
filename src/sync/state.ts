@@ -17,6 +17,7 @@ export const MAX_SYNCS_SINCE_FULL_WALK: number = 1000;
 
 const CURRENT_STATE_VERSION: number = 1;
 const IGNORE_RULES_SIGNATURE_REGEX: RegExp = /^[a-z0-9:_-]{1,64}$/;
+const MAX_USER_FILE_SIZE_MB: number = 1024;
 const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
 
 function cloneRecord(record: SyncStateRecord): SyncStateRecord {
@@ -140,6 +141,19 @@ function sanitizeRemoteTarget(value: unknown): string {
     }
 }
 
+function sanitizeStateMaxFileSizeMB(value: unknown): number {
+    if (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        Number.isSafeInteger(value) &&
+        value >= 1 &&
+        value <= MAX_USER_FILE_SIZE_MB
+    ) {
+        return value;
+    }
+    return 0;
+}
+
 function sanitizeSyncsSinceFullWalk(value: unknown): number | undefined {
     if (
         typeof value !== "number" ||
@@ -159,6 +173,7 @@ export class SyncStateStore {
     private ignoreRulesSignature: string = "";
     private isParentDirEnsured: boolean = false;
     private lowerKeyMap: Map<string, string> = new Map<string, string>();
+    private maxFileSizeMB: number = 0;
     private records: Map<string, SyncStateRecord> = new Map<
         string,
         SyncStateRecord
@@ -189,6 +204,7 @@ export class SyncStateStore {
         this.records.clear();
         this.lowerKeyMap.clear();
         this.ignoreRulesSignature = "";
+        this.maxFileSizeMB = 0;
         this.remoteTarget = "";
         this.syncsSinceFullWalk = undefined;
         await this.save();
@@ -223,6 +239,10 @@ export class SyncStateStore {
 
     public getIgnoreRulesSignature(): string {
         return this.ignoreRulesSignature;
+    }
+
+    public getMaxFileSizeMB(): number {
+        return this.maxFileSizeMB;
     }
 
     public getRecord(path: string): SyncStateRecord | undefined {
@@ -300,6 +320,8 @@ export class SyncStateStore {
             ) {
                 const validatedIgnoreRulesSignature: string =
                     sanitizeIgnoreRulesSignature(parsed.ignoreRulesSignature);
+                const validatedMaxFileSizeMB: number =
+                    sanitizeStateMaxFileSizeMB(parsed.maxFileSizeMB);
                 const validatedTarget: string = sanitizeRemoteTarget(
                     parsed.remoteTarget
                 );
@@ -312,6 +334,7 @@ export class SyncStateStore {
                 this.records = parsedState.records;
                 this.lowerKeyMap = parsedState.lowerKeyMap;
                 this.ignoreRulesSignature = validatedIgnoreRulesSignature;
+                this.maxFileSizeMB = validatedMaxFileSizeMB;
                 this.remoteTarget = validatedTarget;
                 this.syncsSinceFullWalk = validatedSyncsSinceFullWalk;
                 const result: SyncStateData = {
@@ -320,6 +343,9 @@ export class SyncStateStore {
                 };
                 if (this.ignoreRulesSignature !== "") {
                     result.ignoreRulesSignature = this.ignoreRulesSignature;
+                }
+                if (this.maxFileSizeMB > 0) {
+                    result.maxFileSizeMB = this.maxFileSizeMB;
                 }
                 if (this.remoteTarget !== "") {
                     result.remoteTarget = this.remoteTarget;
@@ -367,6 +393,7 @@ export class SyncStateStore {
         this.records.clear();
         this.lowerKeyMap.clear();
         this.ignoreRulesSignature = "";
+        this.maxFileSizeMB = 0;
         this.remoteTarget = sanitizeRemoteTarget(target);
         this.syncsSinceFullWalk = undefined;
     }
@@ -375,6 +402,7 @@ export class SyncStateStore {
         this.records.clear();
         this.lowerKeyMap.clear();
         this.ignoreRulesSignature = "";
+        this.maxFileSizeMB = 0;
         this.remoteTarget = "";
         this.syncsSinceFullWalk = undefined;
         return {
@@ -392,6 +420,9 @@ export class SyncStateStore {
             };
             if (this.ignoreRulesSignature !== "") {
                 payload.ignoreRulesSignature = this.ignoreRulesSignature;
+            }
+            if (this.maxFileSizeMB > 0) {
+                payload.maxFileSizeMB = this.maxFileSizeMB;
             }
             if (this.remoteTarget !== "") {
                 payload.remoteTarget = this.remoteTarget;
@@ -413,6 +444,10 @@ export class SyncStateStore {
 
     public setIgnoreRulesSignature(signature: string): void {
         this.ignoreRulesSignature = sanitizeIgnoreRulesSignature(signature);
+    }
+
+    public setMaxFileSizeMB(maxFileSizeMB: number): void {
+        this.maxFileSizeMB = sanitizeStateMaxFileSizeMB(maxFileSizeMB);
     }
 
     public setRemoteTarget(target: string): void {

@@ -167,6 +167,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
@@ -6199,5 +6200,111 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         ).resolves.toBeUndefined();
         expect(() => mobileSetup.plugin.onunload()).not.toThrow();
         expect(mobileSetup.plugin.isAutoSyncPausedState()).toBe(false);
+    });
+
+    it("loads, sanitizes, persists, and resolves maxFileSizeMB across loadSettings(), saveSettings(), triggerSync(), and triggerTargetedSync()", async () => {
+        const { plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        const saveDataSpy = vi
+            .spyOn(plugin, "saveData")
+            .mockResolvedValue(undefined);
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            maxFileSizeMB: 25.9
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.maxFileSizeMB).toBe(25);
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            maxFileSizeMB: 5000
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.maxFileSizeMB).toBe(1024);
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            maxFileSizeMB: -10
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.maxFileSizeMB).toBe(0);
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            maxFileSizeMB: Number.NaN
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.maxFileSizeMB).toBe(0);
+
+        plugin.settings.maxFileSizeMB = 2048;
+        await plugin.saveSettings();
+        expect(saveDataSpy).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                maxFileSizeMB: 1024
+            })
+        );
+
+        plugin.settings.maxFileSizeMB = -5;
+        await plugin.saveSettings();
+        expect(saveDataSpy).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+                maxFileSizeMB: 0
+            })
+        );
+
+        // Mutated in-memory settings must be sanitized by getResolvedSettings() before passing to SyncEngine
+        plugin.settings = createConfiguredSettings({
+            enableRealtimeSync: true,
+            maxFileSizeMB: 2500
+        });
+        const observedLimits: number[] = [];
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockImplementation(async function (this: SyncEngine): Promise<SyncResult> {
+                const engineSettings: VaultDavSettings = (
+                    this as unknown as { settings: VaultDavSettings }
+                ).settings;
+                observedLimits.push(engineSettings.maxFileSizeMB);
+                return {
+                    conflictsResolved: 0,
+                    deletedLocal: 0,
+                    deletedRemote: 0,
+                    downloaded: 0,
+                    errors: [],
+                    events: [],
+                    summary: createEmptyRunSummary(),
+                    timestamp: Date.now(),
+                    uploaded: 0
+                };
+            });
+        const targetedSpy = vi
+            .spyOn(SyncEngine.prototype, "runTargetedSync")
+            .mockImplementation(async function (this: SyncEngine): Promise<SyncResult> {
+                const engineSettings: VaultDavSettings = (
+                    this as unknown as { settings: VaultDavSettings }
+                ).settings;
+                observedLimits.push(engineSettings.maxFileSizeMB);
+                return {
+                    conflictsResolved: 0,
+                    deletedLocal: 0,
+                    deletedRemote: 0,
+                    downloaded: 0,
+                    errors: [],
+                    events: [],
+                    summary: createEmptyRunSummary(),
+                    timestamp: Date.now(),
+                    uploaded: 0
+                };
+            });
+
+        await plugin.triggerSync("manual");
+        plugin.settings.maxFileSizeMB = -4;
+        await plugin.triggerTargetedSync([
+            { isDirectory: false, path: "Notes/a.md", timestamp: 1000, type: "modify" }
+        ]);
+        plugin.settings.maxFileSizeMB = 15.8;
+        await plugin.triggerSync("manual");
+
+        expect(runSyncSpy).toHaveBeenCalledTimes(2);
+        expect(targetedSpy).toHaveBeenCalledTimes(1);
+        expect(observedLimits).toEqual([1024, 0, 15]);
+        plugin.onunload();
     });
 });

@@ -22,6 +22,7 @@ import {
     MAX_STARTUP_SYNC_DELAY_SECONDS,
     MAX_SYNC_INTERVAL_MINUTES,
     MAX_SYNC_LOG_RETENTION_DAYS,
+    MAX_USER_FILE_SIZE_MB,
     MIN_REALTIME_DEBOUNCE_SECONDS,
     MIN_RESUME_SYNC_COOLDOWN_SECONDS,
     MIN_STARTUP_SYNC_DELAY_SECONDS,
@@ -33,6 +34,7 @@ import {
     sanitizeIgnorePatterns,
     sanitizeMassDeleteFileThreshold,
     sanitizeMassDeletePercentThreshold,
+    sanitizeMaxFileSizeMB,
     sanitizePauseAutoSyncOnLowBattery,
     sanitizeRealtimeDebounceSeconds,
     sanitizeResumeSyncCooldownSeconds,
@@ -150,6 +152,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             "ignorePatterns",
             "massDeleteFileThreshold",
             "massDeletePercentThreshold",
+            "maxFileSizeMB",
             "pauseAutoSyncOnLowBattery",
             "realtimeDebounceSeconds",
             "remoteBaseDir",
@@ -173,6 +176,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
@@ -245,6 +249,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                     "Chunk size",
                     "Sync log retention",
                     "Ignore patterns",
+                    "Maximum file size",
                     "Mass deletion file threshold",
                     "Mass deletion percentage threshold"
                 ],
@@ -575,6 +580,19 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         });
         expect(advancedItems[4]).toEqual({
             control: {
+                defaultValue: 0,
+                key: "maxFileSizeMB",
+                max: MAX_USER_FILE_SIZE_MB,
+                min: 0,
+                placeholder: "0",
+                step: 1,
+                type: "number"
+            },
+            desc: "Skip syncing files larger than this size in MB on this device (0 for no limit).",
+            name: "Maximum file size"
+        });
+        expect(advancedItems[5]).toEqual({
+            control: {
                 defaultValue: 50,
                 key: "massDeleteFileThreshold",
                 max: MAX_MASS_DELETE_FILE_THRESHOLD,
@@ -586,7 +604,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             desc: "Warn before deleting at least this many files in a single sync (0 to disable).",
             name: "Mass deletion file threshold"
         });
-        expect(advancedItems[5]).toEqual({
+        expect(advancedItems[6]).toEqual({
             control: {
                 defaultValue: 10,
                 key: "massDeletePercentThreshold",
@@ -1534,5 +1552,59 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
 
         expect(refreshSpy).toHaveBeenCalledTimes(4);
         expect(saveSpy).toHaveBeenCalledTimes(18);
+    });
+
+    it("sanitizes maxFileSizeMB across bounds and persists via getControlValue/setControlValue", async () => {
+        expect(MAX_USER_FILE_SIZE_MB).toBe(1024);
+
+        expect(sanitizeMaxFileSizeMB(0)).toBe(0);
+        expect(sanitizeMaxFileSizeMB(1)).toBe(1);
+        expect(sanitizeMaxFileSizeMB(25)).toBe(25);
+        expect(sanitizeMaxFileSizeMB(25.9)).toBe(25);
+        expect(sanitizeMaxFileSizeMB(0.9)).toBe(0);
+        expect(sanitizeMaxFileSizeMB(1024)).toBe(1024);
+        expect(sanitizeMaxFileSizeMB(2000)).toBe(1024);
+        expect(sanitizeMaxFileSizeMB(-1)).toBe(0);
+        expect(sanitizeMaxFileSizeMB(Number.NaN)).toBe(0);
+        expect(sanitizeMaxFileSizeMB(Number.POSITIVE_INFINITY)).toBe(0);
+        expect(sanitizeMaxFileSizeMB(Number.NEGATIVE_INFINITY)).toBe(0);
+        expect(sanitizeMaxFileSizeMB("25")).toBe(0);
+        expect(sanitizeMaxFileSizeMB(null)).toBe(0);
+        expect(sanitizeMaxFileSizeMB(undefined)).toBe(0);
+
+        const { app, plugin } = createTestPlugin();
+        const saveSpy = vi
+            .spyOn(plugin, "saveSettings")
+            .mockResolvedValue(undefined);
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+
+        expect(tab.getControlValue("maxFileSizeMB")).toBe(0);
+
+        await tab.setControlValue("maxFileSizeMB", "50");
+        expect(plugin.settings.maxFileSizeMB).toBe(50);
+        expect(tab.getControlValue("maxFileSizeMB")).toBe(50);
+
+        await tab.setControlValue("maxFileSizeMB", "25.9");
+        expect(plugin.settings.maxFileSizeMB).toBe(25);
+        expect(tab.getControlValue("maxFileSizeMB")).toBe(25);
+
+        await tab.setControlValue("maxFileSizeMB", 2000);
+        expect(plugin.settings.maxFileSizeMB).toBe(1024);
+        expect(tab.getControlValue("maxFileSizeMB")).toBe(1024);
+
+        await tab.setControlValue("maxFileSizeMB", "0");
+        expect(plugin.settings.maxFileSizeMB).toBe(0);
+        expect(tab.getControlValue("maxFileSizeMB")).toBe(0);
+
+        await tab.setControlValue("maxFileSizeMB", "-5");
+        expect(plugin.settings.maxFileSizeMB).toBe(0);
+
+        await tab.setControlValue("maxFileSizeMB", "   ");
+        expect(plugin.settings.maxFileSizeMB).toBe(0);
+
+        await tab.setControlValue("maxFileSizeMB", "abc");
+        expect(plugin.settings.maxFileSizeMB).toBe(0);
+
+        expect(saveSpy).toHaveBeenCalledTimes(7);
     });
 });

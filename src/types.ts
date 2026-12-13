@@ -273,6 +273,7 @@ export type SyncRunTrigger = "auto" | "manual";
 
 export interface SyncStateData {
     ignoreRulesSignature?: string;
+    maxFileSizeMB?: number;
     records: Record<string, SyncStateRecord>;
     remoteTarget?: string;
     syncsSinceFullWalk?: number;
@@ -298,6 +299,7 @@ export interface VaultDavSettings {
     ignorePatterns: string;
     massDeleteFileThreshold: number;
     massDeletePercentThreshold: number;
+    maxFileSizeMB: number;
     pauseAutoSyncOnLowBattery: boolean;
     realtimeDebounceSeconds: number;
     remoteBaseDir: string;

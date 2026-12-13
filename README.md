@@ -43,6 +43,7 @@ Bidirectional Nextcloud WebDAV sync for Obsidian on Desktop, Android, and iOS. R
 | Chunk size | Chunk size in MB (`1` to `512`, default `10`) for chunked uploads and parallel range downloads. |
 | Sync log retention | Days to keep local sync history (`1` to `365`, default `30`). |
 | Ignore patterns | Newline-separated glob patterns or folder paths to exclude from synchronization on this device (for example, `assets/**` or `*.pdf`). |
+| Maximum file size | Skip syncing files larger than this size in MB on this device (`0` to `1024`, default `0` for no limit). |
 | Mass deletion file threshold | Warn before deleting at least this many files in a single sync (`0` to `10000`, default `50`; `0` disables). |
 | Mass deletion percentage threshold | Warn before deleting at least this percentage of tracked files in a single sync (`0` to `100`, default `10`; `0` disables). |
 | Pause auto-sync on cellular or metered networks | Skip automatic background and real-time sync when connected to a cellular, metered, or data-saver network (disabled by default). |
@@ -62,6 +63,7 @@ On desktop, the status bar displays live vault discovery and transfer progress, 
 
 - Syncs vault content only (notes, attachments, and regular folders). Excludes `<config-dir>`, all hidden dot-files and dot-folders (for example `.trash/`, `.git/`, `.svn/`, `.DS_Store`, `.vaultdavignore`), `node_modules/`, `Thumbs.db`, and `desktop.ini`.
 - Supports device-local selective sync rules via **Ignore patterns** in settings and an optional vault-root `.vaultdavignore` file (`#` comments, `*`, `?`, `**`, and root-anchored paths containing `/`; `!` matches literally). `.vaultdavignore` is not synced across devices. Adding an ignore rule stops syncing matched paths without deleting existing local or remote copies, and editing rules automatically triggers a full remote scan to rediscover newly un-ignored remote files.
+- Supports a device-local **Maximum file size** limit (`0` to `1024` MB; `0` disables) that skips oversized files non-destructively across full and real-time synchronization without deleting existing local or remote copies, records bounded warnings in the sync log, and automatically triggers a full remote scan when the limit changes.
 - Tracks modification times and ETags locally to sync additions, edits, and deletions. Changing the server, username, or remote base directory resets local sync state automatically so existing files are not deleted.
 - Removes locally deleted vault items using Obsidian's configured deletion preference via `FileManager` (system trash, `.trash`, or permanent delete) for indexed items, falling back to adapter trash or removal when an item is unindexed.
 - Records bounded, sanitized warnings in the sync log when local or remote files or folders are skipped because of invalid cross-platform path names (such as colons, trailing dots, leading or trailing segment spaces, forbidden names, or control characters) or exceeding the 64-level folder depth limit, while keeping excluded paths silent.

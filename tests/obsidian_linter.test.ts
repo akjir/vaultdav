@@ -927,6 +927,10 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain(
             "Newline-separated glob patterns or folder paths to exclude from synchronization (for example, assets/** or *.pdf)."
         );
+        expect(extractedLiterals).toContain("Maximum file size");
+        expect(extractedLiterals).toContain(
+            "Skip syncing files larger than this size in MB on this device (0 for no limit)."
+        );
         expect(extractedLiterals).toContain("Mass deletion file threshold");
         expect(extractedLiterals).toContain(
             "Warn before deleting at least this many files in a single sync (0 to disable)."

@@ -52,15 +52,19 @@ interface TargetedSyncContext {
     customMatchers: ReadonlyArray<CompiledIgnoreRule>;
     ensuredRemoteDirPromisesLower: Map<string, Promise<void>>;
     fallbackDeleteDirs: Set<string>;
+    maxFileSizeBytes: number;
     movedDirPrefixes: MovedDirPrefix[];
     now: number;
+    oversizedTracker: SkippedPathWarningTracker;
     plannedFileDeletePathsLower: Set<string>;
+    protectedDeleteDirsLower: Set<string>;
     remoteDirCasingByLower: Map<string, string>;
     result: SyncResult;
     signal?: AbortSignal;
     taintedDirsLower: Set<string>;
     totalFiles: number;
     totalTrackedFiles: number;
+    warnedOversizedPathsLower: Set<string>;
 }
 
 interface WalkStatCandidate {
@@ -91,6 +95,9 @@ const MAX_MASS_DELETE_PERCENT_THRESHOLD: number = 100;
 const MAX_SAFE_PERCENT_TRACKED_FILES: number = Math.floor(
     Number.MAX_SAFE_INTEGER / MAX_MASS_DELETE_PERCENT_THRESHOLD
 );
+const MAX_USER_FILE_SIZE_MB: number = 1024;
+const OVERSIZED_FILE_WARNING_MESSAGE: string =
+    "Skipped file exceeding maximum file size limit.";
 const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: number = 5 * 1024 * 1024;
 const STATE_CHECKPOINT_INTERVAL: number = 25;
 const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
@@ -115,6 +122,21 @@ function addGraphEdge(
     edgeKeys.add(key);
     dependents[from]?.push(to);
     inDegree[to] = (inDegree[to] ?? 0) + 1;
+}
+
+function addProtectedAndTaintedAncestors(
+    targetPath: string,
+    ctx: TargetedSyncContext
+): void {
+    const normalizedTarget: string = util.normalizeVaultPath(targetPath);
+    if (normalizedTarget === "") {
+        return;
+    }
+    for (const ancestor of util.getFolderLevels(normalizedTarget, false)) {
+        const lowerAncestor: string = ancestor.toLowerCase();
+        ctx.protectedDeleteDirsLower.add(lowerAncestor);
+        ctx.taintedDirsLower.add(lowerAncestor);
+    }
 }
 
 function addSafeNonNegativeInt(current: number, delta: number): number {
@@ -144,6 +166,22 @@ function addTaintedDirectoryChain(
     for (const level of util.getFolderLevels(normalizedTarget, includeSelf)) {
         taintedDirsLower.add(level.toLowerCase());
     }
+}
+
+function appendOversizedSummaryWarning(
+    tracker: SkippedPathWarningTracker,
+    warnings: SyncLogEvent[]
+): boolean {
+    if (tracker.omitted <= 0) {
+        return false;
+    }
+    const summaryMsg: string = `Skipped ${tracker.omitted} additional file(s) exceeding maximum file size limit.`;
+    log.warn(summaryMsg);
+    warnings.push({
+        kind: "warning",
+        message: summaryMsg
+    });
+    return true;
 }
 
 function buildEventTargetIndex(
@@ -203,10 +241,15 @@ export function buildSyncPlan(
     stateRecords: Readonly<Record<string, SyncStateRecord>>,
     timestamp: number = Date.now(),
     configDir: string = "",
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    maxFileSizeBytes: number = 0
 ): SyncPlan {
     const safeTimestamp: number =
         Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0;
+    const effectiveMaxFileSizeBytes: number =
+        Number.isFinite(maxFileSizeBytes) && maxFileSizeBytes > 0
+            ? Math.floor(maxFileSizeBytes)
+            : 0;
     const canonicalPathByLower: Map<string, string> = new Map<string, string>();
     const localLowerMap: Map<string, string> = new Map<string, string>();
     const remoteLowerMap: Map<string, string> = new Map<string, string>();
@@ -333,6 +376,10 @@ export function buildSyncPlan(
     );
 
     const keptFolders: Set<string> = new Set<string>();
+    const sizeProtectedLocalDirs: Set<string> = new Set<string>();
+    const sizeProtectedRemoteDirs: Set<string> = new Set<string>();
+    const oversizedTracker: SkippedPathWarningTracker =
+        util.createSkippedPathWarningTracker();
     const typeConflictPaths: Set<string> = new Set<string>();
     const typeConflictLower: Set<string> = new Set<string>();
     for (const candidatePath of allPathsSet) {
@@ -374,6 +421,18 @@ export function buildSyncPlan(
             const canonicalParent: string =
                 canonicalPathByLower.get(parent.toLowerCase()) ?? parent;
             keptFolders.add(canonicalParent);
+        }
+    };
+    const markSizeProtectedAncestors = (
+        targetPath: string,
+        protectedDirs: Set<string>
+    ): void => {
+        let parent: string = getNormalizedParentPath(targetPath);
+        while (parent !== "") {
+            const canonicalParent: string =
+                canonicalPathByLower.get(parent.toLowerCase()) ?? parent;
+            protectedDirs.add(canonicalParent);
+            parent = getNormalizedParentPath(canonicalParent);
         }
     };
 
@@ -462,7 +521,9 @@ export function buildSyncPlan(
                 markParentKept(path);
                 actions.push({ depth, isDirectory: true, path, type: "noop" });
             } else if (local !== undefined && remote === undefined) {
-                if (state === undefined || !state.isDirectory) {
+                if (sizeProtectedLocalDirs.has(path)) {
+                    actions.push({ depth, isDirectory: true, path, type: "noop" });
+                } else if (state === undefined || !state.isDirectory) {
                     markParentKept(path);
                     actions.push({
                         depth,
@@ -479,7 +540,9 @@ export function buildSyncPlan(
                     });
                 }
             } else if (local === undefined && remote !== undefined) {
-                if (state === undefined || !state.isDirectory) {
+                if (sizeProtectedRemoteDirs.has(path)) {
+                    actions.push({ depth, isDirectory: true, path, type: "noop" });
+                } else if (state === undefined || !state.isDirectory) {
                     markParentKept(path);
                     actions.push({
                         depth,
@@ -515,6 +578,35 @@ export function buildSyncPlan(
                     type: "prune_state"
                 });
             }
+            continue;
+        }
+
+        const oversizedSize: number | null = getOversizedFileSize(
+            local,
+            remote,
+            effectiveMaxFileSizeBytes
+        );
+        if (oversizedSize !== null) {
+            if (state !== undefined) {
+                actions.push({
+                    depth,
+                    isDirectory: false,
+                    path,
+                    type: "prune_state"
+                });
+            }
+            if (local !== undefined) {
+                markSizeProtectedAncestors(path, sizeProtectedLocalDirs);
+            }
+            if (remote !== undefined) {
+                markSizeProtectedAncestors(path, sizeProtectedRemoteDirs);
+            }
+            recordOversizedFileWarning(
+                path,
+                oversizedSize,
+                oversizedTracker,
+                warnings
+            );
             continue;
         }
 
@@ -595,6 +687,8 @@ export function buildSyncPlan(
         }
     }
 
+    appendOversizedSummaryWarning(oversizedTracker, warnings);
+
     return {
         actions,
         timestamp: safeTimestamp,
@@ -660,11 +754,19 @@ function countNormalizedPathDepth(normalizedPath: string): number {
 function countTrackedFiles(
     records: Readonly<Record<string, SyncStateRecord>>,
     configDir: string = "",
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    maxFileSizeBytes: number = 0
 ): number {
+    const effectiveMaxFileSizeBytes: number =
+        Number.isFinite(maxFileSizeBytes) && maxFileSizeBytes > 0
+            ? Math.floor(maxFileSizeBytes)
+            : 0;
     let count: number = 0;
     for (const record of Object.values(records)) {
         if (typeof record !== "object" || record === null || record.isDirectory) {
+            continue;
+        }
+        if (exceedsMaxFileSize(record.size, effectiveMaxFileSizeBytes)) {
             continue;
         }
         const normalizedPath: string = util.normalizeVaultPath(record.path);
@@ -885,6 +987,14 @@ function exceedsMassDeletionThresholds(
     return exceedsFileThreshold || exceedsPercentThreshold;
 }
 
+function exceedsMaxFileSize(size: number, maxFileSizeBytes: number): boolean {
+    return (
+        maxFileSizeBytes > 0 &&
+        Number.isFinite(size) &&
+        size > maxFileSizeBytes
+    );
+}
+
 function extractDescendantSuffix(
     path: string,
     ancestorPathLower: string,
@@ -910,6 +1020,29 @@ function getNormalizedParentPath(normalizedPath: string): string {
     }
     const lastSlash: number = normalizedPath.lastIndexOf("/");
     return lastSlash === -1 ? "" : normalizedPath.slice(0, lastSlash);
+}
+
+function getOversizedFileSize(
+    local: LocalItem | undefined,
+    remote: RemoteItem | undefined,
+    maxFileSizeBytes: number
+): number | null {
+    if (maxFileSizeBytes <= 0) {
+        return null;
+    }
+    const localOversized: boolean =
+        local !== undefined && exceedsMaxFileSize(local.size, maxFileSizeBytes);
+    const remoteOversized: boolean =
+        remote !== undefined &&
+        exceedsMaxFileSize(remote.size, maxFileSizeBytes);
+    if (!localOversized && !remoteOversized) {
+        return null;
+    }
+    const localSize: number =
+        local !== undefined && Number.isFinite(local.size) ? local.size : 0;
+    const remoteSize: number =
+        remote !== undefined && Number.isFinite(remote.size) ? remote.size : 0;
+    return Math.max(localSize, remoteSize);
 }
 
 function hasCaseInsensitivePath(
@@ -1017,6 +1150,10 @@ export function isMetadataEqual(local: LocalItem, remote: RemoteItem): boolean {
         util.toSecondPrecision(local.mtime) ===
             util.toSecondPrecision(remote.mtime)
     );
+}
+
+function isOversizedFileSkipError(err: unknown): err is OversizedFileSkipError {
+    return err instanceof OversizedFileSkipError;
 }
 
 export function isRemoteModified(remote: RemoteItem, state: SyncStateRecord): boolean {
@@ -1247,6 +1384,32 @@ function partitionPhase2FileWaves(
     return waves;
 }
 
+function recordOversizedFileWarning(
+    path: string,
+    size: number,
+    tracker: SkippedPathWarningTracker,
+    warnings: SyncLogEvent[]
+): boolean {
+    if (tracker.emitted >= tracker.maxWarnings) {
+        tracker.omitted += 1;
+        return false;
+    }
+    const safeSize: number =
+        Number.isFinite(size) && size > 0 ? Math.floor(size) : 0;
+    tracker.emitted += 1;
+    log.warn(
+        `Skipped oversized file (${util.formatByteSize(safeSize)}): ${redactSensitiveText(path)}`
+    );
+    warnings.push({
+        isDirectory: false,
+        kind: "warning",
+        message: OVERSIZED_FILE_WARNING_MESSAGE,
+        path,
+        size: safeSize
+    });
+    return true;
+}
+
 function resolveCanonicalPath(
     normalizedPath: string,
     canonicalPathByLower: Map<string, string>
@@ -1347,6 +1510,17 @@ function resolveLocalWritePath(
     return normalizedPath;
 }
 
+function resolveMaxFileSizeBytes(maxFileSizeMB: unknown): number {
+    return resolveMaxFileSizeMB(maxFileSizeMB) * BYTES_PER_MB;
+}
+
+function resolveMaxFileSizeMB(value: unknown): number {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
+        return Math.min(MAX_USER_FILE_SIZE_MB, Math.floor(value));
+    }
+    return 0;
+}
+
 function resolveMaxWalkItems(rawLimit?: number): number {
     if (
         rawLimit !== undefined &&
@@ -1397,6 +1571,22 @@ function resolveRemotePathCasing(
     return normalizedPath;
 }
 
+class OversizedFileSkipError extends Error {
+    public readonly filePath: string;
+    public readonly fileSize: number;
+
+    public constructor(filePath: string, fileSize: number) {
+        super(OVERSIZED_FILE_WARNING_MESSAGE);
+        this.name = "OversizedFileSkipError";
+        this.filePath = filePath;
+        this.fileSize =
+            Number.isFinite(fileSize) && fileSize > 0
+                ? Math.floor(fileSize)
+                : 0;
+        Object.setPrototypeOf(this, new.target.prototype);
+    }
+}
+
 export class SyncEngine {
     private readonly client: WebDavClient;
     private readonly configDir: string;
@@ -1445,9 +1635,17 @@ export class SyncEngine {
         this.fileManager = fileManager;
     }
 
+    private assertWithinMaxFileSize(path: string, size: number): void {
+        const maxFileSizeBytes: number = this.getMaxFileSizeBytes();
+        if (exceedsMaxFileSize(size, maxFileSizeBytes)) {
+            throw new OversizedFileSkipError(path, size);
+        }
+    }
+
     private buildTargetedDeletePlan(
         phase3FileDeletes: ReadonlyArray<QueuedVaultEvent>,
-        timestamp: number
+        timestamp: number,
+        maxFileSizeBytes: number = 0
     ): SyncPlan {
         const seenLower: Set<string> = new Set<string>();
         const actions: SyncAction[] = [];
@@ -1462,7 +1660,11 @@ export class SyncEngine {
             }
             const record: SyncStateRecord | undefined =
                 this.stateStore.getRecord(normalizedPath);
-            if (record === undefined || record.isDirectory) {
+            if (
+                record === undefined ||
+                record.isDirectory ||
+                exceedsMaxFileSize(record.size, maxFileSizeBytes)
+            ) {
                 continue;
             }
             seenLower.add(lowerPath);
@@ -1625,6 +1827,7 @@ export class SyncEngine {
         signal?: AbortSignal
     ): Promise<DownloadedFile> {
         util.throwIfAborted(signal);
+        this.assertWithinMaxFileSize(progressLabelPath, remoteSize);
         if (
             Number.isFinite(remoteSize) &&
             remoteSize > MAX_CHUNKED_FILE_SIZE_BYTES
@@ -1658,6 +1861,10 @@ export class SyncEngine {
                     remoteEtag,
                     signal
                 );
+            this.assertWithinMaxFileSize(
+                progressLabelPath,
+                chunkedBuffer.byteLength
+            );
             if (chunkedBuffer.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
                 throw new Error(
                     `Download refused on oversized file (${chunkedBuffer.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${progressLabelPath}`
@@ -1693,6 +1900,10 @@ export class SyncEngine {
                       etag: "",
                       mtime: 0
                   };
+        this.assertWithinMaxFileSize(
+            progressLabelPath,
+            downloaded.content.byteLength
+        );
         if (downloaded.content.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
             throw new Error(
                 `Download refused on oversized file (${downloaded.content.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${progressLabelPath}`
@@ -1852,6 +2063,18 @@ export class SyncEngine {
             );
         }
 
+        const conflictOversizedSize: number | null = getOversizedFileSize(
+            local,
+            remote,
+            this.getMaxFileSizeBytes()
+        );
+        if (conflictOversizedSize !== null) {
+            throw new OversizedFileSkipError(
+                normalizedPath,
+                conflictOversizedSize
+            );
+        }
+
         if (this.settings.conflictStrategy === "newest_wins") {
             if (
                 util.toSecondPrecision(local.mtime) >=
@@ -1924,6 +2147,7 @@ export class SyncEngine {
                         `Conflict resolution refused on directory path: ${normalizedPath}`
                     );
                 }
+                this.assertWithinMaxFileSize(normalizedPath, preReadStat.size);
                 if (
                     Number.isFinite(preReadStat.size) &&
                     preReadStat.size > MAX_CHUNKED_FILE_SIZE_BYTES
@@ -1965,6 +2189,15 @@ export class SyncEngine {
             throw localResult.reason;
         }
         if (remoteResult.status === "rejected") {
+            if (isOversizedFileSkipError(remoteResult.reason)) {
+                throw new OversizedFileSkipError(
+                    normalizedPath,
+                    Math.max(
+                        localResult.value.byteLength,
+                        remoteResult.reason.fileSize
+                    )
+                );
+            }
             throw remoteResult.reason;
         }
         const localBuffer: ArrayBuffer = localResult.value;
@@ -1980,6 +2213,17 @@ export class SyncEngine {
             downloadedRemote.mtime > 0
                 ? downloadedRemote.mtime
                 : util.toSecondPrecision(remote.mtime);
+
+        const conflictMaxFileSizeBytes: number = this.getMaxFileSizeBytes();
+        if (
+            exceedsMaxFileSize(localBuffer.byteLength, conflictMaxFileSizeBytes) ||
+            exceedsMaxFileSize(remoteBuffer.byteLength, conflictMaxFileSizeBytes)
+        ) {
+            throw new OversizedFileSkipError(
+                normalizedPath,
+                Math.max(localBuffer.byteLength, remoteBuffer.byteLength)
+            );
+        }
 
         if (
             localBuffer.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES ||
@@ -2203,6 +2447,7 @@ export class SyncEngine {
                 : normalizedPath;
         const remoteSize: number =
             remote !== undefined && Number.isFinite(remote.size) ? remote.size : 0;
+        this.assertWithinMaxFileSize(normalizedPath, remoteSize);
         const downloaded: DownloadedFile = await this.downloadContent(
             remoteDownloadPath,
             normalizedPath,
@@ -2214,6 +2459,7 @@ export class SyncEngine {
         );
         util.throwIfAborted(signal);
         const content: ArrayBuffer = downloaded.content;
+        this.assertWithinMaxFileSize(normalizedPath, content.byteLength);
         const localWritePath: string = resolveLocalWritePath(
             normalizedPath,
             localMap,
@@ -2354,6 +2600,10 @@ export class SyncEngine {
                     );
                 }
                 const mergedContent: ArrayBuffer = decision.mergedContent;
+                this.assertWithinMaxFileSize(
+                    normalizedPath,
+                    mergedContent.byteLength
+                );
                 if (mergedContent.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
                     throw new Error(
                         `Interactive merge content exceeds maximum allowed size (${mergedContent.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
@@ -2570,7 +2820,8 @@ export class SyncEngine {
         const totalTrackedFiles: number = countTrackedFiles(
             this.stateStore.getAll(),
             this.configDir,
-            customMatchers
+            customMatchers,
+            this.getMaxFileSizeBytes()
         );
         const massDeletionRisk: MassDeletionSummary | null =
             evaluateMassDeletionRisk(
@@ -3104,6 +3355,8 @@ export class SyncEngine {
                 a.type === "conflict"
         );
         const totalFiles: number = transfers.length;
+        const transferOversizedTracker: SkippedPathWarningTracker =
+            util.createSkippedPathWarningTracker();
         let completedTransfers: number = 0;
         let savedAtCompletedCount: number = 0;
         const maybeCheckpointState = async (): Promise<void> => {
@@ -3277,6 +3530,28 @@ export class SyncEngine {
                         );
                         throw err;
                     }
+                    if (isOversizedFileSkipError(err)) {
+                        const skippedPath: string =
+                            util.normalizeVaultPath(action.path) || action.path;
+                        this.stateStore.removeRecord(skippedPath);
+                        addTaintedDirectoryChain(
+                            taintedDirsLower,
+                            skippedPath,
+                            false
+                        );
+                        if (
+                            recordOversizedFileWarning(
+                                skippedPath,
+                                err.fileSize,
+                                transferOversizedTracker,
+                                events
+                            )
+                        ) {
+                            summary.warnings += 1;
+                        }
+                        await maybeCheckpointState();
+                        return;
+                    }
                     addTaintedDirectoryChain(
                         taintedDirsLower,
                         util.normalizeVaultPath(action.path) || action.path,
@@ -3319,6 +3594,9 @@ export class SyncEngine {
             } else {
                 cancelled = true;
             }
+        }
+        if (appendOversizedSummaryWarning(transferOversizedTracker, events)) {
+            summary.warnings += 1;
         }
 
         if (cancelled || isSignalAborted(signal)) {
@@ -3501,6 +3779,10 @@ export class SyncEngine {
             return false;
         }
         const isDir: boolean = localStat.type === "folder";
+        if (!isDir && exceedsMaxFileSize(localStat.size, ctx.maxFileSizeBytes)) {
+            this.skipTargetedOversizedFile(normalizedPath, localStat.size, ctx);
+            return false;
+        }
         const remoteProbePath: string = resolveRemotePathCasing(
             normalizedPath,
             undefined,
@@ -3571,94 +3853,42 @@ export class SyncEngine {
             return true;
         }
 
-        const localItem: LocalItem = buildLocalFileItemFromStat(
-            normalizedPath,
-            localStat
-        );
-        const localMap: Map<string, LocalItem> = new Map<string, LocalItem>([
-            [normalizedPath, localItem]
-        ]);
-        const remoteMap: Map<string, RemoteItem> = new Map<
-            string,
-            RemoteItem
-        >();
-        if (remoteItem !== null) {
-            remoteMap.set(normalizedPath, remoteItem);
-            if (state === undefined) {
-                if (isMetadataEqual(localItem, remoteItem)) {
-                    this.stateStore.upsertRecord({
-                        etag: util.normalizeEtag(remoteItem.etag),
-                        isDirectory: false,
-                        lastSyncTime: ctx.now,
-                        localMtime: util.toSecondPrecision(localItem.mtime),
-                        path: normalizedPath,
-                        remoteMtime: util.toSecondPrecision(remoteItem.mtime),
-                        size: remoteItem.size
-                    });
-                    return true;
-                }
-                await this.executeTargetedConflict(
-                    normalizedPath,
-                    localMap,
-                    remoteMap,
-                    fileIndex,
-                    ctx
-                );
-                return true;
-            }
-            const localMod: boolean = isLocalModified(localItem, state);
-            const remoteMod: boolean = isRemoteModified(remoteItem, state);
-            if (!localMod && !remoteMod) {
-                return true;
-            }
-            if (!localMod && remoteMod) {
-                await this.executeTargetedDownload(
-                    normalizedPath,
-                    remoteMap,
-                    localMap,
-                    fileIndex,
-                    ctx
-                );
-                return true;
-            }
-            if (localMod && remoteMod) {
-                await this.executeTargetedConflict(
-                    normalizedPath,
-                    localMap,
-                    remoteMap,
-                    fileIndex,
-                    ctx
-                );
-                return true;
-            }
+        if (
+            remoteItem !== null &&
+            exceedsMaxFileSize(remoteItem.size, ctx.maxFileSizeBytes)
+        ) {
+            const localSize: number = Number.isFinite(localStat.size)
+                ? localStat.size
+                : 0;
+            this.skipTargetedOversizedFile(
+                normalizedPath,
+                Math.max(localSize, remoteItem.size),
+                ctx
+            );
+            return false;
         }
 
-        await this.ensureRemoteAncestors(normalizedPath, ctx);
-        const uploadedSize: number = await this.executeUpload(
-            normalizedPath,
-            localMap,
-            ctx.now,
-            fileIndex,
-            ctx.totalFiles,
-            remoteMap,
-            ctx.remoteDirCasingByLower,
-            ctx.signal,
-            ctx.customMatchers
-        );
-        ctx.result.uploaded += 1;
-        ctx.result.summary.uploaded += 1;
-        ctx.result.summary.bytesUploaded = addSafeNonNegativeInt(
-            ctx.result.summary.bytesUploaded,
-            uploadedSize
-        );
-        ctx.result.events.push({
-            isDirectory: false,
-            kind: "upload",
-            path: normalizedPath,
-            size: uploadedSize
-        });
-        addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, false);
-        return true;
+        try {
+            await this.executeTargetedFileTransfer(
+                normalizedPath,
+                localStat,
+                remoteItem,
+                state,
+                fileIndex,
+                ctx
+            );
+            return true;
+        } catch (err: unknown) {
+            if (isOversizedFileSkipError(err)) {
+                this.skipTargetedOversizedFile(
+                    normalizedPath,
+                    err.fileSize,
+                    ctx
+                );
+                return false;
+            }
+            throw err;
+        }
     }
 
     private async executeTargetedDelete(
@@ -3686,6 +3916,20 @@ export class SyncEngine {
         const state: SyncStateRecord | undefined =
             this.stateStore.getRecord(normalizedPath);
         if (state === undefined) {
+            return;
+        }
+        if (
+            isDirectory &&
+            ctx.protectedDeleteDirsLower.has(normalizedPath.toLowerCase())
+        ) {
+            addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, true);
+            return;
+        }
+        if (
+            !isDirectory &&
+            exceedsMaxFileSize(state.size, ctx.maxFileSizeBytes)
+        ) {
+            this.skipTargetedOversizedFile(normalizedPath, state.size, ctx);
             return;
         }
         const remoteDeletePath: string = resolveRemotePathCasing(
@@ -3739,18 +3983,38 @@ export class SyncEngine {
             addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, true);
             return;
         }
+        if (exceedsMaxFileSize(remoteItem.size, ctx.maxFileSizeBytes)) {
+            this.skipTargetedOversizedFile(
+                normalizedPath,
+                remoteItem.size,
+                ctx
+            );
+            return;
+        }
         if (isRemoteModified(remoteItem, state)) {
             const remoteMap: Map<string, RemoteItem> = new Map<
                 string,
                 RemoteItem
             >([[normalizedPath, remoteItem]]);
-            await this.executeTargetedDownload(
-                normalizedPath,
-                remoteMap,
-                undefined,
-                fileIndex,
-                ctx
-            );
+            try {
+                await this.executeTargetedDownload(
+                    normalizedPath,
+                    remoteMap,
+                    undefined,
+                    fileIndex,
+                    ctx
+                );
+            } catch (err: unknown) {
+                if (isOversizedFileSkipError(err)) {
+                    this.skipTargetedOversizedFile(
+                        normalizedPath,
+                        err.fileSize,
+                        ctx
+                    );
+                    return;
+                }
+                throw err;
+            }
             return;
         }
         const targetRemoteFile: string =
@@ -3872,6 +4136,103 @@ export class SyncEngine {
         }
     }
 
+    private async executeTargetedFileTransfer(
+        normalizedPath: string,
+        localStat: Stat,
+        remoteItem: RemoteItem | null,
+        state: SyncStateRecord | undefined,
+        fileIndex: number,
+        ctx: TargetedSyncContext
+    ): Promise<void> {
+        const localItem: LocalItem = buildLocalFileItemFromStat(
+            normalizedPath,
+            localStat
+        );
+        const localMap: Map<string, LocalItem> = new Map<string, LocalItem>([
+            [normalizedPath, localItem]
+        ]);
+        const remoteMap: Map<string, RemoteItem> = new Map<
+            string,
+            RemoteItem
+        >();
+        if (remoteItem !== null) {
+            remoteMap.set(normalizedPath, remoteItem);
+            if (state === undefined) {
+                if (isMetadataEqual(localItem, remoteItem)) {
+                    this.stateStore.upsertRecord({
+                        etag: util.normalizeEtag(remoteItem.etag),
+                        isDirectory: false,
+                        lastSyncTime: ctx.now,
+                        localMtime: util.toSecondPrecision(localItem.mtime),
+                        path: normalizedPath,
+                        remoteMtime: util.toSecondPrecision(remoteItem.mtime),
+                        size: remoteItem.size
+                    });
+                    return;
+                }
+                await this.executeTargetedConflict(
+                    normalizedPath,
+                    localMap,
+                    remoteMap,
+                    fileIndex,
+                    ctx
+                );
+                return;
+            }
+            const localMod: boolean = isLocalModified(localItem, state);
+            const remoteMod: boolean = isRemoteModified(remoteItem, state);
+            if (!localMod && !remoteMod) {
+                return;
+            }
+            if (!localMod && remoteMod) {
+                await this.executeTargetedDownload(
+                    normalizedPath,
+                    remoteMap,
+                    localMap,
+                    fileIndex,
+                    ctx
+                );
+                return;
+            }
+            if (localMod && remoteMod) {
+                await this.executeTargetedConflict(
+                    normalizedPath,
+                    localMap,
+                    remoteMap,
+                    fileIndex,
+                    ctx
+                );
+                return;
+            }
+        }
+
+        await this.ensureRemoteAncestors(normalizedPath, ctx);
+        const uploadedSize: number = await this.executeUpload(
+            normalizedPath,
+            localMap,
+            ctx.now,
+            fileIndex,
+            ctx.totalFiles,
+            remoteMap,
+            ctx.remoteDirCasingByLower,
+            ctx.signal,
+            ctx.customMatchers
+        );
+        ctx.result.uploaded += 1;
+        ctx.result.summary.uploaded += 1;
+        ctx.result.summary.bytesUploaded = addSafeNonNegativeInt(
+            ctx.result.summary.bytesUploaded,
+            uploadedSize
+        );
+        ctx.result.events.push({
+            isDirectory: false,
+            kind: "upload",
+            path: normalizedPath,
+            size: uploadedSize
+        });
+        addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, false);
+    }
+
     private async executeTargetedRename(
         oldPath: string,
         newPath: string,
@@ -3907,6 +4268,36 @@ export class SyncEngine {
             return;
         }
         const isDir: boolean = localNewStat.type === "folder";
+        if (!isDir && ctx.maxFileSizeBytes > 0) {
+            const localNewOversized: boolean = exceedsMaxFileSize(
+                localNewStat.size,
+                ctx.maxFileSizeBytes
+            );
+            const oldStateOversized: boolean =
+                oldState !== undefined &&
+                !oldState.isDirectory &&
+                exceedsMaxFileSize(oldState.size, ctx.maxFileSizeBytes);
+            if (localNewOversized || oldStateOversized) {
+                const localNewSize: number = Number.isFinite(localNewStat.size)
+                    ? localNewStat.size
+                    : 0;
+                const oldStateSize: number =
+                    oldState !== undefined &&
+                    !oldState.isDirectory &&
+                    Number.isFinite(oldState.size)
+                        ? oldState.size
+                        : 0;
+                this.skipTargetedOversizedRename(
+                    oldPath,
+                    newPath,
+                    oldState,
+                    localNewOversized ? newPath : oldPath,
+                    Math.max(localNewSize, oldStateSize),
+                    ctx
+                );
+                return;
+            }
+        }
         const oldRemotePath: string = resolveRemotePathCasing(
             oldPath,
             undefined,
@@ -3928,6 +4319,43 @@ export class SyncEngine {
             ctx.signal
         );
         util.throwIfAborted(ctx.signal);
+
+        if (!isDir && ctx.maxFileSizeBytes > 0) {
+            const oldRemoteOversized: boolean =
+                oldRemote !== null &&
+                !oldRemote.isDirectory &&
+                exceedsMaxFileSize(oldRemote.size, ctx.maxFileSizeBytes);
+            const newRemoteOversized: boolean =
+                newRemote !== null &&
+                !newRemote.isDirectory &&
+                exceedsMaxFileSize(newRemote.size, ctx.maxFileSizeBytes);
+            if (oldRemoteOversized || newRemoteOversized) {
+                const localNewSize: number = Number.isFinite(localNewStat.size)
+                    ? localNewStat.size
+                    : 0;
+                const oldRemoteSize: number =
+                    oldRemote !== null &&
+                    !oldRemote.isDirectory &&
+                    Number.isFinite(oldRemote.size)
+                        ? oldRemote.size
+                        : 0;
+                const newRemoteSize: number =
+                    newRemote !== null &&
+                    !newRemote.isDirectory &&
+                    Number.isFinite(newRemote.size)
+                        ? newRemote.size
+                        : 0;
+                this.skipTargetedOversizedRename(
+                    oldPath,
+                    newPath,
+                    oldState,
+                    newRemoteOversized ? newPath : oldPath,
+                    Math.max(localNewSize, oldRemoteSize, newRemoteSize),
+                    ctx
+                );
+                return;
+            }
+        }
 
         let canAtomicMove: boolean =
             oldState !== undefined &&
@@ -4093,6 +4521,9 @@ export class SyncEngine {
         if (local?.isDirectory === true) {
             throw new Error(`Upload refused on directory path: ${normalizedPath}`);
         }
+        if (local !== undefined) {
+            this.assertWithinMaxFileSize(normalizedPath, local.size);
+        }
         if (
             local !== undefined &&
             Number.isFinite(local.size) &&
@@ -4115,6 +4546,7 @@ export class SyncEngine {
                     `Upload refused on directory path: ${normalizedPath}`
                 );
             }
+            this.assertWithinMaxFileSize(normalizedPath, preReadStat.size);
             if (
                 Number.isFinite(preReadStat.size) &&
                 preReadStat.size > MAX_CHUNKED_FILE_SIZE_BYTES
@@ -4126,6 +4558,7 @@ export class SyncEngine {
         }
         const content: ArrayBuffer = await this.vault.adapter.readBinary(localReadPath);
         util.throwIfAborted(signal);
+        this.assertWithinMaxFileSize(normalizedPath, content.byteLength);
         const rawLocalMtime: number =
             preReadStat !== null &&
             Number.isFinite(preReadStat.mtime) &&
@@ -4315,6 +4748,10 @@ export class SyncEngine {
         return thresholdMB * BYTES_PER_MB;
     }
 
+    private getMaxFileSizeBytes(): number {
+        return resolveMaxFileSizeBytes(this.settings.maxFileSizeMB);
+    }
+
     private hasTrackedDescendants(dirPath: string): boolean {
         const prefixLower: string = `${dirPath.toLowerCase()}/`;
         for (const key of Object.keys(this.stateStore.getAll())) {
@@ -4404,7 +4841,9 @@ export class SyncEngine {
                     migratedPath,
                     this.configDir,
                     ctx.customMatchers
-                )
+                ) ||
+                (!record.isDirectory &&
+                    exceedsMaxFileSize(record.size, ctx.maxFileSizeBytes))
             ) {
                 if (record.isDirectory) {
                     ctx.remoteDirCasingByLower.delete(
@@ -4753,6 +5192,28 @@ export class SyncEngine {
         });
     }
 
+    private recordTargetedOversizedWarning(
+        path: string,
+        size: number,
+        ctx: TargetedSyncContext
+    ): void {
+        const lowerPath: string = path.toLowerCase();
+        if (ctx.warnedOversizedPathsLower.has(lowerPath)) {
+            return;
+        }
+        ctx.warnedOversizedPathsLower.add(lowerPath);
+        if (
+            recordOversizedFileWarning(
+                path,
+                size,
+                ctx.oversizedTracker,
+                ctx.result.events
+            )
+        ) {
+            ctx.result.summary.warnings += 1;
+        }
+    }
+
     private async runSerializedConflictPrompt<T>(
         task: () => Promise<T>,
         signal?: AbortSignal
@@ -4809,9 +5270,19 @@ export class SyncEngine {
                 : "";
         const hasMatchingIgnoreRules: boolean =
             previousIgnoreSig === currentIgnoreSig;
+        const currentMaxFileSizeMB: number = resolveMaxFileSizeMB(
+            this.settings.maxFileSizeMB
+        );
+        const previousMaxFileSizeMB: number =
+            typeof stateData.maxFileSizeMB === "number"
+                ? stateData.maxFileSizeMB
+                : 0;
+        const hasMatchingMaxFileSize: boolean =
+            previousMaxFileSizeMB === currentMaxFileSizeMB;
         const shouldAttemptPruning: boolean =
             hasMatchingTarget &&
             hasMatchingIgnoreRules &&
+            hasMatchingMaxFileSize &&
             stateData.syncsSinceFullWalk !== undefined &&
             stateData.syncsSinceFullWalk < FULL_WALK_CADENCE - 1;
 
@@ -4904,7 +5375,8 @@ export class SyncEngine {
             effectiveRecords,
             Date.now(),
             this.configDir,
-            customMatchers
+            customMatchers,
+            this.getMaxFileSizeBytes()
         );
         const result: SyncResult = await this.executePlan(
             plan,
@@ -4929,10 +5401,13 @@ export class SyncEngine {
                 this.stateStore.getSyncsSinceFullWalk();
             const storedIgnoreSig: string =
                 this.stateStore.getIgnoreRulesSignature();
+            const storedMaxFileSizeMB: number =
+                this.stateStore.getMaxFileSizeMB();
             if (performedFullWalk) {
                 if (result.errors.length === 0) {
                     this.stateStore.setSyncsSinceFullWalk(0);
                     this.stateStore.setIgnoreRulesSignature(currentIgnoreSig);
+                    this.stateStore.setMaxFileSizeMB(currentMaxFileSizeMB);
                 }
             } else {
                 this.stateStore.setSyncsSinceFullWalk(
@@ -4944,7 +5419,8 @@ export class SyncEngine {
             }
             if (
                 this.stateStore.getSyncsSinceFullWalk() !== previousCount ||
-                this.stateStore.getIgnoreRulesSignature() !== storedIgnoreSig
+                this.stateStore.getIgnoreRulesSignature() !== storedIgnoreSig ||
+                this.stateStore.getMaxFileSizeMB() !== storedMaxFileSizeMB
             ) {
                 shouldSaveFinalState = true;
             }
@@ -5076,17 +5552,20 @@ export class SyncEngine {
             throw err;
         }
 
+        const maxFileSizeBytes: number = this.getMaxFileSizeBytes();
         const totalTrackedFiles: number = countTrackedFiles(
             this.stateStore.getAll(),
             this.configDir,
-            customMatchers
+            customMatchers,
+            maxFileSizeBytes
         );
         const plannedFileDeletePathsLower: Set<string> = new Set<string>();
         let allowMassDeletion: boolean = false;
         if (effectivePhase3FileDeletes.length > 0) {
             const targetedDeletePlan: SyncPlan = this.buildTargetedDeletePlan(
                 effectivePhase3FileDeletes,
-                now
+                now,
+                maxFileSizeBytes
             );
             for (const deleteAction of targetedDeletePlan.actions) {
                 if (
@@ -5146,15 +5625,19 @@ export class SyncEngine {
             customMatchers,
             ensuredRemoteDirPromisesLower: new Map<string, Promise<void>>(),
             fallbackDeleteDirs: new Set<string>(),
+            maxFileSizeBytes,
             movedDirPrefixes: [],
             now,
+            oversizedTracker: util.createSkippedPathWarningTracker(),
             plannedFileDeletePathsLower,
+            protectedDeleteDirsLower: new Set<string>(),
             remoteDirCasingByLower,
             result,
             signal,
             taintedDirsLower: new Set<string>(),
             totalFiles: Math.max(1, activePhase2FileEvents.length),
-            totalTrackedFiles
+            totalTrackedFiles,
+            warnedOversizedPathsLower: new Set<string>()
         };
 
         let cancelled: boolean = isSignalAborted(signal);
@@ -5378,12 +5861,46 @@ export class SyncEngine {
             }
         }
 
+        if (appendOversizedSummaryWarning(ctx.oversizedTracker, ctx.result.events)) {
+            ctx.result.summary.warnings += 1;
+        }
         this.flushTaintedDirectoryEtags(ctx.taintedDirsLower);
         await this.stateStore.save();
         if (cancelled || isSignalAborted(signal)) {
             result.cancelled = true;
         }
         return result;
+    }
+
+    private skipTargetedOversizedFile(
+        path: string,
+        size: number,
+        ctx: TargetedSyncContext
+    ): void {
+        this.stateStore.removeRecord(path);
+        addProtectedAndTaintedAncestors(path, ctx);
+        this.recordTargetedOversizedWarning(path, size, ctx);
+    }
+
+    private skipTargetedOversizedRename(
+        oldPath: string,
+        newPath: string,
+        oldState: SyncStateRecord | undefined,
+        warningPath: string,
+        warningSize: number,
+        ctx: TargetedSyncContext
+    ): void {
+        if (oldState !== undefined && !oldState.isDirectory) {
+            this.stateStore.removeRecord(oldPath);
+        }
+        const newState: SyncStateRecord | undefined =
+            this.stateStore.getRecord(newPath);
+        if (newState !== undefined && !newState.isDirectory) {
+            this.stateStore.removeRecord(newPath);
+        }
+        addProtectedAndTaintedAncestors(oldPath, ctx);
+        addProtectedAndTaintedAncestors(newPath, ctx);
+        this.recordTargetedOversizedWarning(warningPath, warningSize, ctx);
     }
 
     private async tryNativeTrashLocalItem(
@@ -5459,7 +5976,12 @@ export class SyncEngine {
         if (ctx.result.aborted === true) {
             return false;
         }
-        if (oldState === undefined || oldState.isDirectory || ctx.allowMassDeletion) {
+        if (
+            oldState === undefined ||
+            oldState.isDirectory ||
+            exceedsMaxFileSize(oldState.size, ctx.maxFileSizeBytes) ||
+            ctx.allowMassDeletion
+        ) {
             return true;
         }
         const lowerOldPath: string = oldPath.toLowerCase();
@@ -5498,6 +6020,7 @@ export class SyncEngine {
         signal?: AbortSignal
     ): Promise<RemoteItem> {
         util.throwIfAborted(signal);
+        this.assertWithinMaxFileSize(normalizedPath, content.byteLength);
         if (content.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
             throw new Error(
                 `Upload refused on oversized file (${content.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`

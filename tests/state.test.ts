@@ -1135,4 +1135,116 @@ describe("SyncStateStore", () => {
         // Second call is idempotent
         expect(store.pruneExcludedRecords(matchers)).toBe(0);
     });
+
+    it("persists, validates, omits zero, and resets maxFileSizeMB safely", async () => {
+        const { adapter, files } = createMockAdapter();
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+
+        expect(store.getMaxFileSizeMB()).toBe(0);
+        await store.save();
+        const emptyJson: Record<string, unknown> = JSON.parse(
+            files.get(SYNC_STATE_FILE_PATH) ?? "{}"
+        ) as Record<string, unknown>;
+        expect(Object.hasOwn(emptyJson, "maxFileSizeMB")).toBe(false);
+
+        store.setMaxFileSizeMB(25);
+        expect(store.getMaxFileSizeMB()).toBe(25);
+        await store.save();
+
+        const savedJson: Record<string, unknown> = JSON.parse(
+            files.get(SYNC_STATE_FILE_PATH) ?? "{}"
+        ) as Record<string, unknown>;
+        expect(savedJson.maxFileSizeMB).toBe(25);
+
+        const reloaded: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const loaded: SyncStateData = await reloaded.load();
+        expect(loaded.maxFileSizeMB).toBe(25);
+        expect(reloaded.getMaxFileSizeMB()).toBe(25);
+
+        // Boundary values 1 and 1024 persist cleanly
+        for (const validLimit of [1, 1024]) {
+            reloaded.setMaxFileSizeMB(validLimit);
+            expect(reloaded.getMaxFileSizeMB()).toBe(validLimit);
+            await reloaded.save();
+            const verifyStore: SyncStateStore = new SyncStateStore(
+                adapter,
+                SYNC_STATE_FILE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const verifiedData: SyncStateData = await verifyStore.load();
+            expect(verifiedData.maxFileSizeMB).toBe(validLimit);
+            expect(verifyStore.getMaxFileSizeMB()).toBe(validLimit);
+        }
+
+        // Setting 0 omits maxFileSizeMB from saved JSON and loaded SyncStateData
+        reloaded.setMaxFileSizeMB(0);
+        expect(reloaded.getMaxFileSizeMB()).toBe(0);
+        await reloaded.save();
+        const zeroJson: Record<string, unknown> = JSON.parse(
+            files.get(SYNC_STATE_FILE_PATH) ?? "{}"
+        ) as Record<string, unknown>;
+        expect(Object.hasOwn(zeroJson, "maxFileSizeMB")).toBe(false);
+        const loadedZero: SyncStateData = await reloaded.load();
+        expect(loadedZero.maxFileSizeMB).toBeUndefined();
+        expect(Object.hasOwn(loadedZero, "maxFileSizeMB")).toBe(false);
+        expect(reloaded.getMaxFileSizeMB()).toBe(0);
+
+        // Invalid or out-of-range values sanitize to 0 on setter
+        for (const badVal of [
+            0,
+            -1,
+            12.5,
+            1025,
+            Number.NaN,
+            Number.POSITIVE_INFINITY,
+            "10" as unknown as number,
+            null as unknown as number
+        ]) {
+            reloaded.setMaxFileSizeMB(50);
+            reloaded.setMaxFileSizeMB(badVal);
+            expect(
+                reloaded.getMaxFileSizeMB(),
+                `bad maxFileSizeMB ${String(badVal)} must sanitize to 0`
+            ).toBe(0);
+        }
+
+        // Invalid or out-of-range values sanitize to 0 and omit property on load()
+        for (const badRaw of [0, -1, 12.5, 1025, "10", null, {}]) {
+            files.set(
+                SYNC_STATE_FILE_PATH,
+                JSON.stringify({
+                    maxFileSizeMB: badRaw,
+                    records: {},
+                    version: 1
+                })
+            );
+            const loadedBad: SyncStateData = await reloaded.load();
+            expect(loadedBad.maxFileSizeMB).toBeUndefined();
+            expect(Object.hasOwn(loadedBad, "maxFileSizeMB")).toBe(false);
+            expect(reloaded.getMaxFileSizeMB()).toBe(0);
+        }
+
+        // clear() and resetForRemoteTarget() reset maxFileSizeMB to 0
+        reloaded.setMaxFileSizeMB(100);
+        await reloaded.clear();
+        expect(reloaded.getMaxFileSizeMB()).toBe(0);
+        const clearedJson: Record<string, unknown> = JSON.parse(
+            files.get(SYNC_STATE_FILE_PATH) ?? "{}"
+        ) as Record<string, unknown>;
+        expect(Object.hasOwn(clearedJson, "maxFileSizeMB")).toBe(false);
+
+        reloaded.setMaxFileSizeMB(100);
+        reloaded.resetForRemoteTarget(
+            "https://cloud.example.com/remote.php/dav/files/alice/VaultB"
+        );
+        expect(reloaded.getMaxFileSizeMB()).toBe(0);
+    });
 });

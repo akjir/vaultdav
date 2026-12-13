@@ -25,6 +25,7 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
         ignorePatterns: "",
         massDeleteFileThreshold: 50,
         massDeletePercentThreshold: 10,
+        maxFileSizeMB: 0,
         pauseAutoSyncOnLowBattery: false,
         realtimeDebounceSeconds: 5,
         remoteBaseDir: "",
@@ -49,6 +50,7 @@ export const MAX_SECRET_ID_LENGTH: number = 64;
 export const MAX_STARTUP_SYNC_DELAY_SECONDS: number = 300;
 export const MAX_SYNC_INTERVAL_MINUTES: number = 10080;
 export const MAX_SYNC_LOG_RETENTION_DAYS: number = 365;
+export const MAX_USER_FILE_SIZE_MB: number = 1024;
 export const MIN_REALTIME_DEBOUNCE_SECONDS: number = 1;
 export const MIN_RESUME_SYNC_COOLDOWN_SECONDS: number = 15;
 export const MIN_STARTUP_SYNC_DELAY_SECONDS: number = 0;
@@ -343,6 +345,17 @@ export function sanitizeMassDeletePercentThreshold(value: unknown): number {
     return DEFAULT_SETTINGS.massDeletePercentThreshold;
 }
 
+export function sanitizeMaxFileSizeMB(value: unknown): number {
+    if (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        value >= 0
+    ) {
+        return Math.min(MAX_USER_FILE_SIZE_MB, Math.floor(value));
+    }
+    return DEFAULT_SETTINGS.maxFileSizeMB;
+}
+
 export function sanitizePauseAutoSyncOnLowBattery(value: unknown): boolean {
     return value === true;
 }
@@ -609,6 +622,8 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 return this.pluginInstance.settings.massDeleteFileThreshold;
             case "massDeletePercentThreshold":
                 return this.pluginInstance.settings.massDeletePercentThreshold;
+            case "maxFileSizeMB":
+                return this.pluginInstance.settings.maxFileSizeMB;
             case "pauseAutoSyncOnLowBattery":
                 return this.pluginInstance.settings.pauseAutoSyncOnLowBattery;
             case "realtimeDebounceSeconds":
@@ -863,6 +878,19 @@ export class VaultDavSettingTab extends PluginSettingTab {
                     },
                     {
                         control: {
+                            defaultValue: DEFAULT_SETTINGS.maxFileSizeMB,
+                            key: "maxFileSizeMB",
+                            max: MAX_USER_FILE_SIZE_MB,
+                            min: 0,
+                            placeholder: "0",
+                            step: 1,
+                            type: "number"
+                        },
+                        desc: "Skip syncing files larger than this size in MB on this device (0 for no limit).",
+                        name: "Maximum file size"
+                    },
+                    {
+                        control: {
                             defaultValue:
                                 DEFAULT_SETTINGS.massDeleteFileThreshold,
                             key: "massDeleteFileThreshold",
@@ -990,6 +1018,10 @@ export class VaultDavSettingTab extends PluginSettingTab {
                     sanitizeMassDeletePercentThreshold(
                         parseNumericInput(value)
                     );
+                break;
+            case "maxFileSizeMB":
+                this.pluginInstance.settings.maxFileSizeMB =
+                    sanitizeMaxFileSizeMB(parseNumericInput(value));
                 break;
             case "pauseAutoSyncOnLowBattery":
                 this.pluginInstance.settings.pauseAutoSyncOnLowBattery =

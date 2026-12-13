@@ -30,6 +30,7 @@ import {
     type ConflictModalContext,
     type ConflictResolutionDecision,
     type ConflictResolutionHandler,
+    type DownloadedFile,
     type LocalItem,
     type MassDeletionSummary,
     type ProgressReporter,
@@ -349,6 +350,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -515,6 +517,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -609,6 +612,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -702,6 +706,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -794,6 +799,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -861,6 +867,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -920,6 +927,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -967,6 +975,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -1030,6 +1039,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -1168,6 +1178,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -1326,6 +1337,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -1416,6 +1428,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -1621,6 +1634,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     ignorePatterns: "",
                     massDeleteFileThreshold: 50,
                     massDeletePercentThreshold: 10,
+                    maxFileSizeMB: 0,
                     pauseAutoSyncOnLowBattery: false,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
@@ -1709,6 +1723,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -1872,6 +1887,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -1984,6 +2000,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -2157,6 +2174,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -2310,6 +2328,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -2521,6 +2540,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -2672,6 +2692,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -2813,6 +2834,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -2937,6 +2959,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -3145,6 +3168,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -3296,6 +3320,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "VaultB",
@@ -3392,6 +3417,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -3619,6 +3645,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     ignorePatterns: "",
                     massDeleteFileThreshold: 50,
                     massDeletePercentThreshold: 10,
+                    maxFileSizeMB: 0,
                     pauseAutoSyncOnLowBattery: false,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "vault",
@@ -3670,6 +3697,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     ignorePatterns: "",
                     massDeleteFileThreshold: 50,
                     massDeletePercentThreshold: 10,
+                    maxFileSizeMB: 0,
                     pauseAutoSyncOnLowBattery: false,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
@@ -3775,6 +3803,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -4187,6 +4216,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -4469,6 +4499,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     ignorePatterns: "",
                     massDeleteFileThreshold: 50,
                     massDeletePercentThreshold: 10,
+                    maxFileSizeMB: 0,
                     pauseAutoSyncOnLowBattery: false,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
@@ -4576,6 +4607,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     ignorePatterns: "",
                     massDeleteFileThreshold: 50,
                     massDeletePercentThreshold: 10,
+                    maxFileSizeMB: 0,
                     pauseAutoSyncOnLowBattery: false,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "VaultA",
@@ -4799,6 +4831,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -4870,6 +4903,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -5095,6 +5129,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     ignorePatterns: "",
                     massDeleteFileThreshold: 50,
                     massDeletePercentThreshold: 10,
+                    maxFileSizeMB: 0,
                     pauseAutoSyncOnLowBattery: false,
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
@@ -5190,6 +5225,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -5267,6 +5303,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -5352,6 +5389,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -5595,6 +5633,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
@@ -6133,6 +6172,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -6772,6 +6812,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -7013,6 +7054,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -7175,6 +7217,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -7368,6 +7411,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -7661,6 +7705,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -7877,6 +7922,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -8071,6 +8117,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -8250,6 +8297,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "Assets/**\n*.pdf",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -8412,6 +8460,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "Assets/**\n*.conflict-*",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -8658,6 +8707,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "*.tmp",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -8899,6 +8949,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "Ignored/**\nDestDir/*.bin",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -9123,6 +9174,7 @@ describe("SyncEngine delta calculation and execution", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -9201,6 +9253,7 @@ describe("Mass deletion safety guard (evaluateMassDeletionRisk, executePlan, run
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -10336,6 +10389,7 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
                 ignorePatterns: "",
                 massDeleteFileThreshold: 50,
                 massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
                 pauseAutoSyncOnLowBattery: false,
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "V",
@@ -10855,6 +10909,7 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 5,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -11268,6 +11323,7 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -11748,6 +11804,7 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             ignorePatterns: "*.tmp\nignored-dir/**",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
@@ -12038,6 +12095,1352 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
                     message: "Skipping invalid remote file path: remote:bad.md"
                 }
             ]);
+        } finally {
+            warnSpy.mockRestore();
+        }
+    });
+});
+
+describe("Per-device maximum file size filter (maxFileSizeMB)", () => {
+    const ONE_MB: number = 1024 * 1024;
+    const TWO_MB: number = 2 * ONE_MB;
+    const T1: number = 1700000000000;
+    const T2: number = 1700000010000;
+    const TARGET_URL: string =
+        "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+
+    function createSizeSettings(
+        overrides: Partial<VaultDavSettings> = {}
+    ): VaultDavSettings {
+        return {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: true,
+            ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
+            pauseAutoSyncOnLowBattery: false,
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            resumeSyncCooldownSeconds: 60,
+            startupSyncDelaySeconds: 5,
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            syncOnReconnect: false,
+            syncOnResume: false,
+            syncOnStartup: false,
+            syncOnlyOnWifi: false,
+            url: "https://cloud.example.com",
+            username: "alice",
+            ...overrides
+        };
+    }
+
+    it("enforces boundary, prune_state, type-conflict precedence, ancestor directory protection, and 100+1 bounded warnings in buildSyncPlan()", () => {
+        const localItems: LocalItem[] = [
+            { ctime: T1, isDirectory: false, mtime: T1, path: "Exact.bin", size: ONE_MB },
+            { ctime: T1, isDirectory: false, mtime: T1, path: "OverLocal.bin", size: ONE_MB + 1 },
+            { ctime: T1, isDirectory: true, mtime: T1, path: "NewLocalOnly", size: 0 },
+            { ctime: T1, isDirectory: true, mtime: T1, path: "NewLocalOnly/Sub", size: 0 },
+            { ctime: T1, isDirectory: false, mtime: T1, path: "NewLocalOnly/Sub/Big.pdf", size: TWO_MB },
+            { ctime: T1, isDirectory: true, mtime: T1, path: "TrackedLocal", size: 0 },
+            { ctime: T1, isDirectory: true, mtime: T1, path: "TrackedLocal/Nested", size: 0 },
+            { ctime: T1, isDirectory: false, mtime: T1, path: "TrackedLocal/Nested/KeptBig.pdf", size: TWO_MB },
+            { ctime: T1, isDirectory: true, mtime: T1, path: "Mixed", size: 0 },
+            { ctime: T1, isDirectory: false, mtime: T1, path: "Mixed/Big.pdf", size: TWO_MB },
+            { ctime: T1, isDirectory: false, mtime: T1, path: "Mixed/Small.md", size: 64 },
+            { ctime: T1, isDirectory: false, mtime: T2, path: "BothSmallLocalBigRemote.pdf", size: 512 },
+            { ctime: T1, isDirectory: false, mtime: T2, path: "TypeConflict", size: TWO_MB }
+        ];
+        const remoteItems: RemoteItem[] = [
+            { etag: "e-rem-exact", href: "/ExactRemote.bin", isDirectory: false, mtime: T1, path: "ExactRemote.bin", size: ONE_MB },
+            { etag: "e-rem-new-dir", href: "/NewRemoteOnly/", isDirectory: true, mtime: T1, path: "NewRemoteOnly", size: 0 },
+            { etag: "e-rem-new-big", href: "/NewRemoteOnly/Big.mp4", isDirectory: false, mtime: T1, path: "NewRemoteOnly/Big.mp4", size: TWO_MB },
+            { etag: "e-tr-dir", href: "/TrackedRemote/", isDirectory: true, mtime: T1, path: "TrackedRemote", size: 0 },
+            { etag: "e-tr-sub", href: "/TrackedRemote/Sub/", isDirectory: true, mtime: T1, path: "TrackedRemote/Sub", size: 0 },
+            { etag: "e-tr-big", href: "/TrackedRemote/Sub/Big.mov", isDirectory: false, mtime: T1, path: "TrackedRemote/Sub/Big.mov", size: TWO_MB },
+            { etag: "e-both", href: "/BothSmallLocalBigRemote.pdf", isDirectory: false, mtime: T1, path: "BothSmallLocalBigRemote.pdf", size: TWO_MB },
+            { etag: "e-tc", href: "/TypeConflict/", isDirectory: true, mtime: T1, path: "TypeConflict", size: 0 }
+        ];
+        const stateRecords: Record<string, SyncStateRecord> = {
+            "BothSmallLocalBigRemote.pdf": {
+                etag: "e-both-old",
+                isDirectory: false,
+                lastSyncTime: T1,
+                localMtime: T1,
+                path: "BothSmallLocalBigRemote.pdf",
+                remoteMtime: T1,
+                size: TWO_MB
+            },
+            TrackedLocal: {
+                etag: "e-tl",
+                isDirectory: true,
+                lastSyncTime: T1,
+                localMtime: T1,
+                path: "TrackedLocal",
+                remoteMtime: T1,
+                size: 0
+            },
+            "TrackedLocal/Nested": {
+                etag: "e-tln",
+                isDirectory: true,
+                lastSyncTime: T1,
+                localMtime: T1,
+                path: "TrackedLocal/Nested",
+                remoteMtime: T1,
+                size: 0
+            },
+            "TrackedLocal/Nested/KeptBig.pdf": {
+                etag: "e-tl-big",
+                isDirectory: false,
+                lastSyncTime: T1,
+                localMtime: T1,
+                path: "TrackedLocal/Nested/KeptBig.pdf",
+                remoteMtime: T1,
+                size: TWO_MB
+            },
+            TrackedRemote: {
+                etag: "e-tr-dir",
+                isDirectory: true,
+                lastSyncTime: T1,
+                localMtime: T1,
+                path: "TrackedRemote",
+                remoteMtime: T1,
+                size: 0
+            },
+            "TrackedRemote/Sub": {
+                etag: "e-tr-sub",
+                isDirectory: true,
+                lastSyncTime: T1,
+                localMtime: T1,
+                path: "TrackedRemote/Sub",
+                remoteMtime: T1,
+                size: 0
+            },
+            "TrackedRemote/Sub/Big.mov": {
+                etag: "e-tr-big",
+                isDirectory: false,
+                lastSyncTime: T1,
+                localMtime: T1,
+                path: "TrackedRemote/Sub/Big.mov",
+                remoteMtime: T1,
+                size: TWO_MB
+            }
+        };
+
+        const plan: SyncPlan = buildSyncPlan(
+            localItems,
+            remoteItems,
+            stateRecords,
+            T2,
+            TEST_CONFIG_DIR,
+            undefined,
+            ONE_MB
+        );
+        const byPath: Map<string, SyncAction["type"]> = new Map<
+            string,
+            SyncAction["type"]
+        >(plan.actions.map((action: SyncAction) => [action.path, action.type]));
+
+        // Exact boundary syncs; +1 byte skips
+        expect(byPath.get("Exact.bin")).toBe("upload");
+        expect(byPath.get("ExactRemote.bin")).toBe("download");
+        expect(byPath.has("OverLocal.bin")).toBe(false);
+
+        // Untracked local/remote folders solely containing skipped files emit noop (never create empty dirs)
+        expect(byPath.get("NewLocalOnly")).toBe("noop");
+        expect(byPath.get("NewLocalOnly/Sub")).toBe("noop");
+        expect(byPath.has("NewLocalOnly/Sub/Big.pdf")).toBe(false);
+        expect(byPath.get("NewRemoteOnly")).toBe("noop");
+        expect(byPath.has("NewRemoteOnly/Big.mp4")).toBe(false);
+
+        // Tracked oversized files emit prune_state and protect canonical ancestor dirs from deletion
+        expect(byPath.get("TrackedLocal/Nested/KeptBig.pdf")).toBe("prune_state");
+        expect(byPath.get("TrackedLocal/Nested")).toBe("noop");
+        expect(byPath.get("TrackedLocal")).toBe("noop");
+        expect(byPath.get("TrackedRemote/Sub/Big.mov")).toBe("prune_state");
+        expect(byPath.get("TrackedRemote/Sub")).toBe("noop");
+        expect(byPath.get("TrackedRemote")).toBe("noop");
+
+        // Two-side oversized emits prune_state without upload/download/conflict
+        expect(byPath.get("BothSmallLocalBigRemote.pdf")).toBe("prune_state");
+
+        // Mixed folder still creates remote dir for the normal file
+        expect(byPath.get("Mixed")).toBe("create_remote_dir");
+        expect(byPath.get("Mixed/Small.md")).toBe("upload");
+        expect(byPath.has("Mixed/Big.pdf")).toBe(false);
+
+        // Type conflict wins ahead of size check
+        expect(byPath.get("TypeConflict")).toBe("noop");
+        expect(
+            plan.warnings.some(
+                (w: SyncLogEvent) =>
+                    w.path === "TypeConflict" &&
+                    (w.message ?? "").includes("type conflict")
+            )
+        ).toBe(true);
+        expect(
+            plan.warnings.some(
+                (w: SyncLogEvent) =>
+                    w.path === "TypeConflict" &&
+                    w.message === "Skipped file exceeding maximum file size limit."
+            )
+        ).toBe(false);
+
+        const oversizedWarnings: SyncLogEvent[] = plan.warnings.filter(
+            (w: SyncLogEvent) =>
+                w.message === "Skipped file exceeding maximum file size limit."
+        );
+        expect(oversizedWarnings).toHaveLength(7);
+        const bothWarning: SyncLogEvent | undefined = oversizedWarnings.find(
+            (w: SyncLogEvent) => w.path === "BothSmallLocalBigRemote.pdf"
+        );
+        expect(bothWarning).toEqual({
+            isDirectory: false,
+            kind: "warning",
+            message: "Skipped file exceeding maximum file size limit.",
+            path: "BothSmallLocalBigRemote.pdf",
+            size: TWO_MB
+        });
+
+        // Disabling limit (0, -1, NaN) allows large files to plan normally
+        for (const disabledLimit of [0, -1, Number.NaN]) {
+            const unlimitedPlan: SyncPlan = buildSyncPlan(
+                [{ ctime: T1, isDirectory: false, mtime: T1, path: "Big.pdf", size: TWO_MB }],
+                [],
+                {},
+                T2,
+                TEST_CONFIG_DIR,
+                undefined,
+                disabledLimit
+            );
+            expect(unlimitedPlan.actions).toEqual([
+                { depth: 1, isDirectory: false, path: "Big.pdf", type: "upload" }
+            ]);
+            expect(unlimitedPlan.warnings).toHaveLength(0);
+        }
+
+        // Bounded warning cap: 105 oversized files emit 100 per-file warnings + 1 summary warning
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+        try {
+            const manyLocal: LocalItem[] = Array.from(
+                { length: 105 },
+                (_unused: unknown, index: number): LocalItem => ({
+                    ctime: T1,
+                    isDirectory: false,
+                    mtime: T1,
+                    path: `Batch/big-${String(index).padStart(3, "0")}.bin`,
+                    size: TWO_MB
+                })
+            );
+            const cappedPlan: SyncPlan = buildSyncPlan(
+                manyLocal,
+                [],
+                {},
+                T2,
+                TEST_CONFIG_DIR,
+                undefined,
+                ONE_MB
+            );
+            expect(cappedPlan.warnings).toHaveLength(
+                util.MAX_SKIPPED_PATH_WARNINGS + 1
+            );
+            expect(
+                cappedPlan.warnings[util.MAX_SKIPPED_PATH_WARNINGS]
+            ).toEqual({
+                kind: "warning",
+                message:
+                    "Skipped 5 additional file(s) exceeding maximum file size limit."
+            });
+        } finally {
+            warnSpy.mockRestore();
+        }
+    });
+
+    it("enforces non-destructive state pruning, ETag invalidation, error-free advancement, folder tainting, and countTrackedFiles() in runSync()", async () => {
+        const localFiles: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+        const localMtimes: Map<string, number> = new Map<string, number>();
+        const localSizes: Map<string, number> = new Map<string, number>();
+        const localDirs: Set<string> = new Set<string>(["Docs", "Other"]);
+        const stateTextFiles: Map<string, string> = new Map<string, string>();
+        const remoteFiles: Map<
+            string,
+            { content: ArrayBuffer; etag: string; mtime: number; size: number }
+        > = new Map();
+        const remoteDirs: Map<string, { etag: string; mtime: number }> = new Map([
+            ["Docs", { etag: "dir-docs-etag", mtime: T1 }],
+            ["Other", { etag: "dir-other-etag", mtime: T1 }]
+        ]);
+
+        const smallBuf: ArrayBuffer = new TextEncoder().encode("small").buffer;
+        const largeBuf: ArrayBuffer = new Uint8Array(16).buffer;
+        localFiles.set("Docs/Small.md", smallBuf);
+        localMtimes.set("Docs/Small.md", T1);
+        localSizes.set("Docs/Small.md", 5);
+        localFiles.set("Docs/Large.pdf", largeBuf);
+        localMtimes.set("Docs/Large.pdf", T1);
+        localSizes.set("Docs/Large.pdf", TWO_MB);
+        localFiles.set("Other/Note.md", smallBuf);
+        localMtimes.set("Other/Note.md", T1);
+        localSizes.set("Other/Note.md", 5);
+
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                stateTextFiles.has(p) || localFiles.has(p) || localDirs.has(p),
+            list: async (dir: string): Promise<ListedFiles> => {
+                const prefix: string = dir === "" ? "" : `${dir}/`;
+                const files: string[] = [];
+                const folders: string[] = [];
+                for (const filePath of localFiles.keys()) {
+                    if (
+                        filePath.startsWith(prefix) &&
+                        !filePath.slice(prefix.length).includes("/")
+                    ) {
+                        files.push(filePath);
+                    }
+                }
+                for (const dirPath of localDirs) {
+                    if (
+                        dirPath.startsWith(prefix) &&
+                        !dirPath.slice(prefix.length).includes("/")
+                    ) {
+                        folders.push(dirPath);
+                    }
+                }
+                return { files, folders };
+            },
+            mkdir: async (p: string): Promise<void> => {
+                if (!p.startsWith(TEST_CONFIG_DIR)) {
+                    localDirs.add(p);
+                }
+            },
+            read: async (p: string): Promise<string> =>
+                stateTextFiles.get(p) ?? "{}",
+            readBinary: async (p: string): Promise<ArrayBuffer> => {
+                const buf: ArrayBuffer | undefined = localFiles.get(p);
+                if (buf === undefined) {
+                    throw new Error(`ENOENT: ${p}`);
+                }
+                return buf;
+            },
+            remove: async (p: string): Promise<void> => {
+                localFiles.delete(p);
+                localSizes.delete(p);
+                localMtimes.delete(p);
+            },
+            rmdir: async (p: string): Promise<void> => {
+                localDirs.delete(p);
+            },
+            stat: async (p: string): Promise<Stat | null> => {
+                if (localFiles.has(p)) {
+                    return {
+                        ctime: localMtimes.get(p) ?? T1,
+                        mtime: localMtimes.get(p) ?? T1,
+                        size: localSizes.get(p) ?? 0,
+                        type: "file"
+                    };
+                }
+                if (localDirs.has(p)) {
+                    return { ctime: T1, mtime: T1, size: 0, type: "folder" };
+                }
+                return null;
+            },
+            write: async (p: string, data: string): Promise<void> => {
+                stateTextFiles.set(p, data);
+            },
+            writeBinary: async (p: string, data: ArrayBuffer): Promise<void> => {
+                localFiles.set(p, data);
+                localSizes.set(p, data.byteLength);
+                localMtimes.set(p, T2);
+            }
+        };
+
+        const walkPrunerInvocations: boolean[] = [];
+        const prunedDirsObserved: string[] = [];
+        let failNextUploadPath: string | null = null;
+        const client: Partial<WebDavClient> = {
+            createDirectory: async (p: string): Promise<void> => {
+                if (!remoteDirs.has(p)) {
+                    remoteDirs.set(p, { etag: `dir-${p}`, mtime: T1 });
+                }
+            },
+            deleteItem: async (p: string): Promise<void> => {
+                remoteFiles.delete(p);
+                remoteDirs.delete(p);
+            },
+            downloadFileWithMetadata: async (p: string): Promise<DownloadedFile> => {
+                const entry = remoteFiles.get(p);
+                if (entry === undefined) {
+                    throw new Error(`404: ${p}`);
+                }
+                return {
+                    content: entry.content,
+                    etag: entry.etag,
+                    mtime: entry.mtime
+                };
+            },
+            ensureRemoteBaseDir: async (): Promise<void> => undefined,
+            getRemoteTarget: (): string => TARGET_URL,
+            uploadFile: async (
+                p: string,
+                content: ArrayBuffer,
+                mtime?: number
+            ): Promise<RemoteItem> => {
+                if (failNextUploadPath === p) {
+                    throw new Error("Simulated transient 503 upload failure");
+                }
+                const storedSize: number = localSizes.get(p) ?? content.byteLength;
+                const etag: string = `etag-${p}-${storedSize}`;
+                remoteFiles.set(p, {
+                    content,
+                    etag,
+                    mtime: mtime ?? T1,
+                    size: storedSize
+                });
+                return {
+                    etag,
+                    href: `/${p}`,
+                    isDirectory: false,
+                    mtime: mtime ?? T1,
+                    path: p,
+                    size: storedSize
+                };
+            },
+            walkRemote: async (
+                options?: RemoteWalkOptions
+            ): Promise<RemoteItem[]> => {
+                walkPrunerInvocations.push(options?.canPruneDirectory !== undefined);
+                const items: RemoteItem[] = [];
+                for (const [dirPath, meta] of remoteDirs.entries()) {
+                    const dirItem: RemoteItem = {
+                        etag: meta.etag,
+                        href: `/${dirPath}/`,
+                        isDirectory: true,
+                        mtime: meta.mtime,
+                        path: dirPath,
+                        size: 0
+                    };
+                    items.push(dirItem);
+                    const pruned: RemoteItem[] | null =
+                        options?.canPruneDirectory?.(dirItem) ?? null;
+                    if (pruned !== null) {
+                        prunedDirsObserved.push(dirPath);
+                        items.push(...pruned);
+                        continue;
+                    }
+                    const prefix: string = `${dirPath}/`;
+                    for (const [filePath, fMeta] of remoteFiles.entries()) {
+                        if (filePath.startsWith(prefix)) {
+                            items.push({
+                                etag: fMeta.etag,
+                                href: `/${filePath}`,
+                                isDirectory: false,
+                                mtime: fMeta.mtime,
+                                path: filePath,
+                                size: fMeta.size
+                            });
+                        }
+                    }
+                }
+                return items;
+            }
+        };
+
+        const vault: Vault = {
+            adapter: adapter as DataAdapter,
+            configDir: TEST_CONFIG_DIR
+        } as Vault;
+        const makeEngine = (maxFileSizeMB: number): {
+            engine: SyncEngine;
+            stateStore: SyncStateStore;
+        } => {
+            const stateStore: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const engine: SyncEngine = new SyncEngine(
+                vault,
+                client as WebDavClient,
+                stateStore,
+                createSizeSettings({ maxFileSizeMB })
+            );
+            return { engine, stateStore };
+        };
+
+        // Run 1: maxFileSizeMB = 0 -> uploads all 3 files (including 2 MB Large.pdf)
+        const run1 = makeEngine(0);
+        const res1: SyncResult = await run1.engine.runSync();
+        expect(res1.errors).toEqual([]);
+        expect(res1.uploaded).toBe(3);
+        expect(run1.stateStore.getMaxFileSizeMB()).toBe(0);
+
+        // Ensure state record for Docs/Large.pdf reflects its 2 MB logical size, then run clean sync to cache folder ETags
+        const largeRec: SyncStateRecord | undefined =
+            run1.stateStore.getRecord("Docs/Large.pdf");
+        expect(largeRec).toBeDefined();
+        if (largeRec !== undefined) {
+            run1.stateStore.upsertRecord({ ...largeRec, size: TWO_MB });
+            await run1.stateStore.save();
+        }
+        const run1b = makeEngine(0);
+        const res1b: SyncResult = await run1b.engine.runSync();
+        expect(res1b.errors).toEqual([]);
+        expect(run1b.stateStore.getRecord("Docs")?.etag).toBe("dir-docs-etag");
+        expect(run1b.stateStore.getRecord("Other")?.etag).toBe("dir-other-etag");
+
+        // Run 2: lower maxFileSizeMB to 1 -> invalidates ETag pruning, prunes Docs/Large.pdf non-destructively, taints Docs ETag, keeps Other ETag
+        const run2 = makeEngine(1);
+        const res2: SyncResult = await run2.engine.runSync();
+        expect(walkPrunerInvocations[2]).toBe(false);
+        expect(res2.errors).toEqual([]);
+        expect(res2.deletedLocal).toBe(0);
+        expect(res2.deletedRemote).toBe(0);
+        expect(localFiles.has("Docs/Large.pdf")).toBe(true);
+        expect(remoteFiles.has("Docs/Large.pdf")).toBe(true);
+        expect(run2.stateStore.getRecord("Docs/Large.pdf")).toBeUndefined();
+        expect(run2.stateStore.getMaxFileSizeMB()).toBe(1);
+        expect(run2.stateStore.getRecord("Docs")?.etag).toBe("");
+        expect(run2.stateStore.getRecord("Other")?.etag).toBe("dir-other-etag");
+        expect(res2.summary.warnings).toBe(1);
+        expect(res2.events).toContainEqual({
+            isDirectory: false,
+            kind: "warning",
+            message: "Skipped file exceeding maximum file size limit.",
+            path: "Docs/Large.pdf",
+            size: TWO_MB
+        });
+
+        // Run 3: same maxFileSizeMB = 1; replace local Docs/Large.pdf with a tiny 5-byte file -> Other prunes, Docs does NOT prune so tiny local file cannot overwrite 2 MB remote file!
+        localFiles.set("Docs/Large.pdf", smallBuf);
+        localSizes.set("Docs/Large.pdf", 5);
+        localMtimes.set("Docs/Large.pdf", T2);
+        prunedDirsObserved.length = 0;
+        const run3 = makeEngine(1);
+        const res3: SyncResult = await run3.engine.runSync();
+        expect(walkPrunerInvocations[3]).toBe(true);
+        expect(prunedDirsObserved).toEqual(["Other"]);
+        expect(res3.uploaded).toBe(0);
+        expect(res3.errors).toEqual([]);
+        expect(remoteFiles.get("Docs/Large.pdf")?.size).toBe(TWO_MB);
+        expect(res3.summary.warnings).toBe(1);
+
+        // Run 4: delete local Docs/Large.pdf and raise limit to 5 MB with a transient error on another file -> full walk runs, error prevents advancing stored maxFileSizeMB from 1 to 5
+        localFiles.delete("Docs/Large.pdf");
+        localSizes.delete("Docs/Large.pdf");
+        localFiles.set("Other/Fail.md", smallBuf);
+        localSizes.set("Other/Fail.md", 5);
+        localMtimes.set("Other/Fail.md", T2);
+        failNextUploadPath = "Other/Fail.md";
+        const run4 = makeEngine(5);
+        const res4: SyncResult = await run4.engine.runSync();
+        expect(walkPrunerInvocations[4]).toBe(false);
+        expect(res4.errors.length).toBe(1);
+        expect(run4.stateStore.getMaxFileSizeMB()).toBe(1);
+
+        // Run 5: retry with maxFileSizeMB = 5 (no errors) -> still forces full walk because stored limit stayed 1, downloads Docs/Large.pdf (now <= 5 MB) and advances stored limit to 5
+        failNextUploadPath = null;
+        localFiles.delete("Docs/Large.pdf");
+        localSizes.delete("Docs/Large.pdf");
+        const run5 = makeEngine(5);
+        const res5: SyncResult = await run5.engine.runSync();
+        expect(walkPrunerInvocations[5]).toBe(false);
+        expect(res5.errors).toEqual([]);
+        expect(res5.downloaded).toBe(1);
+        expect(localFiles.has("Docs/Large.pdf")).toBe(true);
+        expect(run5.stateStore.getMaxFileSizeMB()).toBe(5);
+
+        // Run 6: clear maxFileSizeMB back to 0 -> forces full walk and resets persisted maxFileSizeMB to 0 (omitted in JSON)
+        const run6 = makeEngine(0);
+        const res6: SyncResult = await run6.engine.runSync();
+        expect(walkPrunerInvocations[6]).toBe(false);
+        expect(res6.errors).toEqual([]);
+        expect(run6.stateStore.getMaxFileSizeMB()).toBe(0);
+        const persistedJson: Record<string, unknown> = JSON.parse(
+            stateTextFiles.get(TEST_STATE_PATH) ?? "{}"
+        ) as Record<string, unknown>;
+        expect(Object.hasOwn(persistedJson, "maxFileSizeMB")).toBe(false);
+
+        // countTrackedFiles() consistency: 9 small tracked + 2 oversized tracked -> deleting 1 small file must NOT trigger 10% guard because only 9 tracked files are in scope (< MIN_TRACKED_FILES_FOR_PERCENT_GUARD = 10)
+        const guardStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        for (let i: number = 1; i <= 9; i += 1) {
+            guardStore.upsertRecord({
+                etag: `e-${i}`,
+                isDirectory: false,
+                lastSyncTime: T1,
+                localMtime: T1,
+                path: `Small-${i}.md`,
+                remoteMtime: T1,
+                size: 100
+            });
+        }
+        for (let i: number = 1; i <= 2; i += 1) {
+            guardStore.upsertRecord({
+                etag: `e-big-${i}`,
+                isDirectory: false,
+                lastSyncTime: T1,
+                localMtime: T1,
+                path: `Big-${i}.bin`,
+                remoteMtime: T1,
+                size: TWO_MB
+            });
+        }
+        const guardEngine: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            guardStore,
+            createSizeSettings({
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
+                maxFileSizeMB: 1
+            })
+        );
+        const smallDeletePlan: SyncPlan = {
+            actions: [
+                { depth: 1, isDirectory: false, path: "Small-1.md", type: "delete_remote" }
+            ],
+            timestamp: T2,
+            warnings: []
+        };
+        const guardRes: SyncResult = await guardEngine.executePlan(
+            smallDeletePlan,
+            [],
+            []
+        );
+        expect(guardRes.aborted).not.toBe(true);
+        expect(guardRes.deletedRemote).toBe(1);
+    });
+
+    it("enforces TOCTOU transfer guards across executePlan(), executeUpload(), executeDownload(), executeConflict(), warning caps, and 1 GiB precedence", async () => {
+        const stateTextFiles: Map<string, string> = new Map<string, string>();
+        const writtenFiles: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+        const uploadedPaths: string[] = [];
+        const oversizedBuf: ArrayBuffer = new Uint8Array(ONE_MB + 1).buffer;
+        const smallBuf: ArrayBuffer = new Uint8Array(32).buffer;
+        const statOverrides: Map<string, number> = new Map<string, number>();
+        const readOverrides: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+        const downloadOverrides: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                stateTextFiles.has(p) || writtenFiles.has(p),
+            mkdir: async (): Promise<void> => undefined,
+            read: async (p: string): Promise<string> => stateTextFiles.get(p) ?? "{}",
+            readBinary: async (p: string): Promise<ArrayBuffer> =>
+                readOverrides.get(p) ?? smallBuf,
+            stat: async (p: string): Promise<Stat | null> => ({
+                ctime: T1,
+                mtime: T1,
+                size: statOverrides.get(p) ?? smallBuf.byteLength,
+                type: "file"
+            }),
+            write: async (p: string, data: string): Promise<void> => {
+                stateTextFiles.set(p, data);
+            },
+            writeBinary: async (p: string, data: ArrayBuffer): Promise<void> => {
+                writtenFiles.set(p, data);
+            }
+        };
+        const client: Partial<WebDavClient> = {
+            downloadFileWithMetadata: async (p: string): Promise<DownloadedFile> => ({
+                content: downloadOverrides.get(p) ?? smallBuf,
+                etag: `etag-${p}`,
+                mtime: T2
+            }),
+            uploadFile: async (p: string, content: ArrayBuffer): Promise<RemoteItem> => {
+                uploadedPaths.push(p);
+                return {
+                    etag: `etag-${p}`,
+                    href: `/${p}`,
+                    isDirectory: false,
+                    mtime: T2,
+                    path: p,
+                    size: content.byteLength
+                };
+            }
+        };
+        const vault: Vault = {
+            adapter: adapter as DataAdapter,
+            configDir: TEST_CONFIG_DIR
+        } as Vault;
+
+        // 1. Upload TOCTOU (preReadStat growth + readBinary growth) & Download TOCTOU (PROPFIND size:0, GET body > limit)
+        const store1: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        store1.upsertRecord({
+            etag: "dir-etag",
+            isDirectory: true,
+            lastSyncTime: T1,
+            localMtime: T1,
+            path: "Folder",
+            remoteMtime: T1,
+            size: 0
+        });
+        for (const p of [
+            "Folder/GrewStat.bin",
+            "Folder/GrewRead.bin",
+            "Folder/HiddenBigRemote.bin"
+        ]) {
+            store1.upsertRecord({
+                etag: "old-etag",
+                isDirectory: false,
+                lastSyncTime: T1,
+                localMtime: T1,
+                path: p,
+                remoteMtime: T1,
+                size: 32
+            });
+        }
+        statOverrides.set("Folder/GrewStat.bin", ONE_MB + 1);
+        readOverrides.set("Folder/GrewRead.bin", oversizedBuf);
+        downloadOverrides.set("Folder/HiddenBigRemote.bin", oversizedBuf);
+
+        const engine1: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            store1,
+            createSizeSettings({ maxFileSizeMB: 1 })
+        );
+        const plan1: SyncPlan = {
+            actions: [
+                { depth: 2, isDirectory: false, path: "Folder/GrewStat.bin", type: "upload" },
+                { depth: 2, isDirectory: false, path: "Folder/GrewRead.bin", type: "upload" },
+                { depth: 2, isDirectory: false, path: "Folder/HiddenBigRemote.bin", type: "download" }
+            ],
+            timestamp: T2,
+            warnings: []
+        };
+        const res1: SyncResult = await engine1.executePlan(
+            plan1,
+            [
+                { ctime: T1, isDirectory: false, mtime: T2, path: "Folder/GrewStat.bin", size: 32 },
+                { ctime: T1, isDirectory: false, mtime: T2, path: "Folder/GrewRead.bin", size: 32 }
+            ],
+            [
+                { etag: "dir-etag", href: "/Folder/", isDirectory: true, mtime: T1, path: "Folder", size: 0 },
+                { etag: "rem-etag", href: "/Folder/HiddenBigRemote.bin", isDirectory: false, mtime: T2, path: "Folder/HiddenBigRemote.bin", size: 0 }
+            ]
+        );
+        expect(res1.errors).toEqual([]);
+        expect(res1.uploaded).toBe(0);
+        expect(res1.downloaded).toBe(0);
+        expect(uploadedPaths).toEqual([]);
+        expect(writtenFiles.size).toBe(0);
+        expect(res1.summary.warnings).toBe(3);
+        expect(store1.getRecord("Folder/GrewStat.bin")).toBeUndefined();
+        expect(store1.getRecord("Folder/GrewRead.bin")).toBeUndefined();
+        expect(store1.getRecord("Folder/HiddenBigRemote.bin")).toBeUndefined();
+        expect(store1.getRecord("Folder")?.etag).toBe("");
+
+        // 2. Conflict TOCTOU: newest_wins must check maxFileSizeBytes BEFORE newest_wins overwrites oversized remote counterpart
+        const newestStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        newestStore.upsertRecord({
+            etag: "old-c",
+            isDirectory: false,
+            lastSyncTime: T1,
+            localMtime: T1,
+            path: "NewestConflict.pdf",
+            remoteMtime: T1,
+            size: 32
+        });
+        const newestEngine: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            newestStore,
+            createSizeSettings({
+                conflictStrategy: "newest_wins",
+                maxFileSizeMB: 1
+            })
+        );
+        const newestRes: SyncResult = await newestEngine.executePlan(
+            {
+                actions: [
+                    { depth: 1, isDirectory: false, path: "NewestConflict.pdf", type: "conflict" }
+                ],
+                timestamp: T2,
+                warnings: []
+            },
+            [{ ctime: T1, isDirectory: false, mtime: T2, path: "NewestConflict.pdf", size: 32 }],
+            [{ etag: "rem-big", href: "/NewestConflict.pdf", isDirectory: false, mtime: T1, path: "NewestConflict.pdf", size: TWO_MB }]
+        );
+        expect(newestRes.errors).toEqual([]);
+        expect(newestRes.conflictsResolved).toBe(0);
+        expect(uploadedPaths).toEqual([]);
+        expect(newestStore.getRecord("NewestConflict.pdf")).toBeUndefined();
+        expect(newestRes.summary.warnings).toBe(1);
+        expect(newestRes.events[0]).toEqual({
+            isDirectory: false,
+            kind: "warning",
+            message: "Skipped file exceeding maximum file size limit.",
+            path: "NewestConflict.pdf",
+            size: TWO_MB
+        });
+
+        // 3. Conflict TOCTOU: keep_both buffer growth & interactive merge producing mergedContent > maxFileSizeBytes skip non-destructively before disk write or upload
+        const keepBothStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        keepBothStore.upsertRecord({
+            etag: "old-kb",
+            isDirectory: false,
+            lastSyncTime: T1,
+            localMtime: T1,
+            path: "KeepBothConflict.bin",
+            remoteMtime: T1,
+            size: 32
+        });
+        const keepBothEngine: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            keepBothStore,
+            createSizeSettings({
+                conflictStrategy: "keep_both",
+                maxFileSizeMB: 1
+            })
+        );
+        readOverrides.set("KeepBothConflict.bin", smallBuf);
+        downloadOverrides.set("KeepBothConflict.bin", oversizedBuf);
+        const kbRes: SyncResult = await keepBothEngine.executePlan(
+            {
+                actions: [
+                    { depth: 1, isDirectory: false, path: "KeepBothConflict.bin", type: "conflict" }
+                ],
+                timestamp: T2,
+                warnings: []
+            },
+            [{ ctime: T1, isDirectory: false, mtime: T2, path: "KeepBothConflict.bin", size: 32 }],
+            [{ etag: "rem-kb", href: "/KeepBothConflict.bin", isDirectory: false, mtime: T2, path: "KeepBothConflict.bin", size: 0 }]
+        );
+        expect(kbRes.errors).toEqual([]);
+        expect(kbRes.conflictsResolved).toBe(0);
+        expect(writtenFiles.size).toBe(0);
+        expect(uploadedPaths).toEqual([]);
+        expect(keepBothStore.getRecord("KeepBothConflict.bin")).toBeUndefined();
+        expect(kbRes.summary.warnings).toBe(1);
+
+        const interactiveStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const interactiveEngine: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            interactiveStore,
+            createSizeSettings({
+                conflictStrategy: "interactive",
+                maxFileSizeMB: 1
+            }),
+            null,
+            null,
+            null,
+            async (): Promise<ConflictResolutionDecision> => ({
+                choice: "merge",
+                mergedContent: oversizedBuf
+            })
+        );
+        readOverrides.set("MergeConflict.md", new TextEncoder().encode("local").buffer);
+        downloadOverrides.set("MergeConflict.md", new TextEncoder().encode("remote").buffer);
+        const mergeRes: SyncResult = await interactiveEngine.executePlan(
+            {
+                actions: [
+                    { depth: 1, isDirectory: false, path: "MergeConflict.md", type: "conflict" }
+                ],
+                timestamp: T2,
+                warnings: []
+            },
+            [{ ctime: T1, isDirectory: false, mtime: T2, path: "MergeConflict.md", size: 5 }],
+            [{ etag: "rem-m", href: "/MergeConflict.md", isDirectory: false, mtime: T2, path: "MergeConflict.md", size: 6 }]
+        );
+        expect(mergeRes.errors).toEqual([]);
+        expect(mergeRes.conflictsResolved).toBe(0);
+        expect(writtenFiles.has("MergeConflict.md")).toBe(false);
+        expect(uploadedPaths).toEqual([]);
+        expect(mergeRes.summary.warnings).toBe(1);
+
+        // 4. Precedence vs 1 GiB hard limit: maxFileSizeMB === 0 errors, maxFileSizeMB === 1024 skips non-destructively
+        const oneGiBPlusOne: number = 1024 * 1024 * 1024 + 1;
+        statOverrides.set("Huge.bin", oneGiBPlusOne);
+        const zeroLimitEngine: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            new SyncStateStore(adapter as DataAdapter, TEST_STATE_PATH, TEST_CONFIG_DIR),
+            createSizeSettings({ maxFileSizeMB: 0 })
+        );
+        const zeroRes: SyncResult = await zeroLimitEngine.executePlan(
+            {
+                actions: [{ depth: 1, isDirectory: false, path: "Huge.bin", type: "upload" }],
+                timestamp: T2,
+                warnings: []
+            },
+            [{ ctime: T1, isDirectory: false, mtime: T2, path: "Huge.bin", size: oneGiBPlusOne }],
+            []
+        );
+        expect(zeroRes.errors.length).toBe(1);
+        expect(zeroRes.errors[0]).toContain("Upload refused on oversized file");
+
+        const maxUserLimitEngine: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            new SyncStateStore(adapter as DataAdapter, TEST_STATE_PATH, TEST_CONFIG_DIR),
+            createSizeSettings({ maxFileSizeMB: 1024 })
+        );
+        const maxUserRes: SyncResult = await maxUserLimitEngine.executePlan(
+            {
+                actions: [{ depth: 1, isDirectory: false, path: "Huge.bin", type: "upload" }],
+                timestamp: T2,
+                warnings: []
+            },
+            [{ ctime: T1, isDirectory: false, mtime: T2, path: "Huge.bin", size: oneGiBPlusOne }],
+            []
+        );
+        expect(maxUserRes.errors).toEqual([]);
+        expect(maxUserRes.summary.warnings).toBe(1);
+        expect(maxUserRes.events[0]).toEqual({
+            isDirectory: false,
+            kind: "warning",
+            message: "Skipped file exceeding maximum file size limit.",
+            path: "Huge.bin",
+            size: oneGiBPlusOne
+        });
+
+        // 5. Dedicated bounded warning tracker in executePlan() caps 103 TOCTOU skips to 100 + 1 summary
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+        try {
+            const capActions: SyncAction[] = [];
+            const capLocal: LocalItem[] = [];
+            for (let i: number = 0; i < 103; i += 1) {
+                const p: string = `Toctou/file-${i}.bin`;
+                statOverrides.set(p, ONE_MB + 1);
+                capActions.push({ depth: 2, isDirectory: false, path: p, type: "upload" });
+                capLocal.push({ ctime: T1, isDirectory: false, mtime: T2, path: p, size: 16 });
+            }
+            const capEngine: SyncEngine = new SyncEngine(
+                vault,
+                client as WebDavClient,
+                new SyncStateStore(adapter as DataAdapter, TEST_STATE_PATH, TEST_CONFIG_DIR),
+                createSizeSettings({ maxFileSizeMB: 1 })
+            );
+            const capRes: SyncResult = await capEngine.executePlan(
+                { actions: capActions, timestamp: T2, warnings: [] },
+                capLocal,
+                []
+            );
+            expect(capRes.errors).toEqual([]);
+            expect(capRes.summary.warnings).toBe(
+                util.MAX_SKIPPED_PATH_WARNINGS + 1
+            );
+            expect(capRes.events[util.MAX_SKIPPED_PATH_WARNINGS]).toEqual({
+                kind: "warning",
+                message:
+                    "Skipped 3 additional file(s) exceeding maximum file size limit."
+            });
+        } finally {
+            warnSpy.mockRestore();
+        }
+    });
+
+    it("enforces maxFileSizeMB across runTargetedSync() create, modify, delete, directory protection, file rename, directory rename, mass-deletion filter, and bounded deduplication", async () => {
+        const localSizes: Map<string, number> = new Map<string, number>();
+        const localDirs: Set<string> = new Set<string>();
+        const localBuffers: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+        const writtenFiles: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+        const stateTextFiles: Map<string, string> = new Map<string, string>();
+        const remoteItems: Map<string, RemoteItem> = new Map<string, RemoteItem>();
+        const remoteBodies: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+
+        const smallBuf: ArrayBuffer = new Uint8Array(24).buffer;
+        const oversizedBuf: ArrayBuffer = new Uint8Array(ONE_MB + 1).buffer;
+
+        const statRemoteSpy = vi.fn(
+            async (p: string): Promise<RemoteItem | null> =>
+                remoteItems.get(p) ?? null
+        );
+        const deleteItemSpy = vi.fn(async (p: string): Promise<void> => {
+            remoteItems.delete(p);
+        });
+        const moveItemSpy = vi.fn(async (): Promise<boolean> => true);
+        const uploadFileSpy = vi.fn(
+            async (p: string, content: ArrayBuffer): Promise<RemoteItem> => ({
+                etag: `etag-up-${p}`,
+                href: `/${p}`,
+                isDirectory: false,
+                mtime: T2,
+                path: p,
+                size: content.byteLength
+            })
+        );
+
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                stateTextFiles.has(p) || localSizes.has(p) || localDirs.has(p),
+            mkdir: async (): Promise<void> => undefined,
+            read: async (p: string): Promise<string> => stateTextFiles.get(p) ?? "{}",
+            readBinary: async (p: string): Promise<ArrayBuffer> =>
+                localBuffers.get(p) ?? smallBuf,
+            stat: async (p: string): Promise<Stat | null> => {
+                if (localSizes.has(p)) {
+                    return {
+                        ctime: T1,
+                        mtime: T2,
+                        size: localSizes.get(p) ?? 0,
+                        type: "file"
+                    };
+                }
+                if (localDirs.has(p)) {
+                    return { ctime: T1, mtime: T1, size: 0, type: "folder" };
+                }
+                return null;
+            },
+            write: async (p: string, data: string): Promise<void> => {
+                stateTextFiles.set(p, data);
+            },
+            writeBinary: async (p: string, data: ArrayBuffer): Promise<void> => {
+                writtenFiles.set(p, data);
+            }
+        };
+        const client: Partial<WebDavClient> = {
+            createDirectory: async (): Promise<void> => undefined,
+            deleteItem: deleteItemSpy,
+            downloadFileWithMetadata: async (p: string): Promise<DownloadedFile> => ({
+                content: remoteBodies.get(p) ?? smallBuf,
+                etag: remoteItems.get(p)?.etag ?? "etag-dl",
+                mtime: T2
+            }),
+            ensureRemoteBaseDir: async (): Promise<void> => undefined,
+            getRemoteTarget: (): string => TARGET_URL,
+            moveItem: moveItemSpy,
+            statRemote: statRemoteSpy,
+            uploadFile: uploadFileSpy
+        };
+        const vault: Vault = {
+            adapter: adapter as DataAdapter,
+            configDir: TEST_CONFIG_DIR
+        } as Vault;
+
+        const seedStore = async (records: SyncStateRecord[]): Promise<SyncStateStore> => {
+            const store: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            store.setRemoteTarget(TARGET_URL);
+            for (const rec of records) {
+                store.upsertRecord(rec);
+            }
+            await store.save();
+            return store;
+        };
+
+        // 1. Create/modify local oversized file: skips BEFORE statRemote(), prunes state, taints ancestor
+        localSizes.set("Media/Video.mp4", TWO_MB);
+        const store1: SyncStateStore = await seedStore([
+            { etag: "dir-m", isDirectory: true, lastSyncTime: T1, localMtime: T1, path: "Media", remoteMtime: T1, size: 0 },
+            { etag: "old-v", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "Media/Video.mp4", remoteMtime: T1, size: TWO_MB }
+        ]);
+        const engine1: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            store1,
+            createSizeSettings({ maxFileSizeMB: 1 })
+        );
+        const res1: SyncResult = await engine1.runTargetedSync([
+            { isDirectory: false, path: "Media/Video.mp4", timestamp: T2, type: "modify" }
+        ]);
+        expect(statRemoteSpy).not.toHaveBeenCalled();
+        expect(uploadFileSpy).not.toHaveBeenCalled();
+        expect(res1.errors).toEqual([]);
+        expect(store1.getRecord("Media/Video.mp4")).toBeUndefined();
+        expect(store1.getRecord("Media")?.etag).toBe("");
+        expect(res1.summary.warnings).toBe(1);
+
+        // 2. Modify small local file when remote is oversized -> skips after statRemote(), prunes state, no upload/conflict
+        statRemoteSpy.mockClear();
+        localSizes.clear();
+        localSizes.set("Docs/Replaced.pdf", 24);
+        remoteItems.set("Docs/Replaced.pdf", {
+            etag: "rem-big",
+            href: "/Docs/Replaced.pdf",
+            isDirectory: false,
+            mtime: T1,
+            path: "Docs/Replaced.pdf",
+            size: TWO_MB
+        });
+        const store2: SyncStateStore = await seedStore([
+            { etag: "old-r", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "Docs/Replaced.pdf", remoteMtime: T1, size: 24 }
+        ]);
+        const engine2: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            store2,
+            createSizeSettings({ maxFileSizeMB: 1 })
+        );
+        const res2: SyncResult = await engine2.runTargetedSync([
+            { isDirectory: false, path: "Docs/Replaced.pdf", timestamp: T2, type: "modify" }
+        ]);
+        expect(statRemoteSpy).toHaveBeenCalledTimes(1);
+        expect(uploadFileSpy).not.toHaveBeenCalled();
+        expect(res2.errors).toEqual([]);
+        expect(store2.getRecord("Docs/Replaced.pdf")).toBeUndefined();
+        expect(res2.events[0]).toEqual({
+            isDirectory: false,
+            kind: "warning",
+            message: "Skipped file exceeding maximum file size limit.",
+            path: "Docs/Replaced.pdf",
+            size: TWO_MB
+        });
+
+        // 2b. Modify TOCTOU in executeTargetedCreateOrModify() (readBinary grows mid-flight): returns false, prunes state, zero errors, and blocks rename fallback old-path delete
+        statRemoteSpy.mockClear();
+        uploadFileSpy.mockClear();
+        deleteItemSpy.mockClear();
+        localSizes.clear();
+        localBuffers.clear();
+        remoteItems.clear();
+        localSizes.set("Docs/ToctouNew.bin", 24);
+        localBuffers.set("Docs/ToctouNew.bin", oversizedBuf);
+        remoteItems.set("Docs/ToctouOld.bin", {
+            etag: "e-toctou-old",
+            href: "/Docs/ToctouOld.bin",
+            isDirectory: false,
+            mtime: T1,
+            path: "Docs/ToctouOld.bin",
+            size: 24
+        });
+        const store2b: SyncStateStore = await seedStore([
+            { etag: "dir-docs", isDirectory: true, lastSyncTime: T1, localMtime: T1, path: "Docs", remoteMtime: T1, size: 0 },
+            { etag: "e-toctou-old", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "Docs/ToctouOld.bin", remoteMtime: T1, size: 24 }
+        ]);
+        const engine2b: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            store2b,
+            createSizeSettings({ maxFileSizeMB: 1 })
+        );
+        const res2b: SyncResult = await engine2b.runTargetedSync([
+            {
+                hasLocalModification: true,
+                isDirectory: false,
+                oldPath: "Docs/ToctouOld.bin",
+                path: "Docs/ToctouNew.bin",
+                timestamp: T2,
+                type: "rename"
+            }
+        ]);
+        expect(res2b.errors).toEqual([]);
+        expect(uploadFileSpy).not.toHaveBeenCalled();
+        expect(deleteItemSpy).not.toHaveBeenCalled();
+        expect(res2b.summary.warnings).toBe(1);
+        expect(res2b.events[0]).toEqual({
+            isDirectory: false,
+            kind: "warning",
+            message: "Skipped file exceeding maximum file size limit.",
+            path: "Docs/ToctouNew.bin",
+            size: ONE_MB + 1
+        });
+        localBuffers.clear();
+
+        // 3. Delete tracked oversized file + parent dir in same batch: skips before statRemote(), protects parent dir from ENOTEMPTY remote delete, and excludes oversized deletes from mass-deletion guard
+        statRemoteSpy.mockClear();
+        deleteItemSpy.mockClear();
+        localSizes.clear();
+        localDirs.clear();
+        remoteItems.clear();
+        remoteItems.set("Archive", { etag: "dir-a", href: "/Archive/", isDirectory: true, mtime: T1, path: "Archive", size: 0 });
+        remoteItems.set("Archive/Small.md", { etag: "e-s", href: "/Archive/Small.md", isDirectory: false, mtime: T1, path: "Archive/Small.md", size: 24 });
+        remoteItems.set("Archive/RemoteGrew.bin", { etag: "e-rg-new", href: "/Archive/RemoteGrew.bin", isDirectory: false, mtime: T2, path: "Archive/RemoteGrew.bin", size: TWO_MB });
+        remoteItems.set("Archive/RemoteToctou.bin", { etag: "e-rt-new", href: "/Archive/RemoteToctou.bin", isDirectory: false, mtime: T2, path: "Archive/RemoteToctou.bin", size: 0 });
+        remoteBodies.set("Archive/RemoteToctou.bin", oversizedBuf);
+
+        const store3: SyncStateStore = await seedStore([
+            { etag: "dir-a", isDirectory: true, lastSyncTime: T1, localMtime: T1, path: "Archive", remoteMtime: T1, size: 0 },
+            { etag: "e-b1", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "Archive/Big1.bin", remoteMtime: T1, size: TWO_MB },
+            { etag: "e-b2", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "Archive/Big2.bin", remoteMtime: T1, size: TWO_MB },
+            { etag: "e-s", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "Archive/Small.md", remoteMtime: T1, size: 24 },
+            { etag: "e-rg-old", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "Archive/RemoteGrew.bin", remoteMtime: T1, size: 24 },
+            { etag: "e-rt-old", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "Archive/RemoteToctou.bin", remoteMtime: T1, size: 24 }
+        ]);
+        const engine3: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            store3,
+            createSizeSettings({
+                massDeleteFileThreshold: 4,
+                massDeletePercentThreshold: 0,
+                maxFileSizeMB: 1
+            })
+        );
+        const res3: SyncResult = await engine3.runTargetedSync([
+            { isDirectory: false, path: "Archive/Big1.bin", timestamp: T2, type: "delete" },
+            { isDirectory: false, path: "Archive/Big2.bin", timestamp: T2, type: "delete" },
+            { isDirectory: false, path: "Archive/Small.md", timestamp: T2, type: "delete" },
+            { isDirectory: false, path: "Archive/RemoteGrew.bin", timestamp: T2, type: "delete" },
+            { isDirectory: false, path: "Archive/RemoteToctou.bin", timestamp: T2, type: "delete" },
+            { isDirectory: true, path: "Archive", timestamp: T2, type: "delete" }
+        ]);
+        expect(res3.aborted).not.toBe(true);
+        expect(res3.errors).toEqual([]);
+        expect(res3.deletedRemote).toBe(1);
+        expect(res3.downloaded).toBe(0);
+        expect(deleteItemSpy).toHaveBeenCalledTimes(1);
+        expect(deleteItemSpy).toHaveBeenCalledWith("Archive/Small.md", false, undefined, "e-s");
+        expect(writtenFiles.has("Archive/RemoteToctou.bin")).toBe(false);
+        expect(store3.getRecord("Archive/Big1.bin")).toBeUndefined();
+        expect(store3.getRecord("Archive/Big2.bin")).toBeUndefined();
+        expect(store3.getRecord("Archive/RemoteGrew.bin")).toBeUndefined();
+        expect(store3.getRecord("Archive/RemoteToctou.bin")).toBeUndefined();
+        expect(store3.getRecord("Archive")?.etag).toBe("");
+        expect(res3.summary.warnings).toBe(4);
+
+        // 4. File renames: oversized localNewStat / oldState / oldRemote / newRemote all block MOVE, upload, conflict, and old-path delete
+        moveItemSpy.mockClear();
+        uploadFileSpy.mockClear();
+        deleteItemSpy.mockClear();
+        localSizes.clear();
+        remoteItems.clear();
+        localSizes.set("DirA/new-local-big.bin", TWO_MB);
+        localSizes.set("DirB/new-oldremote-big.bin", 24);
+        localSizes.set("DirC/new-newremote-big.bin", 24);
+        localSizes.set("DirD/new-oldstate-big.bin", 24);
+        remoteItems.set("DirB/old-oldremote-big.bin", {
+            etag: "e-ob",
+            href: "/DirB/old-oldremote-big.bin",
+            isDirectory: false,
+            mtime: T1,
+            path: "DirB/old-oldremote-big.bin",
+            size: TWO_MB
+        });
+        remoteItems.set("DirC/old-newremote-big.bin", {
+            etag: "e-on",
+            href: "/DirC/old-newremote-big.bin",
+            isDirectory: false,
+            mtime: T1,
+            path: "DirC/old-newremote-big.bin",
+            size: 24
+        });
+        remoteItems.set("DirC/new-newremote-big.bin", {
+            etag: "e-nn",
+            href: "/DirC/new-newremote-big.bin",
+            isDirectory: false,
+            mtime: T1,
+            path: "DirC/new-newremote-big.bin",
+            size: TWO_MB
+        });
+        const store4: SyncStateStore = await seedStore([
+            { etag: "e-1", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "DirA/old-local-big.bin", remoteMtime: T1, size: TWO_MB },
+            { etag: "e-2", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "DirB/old-oldremote-big.bin", remoteMtime: T1, size: 24 },
+            { etag: "e-3", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "DirC/old-newremote-big.bin", remoteMtime: T1, size: 24 },
+            { etag: "e-4", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "DirD/old-oldstate-big.bin", remoteMtime: T1, size: TWO_MB }
+        ]);
+        const engine4: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            store4,
+            createSizeSettings({ maxFileSizeMB: 1 })
+        );
+        const res4: SyncResult = await engine4.runTargetedSync([
+            { isDirectory: false, oldPath: "DirA/old-local-big.bin", path: "DirA/new-local-big.bin", timestamp: T2, type: "rename" },
+            { isDirectory: false, oldPath: "DirB/old-oldremote-big.bin", path: "DirB/new-oldremote-big.bin", timestamp: T2, type: "rename" },
+            { isDirectory: false, oldPath: "DirC/old-newremote-big.bin", path: "DirC/new-newremote-big.bin", timestamp: T2, type: "rename" },
+            { isDirectory: false, oldPath: "DirD/old-oldstate-big.bin", path: "DirD/new-oldstate-big.bin", timestamp: T2, type: "rename" }
+        ]);
+        expect(res4.errors).toEqual([]);
+        expect(moveItemSpy).not.toHaveBeenCalled();
+        expect(uploadFileSpy).not.toHaveBeenCalled();
+        expect(deleteItemSpy).not.toHaveBeenCalled();
+        expect(store4.getRecord("DirA/old-local-big.bin")).toBeUndefined();
+        expect(store4.getRecord("DirB/old-oldremote-big.bin")).toBeUndefined();
+        expect(store4.getRecord("DirC/old-newremote-big.bin")).toBeUndefined();
+        expect(store4.getRecord("DirD/old-oldstate-big.bin")).toBeUndefined();
+        const renameWarningPaths: Array<string | undefined> = res4.events
+            .filter((ev: SyncLogEvent) => ev.kind === "warning")
+            .map((ev: SyncLogEvent) => ev.path)
+            .sort();
+        expect(renameWarningPaths).toEqual([
+            "DirA/new-local-big.bin",
+            "DirB/old-oldremote-big.bin",
+            "DirC/new-newremote-big.bin",
+            "DirD/old-oldstate-big.bin"
+        ]);
+
+        // 5. Directory rename (migrateMovedDirectoryState): prunes oversized descendant file records while migrating normal descendants
+        moveItemSpy.mockClear();
+        localDirs.clear();
+        localDirs.add("NewFolder");
+        remoteItems.clear();
+        remoteItems.set("OldFolder", {
+            etag: "dir-old",
+            href: "/OldFolder/",
+            isDirectory: true,
+            mtime: T1,
+            path: "OldFolder",
+            size: 0
+        });
+        const store5: SyncStateStore = await seedStore([
+            { etag: "dir-old", isDirectory: true, lastSyncTime: T1, localMtime: T1, path: "OldFolder", remoteMtime: T1, size: 0 },
+            { etag: "e-keep", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "OldFolder/keep.md", remoteMtime: T1, size: 100 },
+            { etag: "e-big", isDirectory: false, lastSyncTime: T1, localMtime: T1, path: "OldFolder/big.pdf", remoteMtime: T1, size: TWO_MB }
+        ]);
+        const engine5: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            store5,
+            createSizeSettings({ maxFileSizeMB: 1 })
+        );
+        const res5: SyncResult = await engine5.runTargetedSync([
+            { isDirectory: true, oldPath: "OldFolder", path: "NewFolder", timestamp: T2, type: "rename" }
+        ]);
+        expect(res5.errors).toEqual([]);
+        expect(moveItemSpy).toHaveBeenCalledTimes(1);
+        expect(store5.getRecord("NewFolder/keep.md")?.size).toBe(100);
+        expect(store5.getRecord("NewFolder/big.pdf")).toBeUndefined();
+        expect(store5.getRecord("OldFolder/big.pdf")).toBeUndefined();
+
+        // 6. Bounded warning deduplication in runTargetedSync(): duplicate paths warn once, 103 distinct paths cap at 100 + 1 summary
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+        try {
+            localSizes.clear();
+            const capEvents: QueuedVaultEvent[] = [];
+            for (let i: number = 0; i < 103; i += 1) {
+                const p: string = `Cap/big-${i}.bin`;
+                localSizes.set(p, TWO_MB);
+                capEvents.push({ isDirectory: false, path: p, timestamp: T2, type: "modify" });
+            }
+            // Add duplicate event for Cap/big-0.bin
+            capEvents.push({ isDirectory: false, path: "Cap/big-0.bin", timestamp: T2, type: "modify" });
+            const store6: SyncStateStore = await seedStore([]);
+            const engine6: SyncEngine = new SyncEngine(
+                vault,
+                client as WebDavClient,
+                store6,
+                createSizeSettings({ maxFileSizeMB: 1 })
+            );
+            const res6: SyncResult = await engine6.runTargetedSync(capEvents);
+            expect(res6.errors).toEqual([]);
+            expect(res6.summary.warnings).toBe(
+                util.MAX_SKIPPED_PATH_WARNINGS + 1
+            );
+            expect(res6.events[util.MAX_SKIPPED_PATH_WARNINGS]).toEqual({
+                kind: "warning",
+                message:
+                    "Skipped 3 additional file(s) exceeding maximum file size limit."
+            });
         } finally {
             warnSpy.mockRestore();
         }
