@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.6.0] - 2026-12-13
 
 ### Added
 - Add direct visual diff and merge resolution for existing conflict copies from the sync log pane and the command palette.
