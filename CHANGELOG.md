@@ -22,7 +22,7 @@ All notable changes to this project will be documented in this file.
 - Harden synchronization, WebDAV transport, real-time watching, local state persistence, conflict resolution, and log redaction against race conditions, stale state, case-only rename orphans, custom-ignore bypasses, weak ETag preconditions, and memory spikes on large diffs or files.
 - Preserve keyboard focus, scroll positions, active event filters, and mobile touch targets in the sync log and confirmation dialogs.
 
-## [1.5.0] - 2026-12-13
+## [1.5.0] - 2026-12-12
 
 ### Added
 - Add network and power state detection to skip automatic and real-time sync while offline and optionally pause them on cellular, metered, data-saver, or low-battery conditions while keeping manual sync available.
