@@ -1003,6 +1003,13 @@ describe("webdav xml_parser", () => {
             <d:status>HTTP/1.1 200 OK</d:status>
         </d:propstat>
     </d:response>
+    <d:response>
+        <d:href>/bad:mount/remote.php/dav/files/alice/Vault/Notes/valid.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
 </d:multistatus>`;
 
         const warnings: SyncLogEvent[] = [];
@@ -1108,13 +1115,61 @@ describe("webdav xml_parser", () => {
     </d:response>
 </d:multistatus>`;
         const failClosedWarnings: SyncLogEvent[] = [];
+        const failClosedTracker: SkippedPathWarningTracker =
+            util.createSkippedPathWarningTracker();
         expect(() =>
             parseMultiStatusWithSelf(onlyInvalidXml, "alice", "Vault", "", {
+                tracker: failClosedTracker,
                 warnings: failClosedWarnings
             })
         ).toThrow(
             "Invalid WebDAV XML response: no in-scope responses for queried directory"
         );
+        expect(failClosedWarnings).toEqual([]);
+        expect(failClosedTracker).toEqual({
+            emitted: 0,
+            maxWarnings: util.MAX_SKIPPED_PATH_WARNINGS,
+            omitted: 0
+        });
+
+        const nonDirSelfWithInvalidChildXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Folder/bad%3A1.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Folder</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const nonDirWarnings: SyncLogEvent[] = [];
+        const nonDirTracker: SkippedPathWarningTracker =
+            util.createSkippedPathWarningTracker();
+        expect(() =>
+            parseMultiStatusWithSelf(
+                nonDirSelfWithInvalidChildXml,
+                "alice",
+                "Vault",
+                "Folder",
+                {
+                    tracker: nonDirTracker,
+                    warnings: nonDirWarnings
+                }
+            )
+        ).toThrow("Invalid WebDAV XML response: queried path is not a directory");
+        expect(nonDirWarnings).toEqual([]);
+        expect(nonDirTracker).toEqual({
+            emitted: 0,
+            maxWarnings: util.MAX_SKIPPED_PATH_WARNINGS,
+            omitted: 0
+        });
 
         // isRemoteDirectoryEmpty still returns false when directory contains an invalid child
         const nonEmptyWithInvalidXml: string = `<?xml version="1.0"?>

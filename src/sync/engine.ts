@@ -928,6 +928,17 @@ function hasCaseInsensitivePath(
     return false;
 }
 
+function hasNonEmptyFolderChildren(candidate: TAbstractFile): boolean {
+    if (candidate instanceof TFolder) {
+        return Array.isArray(candidate.children) && candidate.children.length > 0;
+    }
+    if ("children" in candidate) {
+        const children: unknown = (candidate as { children?: unknown }).children;
+        return Array.isArray(children) && children.length > 0;
+    }
+    return false;
+}
+
 function indexStateRecordForPruner(
     rawKey: string,
     record: SyncStateRecord,
@@ -5408,8 +5419,7 @@ export class SyncEngine {
         if (
             isDirectory &&
             abstractKind === "folder" &&
-            Array.isArray((abstractFile as TFolder).children) &&
-            (abstractFile as TFolder).children.length > 0
+            hasNonEmptyFolderChildren(abstractFile)
         ) {
             throw new Error(
                 `ENOTEMPTY: Local directory not empty: ${normalizedPath}`

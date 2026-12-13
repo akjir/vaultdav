@@ -2514,7 +2514,11 @@ describe("skipped-path diagnostic helpers", () => {
             ["/remote.php/dav/files/alice/Vault/Notes%07/2026%3A01.md", "alice", "Vault", "Notes"],
             ["/remote.php/dav/files/alice/Vault/Notes/2026%3A01.md", "", "Vault", "Notes"],
             ["/remote.php/dav/files/alice/Vault/Notes/2026%3A01.md", "alice", "../Vault", "Notes"],
-            ["/remote.php/dav/files/alice/Vault/Notes/2026%3A01.md", "alice", "Vault", "../Notes"]
+            ["/remote.php/dav/files/alice/Vault/Notes/2026%3A01.md", "alice", "Vault", "../Notes"],
+            ["/bad:mount/remote.php/dav/files/alice/Vault/Notes/valid.md", "alice", "Vault", "Notes"],
+            ["https://cloud.example.com/bad:mount/remote.php/dav/files/alice/Vault/Notes/valid.md", "alice", "Vault", "Notes"],
+            ["\n/remote.php/dav/files/alice/Vault/Notes/valid.md", "alice", "Vault", "Notes"],
+            ["/remote.php/dav/files/alice/Vault/Notes/valid.md\n", "alice", "Vault", "Notes"]
         ];
         for (const [href, user, baseDir, queriedDir] of rejectedCases) {
             expect(

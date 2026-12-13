@@ -88,6 +88,7 @@ const SETTING_DEF_HEADING_REGEX: RegExp = /\bheading:\s*["']([^"']+)["']/g;
 const SETTING_DEF_NAME_REGEX: RegExp = /\bname:\s*["']([^"']+)["']/g;
 const SUPPRESSION_DIRECTIVE_REGEX: RegExp =
     /(?:@ts-(?:ignore|expect-error|nocheck)\b|\beslint-disable\b)/;
+const TFILE_TFOLDER_CAST_REGEX: RegExp = /\bas\s+T(?:File|Folder)\b/;
 const WHILE_TRUE_REGEX: RegExp = /\bwhile\s*\(\s*true\s*\)/;
 const WHITESPACE_SPLIT_REGEX: RegExp = /\s+/;
 
@@ -623,7 +624,14 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         }
     });
 
-    it("prohibits hardcoded .obsidian paths, control-char regexes, console.log/info, while(true), and regex lookbehinds", () => {
+    it("prohibits hardcoded .obsidian paths, control-char regexes, console.log/info, while(true), regex lookbehinds, and TFile/TFolder casts", () => {
+        expect(TFILE_TFOLDER_CAST_REGEX.test("(file as TFolder).children")).toBe(
+            true
+        );
+        expect(TFILE_TFOLDER_CAST_REGEX.test("candidate as TFile")).toBe(true);
+        expect(TFILE_TFOLDER_CAST_REGEX.test("candidate instanceof TFolder")).toBe(
+            false
+        );
         for (const file of sourceFiles) {
             expect(
                 HARDCODED_CONFIG_DIR_REGEX.test(file.content),
@@ -644,6 +652,10 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             expect(
                 LOOKBEHIND_REGEX.test(file.content),
                 `${file.relativePath} must not use regex lookbehind (regex-lookbehind)`
+            ).toBe(false);
+            expect(
+                TFILE_TFOLDER_CAST_REGEX.test(file.content),
+                `${file.relativePath} must not cast to TFile or TFolder (obsidianmd/no-tfile-tfolder-cast)`
             ).toBe(false);
         }
     });

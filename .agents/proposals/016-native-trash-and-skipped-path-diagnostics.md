@@ -1,6 +1,6 @@
 # Proposal 016: Native Obsidian Trash Preference and Skipped-Path Diagnostics
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-12-09
 - **Scope:** `src/types.ts`, `src/utilities.ts`, `src/webdav/xml_parser.ts`, `src/webdav/client.ts`, `src/sync/engine.ts`, `src/main.ts`, `tests/utilities.test.ts`, `tests/xml_parser.test.ts`, `tests/client.test.ts`, `tests/engine.test.ts`, `tests/main.test.ts`, `tests/obsidian_linter.test.ts`, `README.md`, `AGENTS.md`
 
@@ -26,7 +26,7 @@ This proposal integrates Obsidian's native trash manager with fail-closed safety
      - Resolve `const abstractFile: TAbstractFile | null = this.vault.getAbstractFileByPath(targetPath)`.
      - When `abstractFile !== null`, classify `const abstractKind = classifyAbstractFile(abstractFile)`:
        - Reject type mismatches fail-closed: throw `Local file delete refused because target is a directory: ${normalizedPath}` if `!isDirectory && abstractKind === "folder"`, and throw `Local directory delete refused because target is a file: ${normalizedPath}` if `isDirectory && abstractKind === "file"`.
-       - For folders (`isDirectory && abstractKind === "folder"`), if `Array.isArray((abstractFile as TFolder).children) && (abstractFile as TFolder).children.length > 0`, throw `ENOTEMPTY: Local directory not empty: ${normalizedPath}`.
+       - For folders (`isDirectory && abstractKind === "folder"`), inspect `children` without casting to `TFolder` (using `instanceof TFolder` or `"children" in candidate` narrowing per `obsidianmd/no-tfile-tfolder-cast`): if `Array.isArray(children) && children.length > 0`, throw `ENOTEMPTY: Local directory not empty: ${normalizedPath}`.
        - Validate identity and exclusion safety: compute `const abstractNormPath: string = util.normalizeVaultPath(abstractFile.path)`. Proceed with native trash only when `abstractNormPath !== ""`, `!util.isExcludedPath(abstractNormPath, this.configDir, customMatchers)`, `(abstractFile.path === targetPath || abstractNormPath === normalizedPath)`, and `((isDirectory && abstractKind === "folder") || (!isDirectory && abstractKind === "file"))`.
        - Call `util.throwIfAborted(signal)`.
        - Call `this.notifyLocalMutation(targetPath)` immediately before `await this.fileManager.trashFile(abstractFile)` so synchronous or in-flight `vault.on("delete")` events emitted by `trashFile()` are suppressed by `VaultWatcher`, then await `this.fileManager.trashFile(abstractFile)` (propagating any error fail-closed without silently falling back to `adapter.remove()`), then refresh `this.notifyLocalMutation(targetPath)` and return.

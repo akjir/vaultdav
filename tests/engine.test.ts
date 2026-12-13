@@ -11159,6 +11159,11 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             name: "FolderLike",
             path: "FolderLike"
         } as unknown as TAbstractFile;
+        const folderLikeNonEmpty = {
+            children: [makeMockFile("FolderLikeNonEmpty/child.md")],
+            name: "FolderLikeNonEmpty",
+            path: "FolderLikeNonEmpty"
+        } as unknown as TAbstractFile;
         const folderLikeIsRoot = {
             isRoot: (): boolean => false,
             name: "FolderRootMethod",
@@ -11170,13 +11175,17 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
         >([
             ["NonEmpty", nonEmptyFolder],
             ["FolderLike", folderLikeChildren],
+            ["FolderLikeNonEmpty", folderLikeNonEmpty],
             ["FolderRootMethod", folderLikeIsRoot],
             ["ActuallyFile", makeMockFile("ActuallyFile")],
             ["ActuallyFolder", makeMockFolder("ActuallyFolder", [])]
         ]);
         const guardAdapter: Partial<DataAdapter> = {
             exists: async (): Promise<boolean> => true,
-            list: async (): Promise<ListedFiles> => ({ files: [], folders: [] }),
+            list: async (p: string): Promise<ListedFiles> =>
+                p === "AdapterNonEmpty"
+                    ? { files: ["AdapterNonEmpty/child.md"], folders: [] }
+                    : { files: [], folders: [] },
             remove: adapterRemove,
             rmdir: adapterRmdir,
             stat: async (): Promise<Stat | null> => null,
@@ -11225,9 +11234,19 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
         await expect(
             guardEngine.deleteLocalItem("NonEmpty", true)
         ).rejects.toThrow("ENOTEMPTY: Local directory not empty: NonEmpty");
+        await expect(
+            guardEngine.deleteLocalItem("FolderLikeNonEmpty", true)
+        ).rejects.toThrow(
+            "ENOTEMPTY: Local directory not empty: FolderLikeNonEmpty"
+        );
+        await expect(
+            guardEngine.deleteLocalItem("AdapterNonEmpty", true)
+        ).rejects.toThrow(
+            "ENOTEMPTY: Local directory not empty: AdapterNonEmpty"
+        );
         expect(guardedTrashFile).not.toHaveBeenCalled();
 
-        // 4. Fallback to adapter.trashLocal() / remove() / rmdir() when unindexed, unknown type, path mismatch, or fileManager absent
+        // 4. Fallback to adapter.trashLocal() / remove() / rmdir() when unindexed, unknown type, path/excluded mismatch, or fileManager absent
         const fallbackMap: Map<string, TAbstractFile | null> = new Map<
             string,
             TAbstractFile | null
@@ -11237,19 +11256,19 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
                 "UnknownObj.md",
                 { name: "UnknownObj.md", path: "UnknownObj.md" } as TAbstractFile
             ],
-            ["Mismatched.md", makeMockFile("OtherFile.md")]
+            ["Mismatched.md", makeMockFile("OtherFile.md")],
+            ["ExcludedRedirect.md", makeMockFile(".obsidian/data.json")],
+            ["RootRedirectDir", makeMockFolder("", [])]
         ]);
         const fallbackTrashCalls: string[] = [];
         const fallbackMutations: string[] = [];
         const fallbackAdapter: Partial<DataAdapter> = {
             exists: async (): Promise<boolean> => true,
             list: async (): Promise<ListedFiles> => ({ files: [], folders: [] }),
-            stat: async (): Promise<Stat | null> => ({
-                ctime: 1000,
-                mtime: 1000,
-                size: 5,
-                type: "file"
-            }),
+            stat: async (p: string): Promise<Stat | null> =>
+                p === "RootRedirectDir"
+                    ? { ctime: 1000, mtime: 1000, size: 0, type: "folder" }
+                    : { ctime: 1000, mtime: 1000, size: 5, type: "file" },
             trashLocal: async (p: string): Promise<void> => {
                 fallbackTrashCalls.push(p);
             }
@@ -11279,17 +11298,127 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
         await fallbackEngine.deleteLocalItem("Unindexed.md", false);
         await fallbackEngine.deleteLocalItem("UnknownObj.md", false);
         await fallbackEngine.deleteLocalItem("Mismatched.md", false);
+        await fallbackEngine.deleteLocalItem("ExcludedRedirect.md", false);
+        await fallbackEngine.deleteLocalItem("RootRedirectDir", true);
         expect(guardedTrashFile).not.toHaveBeenCalled();
         expect(fallbackTrashCalls).toEqual([
             "Unindexed.md",
             "UnknownObj.md",
-            "Mismatched.md"
+            "Mismatched.md",
+            "ExcludedRedirect.md",
+            "RootRedirectDir"
         ]);
         expect(fallbackMutations).toEqual([
             "Unindexed.md",
             "UnknownObj.md",
-            "Mismatched.md"
+            "Mismatched.md",
+            "ExcludedRedirect.md",
+            "RootRedirectDir"
         ]);
+
+        // 4b. Absent fileManager and absent adapter.trashLocal fall back to adapter.remove() and adapter.rmdir()
+        const rawRemoveCalls: string[] = [];
+        const rawRmdirCalls: Array<[string, boolean]> = [];
+        const rawMutations: string[] = [];
+        const rawFallbackAdapter: Partial<DataAdapter> = {
+            exists: async (): Promise<boolean> => true,
+            list: async (): Promise<ListedFiles> => ({ files: [], folders: [] }),
+            remove: async (p: string): Promise<void> => {
+                rawRemoveCalls.push(p);
+            },
+            rmdir: async (p: string, recursive: boolean): Promise<void> => {
+                rawRmdirCalls.push([p, recursive]);
+            },
+            stat: async (p: string): Promise<Stat | null> =>
+                p === "LegacyDir"
+                    ? { ctime: 1000, mtime: 1000, size: 0, type: "folder" }
+                    : { ctime: 1000, mtime: 1000, size: 5, type: "file" }
+        };
+        const noFmEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: rawFallbackAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR
+            } as Vault,
+            {} as WebDavClient,
+            new SyncStateStore(
+                rawFallbackAdapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            baseSettings,
+            null,
+            (p: string): void => {
+                rawMutations.push(p);
+            }
+        );
+        await noFmEngine.deleteLocalItem("Legacy.md", false);
+        await noFmEngine.deleteLocalItem("LegacyDir", true);
+        expect(rawRemoveCalls).toEqual(["Legacy.md"]);
+        expect(rawRmdirCalls).toEqual([["LegacyDir", false]]);
+        expect(rawMutations).toEqual(["Legacy.md", "LegacyDir"]);
+
+        // 4c. NFD fsPath resolves via normalized identity when indexed under NFC, and falls back when unindexed
+        const nfdPath: string = "cafe\u0301.md";
+        const nfcPath: string = "caf\u00e9.md";
+        const nfcFile: TAbstractFile = makeMockFile(nfcPath);
+        const nfdTrashFileSpy = vi.fn(async (): Promise<void> => undefined);
+        const nfdAdapterTrashSpy = vi.fn(async (): Promise<void> => undefined);
+        const nfdAdapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> => p === nfdPath,
+            stat: async (p: string): Promise<Stat | null> =>
+                p === nfdPath
+                    ? { ctime: 1000, mtime: 1000, size: 8, type: "file" }
+                    : null,
+            trashLocal: nfdAdapterTrashSpy
+        };
+        const nfdIndexedEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: nfdAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR,
+                getAbstractFileByPath: (p: string): TAbstractFile | null =>
+                    p === nfdPath ? nfcFile : null
+            } as unknown as Vault,
+            {} as WebDavClient,
+            new SyncStateStore(
+                nfdAdapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            baseSettings,
+            null,
+            null,
+            null,
+            null,
+            { trashFile: nfdTrashFileSpy } as unknown as FileManager
+        );
+        await nfdIndexedEngine.deleteLocalItem(nfcPath, false, nfdPath);
+        expect(nfdTrashFileSpy).toHaveBeenCalledTimes(1);
+        expect(nfdTrashFileSpy).toHaveBeenCalledWith(nfcFile);
+        expect(nfdAdapterTrashSpy).not.toHaveBeenCalled();
+
+        const nfdUnindexedEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: nfdAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR,
+                getAbstractFileByPath: (): TAbstractFile | null => null
+            } as unknown as Vault,
+            {} as WebDavClient,
+            new SyncStateStore(
+                nfdAdapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            baseSettings,
+            null,
+            null,
+            null,
+            null,
+            { trashFile: nfdTrashFileSpy } as unknown as FileManager
+        );
+        await nfdUnindexedEngine.deleteLocalItem(nfcPath, false, nfdPath);
+        expect(nfdTrashFileSpy).toHaveBeenCalledTimes(1);
+        expect(nfdAdapterTrashSpy).toHaveBeenCalledTimes(1);
+        expect(nfdAdapterTrashSpy).toHaveBeenCalledWith(nfdPath);
 
         // 5. AbortSignal aborts before calling fileManager.trashFile()
         const abortController: AbortController = new AbortController();
@@ -11571,13 +11700,14 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             );
 
             // 4. runSync() forwards RemoteWalkOptions.warnings and merges local then remote warnings deterministically
+            let releaseLocalList: (() => void) | null = null;
+            const localListGate: Promise<void> = new Promise<void>((resolve) => {
+                releaseLocalList = resolve;
+            });
             const syncAdapter: Partial<DataAdapter> = {
                 exists: async (): Promise<boolean> => false,
                 list: async (): Promise<ListedFiles> => {
-                    // Delay local walk slightly so remote resolves first
-                    await new Promise<void>((resolve) => {
-                        window.setTimeout(resolve, 10);
-                    });
+                    await localListGate;
                     return { files: ["local:bad.md"], folders: [] };
                 },
                 mkdir: async (): Promise<void> => undefined,
@@ -11597,6 +11727,7 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
                         kind: "warning",
                         message: "Skipping invalid remote file path: remote:bad.md"
                     });
+                    releaseLocalList?.();
                     return [];
                 }
             };

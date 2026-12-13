@@ -530,7 +530,11 @@ function decodeWebDavPrefixSegment(part: string): string | null {
     ) {
         return null;
     }
-    return decoded.normalize("NFC");
+    const normalized: string = decoded.normalize("NFC");
+    if (isInvalidPathSegment(normalized)) {
+        return null;
+    }
+    return normalized;
 }
 
 export function delay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -1032,12 +1036,22 @@ export function inspectInvalidWebDavHref(
 
     const childRaw: string = rawRelativeParts[queriedSegments.length] ?? "";
     const decodedChild: string | null = decodeUriSegment(childRaw);
+    const hasRawSeparator: boolean =
+        decodedChild !== null &&
+        (decodedChild.includes("/") || decodedChild.includes("\\"));
     const childSegment: string =
-        decodedChild === null ||
-        decodedChild.includes("/") ||
-        decodedChild.includes("\\")
+        decodedChild === null || hasRawSeparator
             ? childRaw
             : decodedChild.normalize("NFC");
+    const isChildInvalid: boolean =
+        decodedChild === null ||
+        hasRawSeparator ||
+        hasControlChars(decodedChild) ||
+        DOTS_ONLY_REGEX.test(childRaw.trim()) ||
+        isInvalidPathSegment(childSegment);
+    if (!isChildInvalid) {
+        return null;
+    }
     relativeSegments.push(childSegment);
     return relativeSegments.join("/");
 }

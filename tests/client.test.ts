@@ -5133,8 +5133,12 @@ ${childrenXml}
             ]);
             expect(warnSpy).toHaveBeenCalledTimes(5);
 
-            // 2. Global walk warning cap: 60 invalid files in A + 60 in B -> 100 individual + 1 summary warning
+            // 2. Global walk warning cap & per-dir omission merging: 105 invalid files in A (slow) + 5 in B (fast) -> deterministic A-first 100 individual + 1 summary warning for 10 omitted
             warnSpy.mockClear();
+            let releaseDirA: (() => void) | null = null;
+            const dirAGate: Promise<void> = new Promise<void>((resolve) => {
+                releaseDirA = resolve;
+            });
             requestSpy.mockImplementation(
                 (req: RequestUrlParam | string): RequestUrlResponsePromise => {
                     const param: RequestUrlParam =
@@ -5153,22 +5157,30 @@ ${childrenXml}
                         const responses: string[] = [
                             makeResp(`${basePrefix}/A/`, true, "e-a")
                         ];
-                        for (let i: number = 0; i < 60; i += 1) {
+                        for (
+                            let i: number = 0;
+                            i < util.MAX_SKIPPED_PATH_WARNINGS + 5;
+                            i += 1
+                        ) {
                             responses.push(
                                 makeResp(`${basePrefix}/A/a%3A${i}.md`, false)
                             );
                         }
-                        return createMockResponse(207, wrapXml(responses));
+                        const body: string = wrapXml(responses);
+                        return dirAGate.then(
+                            () => createMockResponse(207, body)
+                        ) as unknown as RequestUrlResponsePromise;
                     }
                     if (param.url.endsWith("/SubVault/B/")) {
                         const responses: string[] = [
                             makeResp(`${basePrefix}/B/`, true, "e-b")
                         ];
-                        for (let i: number = 0; i < 60; i += 1) {
+                        for (let i: number = 0; i < 5; i += 1) {
                             responses.push(
                                 makeResp(`${basePrefix}/B/b%3A${i}.md`, false)
                             );
                         }
+                        releaseDirA?.();
                         return createMockResponse(207, wrapXml(responses));
                     }
                     return createMockResponse(404);
@@ -5179,10 +5191,20 @@ ${childrenXml}
             expect(cappedWarnings).toHaveLength(
                 util.MAX_SKIPPED_PATH_WARNINGS + 1
             );
+            expect(cappedWarnings[0]).toEqual({
+                isDirectory: false,
+                kind: "warning",
+                message: "Skipping invalid remote file path: A/a:0.md"
+            });
+            expect(cappedWarnings[util.MAX_SKIPPED_PATH_WARNINGS - 1]).toEqual({
+                isDirectory: false,
+                kind: "warning",
+                message: `Skipping invalid remote file path: A/a:${util.MAX_SKIPPED_PATH_WARNINGS - 1}.md`
+            });
             expect(cappedWarnings[util.MAX_SKIPPED_PATH_WARNINGS]).toEqual({
                 kind: "warning",
                 message:
-                    "Skipped 20 additional remote path(s) due to invalid path names or depth limits."
+                    "Skipped 10 additional remote path(s) due to invalid path names or depth limits."
             });
             expect(warnSpy).toHaveBeenCalledTimes(
                 util.MAX_SKIPPED_PATH_WARNINGS + 1

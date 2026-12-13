@@ -3,7 +3,8 @@ import type {
     MultiStatusParseOptions,
     MultiStatusResult,
     RemoteItem,
-    SkippedPathWarningTracker
+    SkippedPathWarningTracker,
+    SyncLogEvent
 } from "../types";
 import { util } from "../utilities";
 
@@ -250,9 +251,19 @@ export function parseMultiStatusWithSelf(
     const seenPaths: Set<string> = new Set<string>();
     const trackWarnings: boolean =
         options?.warnings !== undefined || options?.tracker !== undefined;
-    const tracker: SkippedPathWarningTracker | null = trackWarnings
+    const callerTracker: SkippedPathWarningTracker | null = trackWarnings
         ? (options?.tracker ?? util.createSkippedPathWarningTracker())
         : null;
+    const stagedTracker: SkippedPathWarningTracker | null =
+        callerTracker !== null
+            ? {
+                  emitted: callerTracker.emitted,
+                  maxWarnings: callerTracker.maxWarnings,
+                  omitted: callerTracker.omitted
+              }
+            : null;
+    const stagedWarnings: SyncLogEvent[] | undefined =
+        options?.warnings !== undefined ? [] : undefined;
     const seenSkippedLower: Set<string> | null = trackWarnings
         ? new Set<string>()
         : null;
@@ -267,14 +278,15 @@ export function parseMultiStatusWithSelf(
             remoteBaseDir
         );
         if (parsed === null) {
-            if (tracker !== null && seenSkippedLower !== null) {
+            if (stagedTracker !== null && seenSkippedLower !== null) {
                 recordInvalidResponseWarning(
                     responseEl,
                     username,
                     remoteBaseDir,
                     normalizedQueriedDir,
-                    tracker,
+                    stagedTracker,
                     seenSkippedLower,
+                    stagedWarnings,
                     options
                 );
             }
@@ -316,16 +328,18 @@ export function parseMultiStatusWithSelf(
         );
     }
 
-    if (
-        tracker !== null &&
-        options?.warnings !== undefined &&
-        options.emitSummary !== false &&
-        tracker.omitted > 0
-    ) {
-        options.warnings.push({
-            kind: "warning",
-            message: `Skipped ${tracker.omitted} additional remote path(s) due to invalid path names or depth limits.`
-        });
+    if (callerTracker !== null && stagedTracker !== null) {
+        callerTracker.emitted = stagedTracker.emitted;
+        callerTracker.omitted = stagedTracker.omitted;
+        if (options?.warnings !== undefined && stagedWarnings !== undefined) {
+            options.warnings.push(...stagedWarnings);
+            if (options.emitSummary !== false && callerTracker.omitted > 0) {
+                options.warnings.push({
+                    kind: "warning",
+                    message: `Skipped ${callerTracker.omitted} additional remote path(s) due to invalid path names or depth limits.`
+                });
+            }
+        }
     }
 
     return { items, self };
@@ -478,6 +492,7 @@ function recordInvalidResponseWarning(
     normalizedQueriedDir: string,
     tracker: SkippedPathWarningTracker,
     seenSkippedLower: Set<string>,
+    stagedWarnings?: SyncLogEvent[],
     options?: MultiStatusParseOptions
 ): void {
     const hrefEl: Element | null = findChildByLocalName(responseEl, "href");
@@ -517,7 +532,7 @@ function recordInvalidResponseWarning(
     const msg: string = `Skipping invalid remote ${isDirectory ? "folder" : "file"} path: ${safeDisplay}`;
     if (tracker.emitted < tracker.maxWarnings) {
         tracker.emitted += 1;
-        options?.warnings?.push({
+        stagedWarnings?.push({
             isDirectory,
             kind: "warning",
             message: msg
