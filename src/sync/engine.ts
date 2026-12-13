@@ -1861,6 +1861,7 @@ export class SyncEngine {
                     remoteEtag,
                     signal
                 );
+            util.throwIfAborted(signal);
             this.assertWithinMaxFileSize(
                 progressLabelPath,
                 chunkedBuffer.byteLength
@@ -1900,6 +1901,7 @@ export class SyncEngine {
                       etag: "",
                       mtime: 0
                   };
+        util.throwIfAborted(signal);
         this.assertWithinMaxFileSize(
             progressLabelPath,
             downloaded.content.byteLength
@@ -2063,6 +2065,7 @@ export class SyncEngine {
             );
         }
 
+        util.throwIfAborted(signal);
         const conflictOversizedSize: number | null = getOversizedFileSize(
             local,
             remote,
@@ -4496,6 +4499,18 @@ export class SyncEngine {
         );
         if (syncedFile && oldPath.toLowerCase() !== newPath.toLowerCase()) {
             await this.executeTargetedDelete(oldPath, false, fileIndex, ctx);
+        } else if (
+            !syncedFile &&
+            oldPath.toLowerCase() !== newPath.toLowerCase()
+        ) {
+            if (
+                oldState !== undefined &&
+                !oldState.isDirectory &&
+                ctx.warnedOversizedPathsLower.has(newPath.toLowerCase())
+            ) {
+                this.stateStore.removeRecord(oldPath);
+            }
+            addProtectedAndTaintedAncestors(oldPath, ctx);
         }
     }
 
@@ -4521,6 +4536,7 @@ export class SyncEngine {
         if (local?.isDirectory === true) {
             throw new Error(`Upload refused on directory path: ${normalizedPath}`);
         }
+        util.throwIfAborted(signal);
         if (local !== undefined) {
             this.assertWithinMaxFileSize(normalizedPath, local.size);
         }
@@ -4533,7 +4549,6 @@ export class SyncEngine {
                 `Upload refused on oversized file (${local.size} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
             );
         }
-        util.throwIfAborted(signal);
         const localReadPath: string = resolveLocalFsPath(normalizedPath, local);
         const preReadStat: Stat | null =
             typeof this.vault.adapter.stat === "function"

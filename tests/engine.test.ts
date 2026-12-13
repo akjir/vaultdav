@@ -13445,5 +13445,681 @@ describe("Per-device maximum file size filter (maxFileSizeMB)", () => {
             warnSpy.mockRestore();
         }
     });
+
+    it("enforces AbortSignal precedence over oversized TOCTOU skips in downloadContent(), executeUpload(), and executeConflict(), and handles chunked download TOCTOU", async () => {
+        const SIX_MB: number = 6 * ONE_MB;
+        const stateTextFiles: Map<string, string> = new Map<string, string>();
+        const writtenFiles: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+        const smallBuf: ArrayBuffer = new Uint8Array(16).buffer;
+        const oversizedBuf: ArrayBuffer = new Uint8Array(ONE_MB + 1).buffer;
+        const chunkedOversizedBuf: ArrayBuffer = new Uint8Array(SIX_MB + 1).buffer;
+
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> => stateTextFiles.has(p),
+            mkdir: async (): Promise<void> => undefined,
+            read: async (p: string): Promise<string> => stateTextFiles.get(p) ?? "{}",
+            readBinary: async (): Promise<ArrayBuffer> => smallBuf,
+            stat: async (): Promise<Stat | null> => ({
+                ctime: T1,
+                mtime: T1,
+                size: smallBuf.byteLength,
+                type: "file"
+            }),
+            write: async (p: string, data: string): Promise<void> => {
+                stateTextFiles.set(p, data);
+            },
+            writeBinary: async (p: string, data: ArrayBuffer): Promise<void> => {
+                writtenFiles.set(p, data);
+            }
+        };
+        const vault: Vault = {
+            adapter: adapter as DataAdapter,
+            configDir: TEST_CONFIG_DIR
+        } as Vault;
+
+        // 1. Abort during downloadFileWithMetadata resolving with oversized buffer must cancel cleanly without pruning state or emitting warnings
+        const controller1: AbortController = new AbortController();
+        const store1: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        store1.upsertRecord({
+            etag: "old-etag",
+            isDirectory: false,
+            lastSyncTime: T1,
+            localMtime: T1,
+            path: "Docs/Race.bin",
+            remoteMtime: T1,
+            size: 16
+        });
+        const client1: Partial<WebDavClient> = {
+            downloadFileWithMetadata: async (): Promise<DownloadedFile> => {
+                controller1.abort();
+                return { content: oversizedBuf, etag: "new-etag", mtime: T2 };
+            }
+        };
+        const engine1: SyncEngine = new SyncEngine(
+            vault,
+            client1 as WebDavClient,
+            store1,
+            createSizeSettings({ maxFileSizeMB: 1 })
+        );
+        const res1: SyncResult = await engine1.executePlan(
+            {
+                actions: [
+                    { depth: 2, isDirectory: false, path: "Docs/Race.bin", type: "download" }
+                ],
+                timestamp: T2,
+                warnings: []
+            },
+            [],
+            [
+                {
+                    etag: "new-etag",
+                    href: "/Docs/Race.bin",
+                    isDirectory: false,
+                    mtime: T2,
+                    path: "Docs/Race.bin",
+                    size: 0
+                }
+            ],
+            [],
+            controller1.signal
+        );
+        expect(res1.cancelled).toBe(true);
+        expect(res1.errors).toEqual([]);
+        expect(res1.summary.warnings).toBe(0);
+        expect(res1.events).toEqual([]);
+        expect(writtenFiles.size).toBe(0);
+        expect(store1.getRecord("Docs/Race.bin")).toBeDefined();
+
+        // 2. Abort during downloadFileChunked resolving with oversized buffer must also cancel cleanly without pruning state or emitting warnings
+        const controller2: AbortController = new AbortController();
+        const store2: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        store2.upsertRecord({
+            etag: "old-chunked",
+            isDirectory: false,
+            lastSyncTime: T1,
+            localMtime: T1,
+            path: "Docs/ChunkedRace.bin",
+            remoteMtime: T1,
+            size: 16
+        });
+        const client2: Partial<WebDavClient> = {
+            downloadFileChunked: async (): Promise<ArrayBuffer> => {
+                controller2.abort();
+                return chunkedOversizedBuf;
+            }
+        };
+        const engine2: SyncEngine = new SyncEngine(
+            vault,
+            client2 as WebDavClient,
+            store2,
+            createSizeSettings({ maxFileSizeMB: 6 })
+        );
+        const res2: SyncResult = await engine2.executePlan(
+            {
+                actions: [
+                    { depth: 2, isDirectory: false, path: "Docs/ChunkedRace.bin", type: "download" }
+                ],
+                timestamp: T2,
+                warnings: []
+            },
+            [],
+            [
+                {
+                    etag: "new-chunked",
+                    href: "/Docs/ChunkedRace.bin",
+                    isDirectory: false,
+                    mtime: T2,
+                    path: "Docs/ChunkedRace.bin",
+                    size: 5 * ONE_MB + 1024
+                }
+            ],
+            [],
+            controller2.signal
+        );
+        expect(res2.cancelled).toBe(true);
+        expect(res2.summary.warnings).toBe(0);
+        expect(writtenFiles.size).toBe(0);
+        expect(store2.getRecord("Docs/ChunkedRace.bin")).toBeDefined();
+
+        // 3. Non-aborted chunked download TOCTOU (remoteSize > 5 MB, body > 6 MB limit) skips non-destructively with warning and zero writes
+        const store3: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        store3.upsertRecord({
+            etag: "old-chunked-ok",
+            isDirectory: false,
+            lastSyncTime: T1,
+            localMtime: T1,
+            path: "Docs/ChunkedGrew.bin",
+            remoteMtime: T1,
+            size: 16
+        });
+        const client3: Partial<WebDavClient> = {
+            downloadFileChunked: async (): Promise<ArrayBuffer> =>
+                chunkedOversizedBuf
+        };
+        const engine3: SyncEngine = new SyncEngine(
+            vault,
+            client3 as WebDavClient,
+            store3,
+            createSizeSettings({ maxFileSizeMB: 6 })
+        );
+        const res3: SyncResult = await engine3.executePlan(
+            {
+                actions: [
+                    { depth: 2, isDirectory: false, path: "Docs/ChunkedGrew.bin", type: "download" }
+                ],
+                timestamp: T2,
+                warnings: []
+            },
+            [],
+            [
+                {
+                    etag: "new-chunked-grew",
+                    href: "/Docs/ChunkedGrew.bin",
+                    isDirectory: false,
+                    mtime: T2,
+                    path: "Docs/ChunkedGrew.bin",
+                    size: 5 * ONE_MB + 1024
+                }
+            ]
+        );
+        expect(res3.errors).toEqual([]);
+        expect(res3.downloaded).toBe(0);
+        expect(writtenFiles.size).toBe(0);
+        expect(store3.getRecord("Docs/ChunkedGrew.bin")).toBeUndefined();
+        expect(res3.summary.warnings).toBe(1);
+        expect(res3.events[0]).toEqual({
+            isDirectory: false,
+            kind: "warning",
+            message: "Skipped file exceeding maximum file size limit.",
+            path: "Docs/ChunkedGrew.bin",
+            size: SIX_MB + 1
+        });
+
+        // 4. Direct executeUpload() and executeConflict() reject with SyncCancelledError when signal is already aborted even for oversized items
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        await expect(
+            engine1.executeUpload(
+                "Oversized.bin",
+                new Map<string, LocalItem>([
+                    [
+                        "Oversized.bin",
+                        {
+                            ctime: T1,
+                            isDirectory: false,
+                            mtime: T2,
+                            path: "Oversized.bin",
+                            size: TWO_MB
+                        }
+                    ]
+                ]),
+                T2,
+                1,
+                1,
+                undefined,
+                undefined,
+                preAborted.signal
+            )
+        ).rejects.toThrow("Synchronization cancelled.");
+        await expect(
+            engine1.executeConflict(
+                { depth: 1, isDirectory: false, path: "Oversized.bin", type: "conflict" },
+                new Map<string, LocalItem>([
+                    [
+                        "Oversized.bin",
+                        {
+                            ctime: T1,
+                            isDirectory: false,
+                            mtime: T2,
+                            path: "Oversized.bin",
+                            size: TWO_MB
+                        }
+                    ]
+                ]),
+                new Map<string, RemoteItem>([
+                    [
+                        "Oversized.bin",
+                        {
+                            etag: "e-big",
+                            href: "/Oversized.bin",
+                            isDirectory: false,
+                            mtime: T2,
+                            path: "Oversized.bin",
+                            size: TWO_MB
+                        }
+                    ]
+                ]),
+                new Set<string>(),
+                T2,
+                1,
+                1,
+                undefined,
+                undefined,
+                undefined,
+                preAborted.signal
+            )
+        ).rejects.toThrow("Synchronization cancelled.");
+    });
+
+    it("protects old parent dir and prunes oldPath tracking state on cross-directory TOCTOU rename skip in runTargetedSync()", async () => {
+        const stateTextFiles: Map<string, string> = new Map<string, string>();
+        const localFiles: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+        const localSizes: Map<string, number> = new Map<string, number>();
+        const localDirs: Set<string> = new Set<string>(["NewDir"]);
+        const remoteItems: Map<string, RemoteItem> = new Map<string, RemoteItem>([
+            [
+                "OldDir",
+                {
+                    etag: "dir-old-etag",
+                    href: "/OldDir/",
+                    isDirectory: true,
+                    mtime: T1,
+                    path: "OldDir",
+                    size: 0
+                }
+            ],
+            [
+                "OldDir/File.bin",
+                {
+                    etag: "file-old-etag",
+                    href: "/OldDir/File.bin",
+                    isDirectory: false,
+                    mtime: T1,
+                    path: "OldDir/File.bin",
+                    size: 24
+                }
+            ],
+            [
+                "NewDir",
+                {
+                    etag: "dir-new-etag",
+                    href: "/NewDir/",
+                    isDirectory: true,
+                    mtime: T1,
+                    path: "NewDir",
+                    size: 0
+                }
+            ]
+        ]);
+        const oversizedBuf: ArrayBuffer = new Uint8Array(ONE_MB + 1).buffer;
+        localFiles.set("NewDir/File.bin", oversizedBuf);
+        localSizes.set("NewDir/File.bin", 24);
+
+        const deleteItemSpy = vi.fn(
+            async (p: string, isDir: boolean): Promise<void> => {
+                if (isDir) {
+                    const prefix: string = `${p}/`;
+                    for (const key of remoteItems.keys()) {
+                        if (key.startsWith(prefix)) {
+                            throw new Error(
+                                `ENOTEMPTY: Remote directory not empty: ${p}`
+                            );
+                        }
+                    }
+                }
+                remoteItems.delete(p);
+            }
+        );
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                stateTextFiles.has(p) || localFiles.has(p) || localDirs.has(p),
+            mkdir: async (): Promise<void> => undefined,
+            read: async (p: string): Promise<string> => stateTextFiles.get(p) ?? "{}",
+            readBinary: async (p: string): Promise<ArrayBuffer> => {
+                const buf: ArrayBuffer | undefined = localFiles.get(p);
+                if (buf === undefined) {
+                    throw new Error(`ENOENT: ${p}`);
+                }
+                return buf;
+            },
+            stat: async (p: string): Promise<Stat | null> => {
+                if (localSizes.has(p)) {
+                    return {
+                        ctime: T1,
+                        mtime: T2,
+                        size: localSizes.get(p) ?? 0,
+                        type: "file"
+                    };
+                }
+                if (localDirs.has(p)) {
+                    return { ctime: T1, mtime: T1, size: 0, type: "folder" };
+                }
+                return null;
+            },
+            write: async (p: string, data: string): Promise<void> => {
+                stateTextFiles.set(p, data);
+            }
+        };
+        const client: Partial<WebDavClient> = {
+            createDirectory: async (): Promise<void> => undefined,
+            deleteItem: deleteItemSpy,
+            ensureRemoteBaseDir: async (): Promise<void> => undefined,
+            getRemoteTarget: (): string => TARGET_URL,
+            statRemote: async (p: string): Promise<RemoteItem | null> =>
+                remoteItems.get(p) ?? null,
+            uploadFile: async (): Promise<RemoteItem> => {
+                throw new Error("uploadFile must not be called on TOCTOU skip");
+            }
+        };
+        const vault: Vault = {
+            adapter: adapter as DataAdapter,
+            configDir: TEST_CONFIG_DIR
+        } as Vault;
+        const store: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        store.setRemoteTarget(TARGET_URL);
+        store.upsertRecord({
+            etag: "dir-old-etag",
+            isDirectory: true,
+            lastSyncTime: T1,
+            localMtime: T1,
+            path: "OldDir",
+            remoteMtime: T1,
+            size: 0
+        });
+        store.upsertRecord({
+            etag: "file-old-etag",
+            isDirectory: false,
+            lastSyncTime: T1,
+            localMtime: T1,
+            path: "OldDir/File.bin",
+            remoteMtime: T1,
+            size: 24
+        });
+        store.upsertRecord({
+            etag: "dir-new-etag",
+            isDirectory: true,
+            lastSyncTime: T1,
+            localMtime: T1,
+            path: "NewDir",
+            remoteMtime: T1,
+            size: 0
+        });
+        await store.save();
+
+        const engine: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            store,
+            createSizeSettings({ maxFileSizeMB: 1 })
+        );
+        const res: SyncResult = await engine.runTargetedSync([
+            {
+                hasLocalModification: true,
+                isDirectory: false,
+                oldPath: "OldDir/File.bin",
+                path: "NewDir/File.bin",
+                timestamp: T2,
+                type: "rename"
+            },
+            {
+                isDirectory: true,
+                path: "OldDir",
+                timestamp: T2,
+                type: "delete"
+            }
+        ]);
+
+        expect(res.errors).toEqual([]);
+        expect(deleteItemSpy).not.toHaveBeenCalled();
+        expect(remoteItems.has("OldDir/File.bin")).toBe(true);
+        expect(store.getRecord("OldDir/File.bin")).toBeUndefined();
+        expect(store.getRecord("OldDir")?.etag).toBe("");
+        expect(store.getRecord("NewDir")?.etag).toBe("");
+        expect(res.summary.warnings).toBe(1);
+        expect(res.events[0]).toEqual({
+            isDirectory: false,
+            kind: "warning",
+            message: "Skipped file exceeding maximum file size limit.",
+            path: "NewDir/File.bin",
+            size: ONE_MB + 1
+        });
+    });
+
+    it("preserves ETag pruning on legacy state upgrades (maxFileSizeMB === 0) and skips fresh single-side oversized uploads and downloads in runSync()", async () => {
+        const stateTextFiles: Map<string, string> = new Map<string, string>();
+        const localFiles: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>([
+            ["Synced/Note.md", new TextEncoder().encode("ok").buffer],
+            ["LocalBig/Film.mov", new Uint8Array(16).buffer]
+        ]);
+        const localSizes: Map<string, number> = new Map<string, number>([
+            ["Synced/Note.md", 2],
+            ["LocalBig/Film.mov", TWO_MB]
+        ]);
+        const localDirs: Set<string> = new Set<string>(["Synced", "LocalBig"]);
+
+        stateTextFiles.set(
+            TEST_STATE_PATH,
+            JSON.stringify({
+                records: {
+                    Synced: {
+                        etag: "dir-synced",
+                        isDirectory: true,
+                        lastSyncTime: T1,
+                        localMtime: T1,
+                        path: "Synced",
+                        remoteMtime: T1,
+                        size: 0
+                    },
+                    "Synced/Note.md": {
+                        etag: "e-note",
+                        isDirectory: false,
+                        lastSyncTime: T1,
+                        localMtime: T1,
+                        path: "Synced/Note.md",
+                        remoteMtime: T1,
+                        size: 2
+                    }
+                },
+                remoteTarget: TARGET_URL,
+                syncsSinceFullWalk: 0,
+                version: 1
+            })
+        );
+
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                stateTextFiles.has(p) || localFiles.has(p) || localDirs.has(p),
+            list: async (dir: string): Promise<ListedFiles> => {
+                const prefix: string = dir === "" ? "" : `${dir}/`;
+                const files: string[] = [];
+                const folders: string[] = [];
+                for (const fp of localFiles.keys()) {
+                    if (fp.startsWith(prefix) && !fp.slice(prefix.length).includes("/")) {
+                        files.push(fp);
+                    }
+                }
+                for (const dp of localDirs) {
+                    if (dp.startsWith(prefix) && !dp.slice(prefix.length).includes("/")) {
+                        folders.push(dp);
+                    }
+                }
+                return { files, folders };
+            },
+            mkdir: async (p: string): Promise<void> => {
+                if (!p.startsWith(TEST_CONFIG_DIR)) {
+                    localDirs.add(p);
+                }
+            },
+            read: async (p: string): Promise<string> => stateTextFiles.get(p) ?? "{}",
+            readBinary: async (p: string): Promise<ArrayBuffer> => {
+                const buf: ArrayBuffer | undefined = localFiles.get(p);
+                if (buf === undefined) {
+                    throw new Error(`ENOENT: ${p}`);
+                }
+                return buf;
+            },
+            stat: async (p: string): Promise<Stat | null> => {
+                if (localFiles.has(p)) {
+                    return {
+                        ctime: T1,
+                        mtime: T1,
+                        size: localSizes.get(p) ?? 0,
+                        type: "file"
+                    };
+                }
+                if (localDirs.has(p)) {
+                    return { ctime: T1, mtime: T1, size: 0, type: "folder" };
+                }
+                return null;
+            },
+            write: async (p: string, data: string): Promise<void> => {
+                stateTextFiles.set(p, data);
+            },
+            writeBinary: async (): Promise<void> => {
+                throw new Error("writeBinary must not be called for skipped oversized remote file");
+            }
+        };
+
+        const uploadSpy = vi.fn(async (): Promise<RemoteItem> => ({
+            etag: "e-up",
+            href: "/LocalBig/Film.mov",
+            isDirectory: false,
+            mtime: T1,
+            path: "LocalBig/Film.mov",
+            size: TWO_MB
+        }));
+        const downloadSpy = vi.fn(async (): Promise<DownloadedFile> => ({
+            content: new Uint8Array(16).buffer,
+            etag: "e-rem-big",
+            mtime: T1
+        }));
+        const prunerSeen: boolean[] = [];
+        let includeRemoteBig: boolean = false;
+        const client: Partial<WebDavClient> = {
+            createDirectory: async (): Promise<void> => undefined,
+            downloadFileWithMetadata: downloadSpy,
+            ensureRemoteBaseDir: async (): Promise<void> => undefined,
+            getRemoteTarget: (): string => TARGET_URL,
+            uploadFile: uploadSpy,
+            walkRemote: async (options?: RemoteWalkOptions): Promise<RemoteItem[]> => {
+                prunerSeen.push(options?.canPruneDirectory !== undefined);
+                const syncedDir: RemoteItem = {
+                    etag: "dir-synced",
+                    href: "/Synced/",
+                    isDirectory: true,
+                    mtime: T1,
+                    path: "Synced",
+                    size: 0
+                };
+                const pruned: RemoteItem[] | null =
+                    options?.canPruneDirectory?.(syncedDir) ?? null;
+                const items: RemoteItem[] = [syncedDir];
+                if (pruned !== null) {
+                    items.push(...pruned);
+                } else {
+                    items.push({
+                        etag: "e-note",
+                        href: "/Synced/Note.md",
+                        isDirectory: false,
+                        mtime: T1,
+                        path: "Synced/Note.md",
+                        size: 2
+                    });
+                }
+                if (includeRemoteBig) {
+                    items.push(
+                        {
+                            etag: "dir-rem-big",
+                            href: "/RemoteBig/",
+                            isDirectory: true,
+                            mtime: T1,
+                            path: "RemoteBig",
+                            size: 0
+                        },
+                        {
+                            etag: "e-rem-big",
+                            href: "/RemoteBig/Archive.zip",
+                            isDirectory: false,
+                            mtime: T1,
+                            path: "RemoteBig/Archive.zip",
+                            size: TWO_MB
+                        }
+                    );
+                }
+                return items;
+            }
+        };
+        const vault: Vault = {
+            adapter: adapter as DataAdapter,
+            configDir: TEST_CONFIG_DIR
+        } as Vault;
+
+        // 1. Legacy state (no maxFileSizeMB field) + maxFileSizeMB = 0 keeps ETag pruning enabled (zero spurious full walks)
+        const legacyStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const legacyEngine: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            legacyStore,
+            createSizeSettings({ maxFileSizeMB: 0 })
+        );
+        localFiles.delete("LocalBig/Film.mov");
+        localSizes.delete("LocalBig/Film.mov");
+        localDirs.delete("LocalBig");
+        const legacyRes: SyncResult = await legacyEngine.runSync();
+        expect(legacyRes.errors).toEqual([]);
+        expect(prunerSeen[0]).toBe(true);
+
+        // 2. Fresh local-only oversized upload & fresh remote-only oversized download both skip non-destructively in runSync()
+        includeRemoteBig = true;
+        localFiles.set("LocalBig/Film.mov", new Uint8Array(16).buffer);
+        localSizes.set("LocalBig/Film.mov", TWO_MB);
+        localDirs.add("LocalBig");
+        uploadSpy.mockClear();
+        downloadSpy.mockClear();
+        const cappedStore: SyncStateStore = new SyncStateStore(
+            adapter as DataAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const cappedEngine: SyncEngine = new SyncEngine(
+            vault,
+            client as WebDavClient,
+            cappedStore,
+            createSizeSettings({ maxFileSizeMB: 1 })
+        );
+        const cappedRes: SyncResult = await cappedEngine.runSync();
+        expect(prunerSeen[1]).toBe(false);
+        expect(cappedRes.errors).toEqual([]);
+        expect(cappedRes.uploaded).toBe(0);
+        expect(cappedRes.downloaded).toBe(0);
+        expect(uploadSpy).not.toHaveBeenCalled();
+        expect(downloadSpy).not.toHaveBeenCalled();
+        expect(localDirs.has("RemoteBig")).toBe(false);
+        expect(cappedRes.summary.warnings).toBe(2);
+        expect(cappedRes.events).toContainEqual({
+            isDirectory: false,
+            kind: "warning",
+            message: "Skipped file exceeding maximum file size limit.",
+            path: "LocalBig/Film.mov",
+            size: TWO_MB
+        });
+        expect(cappedRes.events).toContainEqual({
+            isDirectory: false,
+            kind: "warning",
+            message: "Skipped file exceeding maximum file size limit.",
+            path: "RemoteBig/Archive.zip",
+            size: TWO_MB
+        });
+    });
 });
 

@@ -1,6 +1,6 @@
 # Proposal 020: Per-Device Maximum File Size Filter
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-12-13
 - **Scope:** `src/types.ts`, `src/settings.ts`, `src/sync/state.ts`, `src/sync/engine.ts`, `src/main.ts`, `tests/settings.test.ts`, `tests/state.test.ts`, `tests/engine.test.ts`, `tests/main.test.ts`, `tests/obsidian_linter.test.ts`
 
