@@ -1518,18 +1518,21 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             return false;
         }
 
+        const sessionVersion: number = this.lifecycleVersion;
         this.isResolvingConflict = true;
-        this.refreshSyncLogViews(true);
         let needsFullRefresh: boolean = false;
         try {
+            this.refreshSyncLogViews(true);
             const attempt: ActiveConflictAttemptResult =
                 await this.resolveActiveConflictItem(item, true);
             needsFullRefresh = attempt.needsRefresh;
             return attempt.outcome === "resolved";
         } finally {
-            this.isResolvingConflict = false;
-            if (!this.isUnloaded) {
-                this.refreshSyncLogViews(!needsFullRefresh);
+            if (this.lifecycleVersion === sessionVersion) {
+                this.isResolvingConflict = false;
+                if (!this.isUnloaded) {
+                    this.refreshSyncLogViews(!needsFullRefresh);
+                }
             }
         }
     }
@@ -1663,13 +1666,18 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             return;
         }
 
+        const sessionVersion: number = this.lifecycleVersion;
         this.isResolvingConflict = true;
-        this.refreshSyncLogViews(true);
         let needsFullRefresh: boolean = false;
         let resolvedCount: number = 0;
         try {
+            this.refreshSyncLogViews(true);
             for (const item of conflicts) {
-                if (this.isUnloaded || this.isSyncing) {
+                if (
+                    this.isUnloaded ||
+                    this.isSyncing ||
+                    this.lifecycleVersion !== sessionVersion
+                ) {
                     break;
                 }
                 const attempt: ActiveConflictAttemptResult =
@@ -1687,10 +1695,12 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 }
             }
         } finally {
-            this.isResolvingConflict = false;
-            if (!this.isUnloaded) {
-                this.refreshSyncLogViews(!needsFullRefresh);
-                if (resolvedCount > 0) {
+            if (this.lifecycleVersion === sessionVersion) {
+                this.isResolvingConflict = false;
+                if (!this.isUnloaded) {
+                    this.refreshSyncLogViews(!needsFullRefresh);
+                }
+                if (!this.isUnloaded && resolvedCount > 0) {
                     log.notify(
                         `Resolved ${resolvedCount} ${resolvedCount === 1 ? "conflict copy" : "conflict copies"}.`
                     );

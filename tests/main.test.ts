@@ -7265,4 +7265,401 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(files.has(oldestConflict)).toBe(true);
         expect(notifySpy).not.toHaveBeenCalled();
     });
+
+    it("prevents stale unload-then-reload conflict resolution sessions from clobbering active locks, refreshing views, or emitting notices", async () => {
+        const encoder: TextEncoder = new TextEncoder();
+        const toBuffer = (text: string): ArrayBuffer => {
+            const bytes: Uint8Array = encoder.encode(text);
+            const buf: ArrayBuffer = new ArrayBuffer(bytes.byteLength);
+            new Uint8Array(buf).set(bytes);
+            return buf;
+        };
+
+        const { app, plugin } = createTestPlugin();
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const refreshViewsSpy = vi.spyOn(plugin, "refreshSyncLogViews");
+        vi.spyOn(plugin, "loadSettings").mockResolvedValue(undefined);
+
+        const files: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+        const vaultFiles: MockTFile[] = [];
+        Object.assign(app.vault, {
+            getFiles: () => vaultFiles
+        });
+        Object.assign(app.vault.adapter, {
+            exists: vi.fn(async (path: string): Promise<boolean> =>
+                files.has(path)
+            ),
+            readBinary: vi.fn(async (path: string): Promise<ArrayBuffer> => {
+                const buf: ArrayBuffer | undefined = files.get(path);
+                if (buf === undefined) {
+                    throw new Error(`ENOENT: ${path}`);
+                }
+                return buf;
+            }),
+            remove: vi.fn(async (path: string): Promise<void> => {
+                files.delete(path);
+            }),
+            stat: vi.fn(async (path: string) => {
+                const buf: ArrayBuffer | undefined = files.get(path);
+                if (buf === undefined) {
+                    return null;
+                }
+                return {
+                    ctime: 1000,
+                    mtime: 2000,
+                    size: buf.byteLength,
+                    type: "file" as const
+                };
+            }),
+            writeBinary: vi.fn(
+                async (path: string, data: ArrayBuffer): Promise<void> => {
+                    files.set(path, data);
+                }
+            )
+        });
+
+        const item: ActiveConflictItem = {
+            conflictPath: "Notes/Reload.conflict-20261213-100000.md",
+            mtime: 2000,
+            originalPath: "Notes/Reload.md",
+            size: 10,
+            timestampUtc: "20261213-100000"
+        };
+        files.set(item.originalPath, toBuffer("orig"));
+        files.set(item.conflictPath, toBuffer("copy"));
+
+        // 1. Single-item resolveActiveConflict(): unload + immediate reload + new session before stale finally flushes
+        const staleSinglePromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(1);
+        });
+        plugin.onunload();
+        const reloadPromise1: Promise<void> = plugin.onload();
+        const freshSinglePromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        refreshViewsSpy.mockClear();
+
+        await expect(staleSinglePromise).resolves.toBe(false);
+        expect(plugin.isResolvingConflictState()).toBe(true);
+        expect(refreshViewsSpy).not.toHaveBeenCalled();
+
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(2);
+        });
+        MockSetting.instances[1]?.buttons[2]?.buttonEl.click();
+        await expect(freshSinglePromise).resolves.toBe(false);
+        await reloadPromise1;
+        expect(plugin.isResolvingConflictState()).toBe(false);
+
+        // 2. Batch resolveActiveConflicts(): resolve first item, then unload + immediate reload before stale finally flushes
+        const firstConflict: string = "Notes/One.conflict-20261213-120000.md";
+        const secondConflict: string = "Notes/Two.conflict-20261213-110000.md";
+        const makeConflictFile = (path: string, mtime: number): MockTFile => {
+            const file: MockTFile = new MockTFile();
+            file.path = path;
+            file.stat = { ctime: mtime, mtime, size: 10 };
+            return file;
+        };
+        vaultFiles.push(
+            makeConflictFile(firstConflict, 3_000),
+            makeConflictFile(secondConflict, 2_000)
+        );
+        files.set("Notes/One.md", toBuffer("one orig"));
+        files.set(firstConflict, toBuffer("one copy"));
+        files.set("Notes/Two.md", toBuffer("two orig"));
+        files.set(secondConflict, toBuffer("two copy"));
+
+        const staleBatchPromise: Promise<void> =
+            plugin.resolveActiveConflicts();
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(3);
+        });
+        // Resolve first item so resolvedCount becomes 1
+        MockSetting.instances[2]?.buttons[0]?.buttonEl.click();
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(4);
+        });
+
+        notifySpy.mockClear();
+        plugin.onunload();
+        const reloadPromise2: Promise<void> = plugin.onload();
+        const freshAfterBatchPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        refreshViewsSpy.mockClear();
+
+        await staleBatchPromise;
+        expect(plugin.isResolvingConflictState()).toBe(true);
+        expect(refreshViewsSpy).not.toHaveBeenCalled();
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(5);
+        });
+        MockSetting.instances[4]?.buttons[2]?.buttonEl.click();
+        await expect(freshAfterBatchPromise).resolves.toBe(false);
+        await reloadPromise2;
+        plugin.onunload();
+    });
+
+    it("covers targeted-sync post-eligibility exclusion, missing-original merge, binary resolution, unindexed trash TOCTOU/vanished copy, and batch error/missing-getFiles resilience", async () => {
+        const encoder: TextEncoder = new TextEncoder();
+        const decoder: TextDecoder = new TextDecoder("utf-8");
+        const toBuffer = (text: string): ArrayBuffer => {
+            const bytes: Uint8Array = encoder.encode(text);
+            const buf: ArrayBuffer = new ArrayBuffer(bytes.byteLength);
+            new Uint8Array(buf).set(bytes);
+            return buf;
+        };
+
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        plugin.settings = createConfiguredSettings({
+            enableRealtimeSync: true,
+            pauseAutoSyncOnLowBattery: true
+        });
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        const targetedSyncSpy = vi.spyOn(
+            SyncEngine.prototype,
+            "runTargetedSync"
+        );
+
+        const files: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+        const statMock = vi.fn(
+            async (
+                path: string
+            ): Promise<{
+                ctime: number;
+                mtime: number;
+                size: number;
+                type: "file" | "folder";
+            } | null> => {
+                const buf: ArrayBuffer | undefined = files.get(path);
+                if (buf === undefined) {
+                    return null;
+                }
+                return {
+                    ctime: 1000,
+                    mtime: 2000,
+                    size: buf.byteLength,
+                    type: "file"
+                };
+            }
+        );
+        const existsMock = vi.fn(
+            async (path: string): Promise<boolean> => files.has(path)
+        );
+        const readBinaryMock = vi.fn(
+            async (path: string): Promise<ArrayBuffer> => {
+                const buf: ArrayBuffer | undefined = files.get(path);
+                if (buf === undefined) {
+                    throw new Error(`ENOENT: ${path}`);
+                }
+                return buf;
+            }
+        );
+        const writeBinaryMock = vi.fn(
+            async (path: string, data: ArrayBuffer): Promise<void> => {
+                files.set(path, data);
+            }
+        );
+        const trashLocalMock = vi.fn(async (path: string): Promise<void> => {
+            files.delete(path);
+        });
+        Object.assign(app.vault.adapter, {
+            exists: existsMock,
+            readBinary: readBinaryMock,
+            remove: vi.fn(async (path: string): Promise<void> => {
+                files.delete(path);
+            }),
+            stat: statMock,
+            trashLocal: trashLocalMock,
+            writeBinary: writeBinaryMock
+        });
+
+        const textItem: ActiveConflictItem = {
+            conflictPath: "Notes/Orphan.conflict-20261213-100000.md",
+            mtime: 2000,
+            originalPath: "Notes/Orphan.md",
+            size: 16,
+            timestampUtc: "20261213-100000"
+        };
+
+        // 1. Missing originalPath promoted via "Save merged" writes edited content and trashes conflict copy
+        files.set(textItem.conflictPath, toBuffer("draft from copy\n"));
+        const mergeOrphanPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(textItem);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(1);
+        });
+        const orphanEditor: HTMLTextAreaElement | null =
+            MockModal.instances[0]?.contentEl.querySelector(
+                "textarea.vaultdav-conflict-editor"
+            ) ?? null;
+        expect(orphanEditor).not.toBeNull();
+        if (orphanEditor !== null) {
+            orphanEditor.value = "merged orphan note\n";
+        }
+        MockSetting.instances[0]?.buttons[3]?.buttonEl.click();
+        await expect(mergeOrphanPromise).resolves.toBe(true);
+        expect(decoder.decode(files.get(textItem.originalPath))).toBe(
+            "merged orphan note\n"
+        );
+        expect(files.has(textItem.conflictPath)).toBe(false);
+
+        // 2. Binary conflict file hides "Save merged" and preserves exact raw bytes on "Keep conflict copy"
+        const binaryItem: ActiveConflictItem = {
+            conflictPath: "Assets/Logo.conflict-20261213-100000.png",
+            mtime: 2000,
+            originalPath: "Assets/Logo.png",
+            size: 8,
+            timestampUtc: "20261213-100000"
+        };
+        const origPngBytes: Uint8Array = new Uint8Array([
+            0x89, 0x50, 0x4e, 0x47, 0x00, 0x01
+        ]);
+        const copyPngBytes: Uint8Array = new Uint8Array([
+            0x89, 0x50, 0x4e, 0x47, 0x00, 0x02, 0xff, 0xfe
+        ]);
+        files.set(binaryItem.originalPath, origPngBytes.slice().buffer);
+        files.set(binaryItem.conflictPath, copyPngBytes.slice().buffer);
+        const binaryPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(binaryItem);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(2);
+        });
+        expect(
+            MockSetting.instances[1]?.buttons.map((b) => b.buttonEl.textContent)
+        ).toEqual(["Keep original", "Keep conflict copy", "Cancel"]);
+        MockSetting.instances[1]?.buttons[1]?.buttonEl.click();
+        await expect(binaryPromise).resolves.toBe(true);
+        expect(
+            Array.from(
+                new Uint8Array(files.get(binaryItem.originalPath) ?? new ArrayBuffer(0))
+            )
+        ).toEqual(Array.from(copyPngBytes));
+        expect(files.has(binaryItem.conflictPath)).toBe(false);
+
+        // 3. Unindexed trash TOCTOU: conflictPath turns into a folder at stat time -> fail closed without trashLocal
+        files.set(textItem.originalPath, toBuffer("orig"));
+        files.set(textItem.conflictPath, toBuffer("copy"));
+        trashLocalMock.mockClear();
+        const folderOnTrashPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(textItem);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(3);
+        });
+        statMock.mockResolvedValueOnce({
+            ctime: 1000,
+            mtime: 2000,
+            size: 0,
+            type: "folder"
+        });
+        MockSetting.instances[2]?.buttons[0]?.buttonEl.click();
+        await expect(folderOnTrashPromise).resolves.toBe(false);
+        expect(trashLocalMock).not.toHaveBeenCalled();
+        expect(warnSpy).toHaveBeenCalled();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Failed to apply conflict resolution."
+        );
+
+        // 4. Conflict copy already vanished before trash (exists === false) completes cleanly without calling trashLocal
+        files.set(textItem.originalPath, toBuffer("orig"));
+        files.set(textItem.conflictPath, toBuffer("copy"));
+        trashLocalMock.mockClear();
+        const vanishedBeforeTrashPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(textItem);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(4);
+        });
+        files.delete(textItem.conflictPath);
+        MockSetting.instances[3]?.buttons[0]?.buttonEl.click();
+        await expect(vanishedBeforeTrashPromise).resolves.toBe(true);
+        expect(trashLocalMock).not.toHaveBeenCalled();
+        expect(notifySpy).toHaveBeenLastCalledWith("Conflict resolved.");
+
+        // 5. Post-eligibility mutual exclusion for triggerTargetedSync() when conflict resolution begins during pending probe
+        files.set(textItem.originalPath, toBuffer("orig"));
+        files.set(textItem.conflictPath, toBuffer("copy"));
+        vi.spyOn(util, "checkAutoSyncEligibilitySync").mockReturnValue(null);
+        const targetedProbe: {
+            resolve:
+                | ((value: { allowed: boolean; reason: string }) => void)
+                | null;
+        } = { resolve: null };
+        vi.spyOn(util, "checkAutoSyncEligibility").mockImplementationOnce(
+            () =>
+                new Promise<{ allowed: boolean; reason: string }>((resolve) => {
+                    targetedProbe.resolve = resolve;
+                })
+        );
+        const pendingTargetedSync: Promise<SyncResult | null> =
+            plugin.triggerTargetedSync([
+                {
+                    isDirectory: false,
+                    path: "Notes/Orphan.md",
+                    timestamp: 3000,
+                    type: "modify"
+                }
+            ]);
+        const overlapResolvePromise: Promise<boolean> =
+            plugin.resolveActiveConflict(textItem);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(5);
+        });
+        targetedProbe.resolve?.({ allowed: true, reason: "" });
+        await expect(pendingTargetedSync).resolves.toBeNull();
+        expect(targetedSyncSpy).not.toHaveBeenCalled();
+        MockSetting.instances[4]?.buttons[2]?.buttonEl.click();
+        await expect(overlapResolvePromise).resolves.toBe(false);
+
+        // 6. resolveActiveConflicts() degrades cleanly when vault.getFiles is missing and continues past errored items mid-batch
+        const originalGetFiles = app.vault.getFiles;
+        (app.vault as { getFiles?: unknown }).getFiles = undefined;
+        await plugin.resolveActiveConflicts();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "No active conflict copies found."
+        );
+
+        const makeConflictFile = (path: string, mtime: number): MockTFile => {
+            const file: MockTFile = new MockTFile();
+            file.path = path;
+            file.stat = { ctime: mtime, mtime, size: 10 };
+            return file;
+        };
+        const erroredConflict: string = "Notes/Bad.conflict-20261213-120000.md";
+        const goodConflict: string = "Notes/Good.conflict-20261213-110000.md";
+        Object.assign(app.vault, {
+            getFiles: () => [
+                makeConflictFile(erroredConflict, 3_000),
+                makeConflictFile(goodConflict, 2_000)
+            ]
+        });
+        files.set("Notes/Good.md", toBuffer("good orig"));
+        files.set(goodConflict, toBuffer("good copy"));
+        statMock.mockRejectedValueOnce(new Error("EIO on first item"));
+        const resilientBatchPromise: Promise<void> =
+            plugin.resolveActiveConflicts();
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(6);
+        });
+        expect(
+            MockModal.instances[5]?.contentEl.querySelector(
+                ".vaultdav-conflict-path"
+            )?.textContent
+        ).toBe("Notes/Good.md");
+        MockSetting.instances[5]?.buttons[0]?.buttonEl.click();
+        await resilientBatchPromise;
+        expect(files.has(goodConflict)).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith("Resolved 1 conflict copy.");
+
+        Object.assign(app.vault, { getFiles: originalGetFiles });
+    });
 });

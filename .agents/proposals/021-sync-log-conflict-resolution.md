@@ -1,6 +1,6 @@
 # Proposal 021: Resolve Active Conflict Copies from Sync Log
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-12-13
 - **Scope:** `src/types.ts`, `src/ui/conflict_modal.ts`, `src/ui/sync_log_view.ts`, `src/main.ts`, `tests/conflict_modal.test.ts`, `tests/sync_log_view.test.ts`, `tests/main.test.ts`, `tests/obsidian_linter.test.ts`, `README.md`, `AGENTS.md`, `CHANGELOG.md`
 
