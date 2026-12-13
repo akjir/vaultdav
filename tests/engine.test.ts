@@ -1,10 +1,12 @@
 import type {
     DataAdapter,
+    FileManager,
     ListedFiles,
     RequestUrlParam,
     RequestUrlResponse,
     RequestUrlResponsePromise,
     Stat,
+    TAbstractFile,
     Vault
 } from "obsidian";
 import * as obsidian from "obsidian";
@@ -22,6 +24,7 @@ import {
     isRemoteModified
 } from "../src/sync/engine";
 import { SyncStateStore } from "../src/sync/state";
+import { VaultWatcher } from "../src/sync/watcher";
 import {
     type CompiledIgnoreRule,
     type ConflictModalContext,
@@ -43,6 +46,7 @@ import {
 } from "../src/types";
 import { util } from "../src/utilities";
 import { WebDavClient } from "../src/webdav/client";
+import { TFile as MockTFile, TFolder as MockTFolder } from "./obsidian_mock";
 
 const TEST_CONFIG_DIR: string = ".obsidian";
 const TEST_STATE_PATH: string = util.getSyncStateFilePath(TEST_CONFIG_DIR);
@@ -4019,7 +4023,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 }
                 walkCalls.push({
                     prunedDirs,
-                    usedOptions: options !== undefined
+                    usedOptions: options?.canPruneDirectory !== undefined
                 });
                 return result;
             }
@@ -4394,7 +4398,9 @@ describe("SyncEngine delta calculation and execution", () => {
                     if (failWalkRemote) {
                         throw new Error("WebDAV PROPFIND failed (503)");
                     }
-                    walkUsedOptions.push(options !== undefined);
+                    walkUsedOptions.push(
+                        options?.canPruneDirectory !== undefined
+                    );
                     if (triggerFallback && options?.onFullWalkFallback !== undefined) {
                         options.onFullWalkFallback();
                     }
@@ -5102,7 +5108,7 @@ describe("SyncEngine delta calculation and execution", () => {
         expect(waveStats.length).toBeLessThan(7);
     });
 
-    it("drains both walks via Promise.allSettled in runSync(), preserves no-options walkRemote(), avoids pre-plan state mutations, and preserves syncsSinceFullWalk on cancel", async () => {
+    it("drains both walks via Promise.allSettled in runSync(), forwards remote walk warnings via walkRemote(options), avoids pre-plan state mutations, and preserves syncsSinceFullWalk on cancel", async () => {
         const textFiles: Map<string, string> = new Map<string, string>();
         let writeCount: number = 0;
         let releaseLocalList!: () => void;
@@ -5228,9 +5234,12 @@ describe("SyncEngine delta calculation and execution", () => {
             "https://old.example.com/remote.php/dav/files/alice/Vault"
         );
         expect(walkRemoteArgCounts[0]).toBe(1);
-        expect(walkRemoteOptionsSeen[0]).toEqual({ signal: controller1.signal });
+        expect(walkRemoteOptionsSeen[0]).toEqual({
+            signal: controller1.signal,
+            warnings: []
+        });
 
-        // 2. No signal & no pruning calls walkRemote() with 0 arguments
+        // 2. No signal & no pruning still passes { warnings } to walkRemote()
         delayLocalList = false;
         failWalkRemoteWithCancel = false;
         walkRemoteArgCounts.length = 0;
@@ -5251,8 +5260,8 @@ describe("SyncEngine delta calculation and execution", () => {
             baseSettings
         );
         await engine2.runSync();
-        expect(walkRemoteArgCounts[0]).toBe(0);
-        expect(walkRemoteOptionsSeen[0]).toBeUndefined();
+        expect(walkRemoteArgCounts[0]).toBe(1);
+        expect(walkRemoteOptionsSeen[0]).toEqual({ warnings: [] });
 
         // 3. Cancelled executePlan() leaves syncsSinceFullWalk unchanged (both on full-walk cadence and pruned-walk cadence)
         for (const initialCadence of [FULL_WALK_CADENCE - 1, 2]) {
@@ -10976,6 +10985,650 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             ).rejects.toThrow(/oversized file/i);
             expect(downloadMetaSpy).not.toHaveBeenCalled();
             expect(downloadChunkedSpy).not.toHaveBeenCalled();
+        }
+    });
+
+    it("uses FileManager.trashFile() in deleteLocalItem() with fail-closed type/children/identity guards, pre-trash echo suppression, error propagation, and adapter fallback", async () => {
+        const baseSettings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: false,
+            ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+
+        const makeMockFile = (path: string): TAbstractFile => {
+            const file: MockTFile = new MockTFile();
+            file.path = path;
+            file.name = path.split("/").pop() ?? path;
+            return file as unknown as TAbstractFile;
+        };
+        const makeMockFolder = (
+            path: string,
+            children: TAbstractFile[] = []
+        ): TAbstractFile => {
+            const folder: MockTFolder = new MockTFolder();
+            folder.path = path;
+            folder.name = path.split("/").pop() ?? path;
+            folder.children = children as unknown as typeof folder.children;
+            return folder as unknown as TAbstractFile;
+        };
+
+        // 1. Indexed TFile and empty TFolder use fileManager.trashFile() with pre-trash echo suppression
+        const callOrder: string[] = [];
+        const flushedEvents: QueuedVaultEvent[][] = [];
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: TEST_CONFIG_DIR,
+            debounceSeconds: 1,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushedEvents.push(events);
+            },
+            onOverflow: (): void => undefined
+        });
+
+        const indexedFile: TAbstractFile = makeMockFile("Notes/doc.md");
+        const emptyFolder: TAbstractFile = makeMockFolder("EmptyDir", []);
+        const abstractMap: Map<string, TAbstractFile> = new Map<
+            string,
+            TAbstractFile
+        >([
+            ["Notes/doc.md", indexedFile],
+            ["EmptyDir", emptyFolder]
+        ]);
+        const adapterTrashLocal = vi.fn(async (): Promise<void> => undefined);
+        const adapterRemove = vi.fn(async (): Promise<void> => undefined);
+        const adapterRmdir = vi.fn(async (): Promise<void> => undefined);
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> => abstractMap.has(p),
+            list: async (): Promise<ListedFiles> => ({ files: [], folders: [] }),
+            remove: adapterRemove,
+            rmdir: adapterRmdir,
+            stat: async (p: string): Promise<Stat | null> =>
+                p === "EmptyDir"
+                    ? { ctime: 1000, mtime: 1000, size: 0, type: "folder" }
+                    : { ctime: 1000, mtime: 1000, size: 10, type: "file" },
+            trashLocal: adapterTrashLocal
+        };
+        const trashFileSpy = vi.fn(async (file: TAbstractFile): Promise<void> => {
+            callOrder.push(`trashFile:${file.path}`);
+            // Simulate synchronous Obsidian vault.on("delete") fired inside trashFile()
+            watcher.enqueueEvent("delete", file.path, file instanceof MockTFolder);
+        });
+        const fileManager: FileManager = {
+            trashFile: trashFileSpy
+        } as unknown as FileManager;
+
+        const engine: SyncEngine = new SyncEngine(
+            {
+                adapter: adapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR,
+                getAbstractFileByPath: (p: string): TAbstractFile | null =>
+                    abstractMap.get(p) ?? null
+            } as unknown as Vault,
+            {} as WebDavClient,
+            new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            baseSettings,
+            null,
+            (mutatedPath: string): void => {
+                callOrder.push(`notify:${mutatedPath}`);
+                watcher.suppressLocalMutation(mutatedPath);
+            },
+            null,
+            null,
+            fileManager
+        );
+
+        await engine.deleteLocalItem("Notes/doc.md", false);
+        expect(trashFileSpy).toHaveBeenCalledTimes(1);
+        expect(trashFileSpy).toHaveBeenCalledWith(indexedFile);
+        expect(callOrder).toEqual([
+            "notify:Notes/doc.md",
+            "trashFile:Notes/doc.md",
+            "notify:Notes/doc.md"
+        ]);
+        expect(watcher.getPendingCount()).toBe(0);
+        expect(adapterTrashLocal).not.toHaveBeenCalled();
+        expect(adapterRemove).not.toHaveBeenCalled();
+
+        callOrder.length = 0;
+        await engine.deleteLocalItem("EmptyDir", true);
+        expect(trashFileSpy).toHaveBeenCalledTimes(2);
+        expect(trashFileSpy).toHaveBeenLastCalledWith(emptyFolder);
+        expect(callOrder).toEqual([
+            "notify:EmptyDir",
+            "trashFile:EmptyDir",
+            "notify:EmptyDir"
+        ]);
+        expect(watcher.getPendingCount()).toBe(0);
+        expect(adapterTrashLocal).not.toHaveBeenCalled();
+        expect(adapterRmdir).not.toHaveBeenCalled();
+        watcher.dispose();
+
+        // 2. trashFile() errors propagate fail-closed without falling back to adapter.remove()/trashLocal()
+        const failTrashFile = vi.fn(async (): Promise<void> => {
+            throw new Error("System trash unavailable");
+        });
+        const failEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: adapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR,
+                getAbstractFileByPath: (): TAbstractFile => indexedFile
+            } as unknown as Vault,
+            {} as WebDavClient,
+            new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            baseSettings,
+            null,
+            null,
+            null,
+            null,
+            { trashFile: failTrashFile } as unknown as FileManager
+        );
+        await expect(
+            failEngine.deleteLocalItem("Notes/doc.md", false)
+        ).rejects.toThrow("System trash unavailable");
+        expect(adapterTrashLocal).not.toHaveBeenCalled();
+        expect(adapterRemove).not.toHaveBeenCalled();
+
+        // 3. Type mismatches and non-empty TFolder.children fail closed before calling trashFile()
+        const guardedTrashFile = vi.fn(async (): Promise<void> => undefined);
+        const nonEmptyFolder: TAbstractFile = makeMockFolder("NonEmpty", [
+            makeMockFile("NonEmpty/child.md")
+        ]);
+        const folderLikeChildren = {
+            children: [],
+            name: "FolderLike",
+            path: "FolderLike"
+        } as unknown as TAbstractFile;
+        const folderLikeIsRoot = {
+            isRoot: (): boolean => false,
+            name: "FolderRootMethod",
+            path: "FolderRootMethod"
+        } as unknown as TAbstractFile;
+        const mismatchMap: Map<string, TAbstractFile> = new Map<
+            string,
+            TAbstractFile
+        >([
+            ["NonEmpty", nonEmptyFolder],
+            ["FolderLike", folderLikeChildren],
+            ["FolderRootMethod", folderLikeIsRoot],
+            ["ActuallyFile", makeMockFile("ActuallyFile")],
+            ["ActuallyFolder", makeMockFolder("ActuallyFolder", [])]
+        ]);
+        const guardAdapter: Partial<DataAdapter> = {
+            exists: async (): Promise<boolean> => true,
+            list: async (): Promise<ListedFiles> => ({ files: [], folders: [] }),
+            remove: adapterRemove,
+            rmdir: adapterRmdir,
+            stat: async (): Promise<Stat | null> => null,
+            trashLocal: adapterTrashLocal
+        };
+        const guardEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: guardAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR,
+                getAbstractFileByPath: (p: string): TAbstractFile | null =>
+                    mismatchMap.get(p) ?? null
+            } as unknown as Vault,
+            {} as WebDavClient,
+            new SyncStateStore(
+                guardAdapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            baseSettings,
+            null,
+            null,
+            null,
+            null,
+            { trashFile: guardedTrashFile } as unknown as FileManager
+        );
+        await expect(
+            guardEngine.deleteLocalItem("ActuallyFolder", false)
+        ).rejects.toThrow(
+            "Local file delete refused because target is a directory: ActuallyFolder"
+        );
+        await expect(
+            guardEngine.deleteLocalItem("FolderLike", false)
+        ).rejects.toThrow(
+            "Local file delete refused because target is a directory: FolderLike"
+        );
+        await expect(
+            guardEngine.deleteLocalItem("FolderRootMethod", false)
+        ).rejects.toThrow(
+            "Local file delete refused because target is a directory: FolderRootMethod"
+        );
+        await expect(
+            guardEngine.deleteLocalItem("ActuallyFile", true)
+        ).rejects.toThrow(
+            "Local directory delete refused because target is a file: ActuallyFile"
+        );
+        await expect(
+            guardEngine.deleteLocalItem("NonEmpty", true)
+        ).rejects.toThrow("ENOTEMPTY: Local directory not empty: NonEmpty");
+        expect(guardedTrashFile).not.toHaveBeenCalled();
+
+        // 4. Fallback to adapter.trashLocal() / remove() / rmdir() when unindexed, unknown type, path mismatch, or fileManager absent
+        const fallbackMap: Map<string, TAbstractFile | null> = new Map<
+            string,
+            TAbstractFile | null
+        >([
+            ["Unindexed.md", null],
+            [
+                "UnknownObj.md",
+                { name: "UnknownObj.md", path: "UnknownObj.md" } as TAbstractFile
+            ],
+            ["Mismatched.md", makeMockFile("OtherFile.md")]
+        ]);
+        const fallbackTrashCalls: string[] = [];
+        const fallbackMutations: string[] = [];
+        const fallbackAdapter: Partial<DataAdapter> = {
+            exists: async (): Promise<boolean> => true,
+            list: async (): Promise<ListedFiles> => ({ files: [], folders: [] }),
+            stat: async (): Promise<Stat | null> => ({
+                ctime: 1000,
+                mtime: 1000,
+                size: 5,
+                type: "file"
+            }),
+            trashLocal: async (p: string): Promise<void> => {
+                fallbackTrashCalls.push(p);
+            }
+        };
+        const fallbackEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: fallbackAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR,
+                getAbstractFileByPath: (p: string): TAbstractFile | null =>
+                    fallbackMap.get(p) ?? null
+            } as unknown as Vault,
+            {} as WebDavClient,
+            new SyncStateStore(
+                fallbackAdapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            baseSettings,
+            null,
+            (p: string): void => {
+                fallbackMutations.push(p);
+            },
+            null,
+            null,
+            { trashFile: guardedTrashFile } as unknown as FileManager
+        );
+        await fallbackEngine.deleteLocalItem("Unindexed.md", false);
+        await fallbackEngine.deleteLocalItem("UnknownObj.md", false);
+        await fallbackEngine.deleteLocalItem("Mismatched.md", false);
+        expect(guardedTrashFile).not.toHaveBeenCalled();
+        expect(fallbackTrashCalls).toEqual([
+            "Unindexed.md",
+            "UnknownObj.md",
+            "Mismatched.md"
+        ]);
+        expect(fallbackMutations).toEqual([
+            "Unindexed.md",
+            "UnknownObj.md",
+            "Mismatched.md"
+        ]);
+
+        // 5. AbortSignal aborts before calling fileManager.trashFile()
+        const abortController: AbortController = new AbortController();
+        const abortTrashFile = vi.fn(async (): Promise<void> => undefined);
+        const abortAdapter: Partial<DataAdapter> = {
+            exists: async (): Promise<boolean> => true,
+            stat: async (): Promise<Stat | null> => {
+                abortController.abort();
+                return { ctime: 1000, mtime: 1000, size: 5, type: "file" };
+            }
+        };
+        const abortEngine: SyncEngine = new SyncEngine(
+            {
+                adapter: abortAdapter as DataAdapter,
+                configDir: TEST_CONFIG_DIR,
+                getAbstractFileByPath: (): TAbstractFile => indexedFile
+            } as unknown as Vault,
+            {} as WebDavClient,
+            new SyncStateStore(
+                abortAdapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            ),
+            baseSettings,
+            null,
+            null,
+            null,
+            null,
+            { trashFile: abortTrashFile } as unknown as FileManager
+        );
+        await expect(
+            abortEngine.deleteLocalItem(
+                "Notes/doc.md",
+                false,
+                undefined,
+                abortController.signal
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(abortTrashFile).not.toHaveBeenCalled();
+    });
+
+    it("emits bounded sanitized skipped-path warnings in walkLocal() and surfaces local and remote warnings deterministically in runSync()", async () => {
+        const customConfigDir: string = "custom-cfg";
+        const customStatePath: string =
+            util.getSyncStateFilePath(customConfigDir);
+        const baseSettings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-app-password",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: false,
+            ignorePatterns: "*.tmp\nignored-dir/**",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
+            pauseAutoSyncOnLowBattery: false,
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            syncOnlyOnWifi: false,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+        const customMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            util.compileIgnorePatterns([baseSettings.ignorePatterns]);
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+
+        try {
+            // 1. Invalid local paths emit sanitized/redacted warnings without event.path; excluded paths stay silent
+            const depth65File: string = `${new Array<string>(util.MAX_WALK_DEPTH).fill("z").join("/")}/deep.md`;
+            const depth65Folder: string = `${new Array<string>(util.MAX_WALK_DEPTH).fill("z").join("/")}/deep-dir`;
+            const adapter1: Partial<DataAdapter> = {
+                list: async (dir: string): Promise<ListedFiles> =>
+                    dir === ""
+                        ? {
+                              files: [
+                                  "ok.md",
+                                  "2026:01.md",
+                                  "trailing.",
+                                  "Folder /note.md",
+                                  " leading.md",
+                                  "bad\x07.md",
+                                  "constructor",
+                                  "Basic dXNlcjpwYXNz:1.md",
+                                  depth65File,
+                                  "custom-cfg/bad:file.json",
+                                  ".git/bad:ref",
+                                  ".trash/2026:01.md",
+                                  ".DS_Store",
+                                  ".vaultdavignore",
+                                  ".hidden:file",
+                                  "node_modules/pkg/bad:1.js",
+                                  "Thumbs.db",
+                                  "ignored:1.tmp",
+                                  "ignored-dir/2026:01.md",
+                                  ".git/trailing "
+                              ],
+                              folders: [
+                                  "Bad:Folder",
+                                  "trailing-dir ",
+                                  depth65Folder,
+                                  "custom-cfg",
+                                  ".git",
+                                  ".trash",
+                                  "ignored-dir"
+                              ]
+                          }
+                        : { files: [], folders: [] },
+                stat: async (p: string): Promise<Stat | null> =>
+                    p === "ok.md"
+                        ? { ctime: 1000, mtime: 1000, size: 4, type: "file" }
+                        : null
+            };
+            const engine1: SyncEngine = new SyncEngine(
+                {
+                    adapter: adapter1 as DataAdapter,
+                    configDir: customConfigDir
+                } as Vault,
+                {} as WebDavClient,
+                new SyncStateStore(
+                    adapter1 as DataAdapter,
+                    customStatePath,
+                    customConfigDir
+                ),
+                baseSettings
+            );
+            const localWarnings: SyncLogEvent[] = [];
+            const items1: LocalItem[] = await engine1.walkLocal(
+                localWarnings,
+                undefined,
+                customMatchers
+            );
+            expect(items1.map((item: LocalItem) => item.path)).toEqual(["ok.md"]);
+            expect(localWarnings).toEqual([
+                {
+                    isDirectory: true,
+                    kind: "warning",
+                    message: "Skipping invalid local folder path: Bad:Folder"
+                },
+                {
+                    isDirectory: true,
+                    kind: "warning",
+                    message:
+                        "Skipping local folder with leading or trailing whitespace: trailing-dir "
+                },
+                {
+                    isDirectory: true,
+                    kind: "warning",
+                    message: `Skipping local folder exceeding maximum depth (${util.MAX_WALK_DEPTH}): ${depth65Folder}`
+                },
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: "Skipping invalid local file path: 2026:01.md"
+                },
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: "Skipping invalid local file path: trailing."
+                },
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: "Skipping invalid local file path: Folder /note.md"
+                },
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message:
+                        "Skipping local file with leading or trailing whitespace:  leading.md"
+                },
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: "Skipping invalid local file path: bad\\u0007.md"
+                },
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: "Skipping invalid local file path: constructor"
+                },
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message:
+                        "Skipping invalid local file path: Basic [REDACTED]:1.md"
+                },
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: `Skipping local file exceeding maximum depth (${util.MAX_WALK_DEPTH}): ${depth65File}`
+                }
+            ]);
+            expect(
+                localWarnings.every((event: SyncLogEvent) => event.path === undefined)
+            ).toBe(true);
+
+            // 2. Local descent stop at MAX_WALK_DEPTH emits warning without extra adapter.list() calls
+            let listCalls: number = 0;
+            const deepAdapter: Partial<DataAdapter> = {
+                list: async (dir: string): Promise<ListedFiles> => {
+                    listCalls += 1;
+                    const child: string = dir === "" ? "d" : `${dir}/d`;
+                    return { files: [], folders: [child] };
+                },
+                stat: async (): Promise<Stat | null> => ({
+                    ctime: 1000,
+                    mtime: 1000,
+                    size: 0,
+                    type: "folder"
+                })
+            };
+            const deepEngine: SyncEngine = new SyncEngine(
+                {
+                    adapter: deepAdapter as DataAdapter,
+                    configDir: customConfigDir
+                } as Vault,
+                {} as WebDavClient,
+                new SyncStateStore(
+                    deepAdapter as DataAdapter,
+                    customStatePath,
+                    customConfigDir
+                ),
+                baseSettings
+            );
+            const depthWarnings: SyncLogEvent[] = [];
+            const deepItems: LocalItem[] = await deepEngine.walkLocal(
+                depthWarnings
+            );
+            const depth64Dir: string = new Array<string>(util.MAX_WALK_DEPTH)
+                .fill("d")
+                .join("/");
+            expect(deepItems).toHaveLength(util.MAX_WALK_DEPTH);
+            expect(listCalls).toBe(util.MAX_WALK_DEPTH);
+            expect(depthWarnings).toEqual([
+                {
+                    isDirectory: true,
+                    kind: "warning",
+                    message: `Skipping descendants of local folder at maximum depth (${util.MAX_WALK_DEPTH}): ${depth64Dir}`
+                }
+            ]);
+
+            // 3. walkLocal() caps skipped-path warnings at MAX_SKIPPED_PATH_WARNINGS + 1 summary warning
+            warnSpy.mockClear();
+            const manyInvalidFiles: string[] = [];
+            for (let i: number = 0; i < util.MAX_SKIPPED_PATH_WARNINGS + 5; i += 1) {
+                manyInvalidFiles.push(`bad:${i}.md`);
+            }
+            const capAdapter: Partial<DataAdapter> = {
+                list: async (): Promise<ListedFiles> => ({
+                    files: manyInvalidFiles,
+                    folders: []
+                }),
+                stat: async (): Promise<Stat | null> => null
+            };
+            const capEngine: SyncEngine = new SyncEngine(
+                {
+                    adapter: capAdapter as DataAdapter,
+                    configDir: customConfigDir
+                } as Vault,
+                {} as WebDavClient,
+                new SyncStateStore(
+                    capAdapter as DataAdapter,
+                    customStatePath,
+                    customConfigDir
+                ),
+                baseSettings
+            );
+            const capWarnings: SyncLogEvent[] = [];
+            await capEngine.walkLocal(capWarnings);
+            expect(capWarnings).toHaveLength(util.MAX_SKIPPED_PATH_WARNINGS + 1);
+            expect(capWarnings[util.MAX_SKIPPED_PATH_WARNINGS]).toEqual({
+                kind: "warning",
+                message:
+                    "Skipped 5 additional local path(s) due to invalid path names or depth limits."
+            });
+            expect(warnSpy).toHaveBeenCalledTimes(
+                util.MAX_SKIPPED_PATH_WARNINGS + 1
+            );
+
+            // 4. runSync() forwards RemoteWalkOptions.warnings and merges local then remote warnings deterministically
+            const syncAdapter: Partial<DataAdapter> = {
+                exists: async (): Promise<boolean> => false,
+                list: async (): Promise<ListedFiles> => {
+                    // Delay local walk slightly so remote resolves first
+                    await new Promise<void>((resolve) => {
+                        window.setTimeout(resolve, 10);
+                    });
+                    return { files: ["local:bad.md"], folders: [] };
+                },
+                mkdir: async (): Promise<void> => undefined,
+                read: async (): Promise<string> => "{}",
+                stat: async (): Promise<Stat | null> => null,
+                write: async (): Promise<void> => undefined
+            };
+            const mockClient: Partial<WebDavClient> = {
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getRemoteTarget: (): string =>
+                    "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+                walkRemote: async (
+                    options?: RemoteWalkOptions
+                ): Promise<RemoteItem[]> => {
+                    options?.warnings?.push({
+                        isDirectory: false,
+                        kind: "warning",
+                        message: "Skipping invalid remote file path: remote:bad.md"
+                    });
+                    return [];
+                }
+            };
+            const syncEngine: SyncEngine = new SyncEngine(
+                {
+                    adapter: syncAdapter as DataAdapter,
+                    configDir: customConfigDir
+                } as Vault,
+                mockClient as WebDavClient,
+                new SyncStateStore(
+                    syncAdapter as DataAdapter,
+                    customStatePath,
+                    customConfigDir
+                ),
+                { ...baseSettings, ignorePatterns: "" }
+            );
+            const syncResult: SyncResult = await syncEngine.runSync();
+            expect(syncResult.summary.warnings).toBe(2);
+            expect(syncResult.events).toEqual([
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: "Skipping invalid local file path: local:bad.md"
+                },
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: "Skipping invalid remote file path: remote:bad.md"
+                }
+            ]);
+        } finally {
+            warnSpy.mockRestore();
         }
     });
 });

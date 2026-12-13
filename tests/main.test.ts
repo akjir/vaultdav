@@ -2,6 +2,7 @@ import type {
     App,
     Command,
     EventRef,
+    FileManager,
     PluginManifest,
     RequestUrlParam,
     RequestUrlResponse,
@@ -4401,5 +4402,161 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             expect(mobileProgressSpy).toHaveBeenNthCalledWith(4, "");
             plugin.onunload();
         }
+    });
+
+    it("wires app.fileManager into SyncEngine in triggerSync() and triggerTargetedSync() so remote-deleted files use fileManager.trashFile()", async () => {
+        const t0: number = 1_728_928_000_000;
+        const trackedPath: string = "Notes/RemovedRemotely.md";
+        const statePath: string = util.getSyncStateFilePath(".obsidian");
+        const indexedFile: MockTFile = new MockTFile();
+        indexedFile.path = trackedPath;
+        indexedFile.name = "RemovedRemotely.md";
+
+        const textFiles: Map<string, string> = new Map<string, string>([
+            [
+                statePath,
+                JSON.stringify({
+                    records: {
+                        [trackedPath]: {
+                            etag: "etag-1",
+                            isDirectory: false,
+                            lastSyncTime: t0,
+                            localMtime: t0,
+                            path: trackedPath,
+                            remoteMtime: t0,
+                            size: 12
+                        }
+                    },
+                    remoteTarget:
+                        "https://cloud.example.com/remote.php/dav/files/alice/ObsidianVault",
+                    syncsSinceFullWalk: 0,
+                    version: 1
+                })
+            ]
+        ]);
+        const localExists: Set<string> = new Set<string>([trackedPath]);
+        const trashLocalSpy = vi.fn(async (): Promise<void> => undefined);
+        const trashFileSpy = vi.fn(async (file: TAbstractFile): Promise<void> => {
+            localExists.delete(file.path);
+        });
+        const mockFileManager: FileManager = {
+            trashFile: trashFileSpy
+        } as unknown as FileManager;
+
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(
+            DEFAULT_APP_PASSWORD_SECRET_ID,
+            "app-password-123"
+        );
+        (app as unknown as { fileManager: FileManager }).fileManager =
+            mockFileManager;
+        (
+            app.vault as unknown as {
+                getAbstractFileByPath: (path: string) => TAbstractFile | null;
+            }
+        ).getAbstractFileByPath = (path: string): TAbstractFile | null =>
+            path === trackedPath && localExists.has(trackedPath)
+                ? (indexedFile as unknown as TAbstractFile)
+                : null;
+        app.vault.adapter = {
+            exists: async (path: string): Promise<boolean> =>
+                localExists.has(path) || textFiles.has(path),
+            list: async (dir: string) => {
+                if (dir === "") {
+                    return {
+                        files: [],
+                        folders: localExists.has(trackedPath) ? ["Notes"] : []
+                    };
+                }
+                if (dir === "Notes") {
+                    return {
+                        files: localExists.has(trackedPath)
+                            ? [trackedPath]
+                            : [],
+                        folders: []
+                    };
+                }
+                return { files: [], folders: [] };
+            },
+            mkdir: async (): Promise<void> => undefined,
+            read: async (path: string): Promise<string> =>
+                textFiles.get(path) ?? "{}",
+            remove: vi.fn(async (): Promise<void> => undefined),
+            rmdir: vi.fn(async (): Promise<void> => undefined),
+            stat: async (path: string) => {
+                if (path === trackedPath && localExists.has(trackedPath)) {
+                    return { ctime: t0, mtime: t0, size: 12, type: "file" };
+                }
+                if (path === "Notes") {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                return null;
+            },
+            trashLocal: trashLocalSpy,
+            write: async (path: string, data: string): Promise<void> => {
+                textFiles.set(path, data);
+            }
+        } as unknown as typeof app.vault.adapter;
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+            createConfiguredSettings({ enableRealtimeSync: true })
+        );
+        await plugin.onload();
+
+        vi.spyOn(
+            WebDavClient.prototype,
+            "ensureRemoteBaseDir"
+        ).mockResolvedValue(undefined);
+        vi.spyOn(WebDavClient.prototype, "walkRemote").mockResolvedValue([
+            {
+                etag: "etag-notes",
+                href: "/remote.php/dav/files/alice/ObsidianVault/Notes/",
+                isDirectory: true,
+                mtime: t0,
+                path: "Notes",
+                size: 0
+            }
+        ]);
+
+        // 1. triggerSync() wires app.fileManager so remote-deleted local file uses fileManager.trashFile()
+        const result: SyncResult | null = await plugin.triggerSync("manual");
+        expect(result?.errors).toEqual([]);
+        expect(result?.deletedLocal).toBe(1);
+        expect(trashFileSpy).toHaveBeenCalledTimes(1);
+        expect(trashFileSpy).toHaveBeenCalledWith(indexedFile);
+        expect(trashLocalSpy).not.toHaveBeenCalled();
+
+        // 2. triggerTargetedSync() also wires app.fileManager into SyncEngine
+        let targetedFileManager: unknown = undefined;
+        vi.spyOn(SyncEngine.prototype, "runTargetedSync").mockImplementationOnce(
+            async function (this: SyncEngine): Promise<SyncResult> {
+                targetedFileManager = (
+                    this as unknown as { fileManager?: unknown }
+                ).fileManager;
+                return {
+                    conflictsResolved: 0,
+                    deletedLocal: 0,
+                    deletedRemote: 0,
+                    downloaded: 0,
+                    errors: [],
+                    events: [],
+                    summary: createEmptyRunSummary(),
+                    timestamp: t0,
+                    uploaded: 0
+                };
+            }
+        );
+        const targetedResult: SyncResult | null =
+            await plugin.triggerTargetedSync([
+                {
+                    isDirectory: false,
+                    path: "Notes/a.md",
+                    timestamp: t0,
+                    type: "modify"
+                }
+            ]);
+        expect(targetedResult).not.toBeNull();
+        expect(targetedFileManager).toBe(mockFileManager);
+        plugin.onunload();
     });
 });

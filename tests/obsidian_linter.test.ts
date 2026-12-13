@@ -658,12 +658,24 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         const typesFile: SourceFileEntry | undefined = sourceFiles.find(
             (file: SourceFileEntry): boolean => file.relativePath === "src/types.ts"
         );
+        const engineFile: SourceFileEntry | undefined = sourceFiles.find(
+            (file: SourceFileEntry): boolean =>
+                file.relativePath === "src/sync/engine.ts"
+        );
+        const utilitiesFile: SourceFileEntry | undefined = sourceFiles.find(
+            (file: SourceFileEntry): boolean =>
+                file.relativePath === "src/utilities.ts"
+        );
         expect(settingsFile).toBeDefined();
         expect(mainFile).toBeDefined();
         expect(typesFile).toBeDefined();
+        expect(engineFile).toBeDefined();
+        expect(utilitiesFile).toBeDefined();
         const settingsContent: string = settingsFile?.content ?? "";
         const mainContent: string = mainFile?.content ?? "";
         const typesContent: string = typesFile?.content ?? "";
+        const engineContent: string = engineFile?.content ?? "";
+        const utilitiesContent: string = utilitiesFile?.content ?? "";
 
         expect(manifestJson.minAppVersion).toBe("1.13.2");
         expect(settingsContent).toContain(
@@ -679,7 +691,12 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(settingsContent).not.toContain("requireApiVersion");
         expect(settingsContent).not.toMatch(/inputEl\.type\s*=\s*["']password["']/);
         expect(mainContent).toContain("secretStorage");
+        expect(mainContent).toContain("fileManager");
         expect(mainContent).not.toContain("requireApiVersion");
+        expect(engineContent).toContain("trashFile");
+        expect(engineContent).not.toContain("requireApiVersion");
+        expect(utilitiesContent).toContain("formatSkippedPathForLog");
+        expect(utilitiesContent).toContain("inspectInvalidWebDavHref");
 
         const settingsInterfaceMatch: RegExpExecArray | null =
             /export interface VaultDavSettings\s*\{([\s\S]*?)\}/.exec(typesContent);

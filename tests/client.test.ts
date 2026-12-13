@@ -11,6 +11,7 @@ import {
     type ConnectionCheckResult,
     type RemoteItem,
     SyncCancelledError,
+    type SyncLogEvent,
     type WebDavClientConfig
 } from "../src/types";
 import { util } from "../src/utilities";
@@ -2861,8 +2862,11 @@ describe("WebDavClient", () => {
             "Notes/Doc.md"
         ]);
         expect(items[1]?.size).toBe(10);
-        expect(warnSpy).toHaveBeenCalledTimes(1);
-        expect(String(warnSpy.mock.calls[0]?.[0])).toContain("Notes/doc.md");
+        expect(warnSpy).toHaveBeenCalledTimes(2);
+        expect(String(warnSpy.mock.calls[0]?.[0])).toContain(
+            `exceeding maximum depth (${util.MAX_WALK_DEPTH})`
+        );
+        expect(String(warnSpy.mock.calls[1]?.[0])).toContain("Notes/doc.md");
     });
 
     it("supports cooperative AbortSignal cancellation in requestWithRetry() without breaking committed responses", async () => {
@@ -5011,6 +5015,283 @@ ${childrenXml}
         await expect(
             client.checkConnection(checkAbortController.signal)
         ).rejects.toThrow(SyncCancelledError);
+    });
+
+    it("emits bounded skipped-path warnings in walkRemote() for invalid remote paths and depth limits across regular and pruned walks while staying silent for excluded paths", async () => {
+        const makeResp = (href: string, isDir: boolean, etag: string = "e1"): string =>
+            `<d:response>
+                <d:href>${href}</d:href>
+                <d:propstat>
+                    <d:prop>
+                        <d:getetag>"${etag}"</d:getetag>
+                        <d:getcontentlength>${isDir ? "0" : "5"}</d:getcontentlength>
+                        <d:resourcetype>${isDir ? "<d:collection/>" : ""}</d:resourcetype>
+                    </d:prop>
+                    <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+            </d:response>`;
+        const wrapXml = (responses: string[]): string =>
+            `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">${responses.join("")}</d:multistatus>`;
+
+        const basePrefix: string = "/remote.php/dav/files/alice/Vault/SubVault";
+        const customMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            util.compileIgnorePatterns(["*.tmp"]);
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => undefined);
+
+        try {
+            // 1. Multi-directory walk emits deterministic sanitized warnings and stays silent for excluded/out-of-scope entries
+            const requestSpy = vi
+                .spyOn(obsidian, "requestUrl")
+                .mockImplementation(
+                    (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                        const param: RequestUrlParam =
+                            typeof req === "string" ? { url: req } : req;
+                        if (param.url.endsWith("/SubVault/")) {
+                            return createMockResponse(
+                                207,
+                                wrapXml([
+                                    makeResp(`${basePrefix}/`, true, "root-etag"),
+                                    makeResp(`${basePrefix}/ok.md`, false, "e-ok"),
+                                    makeResp(`${basePrefix}/A/`, true, "e-a"),
+                                    makeResp(`${basePrefix}/B/`, true, "e-b"),
+                                    makeResp(`${basePrefix}/custom-cfg/`, true, "e-cfg"),
+                                    makeResp(`${basePrefix}/root%3Abad.md`, false),
+                                    makeResp(`${basePrefix}/Bad%3ADir/`, true),
+                                    makeResp(`${basePrefix}/.hidden%3Afile`, false),
+                                    makeResp(`${basePrefix}/ignored%3A1.tmp`, false),
+                                    makeResp(
+                                        "/remote.php/dav/files/bob/Vault/SubVault/other%3Auser.md",
+                                        false
+                                    )
+                                ])
+                            );
+                        }
+                        if (param.url.endsWith("/SubVault/A/")) {
+                            return createMockResponse(
+                                207,
+                                wrapXml([
+                                    makeResp(`${basePrefix}/A/`, true, "e-a"),
+                                    makeResp(`${basePrefix}/A/a%3A1.md`, false),
+                                    makeResp(`${basePrefix}/A/ctrl%07.md`, false)
+                                ])
+                            );
+                        }
+                        if (param.url.endsWith("/SubVault/B/")) {
+                            return createMockResponse(
+                                207,
+                                wrapXml([
+                                    makeResp(`${basePrefix}/B/`, true, "e-b"),
+                                    makeResp(`${basePrefix}/B/b%3A1.md`, false)
+                                ])
+                            );
+                        }
+                        return createMockResponse(404);
+                    }
+                );
+
+            const client: WebDavClient = new WebDavClient(
+                DEFAULT_TEST_SETTINGS,
+                0,
+                "custom-cfg"
+            );
+            const warnings: SyncLogEvent[] = [];
+            const items: RemoteItem[] = await client.walkRemote({
+                customIgnoreMatchers: customMatchers,
+                warnings
+            });
+            expect(items.map((item: RemoteItem) => item.path)).toEqual([
+                "ok.md",
+                "A",
+                "B"
+            ]);
+            expect(warnings).toEqual([
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: "Skipping invalid remote file path: root:bad.md"
+                },
+                {
+                    isDirectory: true,
+                    kind: "warning",
+                    message: "Skipping invalid remote folder path: Bad:Dir"
+                },
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: "Skipping invalid remote file path: A/a:1.md"
+                },
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: "Skipping invalid remote file path: A/ctrl\\u0007.md"
+                },
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: "Skipping invalid remote file path: B/b:1.md"
+                }
+            ]);
+            expect(warnSpy).toHaveBeenCalledTimes(5);
+
+            // 2. Global walk warning cap: 60 invalid files in A + 60 in B -> 100 individual + 1 summary warning
+            warnSpy.mockClear();
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    if (param.url.endsWith("/SubVault/")) {
+                        return createMockResponse(
+                            207,
+                            wrapXml([
+                                makeResp(`${basePrefix}/`, true, "root-etag"),
+                                makeResp(`${basePrefix}/A/`, true, "e-a"),
+                                makeResp(`${basePrefix}/B/`, true, "e-b")
+                            ])
+                        );
+                    }
+                    if (param.url.endsWith("/SubVault/A/")) {
+                        const responses: string[] = [
+                            makeResp(`${basePrefix}/A/`, true, "e-a")
+                        ];
+                        for (let i: number = 0; i < 60; i += 1) {
+                            responses.push(
+                                makeResp(`${basePrefix}/A/a%3A${i}.md`, false)
+                            );
+                        }
+                        return createMockResponse(207, wrapXml(responses));
+                    }
+                    if (param.url.endsWith("/SubVault/B/")) {
+                        const responses: string[] = [
+                            makeResp(`${basePrefix}/B/`, true, "e-b")
+                        ];
+                        for (let i: number = 0; i < 60; i += 1) {
+                            responses.push(
+                                makeResp(`${basePrefix}/B/b%3A${i}.md`, false)
+                            );
+                        }
+                        return createMockResponse(207, wrapXml(responses));
+                    }
+                    return createMockResponse(404);
+                }
+            );
+            const cappedWarnings: SyncLogEvent[] = [];
+            await client.walkRemote({ warnings: cappedWarnings });
+            expect(cappedWarnings).toHaveLength(
+                util.MAX_SKIPPED_PATH_WARNINGS + 1
+            );
+            expect(cappedWarnings[util.MAX_SKIPPED_PATH_WARNINGS]).toEqual({
+                kind: "warning",
+                message:
+                    "Skipped 20 additional remote path(s) due to invalid path names or depth limits."
+            });
+            expect(warnSpy).toHaveBeenCalledTimes(
+                util.MAX_SKIPPED_PATH_WARNINGS + 1
+            );
+
+            // 3. Depth limit warnings: stops descending at MAX_WALK_DEPTH without extra PROPFIND
+            warnSpy.mockClear();
+            let propfindCalls: number = 0;
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    propfindCalls += 1;
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    const urlObj: URL = new URL(param.url);
+                    const pathname: string = urlObj.pathname.endsWith("/")
+                        ? urlObj.pathname
+                        : `${urlObj.pathname}/`;
+                    return createMockResponse(
+                        207,
+                        wrapXml([
+                            makeResp(pathname, true, `etag-${propfindCalls}`),
+                            makeResp(
+                                `${pathname}d/`,
+                                true,
+                                `etag-child-${propfindCalls}`
+                            )
+                        ])
+                    );
+                }
+            );
+            const depthWarnings: SyncLogEvent[] = [];
+            const deepItems: RemoteItem[] = await client.walkRemote({
+                warnings: depthWarnings
+            });
+            const depth64Path: string = new Array<string>(util.MAX_WALK_DEPTH)
+                .fill("d")
+                .join("/");
+            expect(deepItems).toHaveLength(util.MAX_WALK_DEPTH);
+            expect(propfindCalls).toBe(util.MAX_WALK_DEPTH);
+            expect(depthWarnings).toEqual([
+                {
+                    isDirectory: true,
+                    kind: "warning",
+                    message: `Skipping descendants of remote folder at maximum depth (${util.MAX_WALK_DEPTH}): ${depth64Path}`
+                }
+            ]);
+
+            // 4. Pruned walk forwards root invalid-path warnings and emits depth warnings for pruned descendants
+            warnSpy.mockClear();
+            requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+                createMockResponse(
+                    207,
+                    wrapXml([
+                        makeResp(`${basePrefix}/`, true, "root-etag"),
+                        makeResp(`${basePrefix}/d/`, true, "etag-d"),
+                        makeResp(`${basePrefix}/root%3Apruned.md`, false)
+                    ])
+                )
+            );
+            const depth65File: string = `${depth64Path}/too-deep.md`;
+            const prunedWarnings: SyncLogEvent[] = [];
+            const prunedItems: RemoteItem[] = await client.walkRemote({
+                canPruneDirectory: (dir: RemoteItem): RemoteItem[] | null =>
+                    dir.path === "d"
+                        ? [
+                              {
+                                  etag: "e64",
+                                  href: "",
+                                  isDirectory: true,
+                                  mtime: 1000,
+                                  path: depth64Path,
+                                  size: 0
+                              },
+                              {
+                                  etag: "e65",
+                                  href: "",
+                                  isDirectory: false,
+                                  mtime: 1000,
+                                  path: depth65File,
+                                  size: 12
+                              }
+                          ]
+                        : null,
+                warnings: prunedWarnings
+            });
+            expect(prunedItems.map((item: RemoteItem) => item.path)).toEqual([
+                "d",
+                depth64Path
+            ]);
+            expect(prunedWarnings).toEqual([
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: "Skipping invalid remote file path: root:pruned.md"
+                },
+                {
+                    isDirectory: true,
+                    kind: "warning",
+                    message: `Skipping descendants of remote folder at maximum depth (${util.MAX_WALK_DEPTH}): ${depth64Path}`
+                },
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: `Skipping remote file exceeding maximum depth (${util.MAX_WALK_DEPTH}): ${depth65File}`
+                }
+            ]);
+        } finally {
+            warnSpy.mockRestore();
+        }
     });
 });
 

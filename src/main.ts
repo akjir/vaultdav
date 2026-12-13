@@ -1132,7 +1132,8 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                     this.realtimeWatcher?.suppressLocalMutation(mutatedPath);
                 },
                 confirmMassDeletion,
-                resolveConflictInteractive
+                resolveConflictInteractive,
+                this.app.fileManager ?? null
             );
 
             if (trigger === "manual") {
@@ -1384,7 +1385,8 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                     this.realtimeWatcher?.suppressLocalMutation(mutatedPath);
                 },
                 null,
-                null
+                null,
+                this.app.fileManager ?? null
             );
 
             const result: SyncResult = await engine.runTargetedSync(

@@ -7,6 +7,7 @@ import {
     isSyncCancelledError,
     type NavigatorEnvironmentLike,
     type NetworkInformationLike,
+    type SkippedPathWarningTracker,
     SyncCancelledError
 } from "./types";
 
@@ -17,6 +18,8 @@ export const MAX_IGNORE_COMPILE_WARNINGS: number = 10;
 export const MAX_IGNORE_FILE_BYTES: number = 64 * 1024;
 export const MAX_IGNORE_PATTERN_LENGTH: number = 256;
 export const MAX_IGNORE_PATTERNS: number = 500;
+export const MAX_SKIPPED_PATH_DISPLAY_LENGTH: number = 256;
+export const MAX_SKIPPED_PATH_WARNINGS: number = 100;
 export const MAX_WALK_DEPTH: number = 64;
 export const MAX_WALK_ITEMS: number = 100_000;
 export const PLUGIN_DATA_RELATIVE_PATH: string = "plugins/vaultdav/data.json";
@@ -80,6 +83,7 @@ const NEXTCLOUD_ALT_ENDPOINTS_LOWER: ReadonlySet<string> = new Set<string>([
     "public.php",
     "status.php"
 ]);
+const PATH_SEPARATOR_REGEX: RegExp = /[/\\]/;
 const PORT_DIGITS_REGEX: RegExp = /^\d{1,5}$/;
 const QUERY_OR_HASH_REGEX: RegExp = /[?#]/;
 const SCHEME_NAME_REGEX: RegExp = /^[a-zA-Z][a-zA-Z0-9+.-]*$/;
@@ -386,6 +390,20 @@ export function computeIgnoreRulesSignature(
     return `v1:${matchers.length}:${hexA}${hexB}`;
 }
 
+export function createSkippedPathWarningTracker(
+    maxWarnings: number = MAX_SKIPPED_PATH_WARNINGS
+): SkippedPathWarningTracker {
+    const safeMax: number =
+        Number.isFinite(maxWarnings) && maxWarnings >= 1
+            ? Math.min(MAX_SKIPPED_PATH_WARNINGS, Math.floor(maxWarnings))
+            : MAX_SKIPPED_PATH_WARNINGS;
+    return {
+        emitted: 0,
+        maxWarnings: safeMax,
+        omitted: 0
+    };
+}
+
 function decodeUriSegment(part: string): string | null {
     try {
         return decodeURIComponent(part);
@@ -399,7 +417,8 @@ export function decodeWebDavHref(
     username: string,
     remoteBaseDir: string
 ): string | null {
-    if (hasControlChars(href)) {
+    const rawPathname: string | null = extractWebDavHrefPathname(href, true);
+    if (rawPathname === null) {
         return null;
     }
     const normalizedUser: string | null = normalizeUsername(username);
@@ -408,55 +427,6 @@ export function decodeWebDavHref(
     }
     const normalizedBase: string = normalizeVaultPath(remoteBaseDir);
     if (normalizedBase === "" && !isExplicitRootPath(remoteBaseDir)) {
-        return null;
-    }
-
-    let rawPathname: string = href.trim();
-    if (
-        rawPathname === "" ||
-        rawPathname.startsWith("//") ||
-        rawPathname.includes("\\")
-    ) {
-        return null;
-    }
-    if (URI_SCHEME_REGEX.test(rawPathname)) {
-        if (!HTTP_OR_HTTPS_PROTOCOL_REGEX.test(rawPathname)) {
-            return null;
-        }
-        try {
-            const parsedUrl: URL = new URL(rawPathname);
-            if (
-                parsedUrl.username !== "" ||
-                parsedUrl.password !== "" ||
-                parsedUrl.search !== "" ||
-                parsedUrl.hash !== ""
-            ) {
-                return null;
-            }
-            const schemeIdx: number = rawPathname.indexOf("://");
-            if (schemeIdx === -1) {
-                return null;
-            }
-            const afterScheme: string = rawPathname.slice(schemeIdx + 3);
-            const slashIdx: number = afterScheme.indexOf("/");
-            if (slashIdx <= 0) {
-                return null;
-            }
-            const rawAuthority: string = afterScheme.slice(0, slashIdx);
-            if (
-                rawAuthority.includes("@") ||
-                QUERY_OR_HASH_REGEX.test(rawAuthority)
-            ) {
-                return null;
-            }
-            rawPathname = afterScheme.slice(slashIdx);
-        } catch {
-            return null;
-        }
-    } else if (!rawPathname.startsWith("/")) {
-        return null;
-    }
-    if (QUERY_OR_HASH_REGEX.test(rawPathname)) {
         return null;
     }
 
@@ -550,6 +520,19 @@ export function decodeWebDavHref(
     return normalizedRel === "" ? null : normalizedRel;
 }
 
+function decodeWebDavPrefixSegment(part: string): string | null {
+    const decoded: string | null = decodeUriSegment(part);
+    if (
+        decoded === null ||
+        hasControlChars(decoded) ||
+        decoded.includes("/") ||
+        decoded.includes("\\")
+    ) {
+        return null;
+    }
+    return decoded.normalize("NFC");
+}
+
 export function delay(ms: number, signal?: AbortSignal): Promise<void> {
     if (signal?.aborted === true) {
         return Promise.reject(new SyncCancelledError());
@@ -618,6 +601,65 @@ export function encodeWebDavPath(path: string): string {
         .join("/");
 }
 
+function extractWebDavHrefPathname(
+    href: string,
+    rejectControlChars: boolean
+): string | null {
+    if (rejectControlChars && hasControlChars(href)) {
+        return null;
+    }
+    let rawPathname: string = href.trim();
+    if (
+        rawPathname === "" ||
+        rawPathname.startsWith("//") ||
+        rawPathname.includes("\\")
+    ) {
+        return null;
+    }
+    if (URI_SCHEME_REGEX.test(rawPathname)) {
+        if (!HTTP_OR_HTTPS_PROTOCOL_REGEX.test(rawPathname)) {
+            return null;
+        }
+        try {
+            const schemeIdx: number = rawPathname.indexOf("://");
+            if (schemeIdx === -1) {
+                return null;
+            }
+            const afterScheme: string = rawPathname.slice(schemeIdx + 3);
+            const slashIdx: number = afterScheme.indexOf("/");
+            if (slashIdx <= 0) {
+                return null;
+            }
+            const rawAuthority: string = afterScheme.slice(0, slashIdx);
+            if (
+                hasControlChars(rawAuthority) ||
+                rawAuthority.includes("@") ||
+                QUERY_OR_HASH_REGEX.test(rawAuthority)
+            ) {
+                return null;
+            }
+            const parsedUrl: URL = new URL(rawPathname);
+            if (
+                parsedUrl.username !== "" ||
+                parsedUrl.password !== "" ||
+                parsedUrl.search !== "" ||
+                parsedUrl.hash !== ""
+            ) {
+                return null;
+            }
+            rawPathname = afterScheme.slice(slashIdx);
+        } catch {
+            return null;
+        }
+    } else if (!rawPathname.startsWith("/")) {
+        return null;
+    }
+    if (QUERY_OR_HASH_REGEX.test(rawPathname)) {
+        return null;
+    }
+    return rawPathname;
+}
+
 function findAuthorityEnd(value: string): number {
     let end: number = value.length;
     for (let i: number = 0; i < value.length; i += 1) {
@@ -673,6 +715,29 @@ export function formatByteSize(bytes: number): string {
         return `${mbValue.toFixed(1)} MB`;
     }
     return `${(bytes / gb).toFixed(2)} GB`;
+}
+
+export function formatSkippedPathForLog(rawPath: string): string {
+    const limit: number = MAX_SKIPPED_PATH_DISPLAY_LENGTH;
+    let sanitized: string = "";
+    let truncated: boolean = false;
+    for (let i: number = 0; i < rawPath.length; i += 1) {
+        const code: number = rawPath.charCodeAt(i);
+        const piece: string =
+            code <= 0x1f || code === 0x7f
+                ? `\\u${code.toString(16).padStart(4, "0")}`
+                : rawPath.charAt(i);
+        if (sanitized.length + piece.length > limit) {
+            const remaining: number = limit - sanitized.length;
+            if (remaining > 0) {
+                sanitized += piece.slice(0, remaining);
+            }
+            truncated = true;
+            break;
+        }
+        sanitized += piece;
+    }
+    return truncated ? `${sanitized}...` : sanitized;
 }
 
 export function getConflictPath(
@@ -834,6 +899,149 @@ export function hasControlChars(value: string): boolean {
     return false;
 }
 
+export function inspectInvalidWebDavHref(
+    href: string,
+    username: string,
+    remoteBaseDir: string,
+    queriedDirPath: string
+): string | null {
+    if (decodeWebDavHref(href, username, remoteBaseDir) !== null) {
+        return null;
+    }
+    const normalizedUser: string | null = normalizeUsername(username);
+    if (normalizedUser === null) {
+        return null;
+    }
+    const normalizedBase: string = normalizeVaultPath(remoteBaseDir);
+    if (normalizedBase === "" && !isExplicitRootPath(remoteBaseDir)) {
+        return null;
+    }
+    const normalizedQueriedDir: string = normalizeVaultPath(queriedDirPath);
+    if (normalizedQueriedDir === "" && !isExplicitRootPath(queriedDirPath)) {
+        return null;
+    }
+
+    const rawPathname: string | null = extractWebDavHrefPathname(href, false);
+    if (rawPathname === null) {
+        return null;
+    }
+
+    const rawParts: string[] = [];
+    for (const part of rawPathname.split("/")) {
+        if (part === "") {
+            continue;
+        }
+        const trimmedPart: string = part.trim();
+        if (trimmedPart === "." || trimmedPart === "..") {
+            return null;
+        }
+        const decodedCheck: string | null = decodeUriSegment(part);
+        if (decodedCheck !== null) {
+            const trimmedDecoded: string = decodedCheck.trim();
+            if (trimmedDecoded === "." || trimmedDecoded === "..") {
+                return null;
+            }
+        }
+        rawParts.push(part);
+    }
+
+    let davIndex: number = -1;
+    for (let i: number = 0; i < rawParts.length; i += 1) {
+        const decoded: string | null = decodeWebDavPrefixSegment(
+            rawParts[i] ?? ""
+        );
+        if (decoded === null) {
+            return null;
+        }
+        const lower: string = decoded.toLowerCase();
+        if (NEXTCLOUD_ALT_ENDPOINTS_LOWER.has(lower)) {
+            return null;
+        }
+        if (lower === "remote.php") {
+            davIndex = i;
+            break;
+        }
+    }
+    if (davIndex === -1 || rawParts.length < davIndex + 4) {
+        return null;
+    }
+
+    const davSeg: string | null = decodeWebDavPrefixSegment(
+        rawParts[davIndex + 1] ?? ""
+    );
+    const filesSeg: string | null = decodeWebDavPrefixSegment(
+        rawParts[davIndex + 2] ?? ""
+    );
+    const userSeg: string | null = decodeWebDavPrefixSegment(
+        rawParts[davIndex + 3] ?? ""
+    );
+    if (
+        davSeg?.toLowerCase() !== "dav" ||
+        filesSeg?.toLowerCase() !== "files" ||
+        userSeg === null ||
+        (userSeg !== normalizedUser &&
+            userSeg.toLowerCase() !== normalizedUser.toLowerCase())
+    ) {
+        return null;
+    }
+
+    const baseSegments: string[] =
+        normalizedBase === "" ? [] : normalizedBase.split("/");
+    const baseStart: number = davIndex + 4;
+    if (rawParts.length < baseStart + baseSegments.length) {
+        return null;
+    }
+    for (let i: number = 0; i < baseSegments.length; i += 1) {
+        const decodedBase: string | null = decodeWebDavPrefixSegment(
+            rawParts[baseStart + i] ?? ""
+        );
+        const expectedBase: string = baseSegments[i] ?? "";
+        if (
+            decodedBase === null ||
+            (decodedBase !== expectedBase &&
+                decodedBase.toLowerCase() !== expectedBase.toLowerCase())
+        ) {
+            return null;
+        }
+    }
+
+    const queriedSegments: string[] =
+        normalizedQueriedDir === "" ? [] : normalizedQueriedDir.split("/");
+    const rawRelativeParts: string[] = rawParts.slice(
+        baseStart + baseSegments.length
+    );
+    if (rawRelativeParts.length !== queriedSegments.length + 1) {
+        return null;
+    }
+
+    const relativeSegments: string[] = [];
+    for (let i: number = 0; i < queriedSegments.length; i += 1) {
+        const decodedParent: string | null = decodeWebDavPrefixSegment(
+            rawRelativeParts[i] ?? ""
+        );
+        const expectedParent: string = queriedSegments[i] ?? "";
+        if (
+            decodedParent === null ||
+            (decodedParent !== expectedParent &&
+                decodedParent.toLowerCase() !== expectedParent.toLowerCase())
+        ) {
+            return null;
+        }
+        relativeSegments.push(decodedParent);
+    }
+
+    const childRaw: string = rawRelativeParts[queriedSegments.length] ?? "";
+    const decodedChild: string | null = decodeUriSegment(childRaw);
+    const childSegment: string =
+        decodedChild === null ||
+        decodedChild.includes("/") ||
+        decodedChild.includes("\\")
+            ? childRaw
+            : decodedChild.normalize("NFC");
+    relativeSegments.push(childSegment);
+    return relativeSegments.join("/");
+}
+
 function isBatteryLevelLow(battery: unknown): boolean {
     if (battery === null || typeof battery !== "object") {
         return false;
@@ -917,6 +1125,54 @@ function isInvalidPathSegment(segment: string): boolean {
         segment.includes(":") ||
         FORBIDDEN_OBJECT_KEYS.has(trimmedSegment.toLowerCase())
     );
+}
+
+export function isRawPathExcluded(
+    rawPath: string,
+    configDir: string = "",
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): boolean {
+    const segments: string[] = [];
+    for (const part of rawPath.split(PATH_SEPARATOR_REGEX)) {
+        if (part !== "") {
+            segments.push(part.normalize("NFC").toLowerCase());
+        }
+    }
+    if (segments.length === 0) {
+        return true;
+    }
+
+    if (configDir !== "") {
+        const normalizedConfigDir: string =
+            normalizeVaultPath(configDir).toLowerCase();
+        if (normalizedConfigDir === "") {
+            return true;
+        }
+        const joined: string = segments.join("/");
+        if (
+            joined === normalizedConfigDir ||
+            joined.startsWith(`${normalizedConfigDir}/`)
+        ) {
+            return true;
+        }
+    }
+
+    for (const segment of segments) {
+        if (
+            segment.startsWith(".") ||
+            IGNORED_SEGMENTS_LOWER.has(segment)
+        ) {
+            return true;
+        }
+    }
+    if (customMatchers !== undefined && customMatchers.length > 0) {
+        for (const rule of customMatchers) {
+            if (matchesCompiledIgnoreRule(rule, segments)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 function matchAnchoredRule(
@@ -1477,6 +1733,8 @@ export const util = {
     MAX_IGNORE_FILE_BYTES,
     MAX_IGNORE_PATTERN_LENGTH,
     MAX_IGNORE_PATTERNS,
+    MAX_SKIPPED_PATH_DISPLAY_LENGTH,
+    MAX_SKIPPED_PATH_WARNINGS,
     MAX_WALK_DEPTH,
     MAX_WALK_ITEMS,
     PLUGIN_DATA_RELATIVE_PATH,
@@ -1489,11 +1747,13 @@ export const util = {
     checkAutoSyncEligibilitySync,
     compileIgnorePatterns,
     computeIgnoreRulesSignature,
+    createSkippedPathWarningTracker,
     decodeWebDavHref,
     delay,
     encodeBasicAuth,
     encodeWebDavPath,
     formatByteSize,
+    formatSkippedPathForLog,
     getConflictPath,
     getFolderLevels,
     getParentPath,
@@ -1502,8 +1762,10 @@ export const util = {
     getSyncHistoryFilePath,
     getSyncStateFilePath,
     hasControlChars,
+    inspectInvalidWebDavHref,
     isExcludedPath,
     isExplicitRootPath,
+    isRawPathExcluded,
     normalizeEtag,
     normalizeServerUrl,
     normalizeVaultPath,

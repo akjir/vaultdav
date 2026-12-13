@@ -106,6 +106,14 @@ export interface MassDeletionSummary {
     totalTrackedFiles: number;
 }
 
+export interface MultiStatusParseOptions {
+    configDir?: string;
+    customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>;
+    emitSummary?: boolean;
+    tracker?: SkippedPathWarningTracker;
+    warnings?: SyncLogEvent[];
+}
+
 export interface MultiStatusResult {
     items: RemoteItem[];
     self: RemoteItem | null;
@@ -150,6 +158,13 @@ export interface RemoteWalkOptions {
     maxItems?: number;
     onFullWalkFallback?: () => void;
     signal?: AbortSignal;
+    warnings?: SyncLogEvent[];
+}
+
+export interface SkippedPathWarningTracker {
+    emitted: number;
+    maxWarnings: number;
+    omitted: number;
 }
 
 export interface SyncAction {

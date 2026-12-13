@@ -7,6 +7,7 @@ import {
     type CompiledIgnoreRule,
     isSyncCancelledError,
     type NavigatorEnvironmentLike,
+    type SkippedPathWarningTracker,
     SyncCancelledError
 } from "../src/types";
 import {
@@ -14,6 +15,10 @@ import {
     checkAutoSyncEligibilitySync,
     compileIgnorePatterns,
     computeIgnoreRulesSignature,
+    createSkippedPathWarningTracker,
+    formatSkippedPathForLog,
+    inspectInvalidWebDavHref,
+    isRawPathExcluded,
     LOW_BATTERY_THRESHOLD,
     MAX_BATTERY_PROBE_TIMEOUT_MS,
     MAX_FILE_SIZE_BYTES,
@@ -21,6 +26,8 @@ import {
     MAX_IGNORE_FILE_BYTES,
     MAX_IGNORE_PATTERN_LENGTH,
     MAX_IGNORE_PATTERNS,
+    MAX_SKIPPED_PATH_DISPLAY_LENGTH,
+    MAX_SKIPPED_PATH_WARNINGS,
     MAX_WALK_DEPTH,
     PLUGIN_DATA_RELATIVE_PATH,
     SYNC_STATE_RELATIVE_PATH,
@@ -2223,5 +2230,297 @@ describe("auto-sync network and battery eligibility probes", () => {
             allowed: true,
             reason: ""
         });
+    });
+});
+
+describe("skipped-path diagnostic helpers", () => {
+    it("exports constants and helper functions directly and on util, and clamps tracker bounds defensively", () => {
+        expect(MAX_SKIPPED_PATH_DISPLAY_LENGTH).toBe(256);
+        expect(MAX_SKIPPED_PATH_WARNINGS).toBe(100);
+        expect(util.MAX_SKIPPED_PATH_DISPLAY_LENGTH).toBe(
+            MAX_SKIPPED_PATH_DISPLAY_LENGTH
+        );
+        expect(util.MAX_SKIPPED_PATH_WARNINGS).toBe(MAX_SKIPPED_PATH_WARNINGS);
+        expect(util.createSkippedPathWarningTracker).toBe(
+            createSkippedPathWarningTracker
+        );
+        expect(util.formatSkippedPathForLog).toBe(formatSkippedPathForLog);
+        expect(util.inspectInvalidWebDavHref).toBe(inspectInvalidWebDavHref);
+        expect(util.isRawPathExcluded).toBe(isRawPathExcluded);
+
+        const defaultTracker: SkippedPathWarningTracker =
+            createSkippedPathWarningTracker();
+        expect(defaultTracker).toEqual({
+            emitted: 0,
+            maxWarnings: MAX_SKIPPED_PATH_WARNINGS,
+            omitted: 0
+        });
+        expect(createSkippedPathWarningTracker(1)).toEqual({
+            emitted: 0,
+            maxWarnings: 1,
+            omitted: 0
+        });
+        expect(createSkippedPathWarningTracker(25.9)).toEqual({
+            emitted: 0,
+            maxWarnings: 25,
+            omitted: 0
+        });
+        expect(createSkippedPathWarningTracker(500)).toEqual({
+            emitted: 0,
+            maxWarnings: MAX_SKIPPED_PATH_WARNINGS,
+            omitted: 0
+        });
+        for (const badMax of [0, 0.5, -1, -100, Number.NaN, Infinity, -Infinity]) {
+            expect(
+                createSkippedPathWarningTracker(badMax),
+                `badMax=${String(badMax)}`
+            ).toEqual({
+                emitted: 0,
+                maxWarnings: MAX_SKIPPED_PATH_WARNINGS,
+                omitted: 0
+            });
+        }
+    });
+
+    it("escapes control characters via UTF-16 code units and truncates long paths in formatSkippedPathForLog()", () => {
+        expect(formatSkippedPathForLog("")).toBe("");
+        expect(formatSkippedPathForLog("Notes/2026:01-café.md")).toBe(
+            "Notes/2026:01-café.md"
+        );
+        expect(
+            formatSkippedPathForLog("Notes/a\x00b\x07c\nd\re\tf\x1fg\x7fh.md")
+        ).toBe(
+            "Notes/a\\u0000b\\u0007c\\u000ad\\u000de\\u0009f\\u001fg\\u007fh.md"
+        );
+
+        const exactLimit: string = "a".repeat(MAX_SKIPPED_PATH_DISPLAY_LENGTH);
+        expect(formatSkippedPathForLog(exactLimit)).toBe(exactLimit);
+
+        const overLimit: string = `${exactLimit}Z`;
+        expect(formatSkippedPathForLog(overLimit)).toBe(`${exactLimit}...`);
+
+        const exactWithEscape: string = `${"x".repeat(MAX_SKIPPED_PATH_DISPLAY_LENGTH - 6)}\x07`;
+        expect(formatSkippedPathForLog(exactWithEscape)).toBe(
+            `${"x".repeat(MAX_SKIPPED_PATH_DISPLAY_LENGTH - 6)}\\u0007`
+        );
+
+        const overAfterEscape: string = `${"x".repeat(MAX_SKIPPED_PATH_DISPLAY_LENGTH - 1)}\x07`;
+        expect(formatSkippedPathForLog(overAfterEscape)).toBe(
+            `${"x".repeat(MAX_SKIPPED_PATH_DISPLAY_LENGTH - 1)}\\...`
+        );
+    });
+
+    it("distinguishes excluded raw paths from regular invalid paths in isRawPathExcluded()", () => {
+        const matchers: ReadonlyArray<CompiledIgnoreRule> = compileIgnorePatterns([
+            "assets/**",
+            "*.tmp",
+            "café/**"
+        ]);
+
+        // Empty or separator-only paths are excluded
+        for (const emptyPath of ["", "/", "///", "\\\\"]) {
+            expect(isRawPathExcluded(emptyPath), `empty=${emptyPath}`).toBe(true);
+        }
+
+        // Default and custom non-dot configDir with strict boundary & fail-closed invalid configDir
+        expect(isRawPathExcluded(".obsidian/bad:file.json", ".obsidian")).toBe(true);
+        expect(isRawPathExcluded("custom-cfg", "custom-cfg")).toBe(true);
+        expect(
+            isRawPathExcluded("custom-cfg/nested/bad:file.json", "custom-cfg")
+        ).toBe(true);
+        expect(
+            isRawPathExcluded("CUSTOM-CFG\\nested\\bad:file.json", "custom-cfg")
+        ).toBe(true);
+        expect(
+            isRawPathExcluded("custom-cfg-notes/bad:file.md", "custom-cfg")
+        ).toBe(false);
+        expect(isRawPathExcluded("Notes/2026:01.md", "../escape")).toBe(true);
+        expect(isRawPathExcluded("Notes/2026:01.md", "bad:cfg")).toBe(true);
+
+        // Dot segments (including invalid dot-files) and IGNORED_SEGMENTS_LOWER
+        for (const excludedPath of [
+            ".",
+            "..",
+            "...",
+            ".git/2026:01",
+            ".trash/bad:file.md",
+            ".DS_Store",
+            ".vaultdavignore",
+            "Notes/.hidden:file",
+            "node_modules/pkg/bad:name.js",
+            "Notes/Thumbs.db",
+            "Sub/DESKTOP.INI"
+        ]) {
+            expect(
+                isRawPathExcluded(excludedPath, "custom-cfg", matchers),
+                `excluded=${excludedPath}`
+            ).toBe(true);
+        }
+
+        // Custom ignore rules match raw invalid paths (including NFD -> NFC normalization)
+        expect(
+            isRawPathExcluded("Assets/2026:01.png", "custom-cfg", matchers)
+        ).toBe(true);
+        expect(
+            isRawPathExcluded("Notes/bad:file.tmp", "custom-cfg", matchers)
+        ).toBe(true);
+        expect(
+            isRawPathExcluded("cafe\u0301/2026:01.md", "custom-cfg", matchers)
+        ).toBe(true);
+
+        // Regular invalid paths are NOT intentionally excluded
+        for (const invalidUserPath of [
+            "Notes/2026:01.md",
+            "Notes/trailing.",
+            "Folder /note.md",
+            " leading.md",
+            "Notes/bad\x07.md",
+            "Notes/constructor",
+            "Notes/__proto__",
+            "Notes/prototype"
+        ]) {
+            expect(
+                isRawPathExcluded(invalidUserPath, "custom-cfg", matchers),
+                `invalidUserPath=${invalidUserPath}`
+            ).toBe(false);
+        }
+    });
+
+    it("inspects only in-scope direct-child invalid WebDAV hrefs and stays silent for valid, out-of-scope, credentialed, or traversal hrefs", () => {
+        // Valid hrefs return null immediately
+        expect(
+            inspectInvalidWebDavHref(
+                "/remote.php/dav/files/alice/Vault/Notes/ok.md",
+                "alice",
+                "Vault",
+                "Notes"
+            )
+        ).toBeNull();
+        expect(
+            inspectInvalidWebDavHref(
+                "/remote.php/dav/files/alice/Vault/Notes/",
+                "alice",
+                "Vault",
+                "Notes"
+            )
+        ).toBeNull();
+
+        // In-scope direct-child invalid paths inside remoteBaseDir
+        expect(
+            inspectInvalidWebDavHref(
+                "/remote.php/dav/files/alice/Vault/2026%3A01.md",
+                "alice",
+                "Vault",
+                ""
+            )
+        ).toBe("2026:01.md");
+        expect(
+            inspectInvalidWebDavHref(
+                "/remote.php/dav/files/alice/Vault/Notes/trailing.",
+                "alice",
+                "Vault",
+                "Notes"
+            )
+        ).toBe("Notes/trailing.");
+        expect(
+            inspectInvalidWebDavHref(
+                "/remote.php/dav/files/alice/Vault/Notes/bad%07.md",
+                "alice",
+                "Vault",
+                "Notes"
+            )
+        ).toBe("Notes/bad\x07.md");
+        expect(
+            inspectInvalidWebDavHref(
+                "/remote.php/dav/files/alice/Vault/Notes/raw\x07.md",
+                "alice",
+                "Vault",
+                "Notes"
+            )
+        ).toBe("Notes/raw\x07.md");
+        expect(
+            inspectInvalidWebDavHref(
+                "/remote.php/dav/files/alice/Vault/Notes/a%2Fb.md",
+                "alice",
+                "Vault",
+                "Notes"
+            )
+        ).toBe("Notes/a%2Fb.md");
+        expect(
+            inspectInvalidWebDavHref(
+                "/remote.php/dav/files/alice/Vault/Notes/bad%ZZ.md",
+                "alice",
+                "Vault",
+                "Notes"
+            )
+        ).toBe("Notes/bad%ZZ.md");
+        expect(
+            inspectInvalidWebDavHref(
+                "/remote.php/dav/files/alice/Vault/Notes/constructor",
+                "alice",
+                "Vault",
+                "Notes"
+            )
+        ).toBe("Notes/constructor");
+
+        // Explicit root remoteBaseDir ("", "/") and subpath Nextcloud URL + case-insensitive parent + NFD->NFC
+        expect(
+            inspectInvalidWebDavHref(
+                "/remote.php/dav/files/alice/2026%3A01.md",
+                "alice",
+                "",
+                ""
+            )
+        ).toBe("2026:01.md");
+        expect(
+            inspectInvalidWebDavHref(
+                "/remote.php/dav/files/alice/Notes/2026%3A01.md",
+                "alice",
+                "/",
+                "Notes"
+            )
+        ).toBe("Notes/2026:01.md");
+        expect(
+            inspectInvalidWebDavHref(
+                "https://cloud.example.com/nextcloud/remote.php/dav/files/Alice/vault/cafe%CC%81/2026%3A01.md",
+                "alice",
+                "Vault",
+                "Café"
+            )
+        ).toBe("café/2026:01.md");
+
+        // Out-of-scope, wrong user, wrong endpoint, credentialed, query/hash, backslash, traversal, non-direct child, invalid inputs
+        const rejectedCases: Array<[string, string, string, string]> = [
+            ["/remote.php/dav/files/bob/Vault/2026%3A01.md", "alice", "Vault", ""],
+            ["/index.php/remote.php/dav/files/alice/Vault/2026%3A01.md", "alice", "Vault", ""],
+            ["/public.php/dav/files/alice/Vault/2026%3A01.md", "alice", "Vault", ""],
+            ["/status.php/remote.php/dav/files/alice/Vault/2026%3A01.md", "alice", "Vault", ""],
+            ["https://alice:secret@cloud.example.com/remote.php/dav/files/alice/Vault/2026%3A01.md", "alice", "Vault", ""],
+            ["https://cloud.example.com\x07/remote.php/dav/files/alice/Vault/2026%3A01.md", "alice", "Vault", ""],
+            ["ftp://cloud.example.com/remote.php/dav/files/alice/Vault/2026%3A01.md", "alice", "Vault", ""],
+            ["//cloud.example.com/remote.php/dav/files/alice/Vault/2026%3A01.md", "alice", "Vault", ""],
+            ["remote.php/dav/files/alice/Vault/2026%3A01.md", "alice", "Vault", ""],
+            ["/remote.php/dav/files/alice/Vault/2026%3A01.md?download=1", "alice", "Vault", ""],
+            ["/remote.php/dav/files/alice/Vault/2026%3A01.md#frag", "alice", "Vault", ""],
+            ["/remote.php/dav/files/alice/Vault\\2026%3A01.md", "alice", "Vault", ""],
+            ["/remote.php/dav/files/alice/Vault/../2026%3A01.md", "alice", "Vault", ""],
+            ["/remote.php/dav/files/alice/Vault/%2e%2e/2026%3A01.md", "alice", "Vault", ""],
+            ["/remote.php/dav/files/alice/Vault/Notes/.", "alice", "Vault", "Notes"],
+            ["/remote.php/dav/files/alice/Vault/Notes/%20..%20", "alice", "Vault", "Notes"],
+            ["/remote.php/dav/files/alice/OtherVault/2026%3A01.md", "alice", "Vault", ""],
+            ["/remote.php/dav/files/alice/Vault2/2026%3A01.md", "alice", "Vault", ""],
+            ["/remote.php/dav/files/alice/Vault/Notes/Sub/2026%3A01.md", "alice", "Vault", ""],
+            ["/remote.php/dav/files/alice/Vault/Other/2026%3A01.md", "alice", "Vault", "Notes"],
+            ["/remote.php/dav/files/alice/Vault/Notes%07/2026%3A01.md", "alice", "Vault", "Notes"],
+            ["/remote.php/dav/files/alice/Vault/Notes/2026%3A01.md", "", "Vault", "Notes"],
+            ["/remote.php/dav/files/alice/Vault/Notes/2026%3A01.md", "alice", "../Vault", "Notes"],
+            ["/remote.php/dav/files/alice/Vault/Notes/2026%3A01.md", "alice", "Vault", "../Notes"]
+        ];
+        for (const [href, user, baseDir, queriedDir] of rejectedCases) {
+            expect(
+                inspectInvalidWebDavHref(href, user, baseDir, queriedDir),
+                `href=${href} user=${user} baseDir=${baseDir} queriedDir=${queriedDir}`
+            ).toBeNull();
+        }
     });
 });

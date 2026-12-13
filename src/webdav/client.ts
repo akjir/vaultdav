@@ -1,13 +1,16 @@
 import { requestUrl, type RequestUrlParam, type RequestUrlResponse } from "obsidian";
-import { log } from "../log";
+import { log, redactSensitiveText } from "../log";
 import {
     type CompiledIgnoreRule,
     type ConnectionCheckResult,
     type DownloadedFile,
     isSyncCancelledError,
+    type MultiStatusParseOptions,
     type MultiStatusResult,
     type RemoteItem,
     type RemoteWalkOptions,
+    type SkippedPathWarningTracker,
+    type SyncLogEvent,
     type WebDavClientConfig,
     type WebDavRequestOptions
 } from "../types";
@@ -24,6 +27,12 @@ interface SanitizedClientSettings {
     chunkSizeMB: number;
     remoteBaseDir: string;
     username: string;
+}
+
+interface WalkDirectoryFetchResult {
+    items: RemoteItem[];
+    omitted: number;
+    warnings: SyncLogEvent[];
 }
 
 export const MAX_CHUNKED_FILE_SIZE_BYTES: number = 1024 * 1024 * 1024;
@@ -815,6 +824,8 @@ export class WebDavClient {
         seenLowerPaths: Map<string, string>,
         visitedLowerDirs: Set<string>,
         maxItems: number,
+        walkTracker: SkippedPathWarningTracker,
+        targetWarnings?: SyncLogEvent[],
         customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): void {
         const requiredPrefix: string = `${parentDirPath}/`;
@@ -836,9 +847,22 @@ export class WebDavClient {
                     normDescPath,
                     this.configDir,
                     customIgnoreMatchers
-                ) ||
-                util.getPathDepth(normDescPath) > util.MAX_WALK_DEPTH
+                )
             ) {
+                continue;
+            }
+            const isDescDir: boolean = Boolean(descendant.isDirectory);
+            const depth: number = util.getPathDepth(normDescPath);
+            if (depth > util.MAX_WALK_DEPTH) {
+                const safeDisplay: string = redactSensitiveText(
+                    util.formatSkippedPathForLog(normDescPath)
+                );
+                this.recordSkippedWalkWarning(
+                    isDescDir,
+                    `Skipping remote ${isDescDir ? "folder" : "file"} exceeding maximum depth (${util.MAX_WALK_DEPTH}): ${safeDisplay}`,
+                    walkTracker,
+                    targetWarnings
+                );
                 continue;
             }
             const descLower: string = normDescPath.toLowerCase();
@@ -858,8 +882,21 @@ export class WebDavClient {
                 );
             }
             seenLowerPaths.set(descLower, normDescPath);
-            const isDescDir: boolean = Boolean(descendant.isDirectory);
             if (isDescDir) {
+                if (
+                    !visitedLowerDirs.has(descLower) &&
+                    depth >= util.MAX_WALK_DEPTH
+                ) {
+                    const safeDisplay: string = redactSensitiveText(
+                        util.formatSkippedPathForLog(normDescPath)
+                    );
+                    this.recordSkippedWalkWarning(
+                        true,
+                        `Skipping descendants of remote folder at maximum depth (${util.MAX_WALK_DEPTH}): ${safeDisplay}`,
+                        walkTracker,
+                        targetWarnings
+                    );
+                }
                 visitedLowerDirs.add(descLower);
             }
             const rawHref: string =
@@ -904,7 +941,8 @@ export class WebDavClient {
 
     private async listDirectoryWithSelf(
         dirPath: string,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        parseOptions?: MultiStatusParseOptions
     ): Promise<MultiStatusResult> {
         const normalizedDir: string = this.resolveScopedPath(
             dirPath,
@@ -936,8 +974,31 @@ export class WebDavClient {
             response.text,
             this.settings.username,
             this.settings.remoteBaseDir,
-            normalizedDir
+            normalizedDir,
+            parseOptions
         );
+    }
+
+    private mergeSkippedWalkWarnings(
+        dirWarnings: ReadonlyArray<SyncLogEvent>,
+        dirOmitted: number,
+        walkTracker: SkippedPathWarningTracker,
+        targetWarnings?: SyncLogEvent[]
+    ): void {
+        for (const warningEvent of dirWarnings) {
+            if (walkTracker.emitted < walkTracker.maxWarnings) {
+                walkTracker.emitted += 1;
+                if (warningEvent.message !== undefined) {
+                    log.warn(warningEvent.message);
+                }
+                targetWarnings?.push(warningEvent);
+            } else {
+                walkTracker.omitted += 1;
+            }
+        }
+        if (dirOmitted > 0) {
+            walkTracker.omitted += dirOmitted;
+        }
     }
 
     public async moveItem(
@@ -1135,19 +1196,32 @@ export class WebDavClient {
         nextQueue: string[],
         activePruneFn: ((dir: RemoteItem) => RemoteItem[] | null) | undefined,
         maxItems: number,
+        walkTracker: SkippedPathWarningTracker,
+        targetWarnings?: SyncLogEvent[],
         customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ): void {
         for (const item of children) {
-            const depth: number = util.getPathDepth(item.path);
             if (
                 item.path === "" ||
                 util.isExcludedPath(
                     item.path,
                     this.configDir,
                     customIgnoreMatchers
-                ) ||
-                depth > util.MAX_WALK_DEPTH
+                )
             ) {
+                continue;
+            }
+            const depth: number = util.getPathDepth(item.path);
+            if (depth > util.MAX_WALK_DEPTH) {
+                const safeDisplay: string = redactSensitiveText(
+                    util.formatSkippedPathForLog(item.path)
+                );
+                this.recordSkippedWalkWarning(
+                    item.isDirectory,
+                    `Skipping remote ${item.isDirectory ? "folder" : "file"} exceeding maximum depth (${util.MAX_WALK_DEPTH}): ${safeDisplay}`,
+                    walkTracker,
+                    targetWarnings
+                );
                 continue;
             }
             const lowerPath: string = item.path.toLowerCase();
@@ -1167,14 +1241,22 @@ export class WebDavClient {
             }
             seenLowerPaths.set(lowerPath, item.path);
             discovered.push(item);
-            if (
-                !item.isDirectory ||
-                visitedLowerDirs.has(lowerPath) ||
-                depth >= util.MAX_WALK_DEPTH
-            ) {
+            if (!item.isDirectory || visitedLowerDirs.has(lowerPath)) {
                 continue;
             }
             visitedLowerDirs.add(lowerPath);
+            if (depth >= util.MAX_WALK_DEPTH) {
+                const safeDisplay: string = redactSensitiveText(
+                    util.formatSkippedPathForLog(item.path)
+                );
+                this.recordSkippedWalkWarning(
+                    true,
+                    `Skipping descendants of remote folder at maximum depth (${util.MAX_WALK_DEPTH}): ${safeDisplay}`,
+                    walkTracker,
+                    targetWarnings
+                );
+                continue;
+            }
             if (
                 activePruneFn !== undefined &&
                 util.normalizeEtag(item.etag) !== ""
@@ -1189,12 +1271,33 @@ export class WebDavClient {
                         seenLowerPaths,
                         visitedLowerDirs,
                         maxItems,
+                        walkTracker,
+                        targetWarnings,
                         customIgnoreMatchers
                     );
                     continue;
                 }
             }
             nextQueue.push(item.path);
+        }
+    }
+
+    private recordSkippedWalkWarning(
+        isDirectory: boolean,
+        message: string,
+        walkTracker: SkippedPathWarningTracker,
+        targetWarnings?: SyncLogEvent[]
+    ): void {
+        if (walkTracker.emitted < walkTracker.maxWarnings) {
+            walkTracker.emitted += 1;
+            log.warn(message);
+            targetWarnings?.push({
+                isDirectory,
+                kind: "warning",
+                message
+            });
+        } else {
+            walkTracker.omitted += 1;
         }
     }
 
@@ -1635,11 +1738,14 @@ export class WebDavClient {
         const customIgnoreMatchers:
             | ReadonlyArray<CompiledIgnoreRule>
             | undefined = options?.customIgnoreMatchers;
+        const targetWarnings: SyncLogEvent[] | undefined = options?.warnings;
         const maxItems: number = resolveMaxWalkItems(options?.maxItems);
         util.throwIfAborted(signal);
         const discovered: RemoteItem[] = [];
         const seenLowerPaths: Map<string, string> = new Map<string, string>();
         const visitedLowerDirs: Set<string> = new Set<string>([""]);
+        const walkTracker: SkippedPathWarningTracker =
+            util.createSkippedPathWarningTracker();
         let activePruneFn:
             | ((dir: RemoteItem) => RemoteItem[] | null)
             | undefined = options?.canPruneDirectory;
@@ -1651,10 +1757,19 @@ export class WebDavClient {
             const batch: string[] = currentQueue;
             currentQueue = [];
 
-            let batchResults: RemoteItem[][] = [];
+            let batchResults: WalkDirectoryFetchResult[] = [];
             if (isRootBatch && activePruneFn !== undefined) {
+                const dirTracker: SkippedPathWarningTracker =
+                    util.createSkippedPathWarningTracker();
+                const dirWarnings: SyncLogEvent[] = [];
                 const rootResult: MultiStatusResult =
-                    await this.listDirectoryWithSelf("", signal);
+                    await this.listDirectoryWithSelf("", signal, {
+                        configDir: this.configDir,
+                        customIgnoreMatchers,
+                        emitSummary: false,
+                        tracker: dirTracker,
+                        warnings: dirWarnings
+                    });
                 util.throwIfAborted(signal);
                 if (
                     rootResult.self === null ||
@@ -1663,13 +1778,40 @@ export class WebDavClient {
                     activePruneFn = undefined;
                     options?.onFullWalkFallback?.();
                 }
-                batchResults = [rootResult.items];
-            } else {
-                const tasks: Array<() => Promise<RemoteItem[]>> = batch.map(
-                    (dirPath: string) => async (): Promise<RemoteItem[]> => {
-                        return await this.listDirectory(dirPath, signal);
+                batchResults = [
+                    {
+                        items: rootResult.items,
+                        omitted: dirTracker.omitted,
+                        warnings: dirWarnings
                     }
-                );
+                ];
+            } else {
+                const tasks: Array<() => Promise<WalkDirectoryFetchResult>> =
+                    batch.map(
+                        (dirPath: string) =>
+                            async (): Promise<WalkDirectoryFetchResult> => {
+                                const dirTracker: SkippedPathWarningTracker =
+                                    util.createSkippedPathWarningTracker();
+                                const dirWarnings: SyncLogEvent[] = [];
+                                const result: MultiStatusResult =
+                                    await this.listDirectoryWithSelf(
+                                        dirPath,
+                                        signal,
+                                        {
+                                            configDir: this.configDir,
+                                            customIgnoreMatchers,
+                                            emitSummary: false,
+                                            tracker: dirTracker,
+                                            warnings: dirWarnings
+                                        }
+                                    );
+                                return {
+                                    items: result.items,
+                                    omitted: dirTracker.omitted,
+                                    warnings: dirWarnings
+                                };
+                            }
+                    );
                 batchResults = await util.runConcurrent(
                     tasks,
                     WALK_CONCURRENCY,
@@ -1678,18 +1820,35 @@ export class WebDavClient {
             }
             isRootBatch = false;
 
-            for (const children of batchResults) {
+            for (const entry of batchResults) {
+                this.mergeSkippedWalkWarnings(
+                    entry.warnings,
+                    entry.omitted,
+                    walkTracker,
+                    targetWarnings
+                );
                 this.processWalkDirectoryChildren(
-                    children,
+                    entry.items,
                     discovered,
                     seenLowerPaths,
                     visitedLowerDirs,
                     currentQueue,
                     activePruneFn,
                     maxItems,
+                    walkTracker,
+                    targetWarnings,
                     customIgnoreMatchers
                 );
             }
+        }
+
+        if (walkTracker.omitted > 0) {
+            const summaryMsg: string = `Skipped ${walkTracker.omitted} additional remote path(s) due to invalid path names or depth limits.`;
+            log.warn(summaryMsg);
+            targetWarnings?.push({
+                kind: "warning",
+                message: summaryMsg
+            });
         }
 
         return discovered;

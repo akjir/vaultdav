@@ -1,4 +1,13 @@
-import type { DataWriteOptions, ListedFiles, Stat, Vault } from "obsidian";
+import {
+    type DataWriteOptions,
+    type FileManager,
+    type ListedFiles,
+    type Stat,
+    type TAbstractFile,
+    TFile,
+    TFolder,
+    type Vault
+} from "obsidian";
 import { formatTransferProgress, log, redactSensitiveText } from "../log";
 import {
     type CompiledIgnoreRule,
@@ -15,6 +24,7 @@ import {
     type QueuedVaultEvent,
     type RemoteItem,
     type RemoteWalkOptions,
+    type SkippedPathWarningTracker,
     type SyncAction,
     SyncCancelledError,
     type SyncLogEvent,
@@ -612,6 +622,26 @@ function buildWriteOptions(
         options.ctime = safeCtime;
     }
     return options;
+}
+
+function classifyAbstractFile(
+    candidate: TAbstractFile | null
+): "file" | "folder" | "unknown" {
+    if (candidate === null) {
+        return "unknown";
+    }
+    if (
+        candidate instanceof TFolder ||
+        ("children" in candidate &&
+            Array.isArray((candidate as { children?: unknown }).children)) ||
+        typeof (candidate as { isRoot?: unknown }).isRoot === "function"
+    ) {
+        return "folder";
+    }
+    if (candidate instanceof TFile) {
+        return "file";
+    }
+    return "unknown";
 }
 
 function countNormalizedPathDepth(normalizedPath: string): number {
@@ -1361,6 +1391,7 @@ export class SyncEngine {
     private readonly configDir: string;
     private readonly confirmMassDeletion: MassDeletionConfirmHandler | null;
     private conflictPromptQueue: Promise<void> = Promise.resolve();
+    private readonly fileManager: FileManager | null;
     private readonly onLocalMutation: ((path: string) => void) | null;
     private readonly planReservedConflictPaths: Set<string> = new Set<string>();
     private readonly progressReporter: ProgressReporter | null;
@@ -1377,7 +1408,8 @@ export class SyncEngine {
         progressReporter: ProgressReporter | null = null,
         onLocalMutation: ((path: string) => void) | null = null,
         confirmMassDeletion: MassDeletionConfirmHandler | null = null,
-        resolveConflictInteractive: ConflictResolutionHandler | null = null
+        resolveConflictInteractive: ConflictResolutionHandler | null = null,
+        fileManager: FileManager | null = null
     ) {
         this.vault = vault;
         const rawConfigDir: string =
@@ -1399,6 +1431,7 @@ export class SyncEngine {
         this.onLocalMutation = onLocalMutation;
         this.confirmMassDeletion = confirmMassDeletion;
         this.resolveConflictInteractive = resolveConflictInteractive;
+        this.fileManager = fileManager;
     }
 
     private buildTargetedDeletePlan(
@@ -1547,6 +1580,17 @@ export class SyncEngine {
             }
         }
         util.throwIfAborted(signal);
+        if (
+            await this.tryNativeTrashLocalItem(
+                targetPath,
+                normalizedPath,
+                isDirectory,
+                signal,
+                customMatchers
+            )
+        ) {
+            return;
+        }
         if (typeof this.vault.adapter.trashLocal === "function") {
             await this.vault.adapter.trashLocal(targetPath);
             this.notifyLocalMutation(targetPath);
@@ -4760,38 +4804,37 @@ export class SyncEngine {
             stateData.syncsSinceFullWalk !== undefined &&
             stateData.syncsSinceFullWalk < FULL_WALK_CADENCE - 1;
 
+        const localWalkWarnings: SyncLogEvent[] = [];
+        const remoteWalkWarnings: SyncLogEvent[] = [];
         let fellBackToFullWalk: boolean = false;
-        let walkOptions: RemoteWalkOptions | undefined = undefined;
-        if (shouldAttemptPruning) {
-            walkOptions = {
-                canPruneDirectory: createDirectoryPruner(
-                    stateData.records,
-                    this.configDir,
-                    customMatchers
-                ),
-                ...(customMatchers.length > 0
-                    ? { customIgnoreMatchers: customMatchers }
-                    : {}),
-                onFullWalkFallback: (): void => {
-                    fellBackToFullWalk = true;
-                },
-                ...(signal !== undefined ? { signal } : {})
-            };
-        } else if (customMatchers.length > 0 || signal !== undefined) {
-            walkOptions = {
-                ...(customMatchers.length > 0
-                    ? { customIgnoreMatchers: customMatchers }
-                    : {}),
-                ...(signal !== undefined ? { signal } : {})
-            };
-        }
+        const walkOptions: RemoteWalkOptions = shouldAttemptPruning
+            ? {
+                  canPruneDirectory: createDirectoryPruner(
+                      stateData.records,
+                      this.configDir,
+                      customMatchers
+                  ),
+                  ...(customMatchers.length > 0
+                      ? { customIgnoreMatchers: customMatchers }
+                      : {}),
+                  onFullWalkFallback: (): void => {
+                      fellBackToFullWalk = true;
+                  },
+                  ...(signal !== undefined ? { signal } : {}),
+                  warnings: remoteWalkWarnings
+              }
+            : {
+                  ...(customMatchers.length > 0
+                      ? { customIgnoreMatchers: customMatchers }
+                      : {}),
+                  ...(signal !== undefined ? { signal } : {}),
+                  warnings: remoteWalkWarnings
+              };
 
         const remoteWalkPromise: Promise<RemoteItem[]> =
-            walkOptions !== undefined
-                ? this.client.walkRemote(walkOptions)
-                : this.client.walkRemote();
+            this.client.walkRemote(walkOptions);
         const localWalkPromise: Promise<LocalItem[]> = this.walkLocal(
-            walkWarnings,
+            localWalkWarnings,
             signal,
             customMatchers
         );
@@ -4817,6 +4860,7 @@ export class SyncEngine {
         const remoteItems: RemoteItem[] = remoteResult.value;
         const localItems: LocalItem[] = localResult.value;
         util.throwIfAborted(signal);
+        walkWarnings.push(...localWalkWarnings, ...remoteWalkWarnings);
 
         let effectiveRecords: Record<string, SyncStateRecord> = stateData.records;
         let shouldPersistTarget: boolean = false;
@@ -5331,6 +5375,72 @@ export class SyncEngine {
         return result;
     }
 
+    private async tryNativeTrashLocalItem(
+        targetPath: string,
+        normalizedPath: string,
+        isDirectory: boolean,
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    ): Promise<boolean> {
+        if (
+            typeof this.vault.getAbstractFileByPath !== "function" ||
+            typeof this.fileManager?.trashFile !== "function"
+        ) {
+            return false;
+        }
+        const abstractFile: TAbstractFile | null =
+            this.vault.getAbstractFileByPath(targetPath);
+        if (abstractFile === null) {
+            return false;
+        }
+        const abstractKind: "file" | "folder" | "unknown" =
+            classifyAbstractFile(abstractFile);
+        if (!isDirectory && abstractKind === "folder") {
+            throw new Error(
+                `Local file delete refused because target is a directory: ${normalizedPath}`
+            );
+        }
+        if (isDirectory && abstractKind === "file") {
+            throw new Error(
+                `Local directory delete refused because target is a file: ${normalizedPath}`
+            );
+        }
+        if (
+            isDirectory &&
+            abstractKind === "folder" &&
+            Array.isArray((abstractFile as TFolder).children) &&
+            (abstractFile as TFolder).children.length > 0
+        ) {
+            throw new Error(
+                `ENOTEMPTY: Local directory not empty: ${normalizedPath}`
+            );
+        }
+        const abstractNormPath: string =
+            typeof abstractFile.path === "string"
+                ? util.normalizeVaultPath(abstractFile.path)
+                : "";
+        const matchesExpectedKind: boolean =
+            (isDirectory && abstractKind === "folder") ||
+            (!isDirectory && abstractKind === "file");
+        const isSafeIdentity: boolean =
+            abstractNormPath !== "" &&
+            !util.isExcludedPath(
+                abstractNormPath,
+                this.configDir,
+                customMatchers
+            ) &&
+            (abstractFile.path === targetPath ||
+                abstractNormPath === normalizedPath);
+        if (!matchesExpectedKind || !isSafeIdentity) {
+            return false;
+        }
+        util.throwIfAborted(signal);
+        this.notifyLocalMutation(targetPath);
+        await this.fileManager.trashFile(abstractFile);
+        this.notifyLocalMutation(targetPath);
+        return true;
+    }
+
     private tryReserveDegradedFileDelete(
         oldPath: string,
         oldState: SyncStateRecord | undefined,
@@ -5424,6 +5534,69 @@ export class SyncEngine {
         );
     }
 
+    private validateLocalWalkEntry(
+        rawPath: string,
+        isDirectory: boolean,
+        customMatchers: ReadonlyArray<CompiledIgnoreRule> | undefined,
+        recordSkippedWarning: (isDir: boolean, message: string) => void
+    ): { depth: number; normalizedPath: string } | null {
+        const entryKind: "file" | "folder" = isDirectory ? "folder" : "file";
+        if (rawPath.trim() !== rawPath) {
+            if (
+                !util.isRawPathExcluded(
+                    rawPath,
+                    this.configDir,
+                    customMatchers
+                )
+            ) {
+                const safeDisplay: string = redactSensitiveText(
+                    util.formatSkippedPathForLog(rawPath)
+                );
+                recordSkippedWarning(
+                    isDirectory,
+                    `Skipping local ${entryKind} with leading or trailing whitespace: ${safeDisplay}`
+                );
+            }
+            return null;
+        }
+        const normalizedPath: string = util.normalizeVaultPath(rawPath);
+        if (normalizedPath === "") {
+            if (
+                !util.isRawPathExcluded(
+                    rawPath,
+                    this.configDir,
+                    customMatchers
+                )
+            ) {
+                const safeDisplay: string = redactSensitiveText(
+                    util.formatSkippedPathForLog(rawPath)
+                );
+                recordSkippedWarning(
+                    isDirectory,
+                    `Skipping invalid local ${entryKind} path: ${safeDisplay}`
+                );
+            }
+            return null;
+        }
+        if (
+            util.isExcludedPath(normalizedPath, this.configDir, customMatchers)
+        ) {
+            return null;
+        }
+        const depth: number = countNormalizedPathDepth(normalizedPath);
+        if (depth > util.MAX_WALK_DEPTH) {
+            const safeDisplay: string = redactSensitiveText(
+                util.formatSkippedPathForLog(normalizedPath)
+            );
+            recordSkippedWarning(
+                isDirectory,
+                `Skipping local ${entryKind} exceeding maximum depth (${util.MAX_WALK_DEPTH}): ${safeDisplay}`
+            );
+            return null;
+        }
+        return { depth, normalizedPath };
+    }
+
     public async walkLocal(
         warnings?: SyncLogEvent[],
         signal?: AbortSignal,
@@ -5435,6 +5608,24 @@ export class SyncEngine {
         const discovered: LocalItem[] = [];
         const seenLowerPaths: Map<string, string> = new Map<string, string>();
         const visitedLowerDirs: Set<string> = new Set<string>([""]);
+        const tracker: SkippedPathWarningTracker =
+            util.createSkippedPathWarningTracker();
+        const recordSkippedWarning = (
+            isDirectory: boolean,
+            message: string
+        ): void => {
+            if (tracker.emitted < tracker.maxWarnings) {
+                tracker.emitted += 1;
+                log.warn(message);
+                warnings?.push({
+                    isDirectory,
+                    kind: "warning",
+                    message
+                });
+            } else {
+                tracker.omitted += 1;
+            }
+        };
         let queue: string[] = [""];
 
         while (queue.length > 0) {
@@ -5464,29 +5655,20 @@ export class SyncEngine {
             const candidates: WalkStatCandidate[] = [];
             for (const listed of batchLists) {
                 for (const folderRaw of listed.folders) {
-                    if (folderRaw.trim() !== folderRaw) {
-                        const msg: string = `Skipping local folder with leading or trailing whitespace: ${folderRaw}`;
-                        log.warn(msg);
-                        warnings?.push({
-                            isDirectory: true,
-                            kind: "warning",
-                            message: msg
-                        });
+                    const validated: {
+                        depth: number;
+                        normalizedPath: string;
+                    } | null = this.validateLocalWalkEntry(
+                        folderRaw,
+                        true,
+                        customMatchers,
+                        recordSkippedWarning
+                    );
+                    if (validated === null) {
                         continue;
                     }
-                    const folderPath: string = util.normalizeVaultPath(folderRaw);
-                    const depth: number = countNormalizedPathDepth(folderPath);
-                    if (
-                        folderPath === "" ||
-                        util.isExcludedPath(
-                            folderPath,
-                            this.configDir,
-                            customMatchers
-                        ) ||
-                        depth > util.MAX_WALK_DEPTH
-                    ) {
-                        continue;
-                    }
+                    const folderPath: string = validated.normalizedPath;
+                    const depth: number = validated.depth;
                     const lowerFolder: string = folderPath.toLowerCase();
                     const existingFolder: string | undefined =
                         seenLowerPaths.get(lowerFolder);
@@ -5519,29 +5701,20 @@ export class SyncEngine {
                 }
 
                 for (const fileRaw of listed.files) {
-                    if (fileRaw.trim() !== fileRaw) {
-                        const msg: string = `Skipping local file with leading or trailing whitespace: ${fileRaw}`;
-                        log.warn(msg);
-                        warnings?.push({
-                            isDirectory: false,
-                            kind: "warning",
-                            message: msg
-                        });
+                    const validated: {
+                        depth: number;
+                        normalizedPath: string;
+                    } | null = this.validateLocalWalkEntry(
+                        fileRaw,
+                        false,
+                        customMatchers,
+                        recordSkippedWarning
+                    );
+                    if (validated === null) {
                         continue;
                     }
-                    const filePath: string = util.normalizeVaultPath(fileRaw);
-                    const depth: number = countNormalizedPathDepth(filePath);
-                    if (
-                        filePath === "" ||
-                        util.isExcludedPath(
-                            filePath,
-                            this.configDir,
-                            customMatchers
-                        ) ||
-                        depth > util.MAX_WALK_DEPTH
-                    ) {
-                        continue;
-                    }
+                    const filePath: string = validated.normalizedPath;
+                    const depth: number = validated.depth;
                     const lowerFile: string = filePath.toLowerCase();
                     const existingFile: string | undefined =
                         seenLowerPaths.get(lowerFile);
@@ -5630,12 +5803,21 @@ export class SyncEngine {
                         folderItem.fsPath = resolvedFsPath;
                     }
                     discovered.push(folderItem);
-                    if (
-                        !visitedLowerDirs.has(candidate.lowerPath) &&
-                        candidate.depth < util.MAX_WALK_DEPTH
-                    ) {
+                    if (!visitedLowerDirs.has(candidate.lowerPath)) {
                         visitedLowerDirs.add(candidate.lowerPath);
-                        queue.push(resolvedFsPath);
+                        if (candidate.depth < util.MAX_WALK_DEPTH) {
+                            queue.push(resolvedFsPath);
+                        } else {
+                            const safeDisplay: string = redactSensitiveText(
+                                util.formatSkippedPathForLog(
+                                    candidate.normalizedPath
+                                )
+                            );
+                            recordSkippedWarning(
+                                true,
+                                `Skipping descendants of local folder at maximum depth (${util.MAX_WALK_DEPTH}): ${safeDisplay}`
+                            );
+                        }
                     }
                 } else {
                     const existingFile: string | undefined = seenLowerPaths.get(
@@ -5682,6 +5864,15 @@ export class SyncEngine {
                     discovered.push(fileItem);
                 }
             }
+        }
+
+        if (tracker.omitted > 0) {
+            const summaryMsg: string = `Skipped ${tracker.omitted} additional local path(s) due to invalid path names or depth limits.`;
+            log.warn(summaryMsg);
+            warnings?.push({
+                kind: "warning",
+                message: summaryMsg
+            });
         }
 
         return discovered;

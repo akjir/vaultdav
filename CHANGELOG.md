@@ -4,7 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Record bounded, sanitized warnings in the sync log when local or remote files or folders are skipped because of invalid cross-platform path names or exceeding the maximum folder depth.
+
 ### Changed
+- Honor Obsidian's configured file deletion preference (system trash, vault trash, or permanent deletion) when removing locally synced items deleted on Nextcloud.
 - Keep scheduled background auto-sync quiet when already running or when no files or conflicts change, and avoid repeating identical configuration notices until settings or the condition change.
 - Display live vault discovery progress in the desktop status bar while scanning before file transfers begin.
 

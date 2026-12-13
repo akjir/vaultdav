@@ -1,4 +1,10 @@
-import type { MultiStatusResult, RemoteItem } from "../types";
+import { redactSensitiveText } from "../log";
+import type {
+    MultiStatusParseOptions,
+    MultiStatusResult,
+    RemoteItem,
+    SkippedPathWarningTracker
+} from "../types";
 import { util } from "../utilities";
 
 export const MAX_XML_BODY_LENGTH: number = 10 * 1024 * 1024;
@@ -21,6 +27,22 @@ const STATUS_OK_REGEX: RegExp = /^HTTP\/\d+(?:\.\d+)?\s+200(?:\s|$)/i;
 
 export function buildPropfindBody(): string {
     return PROPFIND_XML_BODY;
+}
+
+function collectOkPropElements(responseEl: Element): Element[] {
+    const propstats: Element[] = findChildrenByLocalName(responseEl, "propstat");
+    const okPropEls: Element[] = [];
+    for (const propstatEl of propstats) {
+        const statusEl: Element | null = findChildByLocalName(propstatEl, "status");
+        const statusText: string = (statusEl?.textContent ?? "").trim();
+        if (STATUS_OK_REGEX.test(statusText)) {
+            const propEl: Element | null = findChildByLocalName(propstatEl, "prop");
+            if (propEl !== null) {
+                okPropEls.push(propEl);
+            }
+        }
+    }
+    return okPropEls;
 }
 
 export function findChildByLocalName(
@@ -195,13 +217,15 @@ export function parseMultiStatus(
     xmlText: string,
     username: string,
     remoteBaseDir: string,
-    queriedDirPath: string = ""
+    queriedDirPath: string = "",
+    options?: MultiStatusParseOptions
 ): RemoteItem[] {
     return parseMultiStatusWithSelf(
         xmlText,
         username,
         remoteBaseDir,
-        queriedDirPath
+        queriedDirPath,
+        options
     ).items;
 }
 
@@ -209,7 +233,8 @@ export function parseMultiStatusWithSelf(
     xmlText: string,
     username: string,
     remoteBaseDir: string,
-    queriedDirPath: string = ""
+    queriedDirPath: string = "",
+    options?: MultiStatusParseOptions
 ): MultiStatusResult {
     const doc: Document = parseXmlDocument(xmlText);
     const normalizedBase: string = util.normalizeVaultPath(remoteBaseDir);
@@ -223,6 +248,14 @@ export function parseMultiStatusWithSelf(
     const lowerQueriedDir: string = normalizedQueriedDir.toLowerCase();
     const responses: Element[] = findChildrenByLocalName(doc, "response");
     const seenPaths: Set<string> = new Set<string>();
+    const trackWarnings: boolean =
+        options?.warnings !== undefined || options?.tracker !== undefined;
+    const tracker: SkippedPathWarningTracker | null = trackWarnings
+        ? (options?.tracker ?? util.createSkippedPathWarningTracker())
+        : null;
+    const seenSkippedLower: Set<string> | null = trackWarnings
+        ? new Set<string>()
+        : null;
     const items: RemoteItem[] = [];
     let self: RemoteItem | null = null;
     let inScopeCount: number = 0;
@@ -234,6 +267,17 @@ export function parseMultiStatusWithSelf(
             remoteBaseDir
         );
         if (parsed === null) {
+            if (tracker !== null && seenSkippedLower !== null) {
+                recordInvalidResponseWarning(
+                    responseEl,
+                    username,
+                    remoteBaseDir,
+                    normalizedQueriedDir,
+                    tracker,
+                    seenSkippedLower,
+                    options
+                );
+            }
             continue;
         }
         const lowerParsedPath: string = parsed.path.toLowerCase();
@@ -272,6 +316,18 @@ export function parseMultiStatusWithSelf(
         );
     }
 
+    if (
+        tracker !== null &&
+        options?.warnings !== undefined &&
+        options.emitSummary !== false &&
+        tracker.omitted > 0
+    ) {
+        options.warnings.push({
+            kind: "warning",
+            message: `Skipped ${tracker.omitted} additional remote path(s) due to invalid path names or depth limits.`
+        });
+    }
+
     return { items, self };
 }
 
@@ -300,20 +356,7 @@ export function parseResponseElement(
         return null;
     }
 
-    const propstats: Element[] = findChildrenByLocalName(responseEl, "propstat");
-    const okPropEls: Element[] = [];
-
-    for (const propstatEl of propstats) {
-        const statusEl: Element | null = findChildByLocalName(propstatEl, "status");
-        const statusText: string = (statusEl?.textContent ?? "").trim();
-        if (STATUS_OK_REGEX.test(statusText)) {
-            const propEl: Element | null = findChildByLocalName(propstatEl, "prop");
-            if (propEl !== null) {
-                okPropEls.push(propEl);
-            }
-        }
-    }
-
+    const okPropEls: Element[] = collectOkPropElements(responseEl);
     if (okPropEls.length === 0) {
         return null;
     }
@@ -426,5 +469,61 @@ export function parseXmlDocument(xmlText: string): Document {
     }
 
     return doc;
+}
+
+function recordInvalidResponseWarning(
+    responseEl: Element,
+    username: string,
+    remoteBaseDir: string,
+    normalizedQueriedDir: string,
+    tracker: SkippedPathWarningTracker,
+    seenSkippedLower: Set<string>,
+    options?: MultiStatusParseOptions
+): void {
+    const hrefEl: Element | null = findChildByLocalName(responseEl, "href");
+    if (hrefEl === null || hrefEl.textContent === null) {
+        return;
+    }
+    const okPropEls: Element[] = collectOkPropElements(responseEl);
+    if (okPropEls.length === 0) {
+        return;
+    }
+    const href: string = hrefEl.textContent.trim();
+    const rawRelPath: string | null = util.inspectInvalidWebDavHref(
+        href,
+        username,
+        remoteBaseDir,
+        normalizedQueriedDir
+    );
+    if (rawRelPath === null) {
+        return;
+    }
+    const lowerSkipped: string = rawRelPath.toLowerCase();
+    if (
+        util.isRawPathExcluded(
+            rawRelPath,
+            options?.configDir,
+            options?.customIgnoreMatchers
+        ) ||
+        seenSkippedLower.has(lowerSkipped)
+    ) {
+        return;
+    }
+    seenSkippedLower.add(lowerSkipped);
+    const isDirectory: boolean = hasCollectionResourceType(okPropEls);
+    const safeDisplay: string = redactSensitiveText(
+        util.formatSkippedPathForLog(rawRelPath)
+    );
+    const msg: string = `Skipping invalid remote ${isDirectory ? "folder" : "file"} path: ${safeDisplay}`;
+    if (tracker.emitted < tracker.maxWarnings) {
+        tracker.emitted += 1;
+        options?.warnings?.push({
+            isDirectory,
+            kind: "warning",
+            message: msg
+        });
+    } else {
+        tracker.omitted += 1;
+    }
 }
 

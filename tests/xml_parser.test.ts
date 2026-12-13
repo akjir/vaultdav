@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import type { MultiStatusResult, RemoteItem } from "../src/types";
+import type {
+    CompiledIgnoreRule,
+    MultiStatusResult,
+    RemoteItem,
+    SkippedPathWarningTracker,
+    SyncLogEvent
+} from "../src/types";
+import { util } from "../src/utilities";
 import {
     buildPropfindBody,
     isRemoteDirectoryEmpty,
@@ -849,6 +856,338 @@ describe("webdav xml_parser", () => {
         );
         expect(bombFile?.size).toBe(Number.MAX_SAFE_INTEGER);
         expect(hugeDir?.size).toBe(0);
+    });
+
+    it("records sanitized warnings for invalid in-scope direct-child remote files and folders while staying silent for excluded, non-200, duplicate, traversal, and out-of-scope entries", () => {
+        const customMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            util.compileIgnorePatterns(["*.tmp"]);
+        const xml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"notes-etag"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/valid.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>10</d:getcontentlength>
+                <d:getetag>"v1"</d:getetag>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/2026%3A01.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/2026%3a01.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/Bad%3ADir/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/trailing.</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/trailing%20</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/bad%07.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/a%2Fb.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/bad%ZZ.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/Basic%20c2VjcmV0:1.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/.hidden%3Afile</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/ignored%3Afile.tmp</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/missing%3A404.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 404 Not Found</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/../escape%3A1.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/bob/Vault/Notes/wrong-user%3A1.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Other/out-of-scope%3A1.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Notes/Sub/deep%3A1.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>https://alice:secret@cloud.example.com/remote.php/dav/files/alice/Vault/Notes/cred%3A1.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        const warnings: SyncLogEvent[] = [];
+        const result: MultiStatusResult = parseMultiStatusWithSelf(
+            xml,
+            "alice",
+            "Vault",
+            "Notes",
+            {
+                configDir: "custom-cfg",
+                customIgnoreMatchers: customMatchers,
+                warnings
+            }
+        );
+        expect(result.self?.path).toBe("Notes");
+        expect(result.items.map((item: RemoteItem) => item.path)).toEqual([
+            "Notes/valid.md"
+        ]);
+        expect(warnings).toEqual([
+            {
+                isDirectory: false,
+                kind: "warning",
+                message: "Skipping invalid remote file path: Notes/2026:01.md"
+            },
+            {
+                isDirectory: true,
+                kind: "warning",
+                message: "Skipping invalid remote folder path: Notes/Bad:Dir"
+            },
+            {
+                isDirectory: false,
+                kind: "warning",
+                message: "Skipping invalid remote file path: Notes/trailing."
+            },
+            {
+                isDirectory: false,
+                kind: "warning",
+                message: "Skipping invalid remote file path: Notes/trailing "
+            },
+            {
+                isDirectory: false,
+                kind: "warning",
+                message: "Skipping invalid remote file path: Notes/bad\\u0007.md"
+            },
+            {
+                isDirectory: false,
+                kind: "warning",
+                message: "Skipping invalid remote file path: Notes/a%2Fb.md"
+            },
+            {
+                isDirectory: false,
+                kind: "warning",
+                message: "Skipping invalid remote file path: Notes/bad%ZZ.md"
+            },
+            {
+                isDirectory: false,
+                kind: "warning",
+                message:
+                    "Skipping invalid remote file path: Notes/Basic [REDACTED]:1.md"
+            }
+        ]);
+        expect(warnings.every((event: SyncLogEvent) => event.path === undefined)).toBe(
+            true
+        );
+
+        // configDir invalid direct child stays silent via parseMultiStatus()
+        const cfgXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/custom-cfg/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/custom-cfg/bad%3Afile.json</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const cfgWarnings: SyncLogEvent[] = [];
+        expect(
+            parseMultiStatus(cfgXml, "alice", "Vault", "custom-cfg", {
+                configDir: "custom-cfg",
+                warnings: cfgWarnings
+            })
+        ).toEqual([]);
+        expect(cfgWarnings).toEqual([]);
+    });
+
+    it("keeps inScopeCount fail-closed, caps warnings at MAX_SKIPPED_PATH_WARNINGS + 1 summary warning, and leaves isRemoteDirectoryEmpty unchanged", () => {
+        const onlyInvalidXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/only%3Ainvalid.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const failClosedWarnings: SyncLogEvent[] = [];
+        expect(() =>
+            parseMultiStatusWithSelf(onlyInvalidXml, "alice", "Vault", "", {
+                warnings: failClosedWarnings
+            })
+        ).toThrow(
+            "Invalid WebDAV XML response: no in-scope responses for queried directory"
+        );
+
+        // isRemoteDirectoryEmpty still returns false when directory contains an invalid child
+        const nonEmptyWithInvalidXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Folder/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Folder/bad%3Aname.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        expect(
+            isRemoteDirectoryEmpty(
+                nonEmptyWithInvalidXml,
+                "alice",
+                "Vault",
+                "Folder"
+            )
+        ).toBe(false);
+
+        // 105 invalid direct children emit 100 individual warnings + 1 summary warning
+        const manyResponses: string[] = [
+            `<d:response>
+                <d:href>/remote.php/dav/files/alice/Vault/</d:href>
+                <d:propstat>
+                    <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+                    <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+            </d:response>`
+        ];
+        for (let i: number = 0; i < util.MAX_SKIPPED_PATH_WARNINGS + 5; i += 1) {
+            manyResponses.push(
+                `<d:response>
+                    <d:href>/remote.php/dav/files/alice/Vault/bad%3A${i}.md</d:href>
+                    <d:propstat>
+                        <d:prop><d:resourcetype/></d:prop>
+                        <d:status>HTTP/1.1 200 OK</d:status>
+                    </d:propstat>
+                </d:response>`
+            );
+        }
+        const cappedXml: string = `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">${manyResponses.join("")}</d:multistatus>`;
+        const cappedWarnings: SyncLogEvent[] = [];
+        parseMultiStatus(cappedXml, "alice", "Vault", "", {
+            warnings: cappedWarnings
+        });
+        expect(cappedWarnings).toHaveLength(util.MAX_SKIPPED_PATH_WARNINGS + 1);
+        expect(cappedWarnings[util.MAX_SKIPPED_PATH_WARNINGS]).toEqual({
+            kind: "warning",
+            message:
+                "Skipped 5 additional remote path(s) due to invalid path names or depth limits."
+        });
+
+        // emitSummary: false suppresses summary event while recording omitted count on tracker
+        const noSummaryWarnings: SyncLogEvent[] = [];
+        const tracker: SkippedPathWarningTracker =
+            util.createSkippedPathWarningTracker();
+        parseMultiStatusWithSelf(cappedXml, "alice", "Vault", "", {
+            emitSummary: false,
+            tracker,
+            warnings: noSummaryWarnings
+        });
+        expect(noSummaryWarnings).toHaveLength(util.MAX_SKIPPED_PATH_WARNINGS);
+        expect(tracker.emitted).toBe(util.MAX_SKIPPED_PATH_WARNINGS);
+        expect(tracker.omitted).toBe(5);
     });
 });
 
