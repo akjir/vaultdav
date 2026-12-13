@@ -44,6 +44,7 @@ import {
     type ConflictResolutionDecision,
     type ConflictResolutionHandler,
     type ConflictStrategy,
+    type ConnectionCheckResult,
     isSyncCancelledError,
     type MassDeletionConfirmHandler,
     type MassDeletionSummary,
@@ -973,13 +974,26 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 undefined,
                 this.app.vault.configDir
             );
-            const ok: boolean = await client.checkConnection();
-            if (ok) {
+            const result: ConnectionCheckResult = await client.probeConnection();
+            if (result.ok && result.baseDirExists) {
                 log.notify("Connection to Nextcloud WebDAV succeeded.");
-            } else {
-                log.notify("Connection failed: remote folder could not be verified.");
+                return true;
             }
-            return ok;
+            if (result.ok) {
+                log.notify(
+                    "Connection succeeded; remote base directory will be created on first sync."
+                );
+                return true;
+            }
+            const reason: string = (result.reason ?? "").trim();
+            if (reason !== "") {
+                log.notify(`Connection failed: ${reason}`);
+            } else {
+                log.notify(
+                    "Connection failed: remote folder could not be verified."
+                );
+            }
+            return false;
         } catch (err: unknown) {
             const msg: string = err instanceof Error ? err.message : String(err);
             log.error("Connection test failed:", err);

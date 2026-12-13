@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
 import {
     type CompiledIgnoreRule,
+    type ConnectionCheckResult,
     type RemoteItem,
     SyncCancelledError,
     type WebDavClientConfig
@@ -3620,11 +3621,14 @@ describe("WebDavClient", () => {
         );
         const requestSpy = vi.spyOn(obsidian, "requestUrl");
 
-        // 1. Pre-aborted checkConnection, createDirectory, deleteItem(file), downloadFile, listDirectory, statRemote make zero requests
+        // 1. Pre-aborted checkConnection, probeConnection, createDirectory, deleteItem(file), downloadFile, listDirectory, statRemote make zero requests
         const preAborted: AbortController = new AbortController();
         preAborted.abort();
         await expect(
             multiLevelClient.checkConnection(preAborted.signal)
+        ).rejects.toThrow(SyncCancelledError);
+        await expect(
+            multiLevelClient.probeConnection(preAborted.signal)
         ).rejects.toThrow(SyncCancelledError);
         await expect(
             multiLevelClient.createDirectory("Notes", preAborted.signal)
@@ -4376,6 +4380,605 @@ ${childrenXml}
                 `WebDavClient must reject invalid configDir "${badConfigDir}"`
             ).toThrow(/Invalid Obsidian configDir/);
         }
+    });
+
+    it("probes user root and remoteBaseDir via read-only Depth: 0 PROPFIND without MKCOL", async () => {
+        const makeCollectionXml = (href: string): string => `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>${href}</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        // 1. Existing multi-level remoteBaseDir returns { baseDirExists: true, ok: true }
+        const existingCalls: Array<{
+            contentType: string | undefined;
+            depth: string | undefined;
+            hasAuth: boolean;
+            method: string;
+            url: string;
+        }> = [];
+        const requestSpy = vi
+            .spyOn(obsidian, "requestUrl")
+            .mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    const method: string = param.method ?? "GET";
+                    existingCalls.push({
+                        contentType: param.contentType,
+                        depth: param.headers?.["Depth"],
+                        hasAuth:
+                            typeof param.headers?.["Authorization"] === "string" &&
+                            param.headers["Authorization"].startsWith("Basic "),
+                        method,
+                        url: param.url
+                    });
+                    if (
+                        method === "PROPFIND" &&
+                        param.url ===
+                            "https://cloud.example.com/remote.php/dav/files/alice/"
+                    ) {
+                        return createMockResponse(
+                            207,
+                            makeCollectionXml("/remote.php/dav/files/alice/")
+                        );
+                    }
+                    if (
+                        method === "PROPFIND" &&
+                        param.url ===
+                            "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/"
+                    ) {
+                        return createMockResponse(
+                            207,
+                            makeCollectionXml(
+                                "/remote.php/dav/files/alice/Vault/SubVault/"
+                            )
+                        );
+                    }
+                    return createMockResponse(500);
+                }
+            );
+
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 0);
+        const existingResult: ConnectionCheckResult =
+            await client.probeConnection();
+        expect(existingResult).toEqual({ baseDirExists: true, ok: true });
+        expect(existingCalls).toEqual([
+            {
+                contentType: "application/xml; charset=utf-8",
+                depth: "0",
+                hasAuth: true,
+                method: "PROPFIND",
+                url: "https://cloud.example.com/remote.php/dav/files/alice/"
+            },
+            {
+                contentType: "application/xml; charset=utf-8",
+                depth: "0",
+                hasAuth: true,
+                method: "PROPFIND",
+                url: "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/"
+            }
+        ]);
+
+        // 2. Subpath Nextcloud URL with encoded folder segments and HTTP 200 responses
+        const subpathCalls: Array<{ method: string; url: string }> = [];
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const method: string = param.method ?? "GET";
+                subpathCalls.push({ method, url: param.url });
+                if (
+                    param.url ===
+                    "https://cloud.example.com/nextcloud/remote.php/dav/files/alice/"
+                ) {
+                    return createMockResponse(
+                        200,
+                        makeCollectionXml(
+                            "/nextcloud/remote.php/dav/files/alice/"
+                        )
+                    );
+                }
+                if (
+                    param.url ===
+                    "https://cloud.example.com/nextcloud/remote.php/dav/files/alice/My%20Vault/Sub%20Dir/"
+                ) {
+                    return createMockResponse(
+                        200,
+                        makeCollectionXml(
+                            "/nextcloud/remote.php/dav/files/alice/My%20Vault/Sub%20Dir/"
+                        )
+                    );
+                }
+                return createMockResponse(500);
+            }
+        );
+        const subpathClient: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                remoteBaseDir: "My Vault/Sub Dir",
+                url: "https://cloud.example.com/nextcloud"
+            },
+            0
+        );
+        expect(await subpathClient.probeConnection()).toEqual({
+            baseDirExists: true,
+            ok: true
+        });
+        expect(subpathCalls).toEqual([
+            {
+                method: "PROPFIND",
+                url: "https://cloud.example.com/nextcloud/remote.php/dav/files/alice/"
+            },
+            {
+                method: "PROPFIND",
+                url: "https://cloud.example.com/nextcloud/remote.php/dav/files/alice/My%20Vault/Sub%20Dir/"
+            }
+        ]);
+
+        // 3. Missing remoteBaseDir (404 on Step 2) returns { baseDirExists: false, ok: true } with zero MKCOL requests
+        const missingCalls: Array<{ method: string; url: string }> = [];
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const method: string = param.method ?? "GET";
+                missingCalls.push({ method, url: param.url });
+                if (
+                    param.url ===
+                    "https://cloud.example.com/remote.php/dav/files/alice/"
+                ) {
+                    return createMockResponse(
+                        207,
+                        makeCollectionXml("/remote.php/dav/files/alice/")
+                    );
+                }
+                if (
+                    param.url ===
+                    "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/"
+                ) {
+                    return createMockResponse(404);
+                }
+                return createMockResponse(500);
+            }
+        );
+        const missingResult: ConnectionCheckResult =
+            await client.probeConnection();
+        expect(missingResult).toEqual({ baseDirExists: false, ok: true });
+        expect(missingCalls).toEqual([
+            {
+                method: "PROPFIND",
+                url: "https://cloud.example.com/remote.php/dav/files/alice/"
+            },
+            {
+                method: "PROPFIND",
+                url: "https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/"
+            }
+        ]);
+        expect(
+            missingCalls.some((call) => call.method === "MKCOL")
+        ).toBe(false);
+    });
+
+    it("handles HTTP errors, invalid XML/HTML, missing self, and non-directory targets in probeConnection()", async () => {
+        const makeCollectionXml = (href: string): string => `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>${href}</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const makeFileXml = (href: string): string => `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>${href}</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const emptyMultistatusXml: string =
+            '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"/>';
+
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 0);
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+
+        // 1. User root non-207/200 throws formatStatusError("PROPFIND", "/", status) without issuing Step 2
+        const rootErrorCases: ReadonlyArray<{ expected: string; status: number }> = [
+            { expected: "WebDAV PROPFIND / failed (401 Unauthorized)", status: 401 },
+            { expected: "WebDAV PROPFIND / failed (403 Forbidden)", status: 403 },
+            { expected: "WebDAV PROPFIND / failed (404 Not Found)", status: 404 },
+            { expected: "WebDAV PROPFIND / failed (HTTP 500)", status: 500 },
+            {
+                expected: "WebDAV PROPFIND / failed (503 Service Unavailable)",
+                status: 503
+            }
+        ];
+        for (const errorCase of rootErrorCases) {
+            const urls: string[] = [];
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    urls.push(param.url);
+                    return createMockResponse(errorCase.status);
+                }
+            );
+            await expect(
+                client.probeConnection(),
+                `root status ${errorCase.status}`
+            ).rejects.toThrow(errorCase.expected);
+            expect(
+                urls.every(
+                    (url: string) =>
+                        url ===
+                        "https://cloud.example.com/remote.php/dav/files/alice/"
+                ),
+                `root status ${errorCase.status} must not send Step 2`
+            ).toBe(true);
+        }
+
+        // 2. remoteBaseDir non-207/200/404 throws formatStatusError("PROPFIND", normalizedBaseDir, status)
+        const baseErrorCases: ReadonlyArray<{ expected: string; status: number }> = [
+            {
+                expected: "WebDAV PROPFIND Vault/SubVault failed (401 Unauthorized)",
+                status: 401
+            },
+            {
+                expected: "WebDAV PROPFIND Vault/SubVault failed (403 Forbidden)",
+                status: 403
+            },
+            {
+                expected: "WebDAV PROPFIND Vault/SubVault failed (HTTP 500)",
+                status: 500
+            },
+            {
+                expected:
+                    "WebDAV PROPFIND Vault/SubVault failed (503 Service Unavailable)",
+                status: 503
+            }
+        ];
+        for (const errorCase of baseErrorCases) {
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    if (
+                        param.url ===
+                        "https://cloud.example.com/remote.php/dav/files/alice/"
+                    ) {
+                        return createMockResponse(
+                            207,
+                            makeCollectionXml("/remote.php/dav/files/alice/")
+                        );
+                    }
+                    return createMockResponse(errorCase.status);
+                }
+            );
+            await expect(
+                client.probeConnection(),
+                `baseDir status ${errorCase.status}`
+            ).rejects.toThrow(errorCase.expected);
+        }
+
+        // 3. Non-WebDAV HTML 200 OK, empty body, malformed XML, or DTD at user root throws and stops before Step 2
+        const invalidBodies: ReadonlyArray<{ label: string; body: string }> = [
+            {
+                body: "<!DOCTYPE html><html><body>Nextcloud Login</body></html>",
+                label: "HTML DOCTYPE login page"
+            },
+            { body: "<html><body>Portal</body></html>", label: "HTML body" },
+            { body: "   ", label: "empty body" },
+            {
+                body: '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response>',
+                label: "malformed XML"
+            },
+            {
+                body: '<?xml version="1.0"?><!DOCTYPE foo><d:multistatus xmlns:d="DAV:"/>',
+                label: "DTD payload"
+            }
+        ];
+        for (const invalid of invalidBodies) {
+            const urls: string[] = [];
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    urls.push(param.url);
+                    if (
+                        param.url ===
+                        "https://cloud.example.com/remote.php/dav/files/alice/"
+                    ) {
+                        return createMockResponse(200, invalid.body);
+                    }
+                    return createMockResponse(404);
+                }
+            );
+            await expect(
+                client.probeConnection(),
+                `root ${invalid.label} must reject`
+            ).rejects.toThrow(/Invalid WebDAV XML response:/);
+            expect(urls).toEqual([
+                "https://cloud.example.com/remote.php/dav/files/alice/"
+            ]);
+        }
+
+        // 4. Invalid XML/HTML/empty/DTD at remoteBaseDir also rejects
+        for (const invalid of invalidBodies) {
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    if (
+                        param.url ===
+                        "https://cloud.example.com/remote.php/dav/files/alice/"
+                    ) {
+                        return createMockResponse(
+                            207,
+                            makeCollectionXml("/remote.php/dav/files/alice/")
+                        );
+                    }
+                    return createMockResponse(200, invalid.body);
+                }
+            );
+            await expect(
+                client.probeConnection(),
+                `baseDir ${invalid.label} must reject`
+            ).rejects.toThrow(/Invalid WebDAV XML response:/);
+        }
+
+        // 5. User root XML without matching self collection returns ok: false with reason and stops before Step 2
+        const unverifiedRootPayloads: ReadonlyArray<{
+            label: string;
+            xml: string;
+        }> = [
+            { label: "empty multistatus", xml: emptyMultistatusXml },
+            {
+                label: "mismatched user href",
+                xml: makeCollectionXml("/remote.php/dav/files/bob/")
+            },
+            {
+                label: "non-collection root",
+                xml: makeFileXml("/remote.php/dav/files/alice/")
+            }
+        ];
+        for (const payload of unverifiedRootPayloads) {
+            const urls: string[] = [];
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    urls.push(param.url);
+                    return createMockResponse(207, payload.xml);
+                }
+            );
+            expect(
+                await client.probeConnection(),
+                `unverified root (${payload.label})`
+            ).toEqual({
+                baseDirExists: false,
+                ok: false,
+                reason: "Nextcloud user files root could not be verified."
+            });
+            expect(urls).toEqual([
+                "https://cloud.example.com/remote.php/dav/files/alice/"
+            ]);
+        }
+
+        // 6. remoteBaseDir XML without matching entry returns ok: false with reason
+        const unverifiedBasePayloads: ReadonlyArray<{
+            label: string;
+            xml: string;
+        }> = [
+            { label: "empty multistatus", xml: emptyMultistatusXml },
+            {
+                label: "mismatched href",
+                xml: makeCollectionXml("/remote.php/dav/files/alice/OtherDir/")
+            }
+        ];
+        for (const payload of unverifiedBasePayloads) {
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    if (
+                        param.url ===
+                        "https://cloud.example.com/remote.php/dav/files/alice/"
+                    ) {
+                        return createMockResponse(
+                            207,
+                            makeCollectionXml("/remote.php/dav/files/alice/")
+                        );
+                    }
+                    return createMockResponse(207, payload.xml);
+                }
+            );
+            expect(
+                await client.probeConnection(),
+                `unverified baseDir (${payload.label})`
+            ).toEqual({
+                baseDirExists: false,
+                ok: false,
+                reason: "remote folder could not be verified."
+            });
+        }
+
+        // 7. remoteBaseDir resolving to a file throws exact non-directory error matching ensureRemoteBaseDir()
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                if (
+                    param.url ===
+                    "https://cloud.example.com/remote.php/dav/files/alice/"
+                ) {
+                    return createMockResponse(
+                        207,
+                        makeCollectionXml("/remote.php/dav/files/alice/")
+                    );
+                }
+                return createMockResponse(
+                    207,
+                    makeFileXml("/remote.php/dav/files/alice/Vault/SubVault")
+                );
+            }
+        );
+        await expect(client.probeConnection()).rejects.toThrow(
+            "WebDAV PROPFIND Vault/SubVault failed (remote path is not a directory)"
+        );
+    });
+
+    it("rejects invalid remoteBaseDir, propagates AbortSignal, and delegates checkConnection() to probeConnection()", async () => {
+        const makeCollectionXml = (href: string): string => `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>${href}</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+
+        // 1. Invalid empty, traversal, or excluded remoteBaseDir rejects with zero requests
+        for (const badBaseDir of ["", "   ", ".", "..", "Vault/../Other"]) {
+            const badClient: WebDavClient = new WebDavClient(
+                { ...DEFAULT_TEST_SETTINGS, remoteBaseDir: badBaseDir },
+                0
+            );
+            await expect(
+                badClient.probeConnection(),
+                `invalid remoteBaseDir "${badBaseDir}"`
+            ).rejects.toThrow("WebDAV remoteBaseDir must not be empty");
+        }
+        for (const excludedBaseDir of [".git", "custom-cfg/Sub"]) {
+            const excludedClient: WebDavClient = new WebDavClient(
+                { ...DEFAULT_TEST_SETTINGS, remoteBaseDir: excludedBaseDir },
+                0,
+                "custom-cfg"
+            );
+            await expect(
+                excludedClient.probeConnection(),
+                `excluded remoteBaseDir "${excludedBaseDir}"`
+            ).rejects.toThrow(/WebDAV remoteBaseDir refused on excluded path:/);
+        }
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 0);
+
+        // 2. Mid-flight abort during Step 1 PROPFIND stops before Step 2 and throws SyncCancelledError
+        for (const status of [207, 401, 404]) {
+            const step1Controller: AbortController = new AbortController();
+            const step1Urls: string[] = [];
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    step1Urls.push(param.url);
+                    step1Controller.abort();
+                    return createMockResponse(
+                        status,
+                        status === 207
+                            ? makeCollectionXml("/remote.php/dav/files/alice/")
+                            : ""
+                    );
+                }
+            );
+            await expect(
+                client.probeConnection(step1Controller.signal),
+                `Step 1 mid-flight abort on status ${status}`
+            ).rejects.toThrow(SyncCancelledError);
+            expect(step1Urls).toEqual([
+                "https://cloud.example.com/remote.php/dav/files/alice/"
+            ]);
+        }
+
+        // 3. Mid-flight abort during Step 2 PROPFIND throws SyncCancelledError
+        for (const status of [207, 404, 500]) {
+            const step2Controller: AbortController = new AbortController();
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    if (
+                        param.url ===
+                        "https://cloud.example.com/remote.php/dav/files/alice/"
+                    ) {
+                        return createMockResponse(
+                            207,
+                            makeCollectionXml("/remote.php/dav/files/alice/")
+                        );
+                    }
+                    step2Controller.abort();
+                    return createMockResponse(
+                        status,
+                        status === 207
+                            ? makeCollectionXml(
+                                  "/remote.php/dav/files/alice/Vault/SubVault/"
+                              )
+                            : ""
+                    );
+                }
+            );
+            await expect(
+                client.probeConnection(step2Controller.signal),
+                `Step 2 mid-flight abort on status ${status}`
+            ).rejects.toThrow(SyncCancelledError);
+        }
+
+        // 4. checkConnection(signal) delegates to (await probeConnection(signal)).ok without MKCOL
+        const checkMethods: string[] = [];
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                checkMethods.push(param.method ?? "GET");
+                if (
+                    param.url ===
+                    "https://cloud.example.com/remote.php/dav/files/alice/"
+                ) {
+                    return createMockResponse(
+                        207,
+                        makeCollectionXml("/remote.php/dav/files/alice/")
+                    );
+                }
+                return createMockResponse(404);
+            }
+        );
+        expect(await client.checkConnection()).toBe(true);
+        expect(checkMethods).toEqual(["PROPFIND", "PROPFIND"]);
+
+        requestSpy.mockImplementation(
+            (): RequestUrlResponsePromise =>
+                createMockResponse(
+                    207,
+                    '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"/>'
+                )
+        );
+        expect(await client.checkConnection()).toBe(false);
+
+        const checkAbortController: AbortController = new AbortController();
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise => {
+            checkAbortController.abort();
+            return createMockResponse(
+                207,
+                makeCollectionXml("/remote.php/dav/files/alice/")
+            );
+        });
+        await expect(
+            client.checkConnection(checkAbortController.signal)
+        ).rejects.toThrow(SyncCancelledError);
     });
 });
 

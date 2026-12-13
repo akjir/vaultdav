@@ -18,6 +18,7 @@ import { createEmptyRunSummary, SyncHistoryStore } from "../src/sync/history";
 import { MAX_PENDING_WATCHER_EVENTS } from "../src/sync/watcher";
 import {
     type BatteryManagerLike,
+    type ConnectionCheckResult,
     type LocalItem,
     type QueuedVaultEvent,
     type RemoteItem,
@@ -547,11 +548,13 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
 
         secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-password-123");
         let capturedBaseUrl: string = "";
-        const checkSpy = vi
-            .spyOn(WebDavClient.prototype, "checkConnection")
-            .mockImplementationOnce(async function (this: WebDavClient): Promise<boolean> {
+        const probeSpy = vi
+            .spyOn(WebDavClient.prototype, "probeConnection")
+            .mockImplementationOnce(async function (
+                this: WebDavClient
+            ): Promise<ConnectionCheckResult> {
                 capturedBaseUrl = this.buildResourceUrl("", false);
-                return true;
+                return { baseDirExists: true, ok: true };
             });
 
         const okResult: boolean = await plugin.testConnection();
@@ -563,26 +566,66 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             "Connection to Nextcloud WebDAV succeeded."
         );
 
+        probeSpy.mockResolvedValueOnce({ baseDirExists: false, ok: true });
+        const missingBaseDirResult: boolean = await plugin.testConnection();
+        expect(missingBaseDirResult).toBe(true);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Connection succeeded; remote base directory will be created on first sync."
+        );
+
         plugin.settings = createConfiguredSettings({
             remoteBaseDir: "  /CustomDir//Sub/  "
         });
-        checkSpy.mockImplementationOnce(
-            async function (this: WebDavClient): Promise<boolean> {
-                capturedBaseUrl = this.buildResourceUrl("", false);
-                return false;
-            }
-        );
+        probeSpy.mockImplementationOnce(async function (
+            this: WebDavClient
+        ): Promise<ConnectionCheckResult> {
+            capturedBaseUrl = this.buildResourceUrl("", false);
+            return {
+                baseDirExists: false,
+                ok: false,
+                reason: "Nextcloud user files root could not be verified."
+            };
+        });
 
-        const falseResult: boolean = await plugin.testConnection();
-        expect(falseResult).toBe(false);
+        const rootReasonResult: boolean = await plugin.testConnection();
+        expect(rootReasonResult).toBe(false);
         expect(capturedBaseUrl).toBe(
             "https://cloud.example.com/remote.php/dav/files/alice/CustomDir/Sub"
         );
         expect(notifySpy).toHaveBeenLastCalledWith(
+            "Connection failed: Nextcloud user files root could not be verified."
+        );
+
+        probeSpy.mockResolvedValueOnce({
+            baseDirExists: false,
+            ok: false,
+            reason: "  remote folder could not be verified.  "
+        });
+        const trimmedReasonResult: boolean = await plugin.testConnection();
+        expect(trimmedReasonResult).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith(
             "Connection failed: remote folder could not be verified."
         );
 
-        checkSpy.mockRejectedValueOnce(new Error("HTTP 401 Unauthorized"));
+        probeSpy.mockResolvedValueOnce({ baseDirExists: false, ok: false });
+        const omittedReasonResult: boolean = await plugin.testConnection();
+        expect(omittedReasonResult).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Connection failed: remote folder could not be verified."
+        );
+
+        probeSpy.mockResolvedValueOnce({
+            baseDirExists: false,
+            ok: false,
+            reason: "   "
+        });
+        const blankReasonResult: boolean = await plugin.testConnection();
+        expect(blankReasonResult).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Connection failed: remote folder could not be verified."
+        );
+
+        probeSpy.mockRejectedValueOnce(new Error("HTTP 401 Unauthorized"));
         const errorResult: boolean = await plugin.testConnection();
         expect(errorResult).toBe(false);
         expect(errorSpy).toHaveBeenCalledWith(
@@ -593,7 +636,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             "Connection failed: HTTP 401 Unauthorized"
         );
 
-        checkSpy.mockRejectedValueOnce("raw string failure");
+        probeSpy.mockRejectedValueOnce("raw string failure");
         const stringErrorResult: boolean = await plugin.testConnection();
         expect(stringErrorResult).toBe(false);
         expect(notifySpy).toHaveBeenLastCalledWith(
@@ -609,12 +652,12 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             "app-password-123"
         );
         emptyNamePlugin.settings = createConfiguredSettings({ remoteBaseDir: ".." });
-        checkSpy.mockImplementationOnce(
-            async function (this: WebDavClient): Promise<boolean> {
-                capturedBaseUrl = this.buildResourceUrl("", false);
-                return true;
-            }
-        );
+        probeSpy.mockImplementationOnce(async function (
+            this: WebDavClient
+        ): Promise<ConnectionCheckResult> {
+            capturedBaseUrl = this.buildResourceUrl("", false);
+            return { baseDirExists: true, ok: true };
+        });
         const fallbackVaultDavResult: boolean = await emptyNamePlugin.testConnection();
         expect(fallbackVaultDavResult).toBe(true);
         expect(capturedBaseUrl).toBe(

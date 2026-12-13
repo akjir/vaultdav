@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
 - Display live vault discovery progress in the desktop status bar while scanning before file transfers begin.
 
 ### Fixed
+- Prevent connection tests from creating missing remote base directories on Nextcloud, and report when the target folder will be created on first sync.
 - Prevent sync history cards from clipping or overflowing on touch devices and allow the sync history list to expand into available vertical space while sharing height and scrolling cleanly alongside run details and active conflicts.
 
 ## [1.5.0] - 2026-12-13

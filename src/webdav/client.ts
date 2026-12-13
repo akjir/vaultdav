@@ -2,6 +2,7 @@ import { requestUrl, type RequestUrlParam, type RequestUrlResponse } from "obsid
 import { log } from "../log";
 import {
     type CompiledIgnoreRule,
+    type ConnectionCheckResult,
     type DownloadedFile,
     isSyncCancelledError,
     type MultiStatusResult,
@@ -182,13 +183,7 @@ export class WebDavClient {
     }
 
     public async checkConnection(signal?: AbortSignal): Promise<boolean> {
-        await this.ensureRemoteBaseDir(signal);
-        const rootStat: RemoteItem | null = await this.statRemote(
-            "",
-            true,
-            signal
-        );
-        return rootStat !== null && rootStat.isDirectory;
+        return (await this.probeConnection(signal)).ok;
     }
 
     private async cleanupTransferDir(
@@ -1049,6 +1044,87 @@ export class WebDavClient {
             return null;
         }
         return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(deltaMs)));
+    }
+
+    public async probeConnection(
+        signal?: AbortSignal
+    ): Promise<ConnectionCheckResult> {
+        util.throwIfAborted(signal);
+        const normalizedBaseDir: string = this.assertValidRemoteBaseDir();
+
+        const rootResp: RequestUrlResponse = await this.requestWithRetry(
+            {
+                body: buildPropfindBody(),
+                contentType: XML_CONTENT_TYPE,
+                depth: "0",
+                method: "PROPFIND",
+                path: "/",
+                signal
+            },
+            true,
+            `${this.userRootUrl}/`
+        );
+        util.throwIfAborted(signal);
+        if (rootResp.status !== 207 && rootResp.status !== 200) {
+            throw this.formatStatusError("PROPFIND", "/", rootResp.status);
+        }
+        const rootStat: RemoteItem | null = parseSingleStat(
+            rootResp.text,
+            this.settings.username,
+            "",
+            ""
+        );
+        if (rootStat === null || !rootStat.isDirectory) {
+            return {
+                baseDirExists: false,
+                ok: false,
+                reason: "Nextcloud user files root could not be verified."
+            };
+        }
+
+        const targetUrl: string = this.buildResourceUrl("", true);
+        const baseResp: RequestUrlResponse = await this.requestWithRetry(
+            {
+                body: buildPropfindBody(),
+                contentType: XML_CONTENT_TYPE,
+                depth: "0",
+                method: "PROPFIND",
+                path: normalizedBaseDir,
+                signal
+            },
+            true,
+            targetUrl
+        );
+        util.throwIfAborted(signal);
+        if (baseResp.status === 404) {
+            return { baseDirExists: false, ok: true };
+        }
+        if (baseResp.status !== 207 && baseResp.status !== 200) {
+            throw this.formatStatusError(
+                "PROPFIND",
+                normalizedBaseDir,
+                baseResp.status
+            );
+        }
+        const baseStat: RemoteItem | null = parseSingleStat(
+            baseResp.text,
+            this.settings.username,
+            "",
+            normalizedBaseDir
+        );
+        if (baseStat === null) {
+            return {
+                baseDirExists: false,
+                ok: false,
+                reason: "remote folder could not be verified."
+            };
+        }
+        if (!baseStat.isDirectory) {
+            throw new Error(
+                `WebDAV PROPFIND ${normalizedBaseDir} failed (remote path is not a directory)`
+            );
+        }
+        return { baseDirExists: true, ok: true };
     }
 
     private processWalkDirectoryChildren(

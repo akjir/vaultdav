@@ -890,6 +890,15 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain("Enter username");
         expect(extractedLiterals).toContain("Scanning vault...");
         expect(extractedLiterals).toContain("Cancelling synchronization...");
-        expect(extractedLiterals.length).toBeGreaterThanOrEqual(55);
+        expect(extractedLiterals).toContain(
+            "Connection to Nextcloud WebDAV succeeded."
+        );
+        expect(extractedLiterals).toContain(
+            "Connection succeeded; remote base directory will be created on first sync."
+        );
+        expect(extractedLiterals).toContain(
+            "Connection failed: remote folder could not be verified."
+        );
+        expect(extractedLiterals.length).toBeGreaterThanOrEqual(56);
     });
 });

@@ -71,6 +71,12 @@ export type ConflictResolutionMode =
 
 export type ConflictStrategy = "interactive" | "keep_both" | "newest_wins";
 
+export interface ConnectionCheckResult {
+    baseDirExists: boolean;
+    ok: boolean;
+    reason?: string;
+}
+
 export interface DownloadedFile {
     content: ArrayBuffer;
     etag: string;
