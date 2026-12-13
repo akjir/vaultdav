@@ -1,6 +1,6 @@
 ---
 name: commit
-description: Runs the VaultDAV verification gate (unless force is set), stages, commits, and optionally pushes changes. Triggered by /commit [force] [push] [<message>].
+description: Verifies, stages, commits, and optionally pushes changes (`/commit [force] [push] [<message>]`).
 ---
 
 # Commit Workflow

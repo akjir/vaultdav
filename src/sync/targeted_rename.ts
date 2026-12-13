@@ -12,6 +12,7 @@ import {
     addProtectedAndTaintedAncestors,
     addTaintedDirectoryChain,
     buildLocalFileItemFromStat,
+    deleteRemoteFileItem,
     exceedsMassDeletionThresholds,
     exceedsMaxFileSize,
     extractDescendantSuffix,
@@ -22,19 +23,75 @@ import {
     resolveRemotePathCasing
 } from "./engine_helpers";
 import {
+    addPathToStateChildrenIndex,
     ensureRemoteAncestors,
     executeTargetedCreateOrModify,
     executeTargetedDelete,
     recordTargetedError,
     recordTargetedOversizedWarning,
+    resolveTargetedRemoteSourcePath,
     statWithFsPathFallback,
+    taintTargetedCancelPaths,
     type TargetedSyncContext
 } from "./targeted_events";
 import {
-    isCoveredByMovedDirectory,
-    remapMovedPath,
+    type MovedPathResolution,
+    resolveMovedPath,
     type TargetedSyncEvent
 } from "./targeted_order";
+
+interface MigratedDescendant {
+    migratedPath: string;
+    record: SyncStateRecord;
+    suffix: string;
+}
+
+export async function dispatchRemappedTargetedRename(
+    event: TargetedSyncEvent,
+    fileIndex: number,
+    ctx: TargetedSyncContext,
+    onResolvedOldPath?: (effectiveOldPath: string) => void
+): Promise<void> {
+    if (event.oldPath === undefined) {
+        return;
+    }
+    const resolvedOld: MovedPathResolution = resolveMovedPath(
+        event.oldPath,
+        ctx.movedDirPrefixes
+    );
+    if (resolvedOld.matched && resolvedOld.path === event.path) {
+        const existingRecord: SyncStateRecord | undefined =
+            ctx.runtime.stateStore.getRecord(event.path);
+        const needsCoveredSync: boolean = event.isDirectory
+            ? existingRecord?.isDirectory !== true
+            : event.hasLocalModification === true ||
+              existingRecord === undefined ||
+              existingRecord.isDirectory;
+        if (needsCoveredSync) {
+            await executeTargetedCreateOrModify(
+                event.path,
+                fileIndex,
+                ctx,
+                event.fsPath
+            );
+        }
+        return;
+    }
+    const effectiveOldPath: string = resolvedOld.path;
+    onResolvedOldPath?.(effectiveOldPath);
+    const effectiveOldFsPath: string | undefined =
+        effectiveOldPath === event.oldPath ? event.oldFsPath : undefined;
+    await executeTargetedRename(
+        effectiveOldPath,
+        event.path,
+        event.isDirectory,
+        event.hasLocalModification === true,
+        fileIndex,
+        ctx,
+        effectiveOldFsPath,
+        event.fsPath
+    );
+}
 
 export async function executeTargetedFileEvent(
     fileEvent: TargetedSyncEvent,
@@ -48,40 +105,13 @@ export async function executeTargetedFileEvent(
     try {
         util.throwIfAborted(ctx.signal);
         if (fileEvent.type === "rename" && fileEvent.oldPath !== undefined) {
-            if (
-                isCoveredByMovedDirectory(
-                    fileEvent.oldPath,
-                    fileEvent.path,
-                    ctx.movedDirPrefixes
-                )
-            ) {
-                if (fileEvent.hasLocalModification === true) {
-                    await executeTargetedCreateOrModify(
-                        fileEvent.path,
-                        fileIndex,
-                        ctx,
-                        fileEvent.fsPath
-                    );
-                }
-                return;
-            }
-            effectiveOldPath = remapMovedPath(
-                fileEvent.oldPath,
-                ctx.movedDirPrefixes
-            );
-            const effectiveOldFsPath: string | undefined =
-                effectiveOldPath === fileEvent.oldPath
-                    ? fileEvent.oldFsPath
-                    : undefined;
-            await executeTargetedRename(
-                effectiveOldPath,
-                fileEvent.path,
-                false,
-                fileEvent.hasLocalModification === true,
+            await dispatchRemappedTargetedRename(
+                fileEvent,
                 fileIndex,
                 ctx,
-                effectiveOldFsPath,
-                fileEvent.fsPath
+                (resolvedPath: string): void => {
+                    effectiveOldPath = resolvedPath;
+                }
             );
             return;
         }
@@ -93,28 +123,13 @@ export async function executeTargetedFileEvent(
         );
     } catch (err: unknown) {
         if (isSyncCancelledError(err)) {
-            addTaintedDirectoryChain(
-                ctx.taintedDirsLower,
+            taintTargetedCancelPaths(
+                ctx,
                 fileEvent.path,
-                false
+                false,
+                effectiveOldPath,
+                fileEvent.oldPath
             );
-            if (effectiveOldPath !== undefined) {
-                addTaintedDirectoryChain(
-                    ctx.taintedDirsLower,
-                    effectiveOldPath,
-                    false
-                );
-            }
-            if (
-                fileEvent.oldPath !== undefined &&
-                fileEvent.oldPath !== effectiveOldPath
-            ) {
-                addTaintedDirectoryChain(
-                    ctx.taintedDirsLower,
-                    fileEvent.oldPath,
-                    false
-                );
-            }
             throw err;
         }
         recordTargetedError(
@@ -155,15 +170,20 @@ export async function executeTargetedRename(
         ctx.runtime.stateStore.getRecord(oldPath);
     if (localNewStat === null) {
         const deleteIsDir: boolean = oldState?.isDirectory ?? eventIsDirectory;
-        if (
-            !deleteIsDir &&
-            !tryReserveDegradedFileDelete(oldPath, oldState, ctx)
-        ) {
+        if (deleteIsDir) {
+            ctx.fallbackDeleteDirs.push({
+                afterPrefixIndex: ctx.movedDirPrefixes.length,
+                ...(oldFsPath !== undefined ? { fsPath: oldFsPath } : {}),
+                path: oldPath
+            });
+            return;
+        }
+        if (!tryReserveDegradedFileDelete(oldPath, oldState, ctx)) {
             return;
         }
         await executeTargetedDelete(
             oldPath,
-            deleteIsDir,
+            false,
             fileIndex,
             ctx,
             oldFsPath
@@ -183,10 +203,10 @@ export async function executeTargetedRename(
     ) {
         return;
     }
-    const oldRemotePath: string = resolveRemotePathCasing(
+    const oldRemotePath: string = resolveTargetedRemoteSourcePath(
         oldPath,
-        undefined,
-        ctx.remoteDirCasingByLower
+        isDir,
+        ctx
     );
     const newRemotePath: string = resolveRemotePathCasing(
         newPath,
@@ -297,38 +317,35 @@ function checkOversizedRenameAfterRemote(
     if (ctx.maxFileSizeBytes <= 0) {
         return false;
     }
-    const oldRemoteOversized: boolean =
-        oldRemote !== null &&
-        !oldRemote.isDirectory &&
-        exceedsMaxFileSize(oldRemote.size, ctx.maxFileSizeBytes);
-    const newRemoteOversized: boolean =
-        newRemote !== null &&
-        !newRemote.isDirectory &&
-        exceedsMaxFileSize(newRemote.size, ctx.maxFileSizeBytes);
+    const oldRemoteSize: number =
+        oldRemote !== null && !oldRemote.isDirectory
+            ? getFiniteFileSize(oldRemote.size)
+            : 0;
+    const newRemoteSize: number =
+        newRemote !== null && !newRemote.isDirectory
+            ? getFiniteFileSize(newRemote.size)
+            : 0;
+    const oldRemoteOversized: boolean = exceedsMaxFileSize(
+        oldRemoteSize,
+        ctx.maxFileSizeBytes
+    );
+    const newRemoteOversized: boolean = exceedsMaxFileSize(
+        newRemoteSize,
+        ctx.maxFileSizeBytes
+    );
     if (!oldRemoteOversized && !newRemoteOversized) {
         return false;
     }
-    const localNewSize: number = Number.isFinite(localNewStat.size)
-        ? localNewStat.size
-        : 0;
-    const oldRemoteSize: number =
-        oldRemote !== null &&
-        !oldRemote.isDirectory &&
-        Number.isFinite(oldRemote.size)
-            ? oldRemote.size
-            : 0;
-    const newRemoteSize: number =
-        newRemote !== null &&
-        !newRemote.isDirectory &&
-        Number.isFinite(newRemote.size)
-            ? newRemote.size
-            : 0;
     skipTargetedOversizedRename(
         oldPath,
         newPath,
         oldState,
         newRemoteOversized ? newPath : oldPath,
-        Math.max(localNewSize, oldRemoteSize, newRemoteSize),
+        Math.max(
+            getFiniteFileSize(localNewStat.size),
+            oldRemoteSize,
+            newRemoteSize
+        ),
         ctx
     );
     return true;
@@ -344,26 +361,22 @@ function checkOversizedRenameBeforeRemote(
     if (ctx.maxFileSizeBytes <= 0) {
         return false;
     }
+    const localNewSize: number = getFiniteFileSize(localNewStat.size);
+    const oldStateSize: number =
+        oldState !== undefined && !oldState.isDirectory
+            ? getFiniteFileSize(oldState.size)
+            : 0;
     const localNewOversized: boolean = exceedsMaxFileSize(
-        localNewStat.size,
+        localNewSize,
         ctx.maxFileSizeBytes
     );
-    const oldStateOversized: boolean =
-        oldState !== undefined &&
-        !oldState.isDirectory &&
-        exceedsMaxFileSize(oldState.size, ctx.maxFileSizeBytes);
+    const oldStateOversized: boolean = exceedsMaxFileSize(
+        oldStateSize,
+        ctx.maxFileSizeBytes
+    );
     if (!localNewOversized && !oldStateOversized) {
         return false;
     }
-    const localNewSize: number = Number.isFinite(localNewStat.size)
-        ? localNewStat.size
-        : 0;
-    const oldStateSize: number =
-        oldState !== undefined &&
-        !oldState.isDirectory &&
-        Number.isFinite(oldState.size)
-            ? oldState.size
-            : 0;
     skipTargetedOversizedRename(
         oldPath,
         newPath,
@@ -373,6 +386,60 @@ function checkOversizedRenameBeforeRemote(
         ctx
     );
     return true;
+}
+
+function collectDescendantsFromStateIndex(
+    index: Map<string, Map<string, string>>,
+    oldPathLower: string,
+    oldSegmentCount: number,
+    newPrefix: string,
+    ctx: TargetedSyncContext
+): {
+    descendants: MigratedDescendant[];
+    visitedDirsLower: Set<string>;
+} {
+    const descendants: MigratedDescendant[] = [];
+    const visitedDirsLower: Set<string> = new Set<string>([oldPathLower]);
+    const seenRecordsLower: Set<string> = new Set<string>();
+    const stack: string[] = [oldPathLower];
+    while (stack.length > 0) {
+        const dirLower: string | undefined = stack.pop();
+        if (dirLower === undefined) {
+            continue;
+        }
+        const children: Map<string, string> | undefined = index.get(dirLower);
+        if (children === undefined) {
+            continue;
+        }
+        for (const [childLower, childPath] of children.entries()) {
+            if (index.has(childLower) && !visitedDirsLower.has(childLower)) {
+                visitedDirsLower.add(childLower);
+                stack.push(childLower);
+            }
+            if (seenRecordsLower.has(childLower)) {
+                continue;
+            }
+            const record: SyncStateRecord | undefined =
+                ctx.runtime.stateStore.getRecord(childPath);
+            if (record === undefined) {
+                continue;
+            }
+            const suffix: string | null = extractDescendantSuffix(
+                record.path,
+                oldPathLower,
+                oldSegmentCount
+            );
+            if (suffix !== null) {
+                seenRecordsLower.add(childLower);
+                descendants.push({
+                    migratedPath: `${newPrefix}${suffix}`,
+                    record,
+                    suffix
+                });
+            }
+        }
+    }
+    return { descendants, visitedDirsLower };
 }
 
 async function executeFallbackTargetedRename(
@@ -402,6 +469,7 @@ async function executeFallbackTargetedRename(
             if (!isCaseOnlyRename) {
                 ctx.fallbackDeleteDirs.push({
                     afterPrefixIndex: ctx.movedDirPrefixes.length,
+                    ...(oldFsPath !== undefined ? { fsPath: oldFsPath } : {}),
                     path: oldPath
                 });
             } else if (
@@ -415,6 +483,10 @@ async function executeFallbackTargetedRename(
                     afterPrefixIndex: ctx.movedDirPrefixes.length,
                     path: staleRemoteDir
                 });
+                ctx.staleCaseOnlyRemoteDirCasingByLower.set(
+                    staleRemoteDir.toLowerCase(),
+                    staleRemoteDir
+                );
             }
         }
         return;
@@ -449,14 +521,15 @@ async function executeFallbackTargetedRename(
             }
             const staleRemoteFile: string =
                 util.normalizeVaultPath(oldRemote.path) || oldRemotePath;
-            const expectedDeleteEtag: string = util.normalizeEtag(
-                oldRemote.etag || oldState.etag
-            );
-            await ctx.runtime.client.deleteItem(
+            const expectedDeleteEtag: string =
+                util.normalizeEtag(oldRemote.etag) ||
+                util.normalizeEtag(oldState.etag);
+            await deleteRemoteFileItem(
+                ctx.runtime.client,
                 staleRemoteFile,
-                false,
                 ctx.signal,
-                expectedDeleteEtag !== "" ? expectedDeleteEtag : undefined
+                expectedDeleteEtag,
+                oldRemote.isWeakEtag === true
             );
             ctx.result.deletedRemote += 1;
             ctx.result.summary.deletedRemote += 1;
@@ -489,6 +562,29 @@ async function executeFallbackTargetedRename(
     );
 }
 
+function getFiniteFileSize(size: number): number {
+    return Number.isFinite(size) && size > 0 ? size : 0;
+}
+
+function getOrBuildStateChildrenIndex(
+    ctx: TargetedSyncContext
+): Map<string, Map<string, string>> {
+    if (ctx.stateChildrenByParentLower !== null) {
+        return ctx.stateChildrenByParentLower;
+    }
+    const index: Map<string, Map<string, string>> = new Map<
+        string,
+        Map<string, string>
+    >();
+    ctx.runtime.stateStore.forEachRecord(
+        (record: Readonly<SyncStateRecord>): void => {
+            addPathToStateChildrenIndex(index, record.path);
+        }
+    );
+    ctx.stateChildrenByParentLower = index;
+    return index;
+}
+
 function migrateMovedDirectoryState(
     oldPath: string,
     newPath: string,
@@ -498,28 +594,39 @@ function migrateMovedDirectoryState(
     const oldPathLower: string = oldPath.toLowerCase();
     const oldSegmentCount: number = util.countNormalizedPathDepth(oldPath);
     const newPrefix: string = `${newPath}/`;
-    const descendantsToMigrate: Array<{
-        migratedPath: string;
-        record: SyncStateRecord;
-        suffix: string;
-    }> = [];
+    const stateIndex: Map<string, Map<string, string>> | null =
+        ctx.phase1DirRenameCount >= 2 ? getOrBuildStateChildrenIndex(ctx) : null;
+    let descendantsToMigrate: MigratedDescendant[] = [];
+    let visitedDirsLower: Set<string> | null = null;
 
-    ctx.runtime.stateStore.forEachRecord(
-        (record: Readonly<SyncStateRecord>): void => {
-            const suffix: string | null = extractDescendantSuffix(
-                record.path,
-                oldPathLower,
-                oldSegmentCount
-            );
-            if (suffix !== null) {
-                descendantsToMigrate.push({
-                    migratedPath: `${newPrefix}${suffix}`,
-                    record: { ...record },
-                    suffix
-                });
+    if (stateIndex !== null) {
+        const collected = collectDescendantsFromStateIndex(
+            stateIndex,
+            oldPathLower,
+            oldSegmentCount,
+            newPrefix,
+            ctx
+        );
+        descendantsToMigrate = collected.descendants;
+        visitedDirsLower = collected.visitedDirsLower;
+    } else {
+        ctx.runtime.stateStore.forEachRecord(
+            (record: Readonly<SyncStateRecord>): void => {
+                const suffix: string | null = extractDescendantSuffix(
+                    record.path,
+                    oldPathLower,
+                    oldSegmentCount
+                );
+                if (suffix !== null) {
+                    descendantsToMigrate.push({
+                        migratedPath: `${newPrefix}${suffix}`,
+                        record: { ...record },
+                        suffix
+                    });
+                }
             }
-        }
-    );
+        );
+    }
 
     ctx.runtime.stateStore.removeRecord(oldPath);
     ctx.runtime.stateStore.upsertRecord({
@@ -531,6 +638,18 @@ function migrateMovedDirectoryState(
         remoteMtime: util.toSecondPrecision(ctx.now),
         size: 0
     });
+    if (stateIndex !== null && visitedDirsLower !== null) {
+        const oldParentLower: string = util
+            .getParentPathNormalized(oldPath)
+            .toLowerCase();
+        if (oldParentLower !== "") {
+            stateIndex.get(oldParentLower)?.delete(oldPathLower);
+        }
+        for (const dirLower of visitedDirsLower) {
+            stateIndex.delete(dirLower);
+        }
+        addPathToStateChildrenIndex(stateIndex, newPath);
+    }
     ctx.remoteDirCasingByLower.delete(oldPathLower);
     ctx.remoteDirCasingByLower.set(newPath.toLowerCase(), destMovePath);
 
@@ -558,6 +677,9 @@ function migrateMovedDirectoryState(
             lastSyncTime: ctx.now,
             path: item.migratedPath
         });
+        if (stateIndex !== null) {
+            addPathToStateChildrenIndex(stateIndex, item.migratedPath);
+        }
         if (item.record.isDirectory) {
             ctx.remoteDirCasingByLower.delete(item.record.path.toLowerCase());
             ctx.remoteDirCasingByLower.set(
@@ -631,6 +753,7 @@ async function tryAtomicTargetedMove(
     ctx: TargetedSyncContext
 ): Promise<boolean> {
     await ensureRemoteAncestors(newPath, ctx);
+    util.throwIfAborted(ctx.signal);
     if (isResultAborted(ctx.result)) {
         return true;
     }

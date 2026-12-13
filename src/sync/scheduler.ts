@@ -469,7 +469,7 @@ export class SyncScheduler {
         void this.host.triggerSync("auto");
     }
 
-    public isCheckingEligibility(): boolean {
+    private isCheckingEligibility(): boolean {
         return (
             this.pendingEligibilityProbe !== null &&
             this.pendingEligibilityProbe.version ===
@@ -548,9 +548,7 @@ export class SyncScheduler {
     }
 
     public resetOnLoad(): void {
-        this.isLayoutReady = false;
-        this.pendingEligibilityProbe = null;
-        this.clearLifecycleTriggers();
+        this.resetOnUnload();
     }
 
     public resetOnUnload(): void {

@@ -491,9 +491,15 @@ function refreshNoopStateRecord(
     const normalizedRemoteEtag: string = isDir
         ? ""
         : util.normalizeEtag(remote.etag);
+    const hasAlignedCaseChange: boolean =
+        existing !== undefined &&
+        existing.path !== normActionPath &&
+        util.normalizeVaultPath(local.path) === normActionPath &&
+        util.normalizeVaultPath(remote.path) === normActionPath;
     const needsRefresh: boolean =
         existing === undefined ||
         existing.isDirectory !== isDir ||
+        hasAlignedCaseChange ||
         (!isDir && existing.etag === "" && normalizedRemoteEtag !== "") ||
         (!isDir &&
             isMetadataEqual(local, remote) &&

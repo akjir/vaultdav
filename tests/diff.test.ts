@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
     analyzeConflictBuffers,
     BINARY_CHECK_BYTES,
@@ -554,5 +554,30 @@ describe("Zero-dependency line diff engine (src/sync/diff.ts)", () => {
         expect(diff).not.toBeNull();
         expect(diff?.length).toBe(4100);
         expect(elapsedMs).toBeLessThan(100);
+    });
+
+    it("short-circuits binary local buffers in analyzeConflictBuffers before decoding remoteContent", () => {
+        const decodeSpy = vi.spyOn(TextDecoder.prototype, "decode");
+        try {
+            const nullByteLocal: ArrayBuffer = fromBytes([0x00, 0x41, 0x42]);
+            const validRemote: ArrayBuffer = encodeUtf8("remote text content");
+
+            expect(analyzeConflictBuffers(nullByteLocal, validRemote)).toEqual({
+                isTextDiff: false,
+                reason: "binary"
+            });
+            expect(decodeSpy).toHaveBeenCalledTimes(0);
+
+            const invalidUtf8Local: ArrayBuffer = fromBytes([0xff, 0xfe, 0xfd]);
+            expect(
+                analyzeConflictBuffers(invalidUtf8Local, validRemote)
+            ).toEqual({
+                isTextDiff: false,
+                reason: "binary"
+            });
+            expect(decodeSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            decodeSpy.mockRestore();
+        }
     });
 });

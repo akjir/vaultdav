@@ -9,6 +9,7 @@ import type {
 import { util } from "../src/utilities";
 import {
     buildPropfindBody,
+    inspectRemoteDirectoryEmpty,
     isRemoteDirectoryEmpty,
     parseMultiStatus,
     parseMultiStatusWithSelf,
@@ -80,6 +81,7 @@ describe("webdav xml_parser", () => {
             etag: "dir-etag-1",
             href: "/remote.php/dav/files/alice/Obsidian%20Vault/Notes/",
             isDirectory: true,
+            isWeakEtag: true,
             mtime: Date.parse("Wed, 14 Oct 2026 18:05:00 GMT"),
             path: "Notes",
             size: 0
@@ -698,6 +700,7 @@ describe("webdav xml_parser", () => {
             etag: "root-etag-v1",
             href: "/remote.php/dav/files/alice/Obsidian%20Vault/",
             isDirectory: true,
+            isWeakEtag: true,
             mtime: Date.parse("Wed, 14 Oct 2026 18:00:00 GMT"),
             path: "",
             size: 0
@@ -1284,5 +1287,170 @@ describe("webdav xml_parser", () => {
         );
         expect(items).toEqual([]);
     });
-});
 
+    it("preserves isWeakEtag only on weak ETags and exposes selfEtag/isWeakEtag from inspectRemoteDirectoryEmpty()", () => {
+        const mixedEtagsXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"strong-root"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/WeakUpper.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>10</d:getcontentlength>
+                <d:getetag>W/"weak-upper"</d:getetag>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/WeakLower.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>12</d:getcontentlength>
+                <d:getetag>w/"weak-lower"</d:getetag>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Strong.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>14</d:getcontentlength>
+                <d:getetag>"strong-file"</d:getetag>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        const parsed: MultiStatusResult = parseMultiStatusWithSelf(
+            mixedEtagsXml,
+            "alice",
+            "Vault",
+            ""
+        );
+        expect(parsed.self?.isWeakEtag).toBeUndefined();
+        expect(Object.hasOwn(parsed.self ?? {}, "isWeakEtag")).toBe(false);
+        const weakUpper: RemoteItem | undefined = parsed.items.find(
+            (i: RemoteItem) => i.path === "WeakUpper.md"
+        );
+        const weakLower: RemoteItem | undefined = parsed.items.find(
+            (i: RemoteItem) => i.path === "WeakLower.md"
+        );
+        const strongFile: RemoteItem | undefined = parsed.items.find(
+            (i: RemoteItem) => i.path === "Strong.md"
+        );
+        expect(weakUpper?.etag).toBe("weak-upper");
+        expect(weakUpper?.isWeakEtag).toBe(true);
+        expect(weakLower?.etag).toBe("weak-lower");
+        expect(weakLower?.isWeakEtag).toBe(true);
+        expect(strongFile?.etag).toBe("strong-file");
+        expect(Object.hasOwn(strongFile ?? {}, "isWeakEtag")).toBe(false);
+
+        const singleWeak: RemoteItem | null = parseSingleStat(
+            mixedEtagsXml,
+            "alice",
+            "Vault",
+            "WeakUpper.md"
+        );
+        expect(singleWeak?.isWeakEtag).toBe(true);
+
+        const emptyStrongDirXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/EmptyStrong/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"dir-strong-etag"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        expect(
+            inspectRemoteDirectoryEmpty(
+                emptyStrongDirXml,
+                "alice",
+                "Vault",
+                "EmptyStrong"
+            )
+        ).toEqual({
+            isEmpty: true,
+            isWeakEtag: false,
+            selfEtag: "dir-strong-etag"
+        });
+
+        const emptyWeakDirXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/EmptyWeak/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>W/"dir-weak-etag"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        expect(
+            inspectRemoteDirectoryEmpty(
+                emptyWeakDirXml,
+                "alice",
+                "Vault",
+                "EmptyWeak"
+            )
+        ).toEqual({
+            isEmpty: true,
+            isWeakEtag: true,
+            selfEtag: "dir-weak-etag"
+        });
+
+        const nonEmptyDirXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/FullDir/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"dir-full-etag"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/FullDir/Child.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        expect(
+            inspectRemoteDirectoryEmpty(
+                nonEmptyDirXml,
+                "alice",
+                "Vault",
+                "FullDir"
+            )
+        ).toEqual({
+            isEmpty: false,
+            isWeakEtag: false,
+            selfEtag: ""
+        });
+    });
+});

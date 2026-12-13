@@ -1,6 +1,6 @@
 ---
 name: update-documentation
-description: Synchronizes README.md, AGENTS.md, manifest.json, and versions.json with the codebase after settings, command, architecture, or version changes.
+description: Synchronizes README.md, AGENTS.md, manifest.json, and versions.json with codebase changes.
 ---
 
 # Update Documentation Workflow

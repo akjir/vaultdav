@@ -999,6 +999,8 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         plugin.onunload();
 
         // Concurrent saveSettings() calls must serialize sequentially without overlapping writes
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({});
+        await plugin.onload();
         let activeSaves: number = 0;
         let maxActiveSaves: number = 0;
         const savedUrls: string[] = [];
@@ -1113,9 +1115,10 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         vi.spyOn(log, "notify").mockImplementation((): void => undefined);
         secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-password-123");
         plugin.settings = createConfiguredSettings();
-        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockRejectedValueOnce(
-            new Error("Disk full")
-        );
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockRejectedValueOnce(new Error("Disk full"));
         const okResult: SyncResult = {
             conflictsResolved: 0,
             deletedLocal: 0,
@@ -1272,7 +1275,10 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(refreshASpy).toHaveBeenCalledTimes(1);
 
         // 3. Unloading mid-sync suppresses post-unload history write, notices, and refreshes
-        const recordRunSpy = vi.spyOn(SyncHistoryStore.prototype, "recordRun");
+        const recordRunSpy = vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        );
         recordRunSpy.mockClear();
         notifySpy.mockClear();
         refreshASpy.mockClear();
@@ -1470,7 +1476,10 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(notifySpy).toHaveBeenLastCalledWith("Sync cancelled.");
 
         // 6. onunload() aborts active AbortController without mutating DOM or recording post-unload history/notices
-        const recordRunSpy = vi.spyOn(SyncHistoryStore.prototype, "recordRun");
+        const recordRunSpy = vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        );
         recordRunSpy.mockClear();
         notifySpy.mockClear();
         refreshStatusSpy.mockClear();
@@ -1527,7 +1536,6 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
                 await new Promise<void>((resolve) => {
                     releaseRecordRun = resolve;
                 });
-                return [];
             });
             if (outcomeKind === "mid-plan") {
                 runSyncSpy.mockResolvedValueOnce({
@@ -1693,8 +1701,8 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             .spyOn(log, "notify")
             .mockImplementation((): void => undefined);
         const recordRunSpy = vi
-            .spyOn(SyncHistoryStore.prototype, "recordRun")
-            .mockResolvedValue([]);
+            .spyOn(SyncHistoryStore.prototype, "recordRunWithoutSnapshot")
+            .mockResolvedValue(undefined);
         const targetedSpy = vi
             .spyOn(SyncEngine.prototype, "runTargetedSync")
             .mockResolvedValue({
@@ -1938,7 +1946,10 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             username: "alice"
         });
         vi.spyOn(log, "notify").mockImplementation((): void => undefined);
-        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
 
         // Full triggerSync invokes onLocalMutation when creating a local dir -> suppresses echo modify
         const runSyncSpy = vi
@@ -2404,12 +2415,12 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
                 ) ?? null
         );
         const recordedRuns: SyncRunRecord[] = [];
-        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockImplementation(
-            async (run: SyncRunRecord): Promise<SyncRunRecord[]> => {
-                recordedRuns.push(run);
-                return [...recordedRuns];
-            }
-        );
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockImplementation(async (run: SyncRunRecord): Promise<void> => {
+            recordedRuns.push(run);
+        });
 
         // 1. Manual sync -> opens MassDeletionModal; user declines via Cancel
         {
@@ -2622,12 +2633,12 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             localEightFiles
         );
         const recordedRuns: SyncRunRecord[] = [];
-        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockImplementation(
-            async (run: SyncRunRecord): Promise<SyncRunRecord[]> => {
-                recordedRuns.push(run);
-                return [...recordedRuns];
-            }
-        );
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockImplementation(async (run: SyncRunRecord): Promise<void> => {
+            recordedRuns.push(run);
+        });
 
         // 1. cancelActiveSync() closes modal and records cancelled run
         {
@@ -2679,10 +2690,9 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             notifySpy.mockClear();
             vi.spyOn(
                 SyncHistoryStore.prototype,
-                "recordRun"
-            ).mockImplementationOnce(async (): Promise<SyncRunRecord[]> => {
+                "recordRunWithoutSnapshot"
+            ).mockImplementationOnce(async (): Promise<void> => {
                 plugin.onunload();
-                return [];
             });
 
             const autoResult: SyncResult | null = await plugin.triggerSync("auto");
@@ -2697,10 +2707,9 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             notifySpy.mockClear();
             vi.spyOn(
                 SyncHistoryStore.prototype,
-                "recordRun"
-            ).mockImplementationOnce(async (): Promise<SyncRunRecord[]> => {
+                "recordRunWithoutSnapshot"
+            ).mockImplementationOnce(async (): Promise<void> => {
                 plugin.onunload();
-                return [];
             });
 
             const targetedResult: SyncResult | null =
@@ -2947,12 +2956,12 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             localItems
         );
         const recordedRuns: SyncRunRecord[] = [];
-        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockImplementation(
-            async (run: SyncRunRecord): Promise<SyncRunRecord[]> => {
-                recordedRuns.push(run);
-                return [...recordedRuns];
-            }
-        );
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockImplementation(async (run: SyncRunRecord): Promise<void> => {
+            recordedRuns.push(run);
+        });
 
         // 2. Manual sync opens ConflictResolutionModal and saves merged result
         {
@@ -3216,8 +3225,8 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             .spyOn(log, "notify")
             .mockImplementation((): void => undefined);
         const recordRunSpy = vi
-            .spyOn(SyncHistoryStore.prototype, "recordRun")
-            .mockResolvedValue([]);
+            .spyOn(SyncHistoryStore.prototype, "recordRunWithoutSnapshot")
+            .mockResolvedValue(undefined);
         const runSyncSpy = vi
             .spyOn(SyncEngine.prototype, "runSync")
             .mockResolvedValue(createSuccessResult());
@@ -3438,7 +3447,10 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         };
 
         vi.spyOn(log, "notify").mockImplementation((): void => undefined);
-        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
 
         // 1. Synchronous start (isSyncing === true before any await) when no async battery probe is required
         {
@@ -3981,8 +3993,8 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             .spyOn(log, "notify")
             .mockImplementation((): void => undefined);
         const recordRunSpy = vi
-            .spyOn(SyncHistoryStore.prototype, "recordRun")
-            .mockResolvedValue([]);
+            .spyOn(SyncHistoryStore.prototype, "recordRunWithoutSnapshot")
+            .mockResolvedValue(undefined);
 
         const sampleEvents: QueuedVaultEvent[] = [
             {
@@ -4221,7 +4233,10 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
     it("emits synchronous discovery progress at sync start, clears stale status bar error, leaves skipped/targeted runs untouched, and stays null-safe on mobile", async () => {
         vi.spyOn(log, "debug").mockImplementation((): void => undefined);
         vi.spyOn(log, "notify").mockImplementation((): void => undefined);
-        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
 
         const createCleanResult = (
             overrides: Partial<SyncResult> = {}
@@ -4969,8 +4984,8 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
                 );
             vi.spyOn(
                 SyncHistoryStore.prototype,
-                "recordRun"
-            ).mockResolvedValue([]);
+                "recordRunWithoutSnapshot"
+            ).mockResolvedValue(undefined);
 
             vi.advanceTimersByTime(60_000);
             await plugin.triggerSync("manual");
@@ -5264,7 +5279,10 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
                 timestamp: Date.now(),
                 uploaded: 0
             });
-        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
         case3.setOnlineState(false);
         await case3.plugin.triggerSync("auto");
         expect(runSyncSpy3).not.toHaveBeenCalled();
@@ -5740,8 +5758,8 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
                 uploaded: 0
             });
         const recordRunSpy = vi
-            .spyOn(SyncHistoryStore.prototype, "recordRun")
-            .mockResolvedValue([]);
+            .spyOn(SyncHistoryStore.prototype, "recordRunWithoutSnapshot")
+            .mockResolvedValue(undefined);
         const eligibilitySyncSpy = vi.spyOn(
             util,
             "checkAutoSyncEligibilitySync"
@@ -5991,7 +6009,10 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         };
         vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
         vi.spyOn(plugin, "loadData").mockResolvedValue(createConfiguredSettings());
-        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
         vi.spyOn(SyncHistoryStore.prototype, "clear").mockResolvedValue(
             undefined
         );
@@ -7714,8 +7735,8 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             .spyOn(log, "notify")
             .mockImplementation((): void => undefined);
         const recordRunSpy = vi
-            .spyOn(SyncHistoryStore.prototype, "recordRun")
-            .mockResolvedValue([]);
+            .spyOn(SyncHistoryStore.prototype, "recordRunWithoutSnapshot")
+            .mockResolvedValue(undefined);
         const refreshSpy = vi.spyOn(plugin, "refreshSyncLogViews");
 
         // 1. Stale full triggerSync() settling after onunload() + onload() + fresh sync must not clobber Session 2
@@ -7966,7 +7987,10 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         );
         vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
         vi.spyOn(log, "notify").mockImplementation((): void => undefined);
-        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
         const createOk = (): SyncResult => ({
             conflictsResolved: 0,
             deletedLocal: 0,
@@ -8389,7 +8413,10 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         await plugin.onload();
         plugin.settings = createConfiguredSettings({ enableRealtimeSync: true });
         const getSecretSpy = vi.spyOn(secretStorage, "getSecret");
-        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
         vi.spyOn(SyncEngine.prototype, "runTargetedSync").mockResolvedValueOnce({
             cancelled: true,
             conflictsResolved: 0,
@@ -8544,5 +8571,494 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         resolveSetView();
         await openPromise;
         expect(revealSpy).not.toHaveBeenCalled();
+    });
+
+    it("enforces Wave 3A conflict copy TOCTOU guards across lazy read, eager keep_remote/merge, and trash, and skips redundant exists() when stat() is present", async () => {
+        const encoder: TextEncoder = new TextEncoder();
+        const toBuffer = (text: string): ArrayBuffer => {
+            const bytes: Uint8Array = encoder.encode(text);
+            const buf: ArrayBuffer = new ArrayBuffer(bytes.byteLength);
+            new Uint8Array(buf).set(bytes);
+            return buf;
+        };
+
+        const { app, plugin } = createTestPlugin();
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+
+        const files: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+        const mtimes: Map<string, number> = new Map<string, number>();
+        const statSizes: Map<string, number> = new Map<string, number>();
+
+        const existsMock = vi.fn(
+            async (path: string): Promise<boolean> =>
+                files.has(path) || statSizes.has(path)
+        );
+        const readBinaryMock = vi.fn(
+            async (path: string): Promise<ArrayBuffer> => {
+                const buf: ArrayBuffer | undefined = files.get(path);
+                if (buf === undefined) {
+                    throw new Error(`ENOENT: ${path}`);
+                }
+                return buf;
+            }
+        );
+        const writeBinaryMock = vi.fn(
+            async (path: string, data: ArrayBuffer): Promise<void> => {
+                files.set(path, data);
+                statSizes.set(path, data.byteLength);
+            }
+        );
+        const trashLocalMock = vi.fn(async (path: string): Promise<void> => {
+            files.delete(path);
+            statSizes.delete(path);
+        });
+        const statMock = vi.fn(async (path: string) => {
+            if (!files.has(path) && !statSizes.has(path)) {
+                return null;
+            }
+            return {
+                ctime: 1000,
+                mtime: mtimes.get(path) ?? 2000,
+                size: statSizes.get(path) ?? files.get(path)?.byteLength ?? 0,
+                type: "file" as const
+            };
+        });
+
+        Object.assign(app.vault.adapter, {
+            exists: existsMock,
+            readBinary: readBinaryMock,
+            remove: vi.fn(async (path: string): Promise<void> => {
+                files.delete(path);
+                statSizes.delete(path);
+            }),
+            stat: statMock,
+            trashLocal: trashLocalMock,
+            writeBinary: writeBinaryMock
+        });
+
+        const item: ActiveConflictItem = {
+            conflictPath: "Notes/Spec.conflict-20261213-100000.md",
+            mtime: 2000,
+            originalPath: "Notes/Spec.md",
+            size: 11,
+            timestampUtc: "20261213-100000"
+        };
+
+        // 1. Eager keep_remote aborts before writeBinary if conflict copy mtime changes while modal is open
+        files.set(item.originalPath, toBuffer("orig v1"));
+        files.set(item.conflictPath, toBuffer("conflict v1"));
+        mtimes.set(item.originalPath, 2000);
+        mtimes.set(item.conflictPath, 2000);
+        writeBinaryMock.mockClear();
+        trashLocalMock.mockClear();
+        const eagerKeepRemotePromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(1);
+        });
+        mtimes.set(item.conflictPath, 5000);
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        await expect(eagerKeepRemotePromise).resolves.toBe(false);
+        expect(writeBinaryMock).not.toHaveBeenCalled();
+        expect(trashLocalMock).not.toHaveBeenCalled();
+        expect(files.has(item.conflictPath)).toBe(true);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Conflict copy changed while modal was open; conflict resolution aborted."
+        );
+
+        // 2. Merge aborts before writeBinary if conflict copy size changes while modal is open
+        mtimes.set(item.conflictPath, 2000);
+        statSizes.delete(item.conflictPath);
+        writeBinaryMock.mockClear();
+        trashLocalMock.mockClear();
+        const mergeToctouPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(2);
+        });
+        files.set(item.conflictPath, toBuffer("conflict v1 extended externally"));
+        MockSetting.instances[1]?.buttons[3]?.buttonEl.click();
+        await expect(mergeToctouPromise).resolves.toBe(false);
+        expect(writeBinaryMock).not.toHaveBeenCalled();
+        expect(trashLocalMock).not.toHaveBeenCalled();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Conflict copy changed while modal was open; conflict resolution aborted."
+        );
+
+        // 3. keep_local refuses to trash conflict copy if conflict copy changed while modal was open
+        files.set(item.conflictPath, toBuffer("conflict v1"));
+        mtimes.set(item.conflictPath, 2000);
+        trashLocalMock.mockClear();
+        const keepLocalToctouPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(3);
+        });
+        mtimes.set(item.conflictPath, 7777);
+        MockSetting.instances[2]?.buttons[0]?.buttonEl.click();
+        await expect(keepLocalToctouPromise).resolves.toBe(false);
+        expect(trashLocalMock).not.toHaveBeenCalled();
+        expect(files.has(item.conflictPath)).toBe(true);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Conflict copy changed while modal was open; conflict resolution aborted."
+        );
+
+        // 4. Lazy >1 MB keep_remote aborts BEFORE readBinary if conflict copy changed while modal was open
+        const largeItem: ActiveConflictItem = {
+            conflictPath: "Media/Clip.conflict-20261213-100000.bin",
+            mtime: 3000,
+            originalPath: "Media/Clip.bin",
+            size: MAX_DIFF_TEXT_BYTES + 4096,
+            timestampUtc: "20261213-100000"
+        };
+        files.set(largeItem.originalPath, toBuffer("orig-big"));
+        files.set(largeItem.conflictPath, toBuffer("copy-big"));
+        statSizes.set(largeItem.originalPath, MAX_DIFF_TEXT_BYTES + 1024);
+        statSizes.set(largeItem.conflictPath, MAX_DIFF_TEXT_BYTES + 4096);
+        mtimes.set(largeItem.originalPath, 3000);
+        mtimes.set(largeItem.conflictPath, 3000);
+        readBinaryMock.mockClear();
+        writeBinaryMock.mockClear();
+        trashLocalMock.mockClear();
+        const lazyToctouPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(largeItem);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(4);
+        });
+        mtimes.set(largeItem.conflictPath, 9999);
+        MockSetting.instances[3]?.buttons[1]?.buttonEl.click();
+        await expect(lazyToctouPromise).resolves.toBe(false);
+        expect(readBinaryMock).not.toHaveBeenCalled();
+        expect(writeBinaryMock).not.toHaveBeenCalled();
+        expect(trashLocalMock).not.toHaveBeenCalled();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Conflict copy changed while modal was open; conflict resolution aborted."
+        );
+
+        // 5. Post-write conflict change before trash keeps the modified conflict copy and warns/notifies
+        files.set(item.originalPath, toBuffer("orig v1"));
+        files.set(item.conflictPath, toBuffer("conflict v1"));
+        statSizes.delete(item.originalPath);
+        statSizes.delete(item.conflictPath);
+        mtimes.set(item.originalPath, 2000);
+        mtimes.set(item.conflictPath, 2000);
+        trashLocalMock.mockClear();
+        writeBinaryMock.mockImplementationOnce(
+            async (path: string, data: ArrayBuffer): Promise<void> => {
+                files.set(path, data);
+                mtimes.set(item.conflictPath, 8888);
+            }
+        );
+        const postWriteChangePromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(5);
+        });
+        MockSetting.instances[4]?.buttons[1]?.buttonEl.click();
+        await expect(postWriteChangePromise).resolves.toBe(false);
+        expect(trashLocalMock).not.toHaveBeenCalled();
+        expect(files.has(item.conflictPath)).toBe(true);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Updated original file, but kept the conflict copy because it changed."
+        );
+
+        // 6. trashResolvedConflictCopy skips redundant adapter.exists() when adapter.stat() is available
+        files.set(item.originalPath, toBuffer("orig v1"));
+        files.set(item.conflictPath, toBuffer("conflict v1"));
+        mtimes.set(item.originalPath, 2000);
+        mtimes.set(item.conflictPath, 2000);
+        existsMock.mockClear();
+        trashLocalMock.mockClear();
+        const noExistsPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(6);
+        });
+        MockSetting.instances[5]?.buttons[0]?.buttonEl.click();
+        await expect(noExistsPromise).resolves.toBe(true);
+        expect(existsMock).not.toHaveBeenCalled();
+        expect(trashLocalMock).toHaveBeenCalledWith(item.conflictPath);
+
+        // 7. Eager keep_remote aborts before writeBinary if conflict copy vanishes while modal is open
+        files.set(item.originalPath, toBuffer("orig v1"));
+        files.set(item.conflictPath, toBuffer("conflict v1"));
+        writeBinaryMock.mockClear();
+        trashLocalMock.mockClear();
+        const vanishedEagerPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(7);
+        });
+        files.delete(item.conflictPath);
+        MockSetting.instances[6]?.buttons[1]?.buttonEl.click();
+        await expect(vanishedEagerPromise).resolves.toBe(false);
+        expect(writeBinaryMock).not.toHaveBeenCalled();
+        expect(trashLocalMock).not.toHaveBeenCalled();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Conflict copy no longer exists."
+        );
+
+        // 8. trashResolvedConflictCopy falls back to adapter.exists() when adapter.stat() is absent at trash time
+        files.set(item.originalPath, toBuffer("orig v1"));
+        files.set(item.conflictPath, toBuffer("conflict v1"));
+        existsMock.mockClear();
+        trashLocalMock.mockClear();
+        const noStatTrashPromise: Promise<boolean> =
+            plugin.resolveActiveConflict(item);
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(8);
+        });
+        (app.vault.adapter as { stat?: unknown }).stat = undefined;
+        MockSetting.instances[7]?.buttons[0]?.buttonEl.click();
+        await expect(noStatTrashPromise).resolves.toBe(true);
+        expect(existsMock).toHaveBeenCalledWith(item.conflictPath);
+        expect(trashLocalMock).toHaveBeenCalledWith(item.conflictPath);
+        (app.vault.adapter as { stat?: unknown }).stat = statMock;
+        expect(warnSpy).toHaveBeenCalled();
+    });
+
+    it("enforces Wave 3A lifecycle guards (clearSyncHistory post-unload, saveSettings races/finally, credentials pre-validation, migration empty slots, re-entrant onload, and recordRunWithoutSnapshot)", async () => {
+        vi.useFakeTimers();
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        vi.spyOn(log, "warn").mockImplementation((): void => undefined);
+
+        // 1. clearSyncHistory() after onunload() returns immediately without calling store.clear()
+        const clearSpy = vi
+            .spyOn(SyncHistoryStore.prototype, "clear")
+            .mockResolvedValue(undefined);
+        plugin.onunload();
+        await plugin.clearSyncHistory();
+        expect(clearSpy).not.toHaveBeenCalled();
+
+        // 2. saveSettings() after onunload() returns immediately without calling saveData()
+        const saveDataSpy = vi
+            .spyOn(plugin, "saveData")
+            .mockResolvedValue(undefined);
+        plugin.settings = createConfiguredSettings({ syncInterval: 5 });
+        await plugin.saveSettings();
+        expect(saveDataSpy).not.toHaveBeenCalled();
+
+        // Reload cleanly
+        vi.spyOn(plugin, "loadData").mockResolvedValue(
+            createConfiguredSettings({ syncInterval: 0 })
+        );
+        await plugin.onload();
+
+        // 3. Queued saveSettings() bails out before saveData() on unload/reload, and failed saveSettings() still reconciles timers in finally
+        const setIntervalSpy = vi.spyOn(window, "setInterval");
+        let resolveFirstSave!: () => void;
+        saveDataSpy.mockReset();
+        saveDataSpy
+            .mockImplementationOnce(
+                (): Promise<void> =>
+                    new Promise<void>((resolve) => {
+                        resolveFirstSave = resolve;
+                    })
+            )
+            .mockResolvedValue(undefined);
+
+        plugin.settings.syncInterval = 15;
+        const firstSave: Promise<void> = plugin.saveSettings();
+        plugin.settings.syncInterval = 30;
+        const queuedSave: Promise<void> = plugin.saveSettings();
+        await Promise.resolve();
+        plugin.onunload();
+        await plugin.onload();
+        setIntervalSpy.mockClear();
+        resolveFirstSave();
+        await Promise.all([firstSave, queuedSave]);
+        // Second queued save must NOT have called saveData(), and stale saves must NOT configure Session 2 interval
+        expect(saveDataSpy).toHaveBeenCalledTimes(1);
+        expect(setIntervalSpy).not.toHaveBeenCalled();
+
+        // Failed saveSettings() still reconciles timers in finally while rejecting
+        saveDataSpy.mockRejectedValueOnce(new Error("ENOSPC"));
+        plugin.settings.syncInterval = 10;
+        await expect(plugin.saveSettings()).rejects.toThrow("ENOSPC");
+        expect(setIntervalSpy).toHaveBeenCalledWith(
+            expect.any(Function),
+            10 * 60 * 1000
+        );
+
+        // 4. resolveActiveCredentials validates url/username BEFORE calling secretStorage.getSecret()
+        const getSecretSpy = vi.spyOn(secretStorage, "getSecret");
+        for (const badSettings of [
+            createConfiguredSettings({ url: "ftp://invalid.example.com" }),
+            createConfiguredSettings({ url: "https://cloud.example.com?q=1" }),
+            createConfiguredSettings({ username: "alice:bad" }),
+            createConfiguredSettings({ username: "alice." }),
+            createConfiguredSettings({
+                url: 123 as unknown as string
+            }),
+            createConfiguredSettings({
+                username: null as unknown as string
+            })
+        ]) {
+            getSecretSpy.mockClear();
+            plugin.settings = badSettings;
+            expect(plugin.isConfigured()).toBe(false);
+            expect(getSecretSpy).not.toHaveBeenCalled();
+        }
+        getSecretSpy.mockRestore();
+
+        // 5. resolveMigrationSecretId treats unlisted undefined or whitespace-only slots as available
+        const { plugin: migPlugin, secretStorage: migSecrets } =
+            createTestPlugin();
+        vi.spyOn(migPlugin, "saveData").mockResolvedValue(undefined);
+        vi.spyOn(migSecrets, "listSecrets").mockReturnValue([]);
+        const origGetSecret = migSecrets.getSecret.bind(migSecrets);
+        vi.spyOn(migSecrets, "getSecret").mockImplementation((id: string) => {
+            const val: string | null = origGetSecret(id);
+            return val === null ? ("   " as string) : val;
+        });
+        vi.spyOn(migPlugin, "loadData").mockResolvedValueOnce({
+            appPassword: "migrated-pw",
+            url: "https://cloud.example.com",
+            username: "alice"
+        });
+        await migPlugin.loadSettings();
+        expect(migPlugin.settings.appPasswordSecret).toBe(
+            DEFAULT_APP_PASSWORD_SECRET_ID
+        );
+
+        const { plugin: undefMigPlugin, secretStorage: undefMigSecrets } =
+            createTestPlugin();
+        vi.spyOn(undefMigPlugin, "saveData").mockResolvedValue(undefined);
+        vi.spyOn(undefMigSecrets, "listSecrets").mockReturnValue([]);
+        const origUndefGetSecret =
+            undefMigSecrets.getSecret.bind(undefMigSecrets);
+        vi.spyOn(undefMigSecrets, "getSecret").mockImplementation(
+            (id: string) => {
+                const val: string | null = origUndefGetSecret(id);
+                return val === null
+                    ? (undefined as unknown as string | null)
+                    : val;
+            }
+        );
+        vi.spyOn(undefMigPlugin, "loadData").mockResolvedValueOnce({
+            appPassword: "migrated-undef-pw",
+            url: "https://cloud.example.com",
+            username: "alice"
+        });
+        await undefMigPlugin.loadSettings();
+        expect(undefMigPlugin.settings.appPasswordSecret).toBe(
+            DEFAULT_APP_PASSWORD_SECRET_ID
+        );
+
+        // 6. Re-entrant onload() without prior onunload() aborts active sync, active testConnection, active conflict modal, and clears existing interval
+        plugin.settings = createConfiguredSettings({ syncInterval: 5 });
+        saveDataSpy.mockResolvedValue(undefined);
+        await plugin.saveSettings();
+        const clearIntervalSpy = vi.spyOn(window, "clearInterval");
+
+        const syncSignals: Array<AbortSignal | undefined> = [];
+        let resolveStaleSync!: (res: SyncResult) => void;
+        vi.spyOn(SyncEngine.prototype, "runSync").mockImplementationOnce(
+            (signal?: AbortSignal): Promise<SyncResult> => {
+                syncSignals.push(signal);
+                return new Promise<SyncResult>((resolve) => {
+                    resolveStaleSync = resolve;
+                });
+            }
+        );
+        const probeSignals: Array<AbortSignal | undefined> = [];
+        let resolveStaleProbe!: (res: ConnectionCheckResult) => void;
+        vi.spyOn(WebDavClient.prototype, "probeConnection").mockImplementationOnce(
+            (signal?: AbortSignal): Promise<ConnectionCheckResult> => {
+                probeSignals.push(signal);
+                return new Promise<ConnectionCheckResult>((resolve) => {
+                    resolveStaleProbe = resolve;
+                });
+            }
+        );
+
+        const activeSync: Promise<SyncResult | null> =
+            plugin.triggerSync("manual");
+        const activeProbe: Promise<boolean> = plugin.testConnection();
+        expect(syncSignals[0]?.aborted).toBe(false);
+        expect(probeSignals[0]?.aborted).toBe(false);
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+            createConfiguredSettings({ syncInterval: 0 })
+        );
+        await plugin.onload();
+        expect(syncSignals[0]?.aborted).toBe(true);
+        expect(probeSignals[0]?.aborted).toBe(true);
+        expect(clearIntervalSpy).toHaveBeenCalled();
+
+        resolveStaleSync({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        resolveStaleProbe({ baseDirExists: true, ok: true });
+        await expect(activeSync).resolves.toBeNull();
+        await expect(activeProbe).resolves.toBe(false);
+
+        // Re-entrant onload() also aborts an open active conflict modal
+        const encoder: TextEncoder = new TextEncoder();
+        Object.assign(app.vault.adapter, {
+            readBinary: vi
+                .fn()
+                .mockResolvedValue(encoder.encode("content").buffer),
+            stat: vi.fn().mockResolvedValue({
+                ctime: 1000,
+                mtime: 2000,
+                size: 7,
+                type: "file"
+            })
+        });
+        MockModal.instances.length = 0;
+        const conflictPromise: Promise<boolean> = plugin.resolveActiveConflict({
+            conflictPath: "Notes/Reenter.conflict-20261213-100000.md",
+            mtime: 2000,
+            originalPath: "Notes/Reenter.md",
+            size: 7,
+            timestampUtc: "20261213-100000"
+        });
+        await vi.waitFor(() => {
+            expect(MockModal.instances.length).toBe(1);
+        });
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+            createConfiguredSettings()
+        );
+        await plugin.onload();
+        await expect(conflictPromise).resolves.toBe(false);
+        expect(MockModal.instances[0]?.isOpen).toBe(false);
+
+        // 7. triggerSync() calls SyncHistoryStore.recordRunWithoutSnapshot() instead of recordRun()
+        const recordRunSpy = vi.spyOn(SyncHistoryStore.prototype, "recordRun");
+        const recordWithoutSnapshotSpy = vi
+            .spyOn(SyncHistoryStore.prototype, "recordRunWithoutSnapshot")
+            .mockResolvedValue(undefined);
+        vi.spyOn(SyncEngine.prototype, "runSync").mockResolvedValueOnce({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        await plugin.triggerSync("manual");
+        expect(recordWithoutSnapshotSpy).toHaveBeenCalledTimes(1);
+        expect(recordRunSpy).not.toHaveBeenCalled();
+
+        plugin.onunload();
     });
 });

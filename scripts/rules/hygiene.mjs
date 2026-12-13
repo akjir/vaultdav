@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { toPosixPath } from "./utils.mjs";
 
+const CRLF_BUFFER = Buffer.from("\r\n");
 const GENERATED_FILES = new Set([
     "main.js",
     "main.js.map",
@@ -52,11 +53,14 @@ export function checkFileHygiene(rootDir, files, errors) {
         if (raw.length === 0) {
             continue;
         }
-        if (raw.includes(Buffer.from("\r\n"))) {
-            errors.push(`${relativePath}: contains CRLF line endings`);
+        if (raw.includes(0x0d)) {
+            const label = raw.includes(CRLF_BUFFER) ? "CRLF" : "CR";
+            errors.push(`${relativePath}: contains ${label} line endings`);
         }
         if (raw[raw.length - 1] !== 0x0a) {
             errors.push(`${relativePath}: missing trailing EOF newline`);
+        } else if (raw.length >= 2 && raw[raw.length - 2] === 0x0a) {
+            errors.push(`${relativePath}: multiple trailing EOF newlines`);
         }
         const lines = raw.toString("utf8").split("\n");
         for (let i = 0; i < lines.length; i += 1) {

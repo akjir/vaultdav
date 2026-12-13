@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Prevent weak ETag delete failures, unsafe HTTP 502 retries during chunk assembly or remote moves, synchronous cancellation stalls, and concurrent file-versus-chunk transfer overloads.
+- Protect interactive and active conflict resolution against concurrent edits to original files or conflict copies, and avoid overwriting existing custom-ignored conflict copies during synchronization.
+- Fix real-time event coalescing, custom ignore rebuilds, backward clock-step suppression, case-only and degraded directory renames, and local case-mismatched or decomposed Unicode path handling.
+- Harden plugin unload/reload guards, atomic history and state persistence, credential and URL redaction, and vault synchronization memory efficiency on large vaults.
+- Preserve search input focus, caret selection, pagination button focus, scroll positions, live conflict updates across view reopen, accurate failed or omitted event notices, and accessible list semantics in the sync log and dialogs.
 - Improve multi-window compatibility and layout rendering performance in the conflict dialog and sync log.
 
 ## [1.6.0] - 2026-12-13

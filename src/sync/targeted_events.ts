@@ -18,10 +18,10 @@ import { util } from "../utilities";
 import type { WebDavClient } from "../webdav/client";
 import {
     addProtectedAndTaintedAncestors,
-    addSafeNonNegativeInt,
     addTaintedDirectoryChain,
     appendBoundedWarning,
     buildLocalFileItemFromStat,
+    deleteRemoteFileItem,
     exceedsMaxFileSize,
     isLocalModified,
     isMetadataEqual,
@@ -32,33 +32,42 @@ import {
     recordConflictOutcome,
     recordOversizedFileWarning,
     resolveRemotePathCasing,
-    statLocalPathSafe
+    statLocalPathSafe,
+    type SyncTransferExecutors
 } from "./engine_helpers";
 import type { SyncStateStore } from "./state";
+import { addSafeNonNegativeInt } from "./storage";
 import type { MovedDirPrefix } from "./targeted_order";
 
 export interface FallbackDirDeleteEntry {
     afterPrefixIndex: number;
+    fsPath?: string;
     path: string;
 }
 
 export interface TargetedSyncContext {
     allowMassDeletion: boolean;
     batchPaths: Set<string>;
+    conflictExistingPaths: Set<string> | null;
+    conflictExistingPathsLower: Set<string> | null;
     customMatchers: ReadonlyArray<CompiledIgnoreRule>;
     ensuredRemoteDirPromisesLower: Map<string, Promise<void>>;
     fallbackCaseOnlyDeleteDirs: FallbackDirDeleteEntry[];
     fallbackDeleteDirs: FallbackDirDeleteEntry[];
+    listedConflictParentsLower: Map<string, Promise<void>>;
     maxFileSizeBytes: number;
     movedDirPrefixes: MovedDirPrefix[];
     now: number;
     oversizedTracker: SkippedPathWarningTracker;
+    phase1DirRenameCount: number;
     plannedFileDeletePathsLower: Set<string>;
     protectedDeleteDirsLower: Set<string>;
     remoteDirCasingByLower: Map<string, string>;
     result: SyncResult;
     runtime: TargetedSyncRuntime;
     signal?: AbortSignal;
+    staleCaseOnlyRemoteDirCasingByLower: Map<string, string>;
+    stateChildrenByParentLower: Map<string, Map<string, string>> | null;
     taintedDirsLower: Set<string>;
     totalFiles: number;
     totalTrackedFiles: number;
@@ -66,50 +75,38 @@ export interface TargetedSyncContext {
     warnedOversizedPathsLower: Set<string>;
 }
 
-export interface TargetedSyncRuntime {
+export interface TargetedSyncRuntime extends SyncTransferExecutors {
     readonly client: WebDavClient;
     readonly configDirLower: string;
-    readonly executeConflict: (
-        action: SyncAction,
-        localMap: ReadonlyMap<string, LocalItem>,
-        remoteMap: ReadonlyMap<string, RemoteItem>,
-        existingPaths: Set<string>,
-        now: number,
-        fileIndex?: number,
-        totalFiles?: number,
-        remoteDirCasingByLower?: ReadonlyMap<string, string>,
-        localDirFsPathByLower?: ReadonlyMap<string, string>,
-        existingLowerPaths?: Set<string>,
-        signal?: AbortSignal,
-        customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
-        reservedConflictPaths?: Set<string>,
-        onWarning?: (warning: SyncLogEvent) => void
-    ) => Promise<ConflictOutcome | null>;
-    readonly executeDownload: (
-        path: string,
-        remoteMap: ReadonlyMap<string, RemoteItem>,
-        now: number,
-        fileIndex?: number,
-        totalFiles?: number,
-        localMap?: ReadonlyMap<string, LocalItem>,
-        localDirFsPathByLower?: ReadonlyMap<string, string>,
-        signal?: AbortSignal,
-        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
-    ) => Promise<number>;
-    readonly executeUpload: (
-        path: string,
-        localMap: ReadonlyMap<string, LocalItem>,
-        now: number,
-        fileIndex?: number,
-        totalFiles?: number,
-        remoteMap?: ReadonlyMap<string, RemoteItem>,
-        remoteDirCasingByLower?: ReadonlyMap<string, string>,
-        signal?: AbortSignal,
-        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
-    ) => Promise<number>;
     readonly settings: VaultDavSettings;
     readonly stateStore: SyncStateStore;
     readonly vault: Vault;
+}
+
+export function addPathToStateChildrenIndex(
+    index: Map<string, Map<string, string>>,
+    path: string
+): void {
+    let child: string = path;
+    while (child !== "") {
+        const parent: string = util.getParentPathNormalized(child);
+        if (parent === "") {
+            break;
+        }
+        const parentLower: string = parent.toLowerCase();
+        const childLower: string = child.toLowerCase();
+        let bucket: Map<string, string> | undefined = index.get(parentLower);
+        if (bucket === undefined) {
+            bucket = new Map<string, string>();
+            index.set(parentLower, bucket);
+        }
+        const alreadyLinked: boolean = bucket.has(childLower);
+        bucket.set(childLower, child);
+        if (alreadyLinked) {
+            break;
+        }
+        child = parent;
+    }
 }
 
 export async function ensureRemoteAncestors(
@@ -132,6 +129,7 @@ export async function ensureRemoteAncestors(
             ctx.ensuredRemoteDirPromisesLower.get(lowerAncestor);
         if (existingPromise !== undefined) {
             await existingPromise;
+            util.throwIfAborted(ctx.signal);
             continue;
         }
         const ensureTask: Promise<void> = (async (): Promise<void> => {
@@ -144,36 +142,24 @@ export async function ensureRemoteAncestors(
                 remoteAncestorPath,
                 ctx.signal
             );
+            util.throwIfAborted(ctx.signal);
             addTaintedDirectoryChain(ctx.taintedDirsLower, ancestor, true);
             ctx.remoteDirCasingByLower.set(lowerAncestor, remoteAncestorPath);
-            ctx.runtime.stateStore.upsertRecord({
-                etag: "",
-                isDirectory: true,
-                lastSyncTime: ctx.now,
-                localMtime: util.toSecondPrecision(ctx.now),
-                path: ancestor,
-                remoteMtime: util.toSecondPrecision(ctx.now),
-                size: 0
-            });
-            ctx.result.summary.dirsCreatedRemote += 1;
-            ctx.result.events.push({
-                isDirectory: true,
-                kind: "create_remote_dir",
-                path: ancestor
-            });
+            upsertTargetedDirRecord(ctx, ancestor, ctx.now);
+            recordTargetedDirEvent(ctx, "create_remote_dir", ancestor);
         })();
         ctx.ensuredRemoteDirPromisesLower.set(lowerAncestor, ensureTask);
         try {
             await ensureTask;
-        } catch (err: unknown) {
+        } finally {
             if (
                 ctx.ensuredRemoteDirPromisesLower.get(lowerAncestor) ===
                 ensureTask
             ) {
                 ctx.ensuredRemoteDirPromisesLower.delete(lowerAncestor);
             }
-            throw err;
         }
+        util.throwIfAborted(ctx.signal);
     }
 }
 
@@ -182,16 +168,7 @@ export async function executeTargetedCaseOnlyDirDelete(
     ctx: TargetedSyncContext
 ): Promise<void> {
     util.throwIfAborted(ctx.signal);
-    if (isResultAborted(ctx.result)) {
-        return;
-    }
-    if (
-        util.isExcludedNormalizedPath(
-            remoteDirPath,
-            ctx.runtime.configDirLower,
-            ctx.customMatchers
-        )
-    ) {
+    if (shouldSkipTargetedPath(remoteDirPath, ctx)) {
         return;
     }
     if (ctx.protectedDeleteDirsLower.has(remoteDirPath.toLowerCase())) {
@@ -199,12 +176,7 @@ export async function executeTargetedCaseOnlyDirDelete(
         return;
     }
     await ctx.runtime.client.deleteItem(remoteDirPath, true, ctx.signal);
-    ctx.result.summary.deletedRemoteDirs += 1;
-    ctx.result.events.push({
-        isDirectory: true,
-        kind: "delete_remote",
-        path: remoteDirPath
-    });
+    recordTargetedDirEvent(ctx, "delete_remote", remoteDirPath);
     addTaintedDirectoryChain(ctx.taintedDirsLower, remoteDirPath, true);
 }
 
@@ -215,16 +187,7 @@ export async function executeTargetedCreateOrModify(
     fsPath?: string
 ): Promise<boolean> {
     util.throwIfAborted(ctx.signal);
-    if (isResultAborted(ctx.result)) {
-        return false;
-    }
-    if (
-        util.isExcludedNormalizedPath(
-            normalizedPath,
-            ctx.runtime.configDirLower,
-            ctx.customMatchers
-        )
-    ) {
+    if (shouldSkipTargetedPath(normalizedPath, ctx)) {
         return false;
     }
     const { effectiveFsPath, stat: localStat } = await statWithFsPathFallback(
@@ -259,28 +222,18 @@ export async function executeTargetedCreateOrModify(
         ctx.runtime.stateStore.getRecord(normalizedPath);
 
     if (remoteItem !== null && remoteItem.isDirectory !== isDir) {
-        if (
-            appendBoundedWarning(
-                ctx.typeConflictTracker,
-                ctx.result.events,
-                isDir,
-                `Skipping path with file/directory type conflict: ${normalizedPath}`,
-                normalizedPath
-            )
-        ) {
-            ctx.result.summary.warnings += 1;
-        }
-        addProtectedAndTaintedAncestors(
+        recordTargetedTypeConflict(
             normalizedPath,
-            ctx.protectedDeleteDirsLower,
-            ctx.taintedDirsLower
+            isDir,
+            `Skipping path with file/directory type conflict: ${normalizedPath}`,
+            ctx
         );
-        addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, isDir);
         return false;
     }
 
     if (isDir) {
         await ensureRemoteAncestors(normalizedPath, ctx);
+        util.throwIfAborted(ctx.signal);
         if (isResultAborted(ctx.result)) {
             return false;
         }
@@ -295,12 +248,7 @@ export async function executeTargetedCreateOrModify(
                 normalizedPath.toLowerCase(),
                 remoteDirPath
             );
-            ctx.result.summary.dirsCreatedRemote += 1;
-            ctx.result.events.push({
-                isDirectory: true,
-                kind: "create_remote_dir",
-                path: normalizedPath
-            });
+            recordTargetedDirEvent(ctx, "create_remote_dir", normalizedPath);
         } else {
             const normRemoteDir: string =
                 util.normalizeVaultPath(remoteItem.path) || normalizedPath;
@@ -309,15 +257,7 @@ export async function executeTargetedCreateOrModify(
                 normRemoteDir
             );
         }
-        ctx.runtime.stateStore.upsertRecord({
-            etag: "",
-            isDirectory: true,
-            lastSyncTime: ctx.now,
-            localMtime: util.toSecondPrecision(ctx.now),
-            path: normalizedPath,
-            remoteMtime: util.toSecondPrecision(remoteItem?.mtime ?? ctx.now),
-            size: 0
-        });
+        upsertTargetedDirRecord(ctx, normalizedPath, remoteItem?.mtime ?? ctx.now);
         addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, true);
         return true;
     }
@@ -365,16 +305,7 @@ export async function executeTargetedDelete(
     fsPath?: string
 ): Promise<void> {
     util.throwIfAborted(ctx.signal);
-    if (isResultAborted(ctx.result)) {
-        return;
-    }
-    if (
-        util.isExcludedNormalizedPath(
-            normalizedPath,
-            ctx.runtime.configDirLower,
-            ctx.customMatchers
-        )
-    ) {
+    if (shouldSkipTargetedPath(normalizedPath, ctx)) {
         return;
     }
     let existsLocally: boolean =
@@ -407,10 +338,10 @@ export async function executeTargetedDelete(
         skipTargetedOversizedFile(normalizedPath, state.size, ctx);
         return;
     }
-    const remoteDeletePath: string = resolveRemotePathCasing(
+    const remoteDeletePath: string = resolveTargetedRemoteSourcePath(
         normalizedPath,
-        undefined,
-        ctx.remoteDirCasingByLower
+        isDirectory,
+        ctx
     );
     const remoteItem: RemoteItem | null = await ctx.runtime.client.statRemote(
         remoteDeletePath,
@@ -431,26 +362,11 @@ export async function executeTargetedDelete(
         return;
     }
     if (remoteItem.isDirectory !== isDirectory) {
-        if (
-            appendBoundedWarning(
-                ctx.typeConflictTracker,
-                ctx.result.events,
-                isDirectory,
-                `Skipping remote delete due to file/directory type conflict: ${normalizedPath}`,
-                normalizedPath
-            )
-        ) {
-            ctx.result.summary.warnings += 1;
-        }
-        addProtectedAndTaintedAncestors(
+        recordTargetedTypeConflict(
             normalizedPath,
-            ctx.protectedDeleteDirsLower,
-            ctx.taintedDirsLower
-        );
-        addTaintedDirectoryChain(
-            ctx.taintedDirsLower,
-            normalizedPath,
-            isDirectory
+            isDirectory,
+            `Skipping remote delete due to file/directory type conflict: ${normalizedPath}`,
+            ctx
         );
         return;
     }
@@ -459,12 +375,7 @@ export async function executeTargetedDelete(
             util.normalizeVaultPath(remoteItem.path) || remoteDeletePath;
         await ctx.runtime.client.deleteItem(targetRemoteDir, true, ctx.signal);
         ctx.runtime.stateStore.removeRecord(normalizedPath);
-        ctx.result.summary.deletedRemoteDirs += 1;
-        ctx.result.events.push({
-            isDirectory: true,
-            kind: "delete_remote",
-            path: normalizedPath
-        });
+        recordTargetedDirEvent(ctx, "delete_remote", normalizedPath);
         addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, true);
         return;
     }
@@ -500,14 +411,14 @@ export async function executeTargetedDelete(
     }
     const targetRemoteFile: string =
         util.normalizeVaultPath(remoteItem.path) || remoteDeletePath;
-    const expectedDeleteEtag: string = util.normalizeEtag(
-        remoteItem.etag || state.etag
-    );
-    await ctx.runtime.client.deleteItem(
+    const expectedDeleteEtag: string =
+        util.normalizeEtag(remoteItem.etag) || util.normalizeEtag(state.etag);
+    await deleteRemoteFileItem(
+        ctx.runtime.client,
         targetRemoteFile,
-        false,
         ctx.signal,
-        expectedDeleteEtag !== "" ? expectedDeleteEtag : undefined
+        expectedDeleteEtag,
+        remoteItem.isWeakEtag === true
     );
     ctx.runtime.stateStore.removeRecord(normalizedPath);
     ctx.result.deletedRemote += 1;
@@ -580,18 +491,30 @@ export function recordTargetedOversizedWarning(
     }
 }
 
-export function skipTargetedOversizedFile(
-    path: string,
-    size: number,
+export function resolveTargetedRemoteSourcePath(
+    normalizedPath: string,
+    isDirectory: boolean,
     ctx: TargetedSyncContext
-): void {
-    ctx.runtime.stateStore.removeRecord(path);
-    addProtectedAndTaintedAncestors(
-        path,
-        ctx.protectedDeleteDirsLower,
-        ctx.taintedDirsLower
-    );
-    recordTargetedOversizedWarning(path, size, ctx);
+): string {
+    if (ctx.staleCaseOnlyRemoteDirCasingByLower.size > 0) {
+        const levels: string[] = util.getNormalizedFolderLevels(normalizedPath, isDirectory);
+        for (let i: number = levels.length - 1; i >= 0; i -= 1) {
+            const level: string | undefined = levels[i];
+            if (level === undefined) {
+                continue;
+            }
+            const levelLower: string = level.toLowerCase();
+            const staleCasing: string | undefined =
+                ctx.staleCaseOnlyRemoteDirCasingByLower.get(levelLower);
+            if (staleCasing !== undefined) {
+                const normStale: string = util.normalizeVaultPath(staleCasing);
+                if (normStale !== "" && normStale.toLowerCase() === levelLower) {
+                    return `${normStale}${normalizedPath.slice(level.length)}`;
+                }
+            }
+        }
+    }
+    return resolveRemotePathCasing(normalizedPath, undefined, ctx.remoteDirCasingByLower);
 }
 
 export async function statWithFsPathFallback(
@@ -600,17 +523,10 @@ export async function statWithFsPathFallback(
     fsPath: string | undefined,
     signal?: AbortSignal
 ): Promise<{ effectiveFsPath: string | undefined; stat: Stat | null }> {
-    let localStat: Stat | null = await statLocalPathSafe(
-        vault.adapter,
-        normalizedPath
-    );
+    let localStat: Stat | null = await statLocalPathSafe(vault.adapter, normalizedPath);
     util.throwIfAborted(signal);
     let effectiveFsPath: string | undefined = undefined;
-    if (
-        localStat === null &&
-        fsPath !== undefined &&
-        fsPath !== normalizedPath
-    ) {
+    if (localStat === null && fsPath !== undefined && fsPath !== normalizedPath) {
         localStat = await statLocalPathSafe(vault.adapter, fsPath);
         util.throwIfAborted(signal);
         if (localStat !== null) {
@@ -620,6 +536,72 @@ export async function statWithFsPathFallback(
     return { effectiveFsPath, stat: localStat };
 }
 
+export function taintTargetedCancelPaths(
+    ctx: TargetedSyncContext,
+    primaryPath: string,
+    isDirectory: boolean,
+    effectiveOldPath?: string,
+    originalOldPath?: string
+): void {
+    addTaintedDirectoryChain(ctx.taintedDirsLower, primaryPath, isDirectory);
+    if (effectiveOldPath !== undefined) {
+        addTaintedDirectoryChain(ctx.taintedDirsLower, effectiveOldPath, isDirectory);
+    }
+    if (originalOldPath !== undefined && originalOldPath !== effectiveOldPath) {
+        addTaintedDirectoryChain(ctx.taintedDirsLower, originalOldPath, isDirectory);
+    }
+}
+
+async function ensureConflictParentListed(
+    parentDir: string,
+    existingPaths: Set<string>,
+    existingPathsLower: Set<string>,
+    ctx: TargetedSyncContext
+): Promise<void> {
+    if (typeof ctx.runtime.vault.adapter.list !== "function") {
+        return;
+    }
+    const parentDirLower: string = parentDir.toLowerCase();
+    let listTask: Promise<void> | undefined =
+        ctx.listedConflictParentsLower.get(parentDirLower);
+    const isOwner: boolean = listTask === undefined;
+    if (listTask === undefined) {
+        listTask = (async (): Promise<void> => {
+            util.throwIfAborted(ctx.signal);
+            const listed: ListedFiles =
+                await ctx.runtime.vault.adapter.list(parentDir);
+            util.throwIfAborted(ctx.signal);
+            for (const entry of [...listed.files, ...listed.folders]) {
+                const normSibling: string = util.normalizeVaultPath(entry);
+                if (normSibling !== "") {
+                    existingPaths.add(normSibling);
+                    existingPathsLower.add(normSibling.toLowerCase());
+                }
+            }
+        })();
+        ctx.listedConflictParentsLower.set(parentDirLower, listTask);
+    }
+    try {
+        await listTask;
+    } catch (listErr: unknown) {
+        if (ctx.listedConflictParentsLower.get(parentDirLower) === listTask) {
+            ctx.listedConflictParentsLower.delete(parentDirLower);
+        }
+        if (isSyncCancelledError(listErr) || isSignalAborted(ctx.signal)) {
+            throw isSyncCancelledError(listErr)
+                ? listErr
+                : new SyncCancelledError();
+        }
+        if (isOwner) {
+            log.warn(
+                `Failed to list sibling paths in ${parentDir || "/"}:`,
+                listErr
+            );
+        }
+    }
+    util.throwIfAborted(ctx.signal);
+}
+
 async function executeTargetedConflict(
     normalizedPath: string,
     localMap: ReadonlyMap<string, LocalItem>,
@@ -627,49 +609,31 @@ async function executeTargetedConflict(
     fileIndex: number,
     ctx: TargetedSyncContext
 ): Promise<void> {
-    const existingPaths: Set<string> = new Set<string>(ctx.batchPaths);
-    ctx.runtime.stateStore.forEachRecord(
-        (_record: Readonly<SyncStateRecord>, key: string): void => {
-            existingPaths.add(key);
+    if (
+        ctx.conflictExistingPaths === null ||
+        ctx.conflictExistingPathsLower === null
+    ) {
+        const existingPaths: Set<string> = new Set<string>(ctx.batchPaths);
+        ctx.runtime.stateStore.forEachRecord(
+            (_record: Readonly<SyncStateRecord>, key: string): void => {
+                existingPaths.add(key);
+            }
+        );
+        const existingPathsLower: Set<string> = new Set<string>();
+        for (const existingPath of existingPaths) {
+            existingPathsLower.add(existingPath.toLowerCase());
         }
+        ctx.conflictExistingPaths = existingPaths;
+        ctx.conflictExistingPathsLower = existingPathsLower;
+    }
+    const existingPaths: Set<string> = ctx.conflictExistingPaths;
+    const existingPathsLower: Set<string> = ctx.conflictExistingPathsLower;
+    await ensureConflictParentListed(
+        util.getParentPathNormalized(normalizedPath),
+        existingPaths,
+        existingPathsLower,
+        ctx
     );
-    const parentDir: string = util.getParentPathNormalized(normalizedPath);
-    if (typeof ctx.runtime.vault.adapter.list === "function") {
-        try {
-            util.throwIfAborted(ctx.signal);
-            const listed: ListedFiles =
-                await ctx.runtime.vault.adapter.list(parentDir);
-            util.throwIfAborted(ctx.signal);
-            for (const siblingFile of listed.files) {
-                const normSibling: string =
-                    util.normalizeVaultPath(siblingFile);
-                if (normSibling !== "") {
-                    existingPaths.add(normSibling);
-                }
-            }
-            for (const siblingFolder of listed.folders) {
-                const normSibling: string =
-                    util.normalizeVaultPath(siblingFolder);
-                if (normSibling !== "") {
-                    existingPaths.add(normSibling);
-                }
-            }
-        } catch (listErr: unknown) {
-            if (isSyncCancelledError(listErr) || isSignalAborted(ctx.signal)) {
-                throw isSyncCancelledError(listErr)
-                    ? listErr
-                    : new SyncCancelledError();
-            }
-            log.warn(
-                `Failed to list sibling paths in ${parentDir || "/"}:`,
-                listErr
-            );
-        }
-    }
-    const existingPathsLower: Set<string> = new Set<string>();
-    for (const existingPath of existingPaths) {
-        existingPathsLower.add(existingPath.toLowerCase());
-    }
     const action: SyncAction = {
         depth: util.countNormalizedPathDepth(normalizedPath),
         isDirectory: false,
@@ -725,18 +689,7 @@ async function executeTargetedDownload(
         ctx.signal,
         ctx.customMatchers
     );
-    ctx.result.downloaded += 1;
-    ctx.result.summary.downloaded += 1;
-    ctx.result.summary.bytesDownloaded = addSafeNonNegativeInt(
-        ctx.result.summary.bytesDownloaded,
-        downloadedSize
-    );
-    ctx.result.events.push({
-        isDirectory: false,
-        kind: "download",
-        path: normalizedPath,
-        size: downloadedSize
-    });
+    recordTargetedFileTransfer(ctx, "download", normalizedPath, downloadedSize);
 }
 
 async function executeTargetedFileTransfer(
@@ -809,6 +762,7 @@ async function executeTargetedFileTransfer(
     }
 
     await ensureRemoteAncestors(normalizedPath, ctx);
+    util.throwIfAborted(ctx.signal);
     if (isResultAborted(ctx.result)) {
         return;
     }
@@ -823,17 +777,115 @@ async function executeTargetedFileTransfer(
         ctx.signal,
         ctx.customMatchers
     );
-    ctx.result.uploaded += 1;
-    ctx.result.summary.uploaded += 1;
-    ctx.result.summary.bytesUploaded = addSafeNonNegativeInt(
-        ctx.result.summary.bytesUploaded,
-        uploadedSize
-    );
-    ctx.result.events.push({
-        isDirectory: false,
-        kind: "upload",
-        path: normalizedPath,
-        size: uploadedSize
-    });
+    recordTargetedFileTransfer(ctx, "upload", normalizedPath, uploadedSize);
     addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, false);
+}
+
+function recordTargetedDirEvent(
+    ctx: TargetedSyncContext,
+    kind: "create_remote_dir" | "delete_remote",
+    path: string
+): void {
+    if (kind === "create_remote_dir") {
+        ctx.result.summary.dirsCreatedRemote += 1;
+    } else {
+        ctx.result.summary.deletedRemoteDirs += 1;
+    }
+    ctx.result.events.push({ isDirectory: true, kind, path });
+}
+
+function recordTargetedFileTransfer(
+    ctx: TargetedSyncContext,
+    kind: "download" | "upload",
+    path: string,
+    size: number
+): void {
+    if (kind === "download") {
+        ctx.result.downloaded += 1;
+        ctx.result.summary.downloaded += 1;
+        ctx.result.summary.bytesDownloaded = addSafeNonNegativeInt(
+            ctx.result.summary.bytesDownloaded,
+            size
+        );
+    } else {
+        ctx.result.uploaded += 1;
+        ctx.result.summary.uploaded += 1;
+        ctx.result.summary.bytesUploaded = addSafeNonNegativeInt(
+            ctx.result.summary.bytesUploaded,
+            size
+        );
+    }
+    ctx.result.events.push({ isDirectory: false, kind, path, size });
+}
+
+function recordTargetedTypeConflict(
+    normalizedPath: string,
+    isDirectory: boolean,
+    message: string,
+    ctx: TargetedSyncContext
+): void {
+    if (
+        appendBoundedWarning(
+            ctx.typeConflictTracker,
+            ctx.result.events,
+            isDirectory,
+            message,
+            normalizedPath
+        )
+    ) {
+        ctx.result.summary.warnings += 1;
+    }
+    addProtectedAndTaintedAncestors(
+        normalizedPath,
+        ctx.protectedDeleteDirsLower,
+        ctx.taintedDirsLower
+    );
+    addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, isDirectory);
+}
+
+function shouldSkipTargetedPath(
+    normalizedPath: string,
+    ctx: TargetedSyncContext
+): boolean {
+    return (
+        isResultAborted(ctx.result) ||
+        util.isExcludedNormalizedPath(
+            normalizedPath,
+            ctx.runtime.configDirLower,
+            ctx.customMatchers
+        )
+    );
+}
+
+function skipTargetedOversizedFile(
+    path: string,
+    size: number,
+    ctx: TargetedSyncContext
+): void {
+    ctx.runtime.stateStore.removeRecord(path);
+    addProtectedAndTaintedAncestors(
+        path,
+        ctx.protectedDeleteDirsLower,
+        ctx.taintedDirsLower
+    );
+    recordTargetedOversizedWarning(path, size, ctx);
+}
+
+function upsertTargetedDirRecord(
+    ctx: TargetedSyncContext,
+    path: string,
+    remoteMtime: number
+): void {
+    ctx.runtime.stateStore.upsertRecord({
+        etag: "",
+        isDirectory: true,
+        lastSyncTime: ctx.now,
+        localMtime: util.toSecondPrecision(ctx.now),
+        path,
+        remoteMtime: util.toSecondPrecision(remoteMtime),
+        size: 0
+    });
+    if (ctx.stateChildrenByParentLower !== null) {
+        addPathToStateChildrenIndex(ctx.stateChildrenByParentLower, path);
+    }
 }

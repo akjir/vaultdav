@@ -9,22 +9,24 @@ import {
     type MassDeletionSummary,
     type ProgressReporter,
     type RemoteItem,
+    SyncCancelledError,
     type SyncResult,
     type VaultDavSettings
 } from "../types";
 import { util } from "../utilities";
 import type { WebDavClient } from "../webdav/client";
+import { MAX_CHUNKED_FILE_SIZE_BYTES } from "../webdav/transfers";
 import {
     assertWithinMaxFileSize,
     getChunkingThresholdBytes,
     isSignalAborted,
-    MAX_CHUNKED_FILE_SIZE_BYTES,
     PARALLEL_DOWNLOAD_THRESHOLD_BYTES,
     resolveLocalFsPath,
     resolveLocalWritePath,
     resolveMaxFileSizeBytes,
     resolveRemotePathCasing,
-    statLocalPathSafe
+    statLocalPathSafe,
+    TRANSFER_CONCURRENCY
 } from "./engine_helpers";
 import {
     type LocalFsContext,
@@ -43,6 +45,125 @@ export interface TransferContext extends LocalFsContext {
     readonly progressReporter: ProgressReporter | null;
     readonly settings: VaultDavSettings;
     readonly stateStore: SyncStateStore;
+    readonly transferGate?: TransferConcurrencyGate;
+}
+
+interface GateWaiter {
+    readonly permits: number;
+    readonly reject: (err: Error) => void;
+    readonly resolve: () => void;
+    settled: boolean;
+}
+
+export class TransferConcurrencyGate {
+    private availablePermits: number;
+    private readonly maxPermits: number;
+    private readonly waiters: GateWaiter[] = [];
+
+    public constructor(maxPermits: number) {
+        const safeMax: number =
+            Number.isFinite(maxPermits) && maxPermits >= 1
+                ? Math.floor(maxPermits)
+                : 1;
+        this.maxPermits = safeMax;
+        this.availablePermits = safeMax;
+    }
+
+    private acquire(
+        requestedPermits: number,
+        signal?: AbortSignal
+    ): Promise<number> {
+        util.throwIfAborted(signal);
+        const permits: number = Math.min(
+            this.maxPermits,
+            Math.max(1, Math.floor(requestedPermits))
+        );
+        if (this.waiters.length === 0 && this.availablePermits >= permits) {
+            this.availablePermits -= permits;
+            return Promise.resolve(permits);
+        }
+        return new Promise<number>(
+            (
+                resolve: (value: number) => void,
+                reject: (reason?: unknown) => void
+            ): void => {
+                const waiter: GateWaiter = {
+                    permits,
+                    reject: (err: Error): void => {
+                        reject(err);
+                    },
+                    resolve: (): void => {
+                        signal?.removeEventListener("abort", onAbort);
+                        resolve(permits);
+                    },
+                    settled: false
+                };
+                const onAbort = (): void => {
+                    if (waiter.settled) {
+                        return;
+                    }
+                    waiter.settled = true;
+                    const idx: number = this.waiters.indexOf(waiter);
+                    if (idx !== -1) {
+                        this.waiters.splice(idx, 1);
+                    }
+                    this.drain();
+                    reject(new SyncCancelledError());
+                };
+                if (signal !== undefined) {
+                    if (signal.aborted) {
+                        waiter.settled = true;
+                        reject(new SyncCancelledError());
+                        return;
+                    }
+                    signal.addEventListener("abort", onAbort, { once: true });
+                }
+                this.waiters.push(waiter);
+            }
+        );
+    }
+
+    private drain(): void {
+        while (this.waiters.length > 0) {
+            const head: GateWaiter | undefined = this.waiters[0];
+            if (head === undefined) {
+                break;
+            }
+            if (head.settled) {
+                this.waiters.shift();
+                continue;
+            }
+            if (this.availablePermits < head.permits) {
+                break;
+            }
+            this.waiters.shift();
+            head.settled = true;
+            this.availablePermits -= head.permits;
+            head.resolve();
+        }
+    }
+
+    private release(permits: number): void {
+        this.availablePermits = Math.min(
+            this.maxPermits,
+            this.availablePermits + permits
+        );
+        this.drain();
+    }
+
+    public async run<T>(
+        permits: number,
+        task: () => Promise<T>,
+        signal?: AbortSignal
+    ): Promise<T> {
+        const acquired: number = await this.acquire(permits, signal);
+        try {
+            util.throwIfAborted(signal);
+            return await task();
+        } finally {
+            this.release(acquired);
+        }
+    }
 }
 
 export async function downloadContent(
@@ -68,72 +189,70 @@ export async function downloadContent(
             `Download refused on oversized file (${remoteSize} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${progressLabelPath}`
         );
     }
-    if (
+    const isChunked: boolean =
         Number.isFinite(remoteSize) &&
-        remoteSize > PARALLEL_DOWNLOAD_THRESHOLD_BYTES
-    ) {
-        const chunkedBuffer: ArrayBuffer =
-            await ctx.client.downloadFileChunked(
-                remoteDownloadPath,
-                remoteSize,
-                (chunkIndex: number, totalChunks: number): void => {
-                    if (ctx.progressReporter !== null && !signal?.aborted) {
-                        ctx.progressReporter.reportProgress(
-                            formatTransferProgress(
-                                "Downloading",
-                                progressLabelPath,
-                                fileIndex,
-                                totalFiles,
-                                chunkIndex,
-                                totalChunks
-                            )
-                        );
-                    }
-                },
-                remoteEtag,
-                signal
-            );
-        util.throwIfAborted(signal);
-        assertWithinMaxFileSize(
-            progressLabelPath,
-            chunkedBuffer.byteLength,
-            maxFileSizeBytes
-        );
-        if (chunkedBuffer.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
-            throw new Error(
-                `Download refused on oversized file (${chunkedBuffer.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${progressLabelPath}`
-            );
-        }
-        return {
-            content: chunkedBuffer,
-            etag: util.normalizeEtag(remoteEtag),
-            mtime: 0
-        };
-    }
-    if (ctx.progressReporter !== null && !signal?.aborted) {
-        ctx.progressReporter.reportProgress(
-            formatTransferProgress(
-                "Downloading",
-                progressLabelPath,
-                fileIndex,
-                totalFiles
-            )
-        );
-    }
-    const downloaded: DownloadedFile =
-        typeof ctx.client.downloadFileWithMetadata === "function"
-            ? await ctx.client.downloadFileWithMetadata(
-                  remoteDownloadPath,
-                  signal
-              )
-            : {
-                  content: await ctx.client.downloadFile(
+        remoteSize > PARALLEL_DOWNLOAD_THRESHOLD_BYTES;
+    const downloaded: DownloadedFile = await runWithTransferGate(
+        ctx.transferGate,
+        isChunked ? TRANSFER_CONCURRENCY : 1,
+        async (): Promise<DownloadedFile> => {
+            if (isChunked) {
+                const chunkedBuffer: ArrayBuffer =
+                    await ctx.client.downloadFileChunked(
+                        remoteDownloadPath,
+                        remoteSize,
+                        (chunkIndex: number, totalChunks: number): void => {
+                            if (
+                                ctx.progressReporter !== null &&
+                                !signal?.aborted
+                            ) {
+                                ctx.progressReporter.reportProgress(
+                                    formatTransferProgress(
+                                        "Downloading",
+                                        progressLabelPath,
+                                        fileIndex,
+                                        totalFiles,
+                                        chunkIndex,
+                                        totalChunks
+                                    )
+                                );
+                            }
+                        },
+                        remoteEtag,
+                        signal
+                    );
+                return {
+                    content: chunkedBuffer,
+                    etag: util.normalizeEtag(remoteEtag),
+                    mtime: 0
+                };
+            }
+            if (ctx.progressReporter !== null && !signal?.aborted) {
+                ctx.progressReporter.reportProgress(
+                    formatTransferProgress(
+                        "Downloading",
+                        progressLabelPath,
+                        fileIndex,
+                        totalFiles
+                    )
+                );
+            }
+            return typeof ctx.client.downloadFileWithMetadata === "function"
+                ? await ctx.client.downloadFileWithMetadata(
                       remoteDownloadPath,
                       signal
-                  ),
-                  etag: "",
-                  mtime: 0
-              };
+                  )
+                : {
+                      content: await ctx.client.downloadFile(
+                          remoteDownloadPath,
+                          signal
+                      ),
+                      etag: "",
+                      mtime: 0
+                  };
+        },
+        signal
+    );
     util.throwIfAborted(signal);
     assertWithinMaxFileSize(
         progressLabelPath,
@@ -353,33 +472,11 @@ export async function executeUpload(
         localReadPath
     );
     util.throwIfAborted(signal);
-    if (preReadStat !== null) {
-        if (preReadStat.type === "folder") {
-            throw new Error(
-                `Upload refused on directory path: ${normalizedPath}`
-            );
-        }
-        assertWithinMaxFileSize(
-            normalizedPath,
-            preReadStat.size,
-            maxFileSizeBytes
-        );
-        if (
-            Number.isFinite(preReadStat.size) &&
-            preReadStat.size > MAX_CHUNKED_FILE_SIZE_BYTES
-        ) {
-            throw new Error(
-                `Upload refused on oversized file (${preReadStat.size} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
-            );
-        }
-    }
-    const content: ArrayBuffer =
-        await ctx.vault.adapter.readBinary(localReadPath);
-    util.throwIfAborted(signal);
-    assertWithinMaxFileSize(
+    validatePreReadLocalFileStat(
+        preReadStat,
         normalizedPath,
-        content.byteLength,
-        maxFileSizeBytes
+        maxFileSizeBytes,
+        "Upload"
     );
     const rawLocalMtime: number =
         preReadStat !== null &&
@@ -393,15 +490,56 @@ export async function executeUpload(
         remoteMap,
         remoteDirCasingByLower
     );
-    const remoteItem: RemoteItem = await uploadContent(
-        ctx,
-        remoteUploadPath,
-        content,
-        localMtime,
-        fileIndex,
-        totalFiles,
-        signal
-    );
+    const expectedSize: number =
+        preReadStat !== null && Number.isFinite(preReadStat.size)
+            ? preReadStat.size
+            : local !== undefined && Number.isFinite(local.size)
+              ? local.size
+              : 0;
+    const serializeBeforeRead: boolean =
+        ctx.transferGate !== undefined &&
+        expectedSize > getChunkingThresholdBytes(ctx.settings);
+    const readAndUpload = async (
+        gateHeld: boolean
+    ): Promise<{ byteLength: number; remoteItem: RemoteItem }> => {
+        const content: ArrayBuffer =
+            await ctx.vault.adapter.readBinary(localReadPath);
+        util.throwIfAborted(signal);
+        assertWithinMaxFileSize(
+            normalizedPath,
+            content.byteLength,
+            maxFileSizeBytes
+        );
+        const remoteItem: RemoteItem = gateHeld
+            ? await uploadContentUnlocked(
+                  ctx,
+                  remoteUploadPath,
+                  content,
+                  localMtime,
+                  fileIndex,
+                  totalFiles,
+                  signal
+              )
+            : await uploadContent(
+                  ctx,
+                  remoteUploadPath,
+                  content,
+                  localMtime,
+                  fileIndex,
+                  totalFiles,
+                  signal
+              );
+        return { byteLength: content.byteLength, remoteItem };
+    };
+    const { byteLength, remoteItem } = serializeBeforeRead
+        ? await runWithTransferGate(
+              ctx.transferGate,
+              TRANSFER_CONCURRENCY,
+              (): Promise<{ byteLength: number; remoteItem: RemoteItem }> =>
+                  readAndUpload(true),
+              signal
+          )
+        : await readAndUpload(false);
 
     ctx.stateStore.upsertRecord({
         etag: util.normalizeEtag(remoteItem.etag),
@@ -410,12 +548,95 @@ export async function executeUpload(
         localMtime,
         path: normalizedPath,
         remoteMtime: util.toSecondPrecision(remoteItem.mtime),
-        size: content.byteLength
+        size: byteLength
     });
-    return content.byteLength;
+    return byteLength;
 }
 
 export async function uploadContent(
+    ctx: TransferContext,
+    normalizedPath: string,
+    content: ArrayBuffer,
+    localMtime: number,
+    fileIndex: number,
+    totalFiles: number,
+    signal?: AbortSignal
+): Promise<RemoteItem> {
+    util.throwIfAborted(signal);
+    const maxFileSizeBytes: number = resolveMaxFileSizeBytes(
+        ctx.settings.maxFileSizeMB
+    );
+    assertWithinMaxFileSize(
+        normalizedPath,
+        content.byteLength,
+        maxFileSizeBytes
+    );
+    if (content.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
+        throw new Error(
+            `Upload refused on oversized file (${content.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
+        );
+    }
+    const isChunked: boolean =
+        content.byteLength > getChunkingThresholdBytes(ctx.settings);
+    return await runWithTransferGate(
+        ctx.transferGate,
+        isChunked ? TRANSFER_CONCURRENCY : 1,
+        (): Promise<RemoteItem> =>
+            uploadContentUnlocked(
+                ctx,
+                normalizedPath,
+                content,
+                localMtime,
+                fileIndex,
+                totalFiles,
+                signal
+            ),
+        signal
+    );
+}
+
+export function validatePreReadLocalFileStat(
+    preReadStat: Stat | null,
+    normalizedPath: string,
+    maxFileSizeBytes: number,
+    operationLabel: "Conflict resolution" | "Upload"
+): void {
+    if (preReadStat === null) {
+        return;
+    }
+    if (preReadStat.type === "folder") {
+        throw new Error(
+            `${operationLabel} refused on directory path: ${normalizedPath}`
+        );
+    }
+    assertWithinMaxFileSize(normalizedPath, preReadStat.size, maxFileSizeBytes);
+    if (
+        Number.isFinite(preReadStat.size) &&
+        preReadStat.size > MAX_CHUNKED_FILE_SIZE_BYTES
+    ) {
+        const sizeLabel: string =
+            operationLabel === "Conflict resolution"
+                ? "oversized local file"
+                : "oversized file";
+        throw new Error(
+            `${operationLabel} refused on ${sizeLabel} (${preReadStat.size} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
+        );
+    }
+}
+
+function runWithTransferGate<T>(
+    gate: TransferConcurrencyGate | undefined,
+    permits: number,
+    task: () => Promise<T>,
+    signal?: AbortSignal
+): Promise<T> {
+    if (gate === undefined) {
+        return task();
+    }
+    return gate.run(permits, task, signal);
+}
+
+async function uploadContentUnlocked(
     ctx: TransferContext,
     normalizedPath: string,
     content: ArrayBuffer,

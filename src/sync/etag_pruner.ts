@@ -26,9 +26,13 @@ export function createDirectoryPruner(
         string,
         SyncStateRecord
     >();
-    const descendantsByDir: Map<string, SyncStateRecord[]> = new Map<
+    const directRecordsByParent: Map<string, SyncStateRecord[]> = new Map<
         string,
         SyncStateRecord[]
+    >();
+    const childDirsByParent: Map<string, Set<string>> = new Map<
+        string,
+        Set<string>
     >();
     const seenPathCasingByLower: Map<string, string> = new Map<
         string,
@@ -42,7 +46,8 @@ export function createDirectoryPruner(
             record,
             configDirLower,
             dirRecordByExactPath,
-            descendantsByDir,
+            directRecordsByParent,
+            childDirsByParent,
             seenPathCasingByLower,
             ancestorCaseMismatchLower,
             customMatchers
@@ -85,26 +90,11 @@ export function createDirectoryPruner(
         if (stateEtag === "" || stateEtag !== remoteEtag) {
             return null;
         }
-        const descendants: ReadonlyArray<SyncStateRecord> =
-            descendantsByDir.get(normDir) ?? [];
-        const mapped: RemoteItem[] = [];
-        for (const rec of descendants) {
-            const safeSize: number =
-                !rec.isDirectory &&
-                Number.isSafeInteger(rec.size) &&
-                rec.size >= 0
-                    ? rec.size
-                    : 0;
-            mapped.push({
-                etag: util.normalizeEtag(rec.etag),
-                href: "",
-                isDirectory: rec.isDirectory,
-                mtime: util.toSecondPrecision(rec.remoteMtime),
-                path: rec.path,
-                size: safeSize
-            });
-        }
-        return mapped;
+        return collectPrunedDescendants(
+            normDir,
+            directRecordsByParent,
+            childDirsByParent
+        );
     };
 }
 
@@ -236,12 +226,56 @@ export async function reconcileDirectoryEtags(
     }
 }
 
+function collectPrunedDescendants(
+    rootDir: string,
+    directRecordsByParent: ReadonlyMap<string, ReadonlyArray<SyncStateRecord>>,
+    childDirsByParent: ReadonlyMap<string, ReadonlySet<string>>
+): RemoteItem[] {
+    const mapped: RemoteItem[] = [];
+    const stack: string[] = [rootDir];
+    while (stack.length > 0) {
+        const currentDir: string | undefined = stack.pop();
+        if (currentDir === undefined) {
+            continue;
+        }
+        const directRecords: ReadonlyArray<SyncStateRecord> | undefined =
+            directRecordsByParent.get(currentDir);
+        if (directRecords !== undefined) {
+            for (const rec of directRecords) {
+                const safeSize: number =
+                    !rec.isDirectory &&
+                    Number.isSafeInteger(rec.size) &&
+                    rec.size >= 0
+                        ? rec.size
+                        : 0;
+                mapped.push({
+                    etag: util.normalizeEtag(rec.etag),
+                    href: "",
+                    isDirectory: rec.isDirectory,
+                    mtime: util.toSecondPrecision(rec.remoteMtime),
+                    path: rec.path,
+                    size: safeSize
+                });
+            }
+        }
+        const childDirs: ReadonlySet<string> | undefined =
+            childDirsByParent.get(currentDir);
+        if (childDirs !== undefined) {
+            for (const childDir of childDirs) {
+                stack.push(childDir);
+            }
+        }
+    }
+    return mapped;
+}
+
 function indexStateRecordForPruner(
     rawKey: string,
     record: SyncStateRecord,
     configDirLower: string,
     dirRecordByExactPath: Map<string, SyncStateRecord>,
-    descendantsByDir: Map<string, SyncStateRecord[]>,
+    directRecordsByParent: Map<string, SyncStateRecord[]>,
+    childDirsByParent: Map<string, Set<string>>,
     seenPathCasingByLower: Map<string, string>,
     ancestorCaseMismatchLower: Set<string>,
     customMatchers?: ReadonlyArray<CompiledIgnoreRule>
@@ -261,16 +295,24 @@ function indexStateRecordForPruner(
     ) {
         return;
     }
-    const allLevels: string[] = util.getNormalizedFolderLevels(normPath, true);
-    for (const level of allLevels) {
-        const lowerLevel: string = level.toLowerCase();
+    let casingCursor: string = normPath;
+    while (casingCursor !== "") {
+        const lowerCursor: string = casingCursor.toLowerCase();
         const existingCasing: string | undefined =
-            seenPathCasingByLower.get(lowerLevel);
-        if (existingCasing === undefined) {
-            seenPathCasingByLower.set(lowerLevel, level);
-        } else if (existingCasing !== level) {
-            markAncestorMismatchChain(ancestorCaseMismatchLower, level);
+            seenPathCasingByLower.get(lowerCursor);
+        if (existingCasing === casingCursor) {
+            break;
         }
+        if (existingCasing === undefined) {
+            seenPathCasingByLower.set(lowerCursor, casingCursor);
+        } else {
+            addTaintedDirectoryChain(
+                ancestorCaseMismatchLower,
+                casingCursor,
+                true
+            );
+        }
+        casingCursor = util.getParentPathNormalized(casingCursor);
     }
     const hasRawRecordPath: boolean =
         typeof record.path === "string" && record.path !== "";
@@ -278,44 +320,47 @@ function indexStateRecordForPruner(
         ? util.normalizeVaultPath(record.path)
         : "";
     if (hasRawRecordPath && normRecordPath !== normPath) {
-        markAncestorMismatchChain(ancestorCaseMismatchLower, normPath);
+        addTaintedDirectoryChain(ancestorCaseMismatchLower, normPath, true);
         if (normRecordPath !== "") {
-            markAncestorMismatchChain(
+            addTaintedDirectoryChain(
                 ancestorCaseMismatchLower,
-                normRecordPath
+                normRecordPath,
+                true
             );
         }
     }
-    const clonedRecord: SyncStateRecord = { ...record, path: normPath };
+    const effectiveRecord: SyncStateRecord =
+        record.path === normPath ? record : { ...record, path: normPath };
     if (record.isDirectory === true && normRecordPath === normPath) {
-        dirRecordByExactPath.set(normPath, clonedRecord);
+        dirRecordByExactPath.set(normPath, effectiveRecord);
     }
-    for (let i: number = 0; i < allLevels.length - 1; i += 1) {
-        const ancestor: string | undefined = allLevels[i];
-        if (ancestor === undefined) {
-            continue;
-        }
-        const bucket: SyncStateRecord[] | undefined =
-            descendantsByDir.get(ancestor);
-        if (bucket !== undefined) {
-            bucket.push(clonedRecord);
+    const directParent: string = util.getParentPathNormalized(normPath);
+    if (directParent !== "") {
+        const directBucket: SyncStateRecord[] | undefined =
+            directRecordsByParent.get(directParent);
+        if (directBucket !== undefined) {
+            directBucket.push(effectiveRecord);
         } else {
-            descendantsByDir.set(ancestor, [clonedRecord]);
+            directRecordsByParent.set(directParent, [effectiveRecord]);
         }
     }
-}
-
-function markAncestorMismatchChain(
-    ancestorCaseMismatchLower: Set<string>,
-    normalizedPath: string
-): void {
-    let cursor: string = normalizedPath.toLowerCase();
-    while (cursor !== "") {
-        if (ancestorCaseMismatchLower.has(cursor)) {
-            return;
+    let childDir: string =
+        record.isDirectory === true ? normPath : directParent;
+    while (childDir !== "") {
+        const parentDir: string = util.getParentPathNormalized(childDir);
+        if (parentDir === "") {
+            break;
         }
-        ancestorCaseMismatchLower.add(cursor);
-        const lastSlash: number = cursor.lastIndexOf("/");
-        cursor = lastSlash === -1 ? "" : cursor.slice(0, lastSlash);
+        let childSet: Set<string> | undefined =
+            childDirsByParent.get(parentDir);
+        if (childSet === undefined) {
+            childSet = new Set<string>();
+            childDirsByParent.set(parentDir, childSet);
+        }
+        if (childSet.has(childDir)) {
+            break;
+        }
+        childSet.add(childDir);
+        childDir = parentDir;
     }
 }

@@ -1,5 +1,6 @@
 import { type TAbstractFile, TFile, TFolder } from "obsidian";
 import { isCriticalRun, isNoopRun } from "../sync/history";
+import { addSafeNonNegativeInt } from "../sync/storage";
 import type {
     ActiveConflictItem,
     ConflictResolutionMode,
@@ -10,6 +11,8 @@ import type {
 } from "../types";
 import { util } from "../utilities";
 import { formatTimestamp, parseSafeDate } from "./ui_utils";
+
+export { addSafeNonNegativeInt as addSafeBytes };
 
 export interface EventFilterCounts {
     all: number;
@@ -24,6 +27,26 @@ export interface EventFilterCounts {
 export interface FilterChipSpec {
     id: SyncLogFilter;
     label: string;
+}
+
+export interface NormalizedRunSummaryMetrics {
+    bytes: TransferByteTotals;
+    collapsedCount: number;
+    conflictsIdentical: number;
+    conflictsInteractive: number;
+    conflictsKeepBoth: number;
+    conflictsNewestWins: number;
+    conflictsResolved: number;
+    deletedLocal: number;
+    deletedLocalDirs: number;
+    deletedRemote: number;
+    deletedRemoteDirs: number;
+    deletedTotal: number;
+    dirsCreatedTotal: number;
+    downloaded: number;
+    errors: number;
+    uploaded: number;
+    warnings: number;
 }
 
 export interface RunEventStats {
@@ -68,6 +91,7 @@ export interface TransferByteTotals {
     uploaded: number;
 }
 
+export const CONFLICT_MARKER_REGEX: RegExp = /\.conflict-/i;
 export const CONFLICT_PAGE_SIZE: number = 10;
 export const EVENT_PAGE_SIZE: number = 50;
 export const FILTER_CHIPS: ReadonlyArray<FilterChipSpec> = Object.freeze([
@@ -125,21 +149,6 @@ const EVENT_KIND_LABELS: Readonly<Record<SyncEventKind, string>> =
         warning: "Warning"
     });
 
-export function addSafeBytes(current: number, delta: number): number {
-    const safeCurrent: number =
-        Number.isFinite(current) && current > 0
-            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(current))
-            : 0;
-    const safeDelta: number =
-        Number.isFinite(delta) && delta > 0
-            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(delta))
-            : 0;
-    if (safeCurrent >= Number.MAX_SAFE_INTEGER - safeDelta) {
-        return Number.MAX_SAFE_INTEGER;
-    }
-    return safeCurrent + safeDelta;
-}
-
 export function buildRunSearchHaystack(run: SyncRunRecord): string {
     const parts: string[] = [
         formatTimestamp(run.finishedAt),
@@ -165,79 +174,69 @@ export function buildRunSearchHaystack(run: SyncRunRecord): string {
 }
 
 export function buildSummaryPills(run: SyncRunRecord): SummaryPillSpec[] {
-    const summary: SyncRunSummary = run.summary;
-    const bytes: TransferByteTotals = resolveRunTransferBytes(run);
+    const metrics: NormalizedRunSummaryMetrics = normalizeRunSummaryMetrics(run);
     const pills: SummaryPillSpec[] = [];
-    const uploadedCount: number = toSafeCount(summary.uploaded);
-    const downloadedCount: number = toSafeCount(summary.downloaded);
-    const conflictsCount: number = toSafeCount(summary.conflictsResolved);
-    const warningsCount: number = toSafeCount(summary.warnings);
-    const errorsCount: number = toSafeCount(summary.errors);
 
-    if (uploadedCount > 0) {
+    if (metrics.uploaded > 0) {
         pills.push({
             badgeCls: "vaultdav-log-badge-success",
-            label: `${uploadedCount} uploaded (${util.formatByteSize(bytes.uploaded)})`
+            label: `${metrics.uploaded} uploaded (${util.formatByteSize(metrics.bytes.uploaded)})`
         });
-    } else if (bytes.uploaded > 0) {
+    } else if (metrics.bytes.uploaded > 0) {
         pills.push({
             badgeCls: "vaultdav-log-badge-success",
-            label: `Uploaded ${util.formatByteSize(bytes.uploaded)}`
+            label: `Uploaded ${util.formatByteSize(metrics.bytes.uploaded)}`
         });
     }
-    if (downloadedCount > 0) {
+    if (metrics.downloaded > 0) {
         pills.push({
             badgeCls: "vaultdav-log-badge-info",
-            label: `${downloadedCount} downloaded (${util.formatByteSize(bytes.downloaded)})`
+            label: `${metrics.downloaded} downloaded (${util.formatByteSize(metrics.bytes.downloaded)})`
         });
-    } else if (bytes.downloaded > 0) {
+    } else if (metrics.bytes.downloaded > 0) {
         pills.push({
             badgeCls: "vaultdav-log-badge-info",
-            label: `Downloaded ${util.formatByteSize(bytes.downloaded)}`
+            label: `Downloaded ${util.formatByteSize(metrics.bytes.downloaded)}`
         });
     }
-    if (conflictsCount > 0) {
+    if (metrics.conflictsResolved > 0) {
         pills.push({
             badgeCls: "vaultdav-log-badge-warning",
             label:
-                conflictsCount === 1
+                metrics.conflictsResolved === 1
                     ? "1 conflict"
-                    : `${conflictsCount} conflicts`
+                    : `${metrics.conflictsResolved} conflicts`
         });
     }
-    const deletedTotal: number = addSafeBytes(
-        addSafeBytes(summary.deletedLocal, summary.deletedLocalDirs),
-        addSafeBytes(summary.deletedRemote, summary.deletedRemoteDirs)
-    );
-    if (deletedTotal > 0) {
+    if (metrics.deletedTotal > 0) {
         pills.push({
             badgeCls: "vaultdav-log-badge-danger",
-            label: `${deletedTotal} deleted`
+            label: `${metrics.deletedTotal} deleted`
         });
     }
-    const dirsCreated: number = addSafeBytes(
-        summary.dirsCreatedLocal,
-        summary.dirsCreatedRemote
-    );
-    if (dirsCreated > 0) {
+    if (metrics.dirsCreatedTotal > 0) {
         pills.push({
             badgeCls: "vaultdav-log-badge-muted",
-            label: dirsCreated === 1 ? "1 folder" : `${dirsCreated} folders`
+            label:
+                metrics.dirsCreatedTotal === 1
+                    ? "1 folder"
+                    : `${metrics.dirsCreatedTotal} folders`
         });
     }
-    if (warningsCount > 0) {
+    if (metrics.warnings > 0) {
         pills.push({
             badgeCls: "vaultdav-log-badge-warning",
             label:
-                warningsCount === 1
+                metrics.warnings === 1
                     ? "1 warning"
-                    : `${warningsCount} warnings`
+                    : `${metrics.warnings} warnings`
         });
     }
-    if (errorsCount > 0) {
+    if (metrics.errors > 0) {
         pills.push({
             badgeCls: "vaultdav-log-badge-danger",
-            label: errorsCount === 1 ? "1 error" : `${errorsCount} errors`
+            label:
+                metrics.errors === 1 ? "1 error" : `${metrics.errors} errors`
         });
     }
     return pills;
@@ -250,8 +249,8 @@ export function calculateTotalTransferBytes(
     let uploaded: number = 0;
     for (const run of runs) {
         const bytes: TransferByteTotals = resolveRunTransferBytes(run);
-        downloaded = addSafeBytes(downloaded, bytes.downloaded);
-        uploaded = addSafeBytes(uploaded, bytes.uploaded);
+        downloaded = addSafeNonNegativeInt(downloaded, bytes.downloaded);
+        uploaded = addSafeNonNegativeInt(uploaded, bytes.uploaded);
     }
     return { downloaded, uploaded };
 }
@@ -260,27 +259,41 @@ export function collectActiveConflicts(
     files: ReadonlyArray<TFile>,
     configDir: string = ""
 ): ActiveConflictItem[] {
+    const normalizedConfigDirLower: string =
+        configDir === ""
+            ? ""
+            : util.normalizeVaultPath(configDir).toLowerCase();
+    if (configDir !== "" && normalizedConfigDirLower === "") {
+        return [];
+    }
     const conflicts: ActiveConflictItem[] = [];
     for (const file of files) {
         if (
             file === null ||
             file === undefined ||
-            typeof file.path !== "string"
+            typeof file.path !== "string" ||
+            !CONFLICT_MARKER_REGEX.test(file.path)
         ) {
             continue;
         }
-        const normalizedPath: string | null = normalizeVisibleVaultPath(
-            file.path,
-            configDir
-        );
-        if (normalizedPath === null) {
+        const normalizedPath: string = util.normalizeVaultPath(file.path);
+        if (
+            normalizedPath === "" ||
+            util.isExcludedNormalizedPath(
+                normalizedPath,
+                normalizedConfigDirLower
+            )
+        ) {
             continue;
         }
         const parsed: { originalPath: string; timestampUtc: string } | null =
             util.parseConflictCopyPath(normalizedPath);
         if (
             parsed === null ||
-            util.isExcludedPath(parsed.originalPath, configDir)
+            util.isExcludedNormalizedPath(
+                parsed.originalPath,
+                normalizedConfigDirLower
+            )
         ) {
             continue;
         }
@@ -357,8 +370,8 @@ export function computeRunEventStats(run: SyncRunRecord): RunEventStats {
         }
     }
 
-    const summaryCritical: number = addSafeBytes(
-        addSafeBytes(run.summary.conflictsResolved, run.summary.errors),
+    const summaryCritical: number = addSafeNonNegativeInt(
+        addSafeNonNegativeInt(run.summary.conflictsResolved, run.summary.errors),
         run.summary.warnings
     );
     return {
@@ -467,59 +480,49 @@ export function getCompactRunSummaryText(run: SyncRunRecord): string {
             ? `No changes (${collapsedCount} checks)`
             : "No changes";
     }
-    const summary: SyncRunSummary = run.summary;
-    const bytes: TransferByteTotals = resolveRunTransferBytes(run);
+    const metrics: NormalizedRunSummaryMetrics = normalizeRunSummaryMetrics(run);
     const parts: string[] = [];
-    const uploadedCount: number = toSafeCount(summary.uploaded);
-    const downloadedCount: number = toSafeCount(summary.downloaded);
-    const conflictsCount: number = toSafeCount(summary.conflictsResolved);
-    const warningsCount: number = toSafeCount(summary.warnings);
-    const errorsCount: number = toSafeCount(summary.errors);
 
-    if (uploadedCount > 0) {
+    if (metrics.uploaded > 0) {
         parts.push(
-            `${uploadedCount} up (${util.formatByteSize(bytes.uploaded)})`
+            `${metrics.uploaded} up (${util.formatByteSize(metrics.bytes.uploaded)})`
         );
-    } else if (bytes.uploaded > 0) {
-        parts.push(`up ${util.formatByteSize(bytes.uploaded)}`);
+    } else if (metrics.bytes.uploaded > 0) {
+        parts.push(`up ${util.formatByteSize(metrics.bytes.uploaded)}`);
     }
-    if (downloadedCount > 0) {
+    if (metrics.downloaded > 0) {
         parts.push(
-            `${downloadedCount} down (${util.formatByteSize(bytes.downloaded)})`
+            `${metrics.downloaded} down (${util.formatByteSize(metrics.bytes.downloaded)})`
         );
-    } else if (bytes.downloaded > 0) {
-        parts.push(`down ${util.formatByteSize(bytes.downloaded)}`);
+    } else if (metrics.bytes.downloaded > 0) {
+        parts.push(`down ${util.formatByteSize(metrics.bytes.downloaded)}`);
     }
-    if (conflictsCount > 0) {
+    if (metrics.conflictsResolved > 0) {
         parts.push(
-            conflictsCount === 1
+            metrics.conflictsResolved === 1
                 ? "1 conflict"
-                : `${conflictsCount} conflicts`
+                : `${metrics.conflictsResolved} conflicts`
         );
     }
-    const deletedTotal: number = addSafeBytes(
-        addSafeBytes(summary.deletedLocal, summary.deletedLocalDirs),
-        addSafeBytes(summary.deletedRemote, summary.deletedRemoteDirs)
-    );
-    if (deletedTotal > 0) {
-        parts.push(`${deletedTotal} deleted`);
+    if (metrics.deletedTotal > 0) {
+        parts.push(`${metrics.deletedTotal} deleted`);
     }
-    const dirsCreated: number = addSafeBytes(
-        summary.dirsCreatedLocal,
-        summary.dirsCreatedRemote
-    );
-    if (dirsCreated > 0) {
+    if (metrics.dirsCreatedTotal > 0) {
         parts.push(
-            dirsCreated === 1 ? "1 folder" : `${dirsCreated} folders`
+            metrics.dirsCreatedTotal === 1
+                ? "1 folder"
+                : `${metrics.dirsCreatedTotal} folders`
         );
     }
-    if (warningsCount > 0) {
+    if (metrics.warnings > 0) {
         parts.push(
-            warningsCount === 1 ? "1 warning" : `${warningsCount} warnings`
+            metrics.warnings === 1 ? "1 warning" : `${metrics.warnings} warnings`
         );
     }
-    if (errorsCount > 0) {
-        parts.push(errorsCount === 1 ? "1 error" : `${errorsCount} errors`);
+    if (metrics.errors > 0) {
+        parts.push(
+            metrics.errors === 1 ? "1 error" : `${metrics.errors} errors`
+        );
     }
     if (parts.length === 0) {
         if (run.status === "failed") {
@@ -711,6 +714,42 @@ export function matchesRunFilter(
     return false;
 }
 
+export function normalizeRunSummaryMetrics(
+    run: SyncRunRecord
+): NormalizedRunSummaryMetrics {
+    const summary: SyncRunSummary = run.summary;
+    const bytes: TransferByteTotals = resolveRunTransferBytes(run);
+    const deletedLocal: number = toSafeCount(summary.deletedLocal);
+    const deletedLocalDirs: number = toSafeCount(summary.deletedLocalDirs);
+    const deletedRemote: number = toSafeCount(summary.deletedRemote);
+    const deletedRemoteDirs: number = toSafeCount(summary.deletedRemoteDirs);
+    return {
+        bytes,
+        collapsedCount: toSafeCount(run.collapsedCount),
+        conflictsIdentical: toSafeCount(summary.conflictsIdentical),
+        conflictsInteractive: toSafeCount(summary.conflictsInteractive),
+        conflictsKeepBoth: toSafeCount(summary.conflictsKeepBoth),
+        conflictsNewestWins: toSafeCount(summary.conflictsNewestWins),
+        conflictsResolved: toSafeCount(summary.conflictsResolved),
+        deletedLocal,
+        deletedLocalDirs,
+        deletedRemote,
+        deletedRemoteDirs,
+        deletedTotal: addSafeNonNegativeInt(
+            addSafeNonNegativeInt(deletedLocal, deletedLocalDirs),
+            addSafeNonNegativeInt(deletedRemote, deletedRemoteDirs)
+        ),
+        dirsCreatedTotal: addSafeNonNegativeInt(
+            summary.dirsCreatedLocal,
+            summary.dirsCreatedRemote
+        ),
+        downloaded: toSafeCount(summary.downloaded),
+        errors: toSafeCount(summary.errors),
+        uploaded: toSafeCount(summary.uploaded),
+        warnings: toSafeCount(summary.warnings)
+    };
+}
+
 export function normalizeVisibleVaultPath(
     path: string,
     configDir: string
@@ -723,8 +762,11 @@ export function normalizeVisibleVaultPath(
 }
 
 export function resolveRunTransferBytes(run: SyncRunRecord): TransferByteTotals {
-    let uploaded: number = addSafeBytes(0, run.summary.bytesUploaded);
-    let downloaded: number = addSafeBytes(0, run.summary.bytesDownloaded);
+    let uploaded: number = addSafeNonNegativeInt(0, run.summary.bytesUploaded);
+    let downloaded: number = addSafeNonNegativeInt(
+        0,
+        run.summary.bytesDownloaded
+    );
     const needsUploadFallback: boolean =
         uploaded === 0 &&
         (toSafeCount(run.summary.uploaded) > 0 ||
@@ -768,16 +810,16 @@ function accumulateLegacyEventBytes(
             continue;
         }
         if (event.kind === "upload") {
-            uploaded = addSafeBytes(uploaded, event.size);
+            uploaded = addSafeNonNegativeInt(uploaded, event.size);
         } else if (event.kind === "download") {
-            downloaded = addSafeBytes(downloaded, event.size);
+            downloaded = addSafeNonNegativeInt(downloaded, event.size);
         } else if (event.kind === "conflict") {
             const direction: "download" | "none" | "upload" =
                 getConflictTransferDirection(event.resolution);
             if (direction === "upload") {
-                uploaded = addSafeBytes(uploaded, event.size);
+                uploaded = addSafeNonNegativeInt(uploaded, event.size);
             } else if (direction === "download") {
-                downloaded = addSafeBytes(downloaded, event.size);
+                downloaded = addSafeNonNegativeInt(downloaded, event.size);
             }
         }
     }

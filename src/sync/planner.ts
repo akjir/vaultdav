@@ -254,7 +254,7 @@ export function evaluateMassDeletionRisk(
 ): MassDeletionSummary | null {
     const configDirLower: string = normalizeConfigDirLower(configDir);
     if (configDir !== "" && configDirLower === "") {
-        return null;
+        throw new Error(`Invalid Obsidian configDir: ${configDir}`);
     }
     const safeTrackedFiles: number =
         Number.isFinite(totalTrackedFiles) && totalTrackedFiles > 0
@@ -333,6 +333,9 @@ function addAncestorsToPlanSets(
 ): void {
     let ancestor: string = util.getParentPathNormalized(canonical);
     while (ancestor !== "") {
+        if (directoryPaths.has(ancestor)) {
+            return;
+        }
         allPathsSet.add(ancestor);
         directoryPaths.add(ancestor);
         ancestor = util.getParentPathNormalized(ancestor);
@@ -422,9 +425,13 @@ function indexLocalItemsForPlan(
         state.localLowerMap.set(lowerNorm, norm);
         const canonical: string = resolveCanonicalPath(
             norm,
-            state.canonicalPathByLower
+            state.canonicalPathByLower,
+            lowerNorm
         );
-        state.localMap.set(canonical, { ...item, path: norm });
+        state.localMap.set(
+            canonical,
+            item.path === norm ? item : { ...item, path: norm }
+        );
         state.allPathsSet.add(canonical);
         if (item.isDirectory) {
             state.directoryPaths.add(canonical);
@@ -482,9 +489,13 @@ function indexRemoteItemsForPlan(
         }
         const canonical: string = resolveCanonicalPath(
             norm,
-            state.canonicalPathByLower
+            state.canonicalPathByLower,
+            lowerNorm
         );
-        state.remoteMap.set(canonical, { ...item, path: norm });
+        state.remoteMap.set(
+            canonical,
+            item.path === norm ? item : { ...item, path: norm }
+        );
         state.allPathsSet.add(canonical);
         if (item.isDirectory) {
             state.directoryPaths.add(canonical);
@@ -518,9 +529,13 @@ function indexStateRecordsForPlan(
         }
         const canonical: string = resolveCanonicalPath(
             norm,
-            state.canonicalPathByLower
+            state.canonicalPathByLower,
+            norm.toLowerCase()
         );
-        state.stateMap.set(canonical, { ...record, path: canonical });
+        state.stateMap.set(
+            canonical,
+            record.path === canonical ? record : { ...record, path: canonical }
+        );
         state.allPathsSet.add(canonical);
     }
 }
@@ -786,12 +801,27 @@ function planFileAction(
 
 function resolveCanonicalPath(
     normalizedPath: string,
-    canonicalPathByLower: Map<string, string>
+    canonicalPathByLower: Map<string, string>,
+    lowerFull: string = normalizedPath.toLowerCase()
 ): string {
-    const lowerFull: string = normalizedPath.toLowerCase();
     const direct: string | undefined = canonicalPathByLower.get(lowerFull);
     if (direct !== undefined) {
         return direct;
+    }
+    const lastSlash: number = normalizedPath.lastIndexOf("/");
+    if (lastSlash === -1) {
+        canonicalPathByLower.set(lowerFull, normalizedPath);
+        return normalizedPath;
+    }
+    const lowerLastSlash: number = lowerFull.lastIndexOf("/");
+    const parentLower: string =
+        lowerLastSlash !== -1 ? lowerFull.slice(0, lowerLastSlash) : "";
+    const canonicalParent: string | undefined =
+        canonicalPathByLower.get(parentLower);
+    if (canonicalParent !== undefined) {
+        const canonical: string = `${canonicalParent}${normalizedPath.slice(lastSlash)}`;
+        canonicalPathByLower.set(lowerFull, canonical);
+        return canonical;
     }
     const parts: string[] = normalizedPath.split("/");
     let current: string = "";

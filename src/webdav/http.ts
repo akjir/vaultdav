@@ -13,6 +13,11 @@ import {
 } from "../types";
 import { util } from "../utilities";
 
+export interface ExtractedHeaderEtag {
+    readonly etag: string;
+    readonly isWeak: boolean;
+}
+
 export interface HttpRetryContext {
     readonly authHeader: string;
     readonly buildResourceUrl: (path: string, isDirectory: boolean) => string;
@@ -21,11 +26,12 @@ export interface HttpRetryContext {
 }
 
 export const DEFAULT_MAX_RETRIES: number = 3;
-export const DEFAULT_REQUEST_TIMEOUT_MS: number = 30000;
 export const DEFAULT_RETRY_BASE_MS: number = 500;
 export const MAX_RETRY_AFTER_MS: number = 60000;
 
+const DEFAULT_REQUEST_TIMEOUT_MS: number = 30000;
 const MAX_RETRY_AFTER_HEADER_LENGTH: number = 128;
+const MAX_TIMER_TIMEOUT_MS: number = 2_147_483_647;
 const RETRYABLE_STATUS_CODES: ReadonlySet<number> = new Set<number>([
     423,
     425,
@@ -58,13 +64,21 @@ const STATUS_ERROR_LABELS: ReadonlyMap<number, string> = new Map<
 ]);
 
 function assertUrlMatchesOrigin(url: string, expectedOrigin: string): void {
-    let parsedOrigin: string = "";
+    let parsed: URL | null = null;
     try {
-        parsedOrigin = new URL(url).origin;
+        parsed = new URL(url);
     } catch {
         throw new Error("WebDAV request URL is invalid");
     }
-    if (parsedOrigin.toLowerCase() !== expectedOrigin.toLowerCase()) {
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error("WebDAV request refused: URL must use HTTP or HTTPS");
+    }
+    if (parsed.username !== "" || parsed.password !== "") {
+        throw new Error(
+            "WebDAV request refused: URL must not contain embedded credentials"
+        );
+    }
+    if (parsed.origin.toLowerCase() !== expectedOrigin.toLowerCase()) {
         throw new Error(
             "WebDAV request refused: target origin does not match configured server"
         );
@@ -131,13 +145,22 @@ async function executeRequest(
     timeoutMs?: number,
     signal?: AbortSignal
 ): Promise<RequestUrlResponse> {
+    util.throwIfAborted(signal);
     const hasTimeout: boolean =
         timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0;
     const reqPromise: Promise<RequestUrlResponse> = requestUrl(param);
-    const shouldRaceAbort: boolean = signal !== undefined && !signal.aborted;
+    if (signal?.aborted === true) {
+        void reqPromise.catch(() => undefined);
+        return await Promise.race([
+            reqPromise,
+            Promise.reject<never>(new SyncCancelledError())
+        ]);
+    }
+    const shouldRaceAbort: boolean = signal !== undefined;
     if (!hasTimeout && !shouldRaceAbort) {
         return await reqPromise;
     }
+    void reqPromise.catch(() => undefined);
 
     let timerId: number | null = null;
     let onAbort: (() => void) | null = null;
@@ -186,19 +209,31 @@ async function executeRequest(
 export function extractHeaderEtag(
     headers: Record<string, string> | null | undefined
 ): string {
+    return extractHeaderEtagInfo(headers).etag;
+}
+
+export function extractHeaderEtagInfo(
+    headers: Record<string, string> | null | undefined
+): ExtractedHeaderEtag {
     if (headers === null || headers === undefined) {
-        return "";
+        return { etag: "", isWeak: false };
     }
     for (const [key, value] of Object.entries(headers)) {
         const lower: string = key.toLowerCase();
         if (lower === "etag" || lower === "oc-etag") {
-            const normalized: string = util.normalizeEtag(value);
+            const trimmed: string =
+                typeof value === "string" ? value.trim() : "";
+            const normalized: string = util.normalizeEtag(trimmed);
             if (normalized !== "") {
-                return normalized;
+                return {
+                    etag: normalized,
+                    isWeak:
+                        trimmed.startsWith("W/") || trimmed.startsWith("w/")
+                };
             }
         }
     }
-    return "";
+    return { etag: "", isWeak: false };
 }
 
 export function extractHeaderValue(
@@ -296,7 +331,10 @@ export async function requestWithRetry(
         options.timeoutMs !== undefined &&
         Number.isFinite(options.timeoutMs) &&
         options.timeoutMs > 0
-            ? options.timeoutMs
+            ? Math.max(
+                  1,
+                  Math.min(MAX_TIMER_TIMEOUT_MS, Math.floor(options.timeoutMs))
+              )
             : DEFAULT_REQUEST_TIMEOUT_MS;
     const maxRetries: number =
         options.maxRetries !== undefined &&
@@ -317,6 +355,10 @@ export async function requestWithRetry(
             );
             const isRetryableStatus: boolean =
                 RETRYABLE_STATUS_CODES.has(response.status) &&
+                !(
+                    response.status === 502 &&
+                    options.retryOnNetworkError === false
+                ) &&
                 !(response.status === 504 && options.retryOnTimeout === false);
             if (isRetryableStatus) {
                 util.throwIfAborted(options.signal);

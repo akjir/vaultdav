@@ -91,18 +91,29 @@ export class MassDeletionModal extends AbortableModal<boolean> {
         const previewPaths: ReadonlyArray<string> =
             this.summary.affectedPaths.slice(0, MAX_PREVIEW_PATHS);
         if (previewPaths.length > 0) {
-            const listEl: HTMLUListElement = this.contentEl.createEl("ul", {
+            const listRegionEl: HTMLDivElement = this.contentEl.createDiv({
                 cls: "vaultdav-safety-list"
             });
-            listEl.setAttribute("tabindex", "0");
-            listEl.setAttribute("role", "region");
-            listEl.setAttribute("aria-label", "Files scheduled for deletion");
-            for (const path of previewPaths) {
-                listEl.createEl("li", {
-                    cls: "vaultdav-safety-path",
-                    text: redactSensitiveText(path)
-                });
-            }
+            listRegionEl.setAttribute("tabindex", "0");
+            listRegionEl.setAttribute("role", "region");
+            listRegionEl.setAttribute(
+                "aria-label",
+                "Files scheduled for deletion"
+            );
+            const listEl: HTMLUListElement = listRegionEl.createEl("ul", {
+                cls: "vaultdav-safety-list-items"
+            });
+            const fragment: DocumentFragment = createFragment(
+                (frag: DocumentFragment): void => {
+                    for (const path of previewPaths) {
+                        frag.createEl("li", {
+                            cls: "vaultdav-safety-path",
+                            text: redactSensitiveText(path)
+                        });
+                    }
+                }
+            );
+            listEl.appendChild(fragment);
         }
 
         const remainingCount: number =

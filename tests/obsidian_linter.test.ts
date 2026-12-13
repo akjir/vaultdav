@@ -2,10 +2,40 @@ import { beforeAll, describe, expect, it } from "vitest";
 import manifestJson from "../manifest.json";
 import { MAX_DIFF_LINES } from "../src/sync/diff";
 
+interface BalancedBlockResult {
+    codeContent: string;
+    endIndex: number;
+    maskedContent: string;
+}
+
+interface CommandMetadata {
+    commandId: string;
+    commandName: string;
+    hasHotkeys: boolean;
+}
+
+interface ExtractedJsResult {
+    blockStrippedText: string;
+    codeText: string;
+    commentLines: string[];
+    maskedCodeText: string;
+}
+
+interface LabelReferences {
+    labelForIds: Set<string>;
+    labelVars: Set<string>;
+}
+
 interface NodeFsModule {
     readdirSync: (path: string) => string[];
     readFileSync: (path: string, encoding: "utf-8") => string;
     statSync: (path: string) => { isDirectory: () => boolean };
+}
+
+interface RulesUtilsModule {
+    extractJsCommentsAndCode: (rawText: string) => ExtractedJsResult;
+    stripCommentsPreservingNewlines: (text: string) => string;
+    stripCssCommentsPreservingNewlines: (text: string) => string;
 }
 
 interface SourceFileEntry {
@@ -13,13 +43,9 @@ interface SourceFileEntry {
     relativePath: string;
 }
 
-const ADD_COMMAND_BLOCK_REGEX: RegExp = /\.addCommand\(\s*\{([\s\S]*?)\}\s*\)/g;
-const ADD_COMMAND_BLOCK_NAME_REGEX: RegExp = /\bname:\s*["']([^"']+)["']/;
-const ADD_COMMAND_ID_REGEX: RegExp = /\bid:\s*["']([^"']+)["']/;
-const ADD_COMMAND_NAME_REGEX: RegExp =
-    /\.addCommand\(\s*\{[\s\S]*?\bname:\s*["']([^"']+)["']/g;
-const ADD_OPTION_LABEL_REGEX: RegExp =
-    /\.addOption\(\s*["'][^"']+["']\s*,\s*["']([^"']+)["']\s*\)/g;
+const ADD_COMMAND_BLOCK_NAME_REGEX: RegExp = /\bname\s*:\s*["']([^"']+)["']/;
+const ADD_COMMAND_ID_REGEX: RegExp = /\bid\s*:\s*["']([^"']+)["']/;
+const ADD_COMMAND_OPEN_REGEX: RegExp = /\.addCommand\s*\(\s*\{/g;
 const ADD_RIBBON_ICON_REGEX: RegExp =
     /\.addRibbonIcon\(\s*["'][^"']+["']\s*,\s*["']([^"']+)["']/g;
 const ALLOWED_CAPITALIZED_WORDS: ReadonlySet<string> = new Set<string>([
@@ -27,16 +53,21 @@ const ALLOWED_CAPITALIZED_WORDS: ReadonlySet<string> = new Set<string>([
     "MB",
     "Nextcloud",
     "URL",
-    "VaultDAV",
     "WebDAV"
 ]);
-const ARIA_LABEL_SET_REGEX: RegExp =
-    /\.setAttribute\(\s*["']aria-label["']\s*,/g;
 const ASCII_PRINTABLE_REGEX: RegExp = /^[\x20-\x7e]+$/;
+const ASSIGNED_INPUT_VAR_REGEX: RegExp =
+    /(?:(?:const|let)\s+)?(?:this\.)?([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=]+)?\s*=\s*[^=]*$/;
 const BARE_TIMER_CALL_REGEX: RegExp =
     /(?:^|[^.\w])(?:setTimeout|clearTimeout|setInterval|clearInterval)\s*\(/;
+const CHAINED_ARIA_LABEL_REGEX: RegExp =
+    /^\s*(?:\.[A-Za-z_$][A-Za-z0-9_$]*\([^;]*\))*\s*\.setAttr(?:ibute)?\s*\(\s*["']aria-label(?:ledby)?["']\s*,/;
+const CHAINED_LABEL_RECEIVER_REGEX: RegExp =
+    /\.createEl\s*\(\s*["']label["']\s*(?:,[\s\S]*?)?\)\s*$/;
 const CLICK_LISTENER_VAR_REGEX: RegExp =
     /\b([A-Za-z_$][A-Za-z0-9_$]*)\.addEventListener\(\s*["']click["']/g;
+const CONFIGURE_SEARCH_INPUT_BODY_REGEX: RegExp =
+    /\bfunction\s+configureSearchInput\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\b[^{]*\{/;
 const CONFLICT_MODAL_CONTEXT_LABEL_EXPR_REGEX: RegExp =
     /\b(?:keepBothLabel|keepLocalLabel|keepRemoteLabel|localLabel|remoteLabel|title)\s*:\s*([^,}]+)/g;
 const CONFLICT_MODAL_DEFAULT_LABEL_REGEX: RegExp =
@@ -46,13 +77,14 @@ const CONTROL_CHAR_REGEX_LITERAL: RegExp =
 const CREATE_BUTTON_TEXT_EXPR_REGEX: RegExp =
     /\.createEl\(\s*["']button["']\s*,\s*\{[^{}]*\btext\s*:\s*([^,}]+)/g;
 const CREATE_INPUT_EL_REGEX: RegExp =
-    /\.createEl\(\s*["'](?:input|textarea)["']/g;
-const CREATE_LABEL_EL_REGEX: RegExp = /\.createEl\(\s*["']label["']/g;
+    /\.createEl\s*\(\s*["'](input|textarea)["']/g;
+const CREATE_LABEL_FOR_ATTR_REGEX: RegExp =
+    /\battr\s*:\s*\{[\s\S]*?(?:["']for["']|\bfor)\s*:\s*["']([^"']+)["']/;
+const CREATE_LABEL_OPEN_REGEX: RegExp = /\.createEl\s*\(\s*["']label["']/g;
 const CREATE_NON_BUTTON_CHAIN_CLICK_REGEX: RegExp =
     /\.(?:createDiv|createSpan|createEl\(\s*["'](?:div|span)["'])\b[^;]*\.addEventListener\(\s*["']click["']/;
 const CREATE_NON_BUTTON_VAR_REGEX: RegExp =
     /\b(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=]+)?\s*=\s*[^;]*\.(?:createDiv\s*\(|createSpan\s*\(|createEl\(\s*["'](?:div|span)["'])/g;
-const CSS_BLOCK_COMMENT_REGEX: RegExp = /\/\*[\s\S]*?\*\//g;
 const CSS_BOX_SHADOW_NONE_REGEX: RegExp = /\bbox-shadow\s*:\s*none\b/i;
 const CSS_CLASS_TOKEN_REGEX: RegExp = /\.(vaultdav-[a-z0-9-]+)\b/g;
 const CSS_CONFLICT_DIFF_GRID_REGEX: RegExp =
@@ -64,6 +96,7 @@ const CSS_RULE_BLOCK_REGEX: RegExp = /([^{}@]+)\{([^{}]+)\}/g;
 const DEPRECATED_BUTTON_SET_WARNING_REGEX: RegExp = /\.setWarning\(\s*\)/;
 const DIRECT_CALL_SET_HEADING_REGEX: RegExp =
     /(?:(?:^|[;={(\n])\s*|\breturn\s+)[A-Za-z_$][A-Za-z0-9_$]*\([^)]*\)\s*\.\s*setHeading\s*\(/;
+const DOLLAR_REGEX: RegExp = /\$/g;
 const EXPLICIT_ANY_REGEX: RegExp =
     /(:\s*any\b|\bas\s+any\b|<any\b|,\s*any\b|\bany\s*\[\])/;
 const FORBIDDEN_CONSOLE_REGEX: RegExp = /\bconsole\.(log|info)\s*\(/;
@@ -79,16 +112,27 @@ const FORBIDDEN_NATIVE_DOM_CREATE_REGEX: RegExp =
 const FORBIDDEN_NODE_IMPORT_REGEX: RegExp =
     /from\s+["'](node:|fs\b|path\b|http\b|https\b|crypto\b)/;
 const FORBIDDEN_PLATFORM_REGEX: RegExp = /\bnavigator\.(platform|userAgent)\b/;
+const GET_SETTING_DEFINITIONS_OPEN_REGEX: RegExp =
+    /\bgetSettingDefinitions\s*\([^)]*\)[^{]*\{/;
 const HARDCODED_CONFIG_DIR_REGEX: RegExp = /\.obsidian\b/i;
 const HOTKEYS_PROP_REGEX: RegExp = /\bhotkeys\s*:/;
+const INLINE_ARIA_LABEL_ATTR_REGEX: RegExp =
+    /\battr\s*:\s*\{[\s\S]*?["']aria-label(?:ledby)?["']\s*:/;
+const INLINE_ID_ATTR_REGEX: RegExp =
+    /\battr\s*:\s*\{[\s\S]*?(?:["']id["']|\bid)\s*:\s*["']([^"']+)["']/;
+const LABEL_HTML_FOR_ASSIGN_REGEX: RegExp =
+    /\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(?:htmlFor\s*=\s*|setAttr(?:ibute)?\s*\(\s*["']for["']\s*,\s*)["']([^"']+)["']/g;
 const LOG_NOTIFY_REGEX: RegExp = /\blog\.notify\(\s*["']([^"']+)["']/g;
 const LOOKBEHIND_REGEX: RegExp = /\(\?<[=!]/;
 const MANUAL_HEADING_REGEX: RegExp = /\.createEl\(\s*["']h[1-6]["']/;
+const NEW_NOTICE_LITERAL_REGEX: RegExp =
+    /\bnew\s+Notice\s*\(\s*["']([^"']+)["']/g;
 const NON_ALPHA_STRIP_REGEX: RegExp = /^[^A-Za-z]+|[^A-Za-z]+$/g;
 const ONUNLOAD_BLOCK_REGEX: RegExp = /onunload\s*\([^)]*\)[^{]*\{([\s\S]*?)\n {4}\}/;
 const PLACEHOLDER_SKIP_REGEX: RegExp = /^(https?:\/\/|\d+$|x+-x+)/i;
 const PROBLEMATIC_HEADING_REGEX: RegExp = /\b(vaultdav|settings?|general|options?)\b/i;
 const QUOTED_STRING_LITERAL_REGEX: RegExp = /["']([^"']+)["']/g;
+const RECEIVER_IDENT_REGEX: RegExp = /(?:this\.)?([A-Za-z_$][A-Za-z0-9_$]*)\s*$/;
 const REPORT_PROGRESS_REGEX: RegExp =
     /\.reportProgress\(\s*["']([^"']+)["']\s*\)/g;
 const SET_BUTTON_TEXT_REGEX: RegExp = /\.setButtonText\(\s*["']([^"']+)["']\s*\)/g;
@@ -100,12 +144,65 @@ const SET_TITLE_REGEX: RegExp = /\.setTitle\(\s*["']([^"']+)["']\s*\)/g;
 const SETTING_DEF_DESC_REGEX: RegExp = /\bdesc:\s*["']([^"']+)["']/g;
 const SETTING_DEF_HEADING_REGEX: RegExp = /\bheading:\s*["']([^"']+)["']/g;
 const SETTING_DEF_NAME_REGEX: RegExp = /\bname:\s*["']([^"']+)["']/g;
+const SETTING_DEF_OPTIONS_OPEN_REGEX: RegExp = /\boptions\s*:\s*\{/g;
+const SETTING_DEF_OPTION_VALUE_REGEX: RegExp =
+    /(?:[A-Za-z0-9_$]+|["'][^"']+["'])\s*:\s*["']([^"']+)["']/g;
+const SETTING_DEF_PLACEHOLDER_REGEX: RegExp =
+    /\bplaceholder\s*:\s*["']([^"']+)["']/g;
 const SRC_VAULTDAV_CLASS_TOKEN_REGEX: RegExp = /\b(vaultdav-[a-z0-9-]+)\b/g;
 const SUPPRESSION_DIRECTIVE_REGEX: RegExp =
     /(?:@ts-(?:ignore|expect-error|nocheck)\b|\beslint-disable\b)/;
 const TFILE_TFOLDER_CAST_REGEX: RegExp = /\bas\s+T(?:File|Folder)\b/;
 const WHILE_TRUE_REGEX: RegExp = /\bwhile\s*\(\s*true\s*\)/;
 const WHITESPACE_SPLIT_REGEX: RegExp = /\s+/;
+
+function collectLabelReferences(scanned: ExtractedJsResult): LabelReferences {
+    const labelForIds: Set<string> = new Set<string>();
+    const labelVars: Set<string> = new Set<string>();
+    const code: string = scanned.codeText;
+    const masked: string = scanned.maskedCodeText;
+
+    CREATE_LABEL_OPEN_REGEX.lastIndex = 0;
+    let match: RegExpExecArray | null = CREATE_LABEL_OPEN_REGEX.exec(code);
+    while (match !== null) {
+        if (masked.slice(match.index, match.index + 9) === ".createEl") {
+            const stmtPrefix: string = getStatementPrefix(code, match.index);
+            const varMatch: RegExpExecArray | null =
+                ASSIGNED_INPUT_VAR_REGEX.exec(stmtPrefix);
+            const labelVar: string = varMatch?.[1] ?? "";
+            if (labelVar !== "") {
+                labelVars.add(labelVar);
+            }
+            const openParen: number = masked.indexOf("(", match.index);
+            const callBlock: BalancedBlockResult | null =
+                openParen !== -1
+                    ? extractBalancedBlock(code, masked, openParen, "(", ")")
+                    : null;
+            const forMatch: RegExpExecArray | null =
+                callBlock !== null
+                    ? CREATE_LABEL_FOR_ATTR_REGEX.exec(callBlock.codeContent)
+                    : null;
+            if (forMatch !== null && (forMatch[1] ?? "") !== "") {
+                labelForIds.add(forMatch[1] ?? "");
+            }
+        }
+        match = CREATE_LABEL_OPEN_REGEX.exec(code);
+    }
+
+    LABEL_HTML_FOR_ASSIGN_REGEX.lastIndex = 0;
+    let forAssignMatch: RegExpExecArray | null =
+        LABEL_HTML_FOR_ASSIGN_REGEX.exec(code);
+    while (forAssignMatch !== null) {
+        const targetVar: string = forAssignMatch[1] ?? "";
+        const forId: string = forAssignMatch[2] ?? "";
+        if (labelVars.has(targetVar) && forId !== "") {
+            labelForIds.add(forId);
+        }
+        forAssignMatch = LABEL_HTML_FOR_ASSIGN_REGEX.exec(code);
+    }
+
+    return { labelForIds, labelVars };
+}
 
 function collectSourceFiles(
     fs: NodeFsModule,
@@ -130,13 +227,144 @@ function collectSourceFiles(
     return collected;
 }
 
-function countRegexMatches(text: string, regex: RegExp): number {
-    let count: number = 0;
-    regex.lastIndex = 0;
-    while (regex.exec(text) !== null) {
-        count += 1;
+function extractAddCommandBlocks(
+    source: string,
+    utils: RulesUtilsModule
+): CommandMetadata[] {
+    const scanned: ExtractedJsResult = utils.extractJsCommentsAndCode(source);
+    const results: CommandMetadata[] = [];
+    ADD_COMMAND_OPEN_REGEX.lastIndex = 0;
+    let match: RegExpExecArray | null = ADD_COMMAND_OPEN_REGEX.exec(
+        scanned.maskedCodeText
+    );
+    while (match !== null) {
+        const openBraceIndex: number = match.index + match[0].length - 1;
+        const block: BalancedBlockResult | null = extractBalancedBlock(
+            scanned.codeText,
+            scanned.maskedCodeText,
+            openBraceIndex,
+            "{",
+            "}"
+        );
+        if (block !== null) {
+            const topLevel: string = maskNestedBraceBlocks(
+                block.codeContent,
+                block.maskedContent
+            );
+            const idMatch: RegExpExecArray | null =
+                ADD_COMMAND_ID_REGEX.exec(topLevel);
+            const nameMatch: RegExpExecArray | null =
+                ADD_COMMAND_BLOCK_NAME_REGEX.exec(topLevel);
+            results.push({
+                commandId: idMatch?.[1] ?? "",
+                commandName: nameMatch?.[1] ?? "",
+                hasHotkeys: HOTKEYS_PROP_REGEX.test(topLevel)
+            });
+        }
+        match = ADD_COMMAND_OPEN_REGEX.exec(scanned.maskedCodeText);
     }
-    return count;
+    return results;
+}
+
+function extractBalancedBlock(
+    codeText: string,
+    maskedCodeText: string,
+    openIndex: number,
+    openChar: string,
+    closeChar: string
+): BalancedBlockResult | null {
+    if (maskedCodeText[openIndex] !== openChar) {
+        return null;
+    }
+    let depth: number = 0;
+    for (let i: number = openIndex; i < maskedCodeText.length; i += 1) {
+        const ch: string = maskedCodeText[i] ?? "";
+        if (ch === openChar) {
+            depth += 1;
+        } else if (ch === closeChar) {
+            depth -= 1;
+            if (depth === 0) {
+                return {
+                    codeContent: codeText.slice(openIndex + 1, i),
+                    endIndex: i,
+                    maskedContent: maskedCodeText.slice(openIndex + 1, i)
+                };
+            }
+        }
+    }
+    return null;
+}
+
+function extractSettingDefinitionsBody(
+    source: string,
+    utils: RulesUtilsModule
+): BalancedBlockResult | null {
+    const scanned: ExtractedJsResult = utils.extractJsCommentsAndCode(source);
+    const match: RegExpExecArray | null =
+        GET_SETTING_DEFINITIONS_OPEN_REGEX.exec(scanned.maskedCodeText);
+    if (match === null) {
+        return null;
+    }
+    const openBraceIndex: number = match.index + match[0].length - 1;
+    return extractBalancedBlock(
+        scanned.codeText,
+        scanned.maskedCodeText,
+        openBraceIndex,
+        "{",
+        "}"
+    );
+}
+
+function extractSettingOptionLabels(defsBody: BalancedBlockResult): string[] {
+    const labels: string[] = [];
+    SETTING_DEF_OPTIONS_OPEN_REGEX.lastIndex = 0;
+    let optionsMatch: RegExpExecArray | null =
+        SETTING_DEF_OPTIONS_OPEN_REGEX.exec(defsBody.maskedContent);
+    while (optionsMatch !== null) {
+        const openBraceIndex: number =
+            optionsMatch.index + optionsMatch[0].length - 1;
+        const optionsBlock: BalancedBlockResult | null = extractBalancedBlock(
+            defsBody.codeContent,
+            defsBody.maskedContent,
+            openBraceIndex,
+            "{",
+            "}"
+        );
+        if (optionsBlock !== null) {
+            SETTING_DEF_OPTION_VALUE_REGEX.lastIndex = 0;
+            let valueMatch: RegExpExecArray | null =
+                SETTING_DEF_OPTION_VALUE_REGEX.exec(optionsBlock.codeContent);
+            while (valueMatch !== null) {
+                const label: string = valueMatch[1] ?? "";
+                if (label !== "") {
+                    labels.push(label);
+                }
+                valueMatch = SETTING_DEF_OPTION_VALUE_REGEX.exec(
+                    optionsBlock.codeContent
+                );
+            }
+        }
+        optionsMatch = SETTING_DEF_OPTIONS_OPEN_REGEX.exec(
+            defsBody.maskedContent
+        );
+    }
+    return labels;
+}
+
+function extractSettingPlaceholders(defsBody: BalancedBlockResult): string[] {
+    const placeholders: string[] = [];
+    SETTING_DEF_PLACEHOLDER_REGEX.lastIndex = 0;
+    let match: RegExpExecArray | null = SETTING_DEF_PLACEHOLDER_REGEX.exec(
+        defsBody.codeContent
+    );
+    while (match !== null) {
+        const placeholder: string = match[1] ?? "";
+        if (placeholder !== "" && !PLACEHOLDER_SKIP_REGEX.test(placeholder)) {
+            placeholders.push(placeholder);
+        }
+        match = SETTING_DEF_PLACEHOLDER_REGEX.exec(defsBody.codeContent);
+    }
+    return placeholders;
 }
 
 function findClickableNonButtonTargets(source: string): string[] {
@@ -168,6 +396,206 @@ function findClickableNonButtonTargets(source: string): string[] {
     return violations;
 }
 
+function findDeadCssClasses(
+    cssText: string,
+    srcContents: ReadonlyArray<string>,
+    utils: RulesUtilsModule
+): string[] {
+    const strippedCss: string = utils.stripCssCommentsPreservingNewlines(cssText);
+    const allStrippedSrc: string = srcContents
+        .map((content: string): string =>
+            utils.stripCommentsPreservingNewlines(content)
+        )
+        .join("\n");
+
+    const cssClasses: Set<string> = new Set<string>();
+    CSS_CLASS_TOKEN_REGEX.lastIndex = 0;
+    let classMatch: RegExpExecArray | null = CSS_CLASS_TOKEN_REGEX.exec(strippedCss);
+    while (classMatch !== null) {
+        const className: string = classMatch[1] ?? "";
+        if (className !== "") {
+            cssClasses.add(className);
+        }
+        classMatch = CSS_CLASS_TOKEN_REGEX.exec(strippedCss);
+    }
+
+    const referencedClasses: Set<string> = new Set<string>();
+    SRC_VAULTDAV_CLASS_TOKEN_REGEX.lastIndex = 0;
+    let srcClassMatch: RegExpExecArray | null =
+        SRC_VAULTDAV_CLASS_TOKEN_REGEX.exec(allStrippedSrc);
+    while (srcClassMatch !== null) {
+        const token: string = srcClassMatch[1] ?? "";
+        if (token !== "") {
+            referencedClasses.add(token);
+        }
+        srcClassMatch = SRC_VAULTDAV_CLASS_TOKEN_REGEX.exec(allStrippedSrc);
+    }
+
+    const deadClasses: string[] = [];
+    for (const className of cssClasses) {
+        if (!referencedClasses.has(className)) {
+            deadClasses.push(className);
+        }
+    }
+    return deadClasses.sort();
+}
+
+function findEnclosingBlockEnd(
+    maskedCodeText: string,
+    startIndex: number
+): number {
+    let depth: number = 0;
+    for (let i: number = startIndex; i < maskedCodeText.length; i += 1) {
+        const ch: string = maskedCodeText[i] ?? "";
+        if (ch === "{") {
+            depth += 1;
+        } else if (ch === "}") {
+            depth -= 1;
+            if (depth < 0) {
+                return i;
+            }
+        }
+    }
+    return maskedCodeText.length;
+}
+
+function findUnlabeledInputElements(
+    source: string,
+    utils: RulesUtilsModule
+): string[] {
+    const scanned: ExtractedJsResult = utils.extractJsCommentsAndCode(source);
+    const code: string = scanned.codeText;
+    const masked: string = scanned.maskedCodeText;
+    const labels: LabelReferences = collectLabelReferences(scanned);
+    const violations: string[] = [];
+
+    CREATE_INPUT_EL_REGEX.lastIndex = 0;
+    let match: RegExpExecArray | null = CREATE_INPUT_EL_REGEX.exec(code);
+    while (match !== null) {
+        if (masked.slice(match.index, match.index + 9) === ".createEl") {
+            const tag: string = match[1] ?? "input";
+            const violation: string | null = inspectSingleInputCreation(
+                code,
+                masked,
+                match.index,
+                match[0].length,
+                tag,
+                labels
+            );
+            if (violation !== null) {
+                violations.push(violation);
+            }
+        }
+        match = CREATE_INPUT_EL_REGEX.exec(code);
+    }
+    return violations;
+}
+
+function getStatementPrefix(code: string, targetIndex: number): string {
+    let start: number = targetIndex;
+    while (start > 0) {
+        const prev: string = code[start - 1] ?? "";
+        if (prev === ";" || prev === "{" || prev === "}") {
+            break;
+        }
+        start -= 1;
+    }
+    return code.slice(start, targetIndex);
+}
+
+function hasAssignedInputLabel(
+    argsText: string,
+    remainingScope: string,
+    varName: string,
+    labelForIds: ReadonlySet<string>
+): boolean {
+    const escapedVar: string = varName.replace(DOLLAR_REGEX, "\\$");
+    const varAriaAttrRegex: RegExp = new RegExp(
+        `(?:^|[^.\\w$])(?:this\\.)?${escapedVar}\\s*\\.\\s*(?:setAttr(?:ibute)?\\s*\\(\\s*["']aria-label(?:ledby)?["']\\s*,|ariaLabel\\s*=)`
+    );
+    if (varAriaAttrRegex.test(remainingScope)) {
+        return true;
+    }
+    const helperCallRegex: RegExp = new RegExp(
+        `\\bconfigureSearchInput\\s*\\(\\s*(?:this\\.)?${escapedVar}\\s*,`
+    );
+    if (helperCallRegex.test(remainingScope)) {
+        return true;
+    }
+    if (labelForIds.size === 0) {
+        return false;
+    }
+    const inlineIdMatch: RegExpExecArray | null =
+        INLINE_ID_ATTR_REGEX.exec(argsText);
+    if (inlineIdMatch !== null && labelForIds.has(inlineIdMatch[1] ?? "")) {
+        return true;
+    }
+    const varIdRegex: RegExp = new RegExp(
+        `(?:^|[^.\\w$])(?:this\\.)?${escapedVar}\\s*\\.\\s*(?:id\\s*=\\s*|setAttr(?:ibute)?\\s*\\(\\s*["']id["']\\s*,\\s*)["']([^"']+)["']`
+    );
+    const varIdMatch: RegExpExecArray | null = varIdRegex.exec(remainingScope);
+    return varIdMatch !== null && labelForIds.has(varIdMatch[1] ?? "");
+}
+
+function inspectSingleInputCreation(
+    code: string,
+    masked: string,
+    matchIndex: number,
+    matchLength: number,
+    tag: string,
+    labels: LabelReferences
+): string | null {
+    const openParen: number = masked.indexOf("(", matchIndex);
+    const callBlock: BalancedBlockResult | null =
+        openParen !== -1
+            ? extractBalancedBlock(code, masked, openParen, "(", ")")
+            : null;
+    const argsText: string = callBlock?.codeContent ?? "";
+    const afterCallIndex: number =
+        callBlock !== null ? callBlock.endIndex + 1 : matchIndex + matchLength;
+
+    if (INLINE_ARIA_LABEL_ATTR_REGEX.test(argsText)) {
+        return null;
+    }
+    const nextSemi: number = code.indexOf(";", afterCallIndex);
+    const chainTail: string = code.slice(
+        afterCallIndex,
+        nextSemi !== -1 ? nextSemi : code.length
+    );
+    if (CHAINED_ARIA_LABEL_REGEX.test(chainTail)) {
+        return null;
+    }
+    const stmtPrefix: string = getStatementPrefix(code, matchIndex);
+    const receiverMatch: RegExpExecArray | null =
+        RECEIVER_IDENT_REGEX.exec(stmtPrefix);
+    const receiverIdent: string = receiverMatch?.[1] ?? "";
+    if (
+        (receiverIdent !== "" && labels.labelVars.has(receiverIdent)) ||
+        CHAINED_LABEL_RECEIVER_REGEX.test(stmtPrefix)
+    ) {
+        return null;
+    }
+    const varMatch: RegExpExecArray | null =
+        ASSIGNED_INPUT_VAR_REGEX.exec(stmtPrefix);
+    const varName: string = varMatch?.[1] ?? "";
+    if (varName === "") {
+        return `unlabeled <${tag}>`;
+    }
+    const blockEnd: number = findEnclosingBlockEnd(masked, afterCallIndex);
+    const remainingScope: string = code.slice(afterCallIndex, blockEnd);
+    if (
+        hasAssignedInputLabel(
+            argsText,
+            remainingScope,
+            varName,
+            labels.labelForIds
+        )
+    ) {
+        return null;
+    }
+    return `unlabeled <${tag}> '${varName}'`;
+}
+
 function isSentenceCase(label: string): boolean {
     const trimmed: string = label.trim();
     if (trimmed === "") {
@@ -197,17 +625,36 @@ function isSentenceCase(label: string): boolean {
     return true;
 }
 
-function stripCssComments(cssText: string): string {
-    return cssText.replace(CSS_BLOCK_COMMENT_REGEX, "");
+function maskNestedBraceBlocks(codeContent: string, maskedContent: string): string {
+    let result: string = "";
+    let depth: number = 0;
+    for (let i: number = 0; i < maskedContent.length; i += 1) {
+        const ch: string = maskedContent[i] ?? "";
+        if (ch === "{") {
+            result += depth === 0 ? "{" : " ";
+            depth += 1;
+            continue;
+        }
+        if (ch === "}") {
+            depth = Math.max(0, depth - 1);
+            result += depth === 0 ? "}" : " ";
+            continue;
+        }
+        result += depth === 0 ? (codeContent[i] ?? "") : " ";
+    }
+    return result;
 }
 
 describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () => {
+    let rulesUtils: RulesUtilsModule | null = null;
     let sourceFiles: SourceFileEntry[] = [];
     let stylesCssContent: string = "";
 
     beforeAll(async () => {
         const fsModuleName: string = "node:fs";
+        const utilsModulePath: string = "../scripts/rules/utils.mjs";
         const fs: NodeFsModule = (await import(fsModuleName)) as NodeFsModule;
+        rulesUtils = (await import(utilsModulePath)) as RulesUtilsModule;
         sourceFiles = collectSourceFiles(fs, "src");
         stylesCssContent = fs.readFileSync("styles.css", "utf-8");
     });
@@ -310,10 +757,22 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
     });
 
     it("keeps styles.css classes synchronized with src/ and enforces :focus-visible parity for box-shadow resets", () => {
-        const strippedCss: string = stripCssComments(stylesCssContent);
-        const allSrcContent: string = sourceFiles
-            .map((file: SourceFileEntry): string => file.content)
-            .join("\n");
+        expect(rulesUtils).not.toBeNull();
+        if (rulesUtils === null) {
+            return;
+        }
+        expect(
+            findDeadCssClasses(
+                ".vaultdav-ghost { color: var(--text-normal); }\n.vaultdav-live { color: var(--text-normal); }",
+                [
+                    '// .vaultdav-ghost\n/* vaultdav-ghost */\nel.addClass("vaultdav-live");'
+                ],
+                rulesUtils
+            )
+        ).toEqual(["vaultdav-ghost"]);
+
+        const strippedCss: string =
+            rulesUtils.stripCssCommentsPreservingNewlines(stylesCssContent);
 
         const cssClasses: Set<string> = new Set<string>();
         CSS_CLASS_TOKEN_REGEX.lastIndex = 0;
@@ -350,23 +809,15 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(cssClasses.has("vaultdav-safety-path")).toBe(true);
         expect(cssClasses.has("vaultdav-safety-more")).toBe(true);
         expect(cssClasses.has("vaultdav-safety-actions")).toBe(true);
-        const referencedClasses: Set<string> = new Set<string>();
-        SRC_VAULTDAV_CLASS_TOKEN_REGEX.lastIndex = 0;
-        let srcClassMatch: RegExpExecArray | null =
-            SRC_VAULTDAV_CLASS_TOKEN_REGEX.exec(allSrcContent);
-        while (srcClassMatch !== null) {
-            const token: string = srcClassMatch[1] ?? "";
-            if (token !== "") {
-                referencedClasses.add(token);
-            }
-            srcClassMatch = SRC_VAULTDAV_CLASS_TOKEN_REGEX.exec(allSrcContent);
-        }
-        for (const className of cssClasses) {
-            expect(
-                referencedClasses.has(className),
-                `styles.css defines dead class '.${className}' not referenced in src/`
-            ).toBe(true);
-        }
+        const deadClasses: string[] = findDeadCssClasses(
+            stylesCssContent,
+            sourceFiles.map((file: SourceFileEntry): string => file.content),
+            rulesUtils
+        );
+        expect(
+            deadClasses,
+            `styles.css defines dead class(es) not referenced in non-comment src/: ${deadClasses.join(", ")}`
+        ).toEqual([]);
 
         const focusVisibleClasses: Set<string> = new Set<string>();
         CSS_FOCUS_VISIBLE_CLASS_REGEX.lastIndex = 0;
@@ -431,7 +882,12 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
     });
 
     it("protects sync log cards against flex shrink overflow, mobile button specificity overrides, and fixed run-list height caps", () => {
-        const strippedCss: string = stripCssComments(stylesCssContent);
+        expect(rulesUtils).not.toBeNull();
+        if (rulesUtils === null) {
+            return;
+        }
+        const strippedCss: string =
+            rulesUtils.stripCssCommentsPreservingNewlines(stylesCssContent);
         const rules: Array<{ body: string; selector: string }> = [];
         CSS_RULE_BLOCK_REGEX.lastIndex = 0;
         let match: RegExpExecArray | null = CSS_RULE_BLOCK_REGEX.exec(strippedCss);
@@ -568,6 +1024,10 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
     });
 
     it("enforces accessible labels on UI inputs and native button click handlers in src/ui/", () => {
+        expect(rulesUtils).not.toBeNull();
+        if (rulesUtils === null) {
+            return;
+        }
         expect(
             findClickableNonButtonTargets(
                 'const row = el.createDiv({ cls: "vaultdav-x" });\nrow.addEventListener("click", fn);'
@@ -584,23 +1044,98 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             )
         ).toEqual([]);
 
+        expect(
+            findUnlabeledInputElements(
+                [
+                    'const btnA = el.createEl("button", { text: "Go" });',
+                    'btnA.setAttribute("aria-label", "Go now");',
+                    'const btnB = el.createEl("button", { text: "Stop" });',
+                    'btnB.setAttribute("aria-label", "Stop now");',
+                    'const search = el.createEl("input", { cls: "vaultdav-x" });'
+                ].join("\n"),
+                rulesUtils
+            )
+        ).toEqual(["unlabeled <input> 'search'"]);
+        expect(
+            findUnlabeledInputElements(
+                [
+                    'const btn = el.createEl("button", { text: "Go" });',
+                    'btn.setAttribute("aria-label", "Go now");',
+                    'el.createEl("textarea", { cls: "vaultdav-x" });'
+                ].join("\n"),
+                rulesUtils
+            )
+        ).toEqual(["unlabeled <textarea>"]);
+        expect(
+            findUnlabeledInputElements(
+                [
+                    'function first() {',
+                    '    const input = el.createEl("input", { cls: "vaultdav-x" });',
+                    '    input.setAttribute("aria-label", "First");',
+                    "}",
+                    "function second() {",
+                    '    const input = el.createEl("input", { cls: "vaultdav-x" });',
+                    '    // input.setAttribute("aria-label", "Commented out");',
+                    "}"
+                ].join("\n"),
+                rulesUtils
+            )
+        ).toEqual(["unlabeled <input> 'input'"]);
+        expect(
+            findUnlabeledInputElements(
+                [
+                    'el.createEl("input", { attr: { "aria-label": "Inline" } });',
+                    'const area = el.createEl("textarea", { cls: "vaultdav-x" });',
+                    'area.setAttribute("aria-label", "Area");',
+                    'const lbl = el.createEl("label", { text: "Wrap" });',
+                    'lbl.createEl("input", { cls: "vaultdav-x" });',
+                    'el.createEl("label", { attr: { for: "field-id" }, text: "For" });',
+                    'const linked = el.createEl("input", { attr: { id: "field-id" } });',
+                    "void linked;"
+                ].join("\n"),
+                rulesUtils
+            )
+        ).toEqual([]);
+
+        const uiUtilsFile: SourceFileEntry | undefined = sourceFiles.find(
+            (file: SourceFileEntry): boolean =>
+                file.relativePath === "src/ui/ui_utils.ts"
+        );
+        expect(uiUtilsFile).toBeDefined();
+        const uiUtilsScanned: ExtractedJsResult =
+            rulesUtils.extractJsCommentsAndCode(uiUtilsFile?.content ?? "");
+        const configureMatch: RegExpExecArray | null =
+            CONFIGURE_SEARCH_INPUT_BODY_REGEX.exec(uiUtilsScanned.maskedCodeText);
+        expect(configureMatch).not.toBeNull();
+        const configureParam: string = configureMatch?.[1] ?? "";
+        const configureBlock: BalancedBlockResult | null =
+            configureMatch !== null
+                ? extractBalancedBlock(
+                      uiUtilsScanned.codeText,
+                      uiUtilsScanned.maskedCodeText,
+                      configureMatch.index + configureMatch[0].length - 1,
+                      "{",
+                      "}"
+                  )
+                : null;
+        expect(configureBlock).not.toBeNull();
+        expect(
+            new RegExp(
+                `\\b${configureParam}\\.setAttribute\\(\\s*["']aria-label["']\\s*,`
+            ).test(configureBlock?.codeContent ?? ""),
+            "configureSearchInput must set aria-label on its input parameter"
+        ).toBe(true);
+
         const uiFiles: SourceFileEntry[] = sourceFiles.filter(
             (file: SourceFileEntry): boolean =>
                 file.relativePath.startsWith("src/ui/")
         );
         expect(uiFiles.length).toBeGreaterThanOrEqual(1);
         for (const file of uiFiles) {
-            const inputCount: number = countRegexMatches(
-                file.content,
-                CREATE_INPUT_EL_REGEX
-            );
-            const labelCount: number =
-                countRegexMatches(file.content, ARIA_LABEL_SET_REGEX) +
-                countRegexMatches(file.content, CREATE_LABEL_EL_REGEX);
             expect(
-                labelCount,
-                `${file.relativePath} creates ${inputCount} input(s) but only ${labelCount} aria-label/label element(s)`
-            ).toBeGreaterThanOrEqual(inputCount);
+                findUnlabeledInputElements(file.content, rulesUtils),
+                `${file.relativePath} contains unlabeled <input> or <textarea> elements`
+            ).toEqual([]);
             expect(
                 findClickableNonButtonTargets(file.content),
                 `${file.relativePath} must attach click listeners to native <button> elements rather than div/span`
@@ -701,10 +1236,13 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
     });
 
     it("prohibits detachLeavesOfType across src/ (detach-leaves)", () => {
+        expect(rulesUtils).not.toBeNull();
+        if (rulesUtils === null) {
+            return;
+        }
         for (const file of sourceFiles) {
-            const stripped: string = file.content.replace(
-                CSS_BLOCK_COMMENT_REGEX,
-                " "
+            const stripped: string = rulesUtils.stripCommentsPreservingNewlines(
+                file.content
             );
             expect(
                 FORBIDDEN_DETACH_LEAVES_REGEX.test(stripped),
@@ -850,31 +1388,71 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
     });
 
     it("enforces command ID, command name, and no-default-hotkeys rules (commands/*)", () => {
+        expect(rulesUtils).not.toBeNull();
+        if (rulesUtils === null) {
+            return;
+        }
+        const nestedSafeCommands: CommandMetadata[] = extractAddCommandBlocks(
+            [
+                "this.addCommand({",
+                "    callback: () => {",
+                '        const note = "})"; // })',
+                '        helper({ a: 1, id: "vaultdav-inner", name: "VaultDAV Inner" });',
+                "    },",
+                '    id: "sync-now",',
+                '    name: "Synchronize now"',
+                "});"
+            ].join("\n"),
+            rulesUtils
+        );
+        expect(nestedSafeCommands).toEqual([
+            {
+                commandId: "sync-now",
+                commandName: "Synchronize now",
+                hasHotkeys: false
+            }
+        ]);
+        const nestedBadCommands: CommandMetadata[] = extractAddCommandBlocks(
+            [
+                "this.addCommand({",
+                "    callback: () => {",
+                "        helper({ a: 1 });",
+                "    },",
+                '    hotkeys: [{ key: "S", modifiers: ["Mod"] }],',
+                '    id: "vaultdav-sync",',
+                '    name: "VaultDAV Sync"',
+                "});"
+            ].join("\n"),
+            rulesUtils
+        );
+        expect(nestedBadCommands).toEqual([
+            {
+                commandId: "vaultdav-sync",
+                commandName: "VaultDAV Sync",
+                hasHotkeys: true
+            }
+        ]);
+
         const commandIds: string[] = [];
         for (const file of sourceFiles) {
-            ADD_COMMAND_BLOCK_REGEX.lastIndex = 0;
-            let match: RegExpExecArray | null = ADD_COMMAND_BLOCK_REGEX.exec(file.content);
-            while (match !== null) {
-                const block: string = match[1] ?? "";
-                const idMatch: RegExpExecArray | null = ADD_COMMAND_ID_REGEX.exec(block);
-                const commandId: string = idMatch?.[1] ?? "";
-                const nameMatch: RegExpExecArray | null =
-                    ADD_COMMAND_BLOCK_NAME_REGEX.exec(block);
-                const commandName: string = nameMatch?.[1] ?? "";
-                commandIds.push(commandId);
+            const commands: CommandMetadata[] = extractAddCommandBlocks(
+                file.content,
+                rulesUtils
+            );
+            for (const command of commands) {
+                commandIds.push(command.commandId);
                 expect(
-                    commandId.toLowerCase().includes("vaultdav"),
-                    `${file.relativePath} command id "${commandId}" must not contain plugin id`
+                    command.commandId.toLowerCase().includes("vaultdav"),
+                    `${file.relativePath} command id "${command.commandId}" must not contain plugin id`
                 ).toBe(false);
                 expect(
-                    commandName.toLowerCase().includes("vaultdav"),
-                    `${file.relativePath} command name "${commandName}" must not contain plugin name`
+                    command.commandName.toLowerCase().includes("vaultdav"),
+                    `${file.relativePath} command name "${command.commandName}" must not contain plugin name`
                 ).toBe(false);
                 expect(
-                    HOTKEYS_PROP_REGEX.test(block),
-                    `${file.relativePath} command "${commandId}" must not define default hotkeys`
+                    command.hasHotkeys,
+                    `${file.relativePath} command "${command.commandId}" must not define default hotkeys`
                 ).toBe(false);
-                match = ADD_COMMAND_BLOCK_REGEX.exec(file.content);
             }
         }
         expect(commandIds).toContain("toggle-pause-auto-sync");
@@ -895,6 +1473,10 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
     });
 
     it("enforces strict Obsidian Sentence case on UI literals (ui/sentence-case)", () => {
+        expect(rulesUtils).not.toBeNull();
+        if (rulesUtils === null) {
+            return;
+        }
         expect(isSentenceCase("Server URL")).toBe(true);
         expect(isSentenceCase("App password")).toBe(true);
         expect(isSentenceCase("Remote base directory")).toBe(true);
@@ -913,6 +1495,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(isSentenceCase("Conflict Strategy")).toBe(false);
         expect(isSentenceCase("Test Connection")).toBe(false);
         expect(isSentenceCase("VaultDAV: Synchronize now")).toBe(false);
+        expect(isSentenceCase("Open VaultDAV log")).toBe(false);
         expect(isSentenceCase("Nextcloud app password for HTTP Basic authentication.")).toBe(
             false
         );
@@ -920,12 +1503,45 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             false
         );
 
+        const syntheticDefsBody: BalancedBlockResult | null =
+            extractSettingDefinitionsBody(
+                [
+                    "class DemoTab {",
+                    "    public getSettingDefinitions() {",
+                    "        return [{",
+                    "            control: {",
+                    '                options: { a: "Keep Both Now", b: "Newest wins" },',
+                    '                placeholder: "Enter Server URL"',
+                    "            }",
+                    "        }];",
+                    "    }",
+                    "}"
+                ].join("\n"),
+                rulesUtils
+            );
+        expect(syntheticDefsBody).not.toBeNull();
+        if (syntheticDefsBody !== null) {
+            expect(extractSettingOptionLabels(syntheticDefsBody)).toEqual([
+                "Keep Both Now",
+                "Newest wins"
+            ]);
+            expect(isSentenceCase("Keep Both Now")).toBe(false);
+            expect(extractSettingPlaceholders(syntheticDefsBody)).toEqual([
+                "Enter Server URL"
+            ]);
+            expect(isSentenceCase("Enter Server URL")).toBe(false);
+        }
+        NEW_NOTICE_LITERAL_REGEX.lastIndex = 0;
+        const badNoticeMatch: RegExpExecArray | null =
+            NEW_NOTICE_LITERAL_REGEX.exec('new Notice("Sync Failed Now.");');
+        expect(badNoticeMatch?.[1]).toBe("Sync Failed Now.");
+        expect(isSentenceCase(badNoticeMatch?.[1] ?? "")).toBe(false);
+
         const uiLiteralRegexes: ReadonlyArray<RegExp> = [
-            ADD_COMMAND_NAME_REGEX,
-            ADD_OPTION_LABEL_REGEX,
             ADD_RIBBON_ICON_REGEX,
             CONFLICT_MODAL_DEFAULT_LABEL_REGEX,
             LOG_NOTIFY_REGEX,
+            NEW_NOTICE_LITERAL_REGEX,
             REPORT_PROGRESS_REGEX,
             SET_BUTTON_TEXT_REGEX,
             SET_DESC_REGEX,
@@ -942,9 +1558,41 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         ];
         const extractedLiterals: string[] = [];
         for (const file of sourceFiles) {
+            const strippedSource: string =
+                rulesUtils.stripCommentsPreservingNewlines(file.content);
+            for (const command of extractAddCommandBlocks(
+                file.content,
+                rulesUtils
+            )) {
+                if (command.commandName !== "") {
+                    extractedLiterals.push(command.commandName);
+                    expect(
+                        isSentenceCase(command.commandName),
+                        `${file.relativePath} contains non-Sentence-case command name: "${command.commandName}"`
+                    ).toBe(true);
+                }
+            }
+            const defsBody: BalancedBlockResult | null =
+                extractSettingDefinitionsBody(file.content, rulesUtils);
+            if (defsBody !== null) {
+                for (const optionLabel of extractSettingOptionLabels(defsBody)) {
+                    extractedLiterals.push(optionLabel);
+                    expect(
+                        isSentenceCase(optionLabel),
+                        `${file.relativePath} contains non-Sentence-case dropdown option: "${optionLabel}"`
+                    ).toBe(true);
+                }
+                for (const defPlaceholder of extractSettingPlaceholders(defsBody)) {
+                    extractedLiterals.push(defPlaceholder);
+                    expect(
+                        isSentenceCase(defPlaceholder),
+                        `${file.relativePath} contains non-Sentence-case setting placeholder: "${defPlaceholder}"`
+                    ).toBe(true);
+                }
+            }
             for (const regex of uiLiteralRegexes) {
                 regex.lastIndex = 0;
-                let match: RegExpExecArray | null = regex.exec(file.content);
+                let match: RegExpExecArray | null = regex.exec(strippedSource);
                 while (match !== null) {
                     const literal: string = match[1] ?? "";
                     extractedLiterals.push(literal);
@@ -952,13 +1600,13 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                         isSentenceCase(literal),
                         `${file.relativePath} contains non-Sentence-case UI literal: "${literal}"`
                     ).toBe(true);
-                    match = regex.exec(file.content);
+                    match = regex.exec(strippedSource);
                 }
             }
             for (const exprRegex of uiExpressionRegexes) {
                 exprRegex.lastIndex = 0;
                 let exprMatch: RegExpExecArray | null = exprRegex.exec(
-                    file.content
+                    strippedSource
                 );
                 while (exprMatch !== null) {
                     const expression: string = exprMatch[1] ?? "";
@@ -975,13 +1623,12 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                         literalMatch =
                             QUOTED_STRING_LITERAL_REGEX.exec(expression);
                     }
-                    exprMatch = exprRegex.exec(file.content);
+                    exprMatch = exprRegex.exec(strippedSource);
                 }
             }
             SET_PLACEHOLDER_REGEX.lastIndex = 0;
-            let placeholderMatch: RegExpExecArray | null = SET_PLACEHOLDER_REGEX.exec(
-                file.content
-            );
+            let placeholderMatch: RegExpExecArray | null =
+                SET_PLACEHOLDER_REGEX.exec(strippedSource);
             while (placeholderMatch !== null) {
                 const placeholder: string = placeholderMatch[1] ?? "";
                 if (!PLACEHOLDER_SKIP_REGEX.test(placeholder)) {
@@ -991,9 +1638,13 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                         `${file.relativePath} contains non-Sentence-case placeholder: "${placeholder}"`
                     ).toBe(true);
                 }
-                placeholderMatch = SET_PLACEHOLDER_REGEX.exec(file.content);
+                placeholderMatch = SET_PLACEHOLDER_REGEX.exec(strippedSource);
             }
         }
+        expect(extractedLiterals).toContain("Ask me (visual diff)");
+        expect(extractedLiterals).toContain("Keep both (create conflict copy)");
+        expect(extractedLiterals).toContain("Newest wins");
+        expect(extractedLiterals).toContain("Assets/**\\n*.pdf");
         expect(extractedLiterals).toContain("Synchronize with Nextcloud");
         expect(extractedLiterals).toContain("Synchronize now");
         expect(extractedLiterals).toContain("Open sync log");

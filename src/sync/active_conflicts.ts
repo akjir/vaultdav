@@ -1,11 +1,3 @@
-import {
-    type App,
-    type FileManager,
-    type Stat,
-    type TAbstractFile,
-    TFile,
-    TFolder
-} from "obsidian";
 import { log } from "../log";
 import type {
     ActiveConflictItem,
@@ -13,83 +5,30 @@ import type {
     ConflictResolutionDecision
 } from "../types";
 import { resolveConflictModal } from "../ui/conflict_modal";
-import { collectActiveConflicts } from "../ui/sync_log_view";
+import { collectActiveConflicts } from "../ui/sync_log_model";
 import { util } from "../utilities";
-import { MAX_DIFF_TEXT_BYTES } from "./diff";
+import {
+    type ActiveConflictAttemptResult,
+    type ActiveConflictHost,
+    type ActiveConflictLoaded,
+    type ActiveConflictReadResult,
+    type ConflictStatExpectation,
+    guardOriginalBeforeKeepLocal,
+    type LazyConflictContentResult,
+    normalizeConflictMtime,
+    readActiveConflictPair,
+    readLazyConflictContent,
+    type TrashConflictCopyOutcome,
+    trashResolvedConflictCopy,
+    writeResolvedOriginal
+} from "./active_conflict_io";
+import { isSignalAborted } from "./engine_helpers";
 
-export interface ActiveConflictHost {
-    app: App;
-    getFileManager: () => FileManager | null;
-    getLifecycleVersion: () => number;
-    isSyncing: () => boolean;
-    isUnloaded: () => boolean;
-    refreshSyncLogViews: (toolbarOnly: boolean) => void;
-}
+export type { ActiveConflictHost };
 
-interface ActiveConflictAttemptResult {
-    needsRefresh: boolean;
-    outcome: ActiveConflictResolutionOutcome;
-}
-
-interface ActiveConflictLoaded {
-    conflictContent: ArrayBuffer | undefined;
-    conflictStat: Stat;
-    localContent: ArrayBuffer | undefined;
-    originalStat: Stat | null;
-}
-
-type ActiveConflictReadResult =
-    | (ActiveConflictLoaded & { ok: true })
-    | {
-          attempt: ActiveConflictAttemptResult;
-          ok: false;
-      };
-
-type ActiveConflictResolutionOutcome =
-    | "aborted"
-    | "cancelled"
-    | "error"
-    | "missing"
-    | "resolved"
-    | "skipped";
-
-type LazyConflictContentResult =
-    | { content: ArrayBuffer; ok: true }
-    | { attempt: ActiveConflictAttemptResult; ok: false };
-
-function hasOriginalStatChanged(
-    initialStat: Stat | null,
-    currentStat: Stat | null
-): boolean {
-    if (initialStat === null) {
-        return currentStat !== null;
-    }
-    if (currentStat === null) {
-        return true;
-    }
-    return (
-        currentStat.mtime !== initialStat.mtime ||
-        currentStat.size !== initialStat.size
-    );
-}
-
-function isFolderLikeAbstractFile(candidate: TAbstractFile): boolean {
-    return (
-        candidate instanceof TFolder ||
-        ("children" in candidate &&
-            Array.isArray((candidate as { children?: unknown }).children)) ||
-        typeof (candidate as { isRoot?: unknown }).isRoot === "function"
-    );
-}
-
-function isSignalAborted(signal: AbortSignal | undefined): boolean {
-    return signal?.aborted === true;
-}
-
-function normalizeConflictMtime(mtime: number | undefined): number {
-    return mtime !== undefined && Number.isFinite(mtime) && mtime > 0
-        ? Math.floor(mtime)
-        : 0;
+interface ResolutionSessionOutcome<T> {
+    needsFullRefresh: boolean;
+    value: T;
 }
 
 export class ActiveConflictResolver {
@@ -126,12 +65,14 @@ export class ActiveConflictResolver {
             return { needsRefresh: false, outcome: "aborted" };
         }
         let contentToWrite: ArrayBuffer | null = null;
+        let verifyConflictBeforeWrite: ConflictStatExpectation | null = null;
         switch (decision.choice) {
             case "keep_both":
                 return { needsRefresh: false, outcome: "cancelled" };
             case "keep_local": {
                 const keepLocalGuard: ActiveConflictAttemptResult | null =
-                    await this.guardOriginalBeforeKeepLocal(
+                    await guardOriginalBeforeKeepLocal(
+                        this.host,
                         loaded.originalStat,
                         normalizedOriginal,
                         signal
@@ -144,10 +85,16 @@ export class ActiveConflictResolver {
             case "keep_remote": {
                 if (loaded.conflictContent !== undefined) {
                     contentToWrite = loaded.conflictContent;
+                    verifyConflictBeforeWrite = {
+                        initialStat: loaded.conflictStat,
+                        path: normalizedConflict
+                    };
                 } else {
                     const lazyRead: LazyConflictContentResult =
-                        await this.readLazyConflictContent(
+                        await readLazyConflictContent(
+                            this.host,
                             normalizedConflict,
+                            loaded.conflictStat,
                             signal
                         );
                     if (!lazyRead.ok) {
@@ -169,6 +116,10 @@ export class ActiveConflictResolver {
                     return { needsRefresh: false, outcome: "error" };
                 }
                 contentToWrite = decision.mergedContent;
+                verifyConflictBeforeWrite = {
+                    initialStat: loaded.conflictStat,
+                    path: normalizedConflict
+                };
                 break;
             default: {
                 const exhaustive: never = decision.choice;
@@ -178,10 +129,12 @@ export class ActiveConflictResolver {
 
         if (contentToWrite !== null) {
             const writeResult: ActiveConflictAttemptResult | null =
-                await this.writeResolvedOriginal(
+                await writeResolvedOriginal(
+                    this.host,
                     normalizedOriginal,
                     contentToWrite,
                     loaded.originalStat,
+                    verifyConflictBeforeWrite,
                     signal
                 );
             if (writeResult !== null) {
@@ -189,29 +142,16 @@ export class ActiveConflictResolver {
             }
         }
 
-        try {
-            await this.trashResolvedConflictCopy(
+        const trashError: ActiveConflictAttemptResult | null =
+            await this.removeResolvedConflictCopy(
                 normalizedConflict,
                 configDir,
+                loaded.conflictStat,
+                contentToWrite !== null,
                 signal
             );
-        } catch (err: unknown) {
-            if (isSignalAborted(signal) || this.host.isUnloaded()) {
-                return { needsRefresh: false, outcome: "aborted" };
-            }
-            if (contentToWrite !== null) {
-                log.warn(
-                    "Updated original file, but could not remove conflict copy:",
-                    err
-                );
-                log.notify(
-                    "Updated original file, but could not remove the conflict copy."
-                );
-            } else {
-                log.warn("Failed to apply conflict resolution:", err);
-                log.notify("Failed to apply conflict resolution.");
-            }
-            return { needsRefresh: true, outcome: "error" };
+        if (trashError !== null) {
+            return trashError;
         }
         if (isSignalAborted(signal) || this.host.isUnloaded()) {
             return { needsRefresh: false, outcome: "aborted" };
@@ -223,272 +163,7 @@ export class ActiveConflictResolver {
         return { needsRefresh: true, outcome: "resolved" };
     }
 
-    private async guardOriginalBeforeKeepLocal(
-        initialOriginalStat: Stat | null,
-        normalizedOriginal: string,
-        signal: AbortSignal
-    ): Promise<ActiveConflictAttemptResult | null> {
-        if (initialOriginalStat === null) {
-            return null;
-        }
-        try {
-            const stillPresent: boolean =
-                await this.verifyOriginalExistsForKeepLocal(normalizedOriginal);
-            if (isSignalAborted(signal) || this.host.isUnloaded()) {
-                return { needsRefresh: false, outcome: "aborted" };
-            }
-            if (!stillPresent) {
-                log.warn(
-                    "Aborted conflict resolution because original file no longer exists:",
-                    normalizedOriginal
-                );
-                log.notify(
-                    "Original file no longer exists; conflict resolution aborted."
-                );
-                return { needsRefresh: true, outcome: "error" };
-            }
-            return null;
-        } catch (err: unknown) {
-            if (isSignalAborted(signal) || this.host.isUnloaded()) {
-                return { needsRefresh: false, outcome: "aborted" };
-            }
-            log.warn("Failed to verify original conflict target:", err);
-            log.notify("Failed to apply conflict resolution.");
-            return { needsRefresh: true, outcome: "error" };
-        }
-    }
-
-    public isResolvingConflictState(): boolean {
-        return this.resolvingConflict;
-    }
-
-    private async readActiveConflictPair(
-        normalizedOriginal: string,
-        normalizedConflict: string,
-        signal: AbortSignal
-    ): Promise<ActiveConflictReadResult> {
-        try {
-            const conflictStat: Stat | null =
-                (await this.host.app.vault.adapter.stat(normalizedConflict)) ??
-                null;
-            if (isSignalAborted(signal) || this.host.isUnloaded()) {
-                return {
-                    attempt: { needsRefresh: false, outcome: "aborted" },
-                    ok: false
-                };
-            }
-            const originalStat: Stat | null =
-                (await this.host.app.vault.adapter.stat(normalizedOriginal)) ??
-                null;
-            if (isSignalAborted(signal) || this.host.isUnloaded()) {
-                return {
-                    attempt: { needsRefresh: false, outcome: "aborted" },
-                    ok: false
-                };
-            }
-            if (conflictStat === null) {
-                log.notify("Conflict copy no longer exists.");
-                return {
-                    attempt: { needsRefresh: true, outcome: "missing" },
-                    ok: false
-                };
-            }
-            if (
-                conflictStat.type !== "file" ||
-                (originalStat !== null && originalStat.type !== "file")
-            ) {
-                log.notify("Conflict target must be a file.");
-                return {
-                    attempt: { needsRefresh: false, outcome: "skipped" },
-                    ok: false
-                };
-            }
-            const hasInvalidConflictSize: boolean =
-                !Number.isFinite(conflictStat.size) || conflictStat.size < 0;
-            const hasInvalidOriginalSize: boolean =
-                originalStat !== null &&
-                (!Number.isFinite(originalStat.size) || originalStat.size < 0);
-            if (hasInvalidConflictSize || hasInvalidOriginalSize) {
-                log.notify("Failed to read conflict files.");
-                return {
-                    attempt: { needsRefresh: false, outcome: "error" },
-                    ok: false
-                };
-            }
-            if (
-                conflictStat.size > util.MAX_FILE_SIZE_BYTES ||
-                (originalStat !== null &&
-                    originalStat.size > util.MAX_FILE_SIZE_BYTES)
-            ) {
-                log.notify(
-                    "Conflict file exceeds the 50 MB resolution limit."
-                );
-                return {
-                    attempt: { needsRefresh: false, outcome: "skipped" },
-                    ok: false
-                };
-            }
-            const isOversizedForDiff: boolean =
-                conflictStat.size > MAX_DIFF_TEXT_BYTES ||
-                (originalStat !== null &&
-                    originalStat.size > MAX_DIFF_TEXT_BYTES);
-            if (isOversizedForDiff) {
-                return {
-                    conflictContent: undefined,
-                    conflictStat,
-                    localContent: undefined,
-                    ok: true,
-                    originalStat
-                };
-            }
-            const conflictContent: ArrayBuffer =
-                await this.host.app.vault.adapter.readBinary(
-                    normalizedConflict
-                );
-            if (isSignalAborted(signal) || this.host.isUnloaded()) {
-                return {
-                    attempt: { needsRefresh: false, outcome: "aborted" },
-                    ok: false
-                };
-            }
-            const localContent: ArrayBuffer =
-                originalStat !== null
-                    ? await this.host.app.vault.adapter.readBinary(
-                          normalizedOriginal
-                      )
-                    : new ArrayBuffer(0);
-            if (isSignalAborted(signal) || this.host.isUnloaded()) {
-                return {
-                    attempt: { needsRefresh: false, outcome: "aborted" },
-                    ok: false
-                };
-            }
-            if (
-                localContent.byteLength > util.MAX_FILE_SIZE_BYTES ||
-                conflictContent.byteLength > util.MAX_FILE_SIZE_BYTES
-            ) {
-                log.notify(
-                    "Conflict file exceeds the 50 MB resolution limit."
-                );
-                return {
-                    attempt: { needsRefresh: false, outcome: "skipped" },
-                    ok: false
-                };
-            }
-            return {
-                conflictContent,
-                conflictStat,
-                localContent,
-                ok: true,
-                originalStat
-            };
-        } catch (err: unknown) {
-            if (isSignalAborted(signal) || this.host.isUnloaded()) {
-                return {
-                    attempt: { needsRefresh: false, outcome: "aborted" },
-                    ok: false
-                };
-            }
-            log.warn("Failed to read conflict files:", err);
-            log.notify("Failed to read conflict files.");
-            return {
-                attempt: { needsRefresh: false, outcome: "error" },
-                ok: false
-            };
-        }
-    }
-
-    private async readLazyConflictContent(
-        normalizedConflict: string,
-        signal: AbortSignal
-    ): Promise<LazyConflictContentResult> {
-        try {
-            const freshStat: Stat | null =
-                typeof this.host.app.vault.adapter.stat === "function"
-                    ? ((await this.host.app.vault.adapter.stat(
-                          normalizedConflict
-                      )) ?? null)
-                    : null;
-            if (isSignalAborted(signal) || this.host.isUnloaded()) {
-                return {
-                    attempt: { needsRefresh: false, outcome: "aborted" },
-                    ok: false
-                };
-            }
-            if (freshStat === null) {
-                log.notify("Conflict copy no longer exists.");
-                return {
-                    attempt: { needsRefresh: true, outcome: "missing" },
-                    ok: false
-                };
-            }
-            if (freshStat.type !== "file") {
-                log.notify("Conflict target must be a file.");
-                return {
-                    attempt: { needsRefresh: false, outcome: "skipped" },
-                    ok: false
-                };
-            }
-            if (!Number.isFinite(freshStat.size) || freshStat.size < 0) {
-                log.notify("Failed to read conflict files.");
-                return {
-                    attempt: { needsRefresh: false, outcome: "error" },
-                    ok: false
-                };
-            }
-            if (freshStat.size > util.MAX_FILE_SIZE_BYTES) {
-                log.notify(
-                    "Conflict file exceeds the 50 MB resolution limit."
-                );
-                return {
-                    attempt: { needsRefresh: false, outcome: "skipped" },
-                    ok: false
-                };
-            }
-            const content: ArrayBuffer =
-                await this.host.app.vault.adapter.readBinary(
-                    normalizedConflict
-                );
-            if (isSignalAborted(signal) || this.host.isUnloaded()) {
-                return {
-                    attempt: { needsRefresh: false, outcome: "aborted" },
-                    ok: false
-                };
-            }
-            if (content.byteLength > util.MAX_FILE_SIZE_BYTES) {
-                log.notify(
-                    "Conflict file exceeds the 50 MB resolution limit."
-                );
-                return {
-                    attempt: { needsRefresh: false, outcome: "skipped" },
-                    ok: false
-                };
-            }
-            return { content, ok: true };
-        } catch (err: unknown) {
-            if (isSignalAborted(signal) || this.host.isUnloaded()) {
-                return {
-                    attempt: { needsRefresh: false, outcome: "aborted" },
-                    ok: false
-                };
-            }
-            log.warn("Failed to read conflict files:", err);
-            log.notify("Failed to read conflict files.");
-            return {
-                attempt: { needsRefresh: true, outcome: "error" },
-                ok: false
-            };
-        }
-    }
-
-    public resetOnLoad(): void {
-        this.activeConflictAbortController = null;
-        this.resolvingConflict = false;
-    }
-
-    public async resolveActiveConflict(
-        item: ActiveConflictItem
-    ): Promise<boolean> {
+    private canStartResolution(): boolean {
         if (this.host.isUnloaded()) {
             return false;
         }
@@ -502,33 +177,95 @@ export class ActiveConflictResolver {
             log.notify("Conflict resolution is already in progress.");
             return false;
         }
+        return true;
+    }
 
-        const sessionVersion: number = this.host.getLifecycleVersion();
-        this.resolvingConflict = true;
-        let needsFullRefresh: boolean = false;
+    public isResolvingConflictState(): boolean {
+        return this.resolvingConflict;
+    }
+
+    private async removeResolvedConflictCopy(
+        normalizedConflict: string,
+        configDir: string,
+        initialConflictStat: ActiveConflictLoaded["conflictStat"],
+        originalWasUpdated: boolean,
+        signal: AbortSignal
+    ): Promise<ActiveConflictAttemptResult | null> {
         try {
-            this.host.refreshSyncLogViews(true);
-            const attempt: ActiveConflictAttemptResult =
-                await this.resolveActiveConflictItem(item, true);
-            needsFullRefresh = attempt.needsRefresh;
-            return attempt.outcome === "resolved";
+            const trashOutcome: TrashConflictCopyOutcome =
+                await trashResolvedConflictCopy(
+                    this.host,
+                    normalizedConflict,
+                    configDir,
+                    initialConflictStat,
+                    signal
+                );
+            if (trashOutcome === "aborted") {
+                return { needsRefresh: false, outcome: "aborted" };
+            }
+            if (trashOutcome === "changed") {
+                if (originalWasUpdated) {
+                    log.warn(
+                        "Updated original file, but kept conflict copy because it changed during resolution:",
+                        normalizedConflict
+                    );
+                    log.notify(
+                        "Updated original file, but kept the conflict copy because it changed."
+                    );
+                } else {
+                    log.warn(
+                        "Aborted conflict resolution because conflict copy changed while modal was open:",
+                        normalizedConflict
+                    );
+                    log.notify(
+                        "Conflict copy changed while modal was open; conflict resolution aborted."
+                    );
+                }
+                return { needsRefresh: true, outcome: "error" };
+            }
+            return null;
         } catch (err: unknown) {
-            if (
-                !this.host.isUnloaded() &&
-                this.host.getLifecycleVersion() === sessionVersion
-            ) {
-                log.warn("Failed to resolve active conflict:", err);
+            if (isSignalAborted(signal) || this.host.isUnloaded()) {
+                return { needsRefresh: false, outcome: "aborted" };
+            }
+            if (originalWasUpdated) {
+                log.warn(
+                    "Updated original file, but could not remove conflict copy:",
+                    err
+                );
+                log.notify(
+                    "Updated original file, but could not remove the conflict copy."
+                );
+            } else {
+                log.warn("Failed to apply conflict resolution:", err);
                 log.notify("Failed to apply conflict resolution.");
             }
-            return false;
-        } finally {
-            if (this.host.getLifecycleVersion() === sessionVersion) {
-                this.resolvingConflict = false;
-                if (!this.host.isUnloaded()) {
-                    this.host.refreshSyncLogViews(!needsFullRefresh);
-                }
-            }
+            return { needsRefresh: true, outcome: "error" };
         }
+    }
+
+    public resetOnLoad(): void {
+        this.abortActiveResolution();
+    }
+
+    public async resolveActiveConflict(
+        item: ActiveConflictItem
+    ): Promise<boolean> {
+        if (!this.canStartResolution()) {
+            return false;
+        }
+        return await this.runResolutionSession<boolean>(
+            false,
+            "Failed to resolve active conflict:",
+            async (): Promise<ResolutionSessionOutcome<boolean>> => {
+                const attempt: ActiveConflictAttemptResult =
+                    await this.resolveActiveConflictItem(item, true);
+                return {
+                    needsFullRefresh: attempt.needsRefresh,
+                    value: attempt.outcome === "resolved"
+                };
+            }
+        );
     }
 
     private async resolveActiveConflictItem(
@@ -577,7 +314,8 @@ export class ActiveConflictResolver {
             }
 
             const loaded: ActiveConflictReadResult =
-                await this.readActiveConflictPair(
+                await readActiveConflictPair(
+                    this.host,
                     normalizedOriginal,
                     normalizedConflict,
                     controller.signal
@@ -640,20 +378,9 @@ export class ActiveConflictResolver {
     }
 
     public async resolveActiveConflicts(): Promise<void> {
-        if (this.host.isUnloaded()) {
+        if (!this.canStartResolution()) {
             return;
         }
-        if (this.host.isSyncing()) {
-            log.notify(
-                "Wait for synchronization to finish before resolving conflicts."
-            );
-            return;
-        }
-        if (this.resolvingConflict) {
-            log.notify("Conflict resolution is already in progress.");
-            return;
-        }
-
         let conflicts: ActiveConflictItem[] = [];
         try {
             conflicts =
@@ -675,207 +402,82 @@ export class ActiveConflictResolver {
             return;
         }
 
-        const sessionVersion: number = this.host.getLifecycleVersion();
-        this.resolvingConflict = true;
-        let needsFullRefresh: boolean = false;
         let resolvedCount: number = 0;
-        try {
-            this.host.refreshSyncLogViews(true);
-            for (const item of conflicts) {
-                if (
-                    this.host.isUnloaded() ||
-                    this.host.isSyncing() ||
-                    this.host.getLifecycleVersion() !== sessionVersion
-                ) {
-                    break;
+        await this.runResolutionSession<void>(
+            undefined,
+            "Failed to resolve active conflicts:",
+            async (
+                sessionVersion: number
+            ): Promise<ResolutionSessionOutcome<void>> => {
+                let needsFullRefresh: boolean = false;
+                for (const item of conflicts) {
+                    if (
+                        this.host.isUnloaded() ||
+                        this.host.isSyncing() ||
+                        this.host.getLifecycleVersion() !== sessionVersion
+                    ) {
+                        break;
+                    }
+                    const attempt: ActiveConflictAttemptResult =
+                        await this.resolveActiveConflictItem(item, false);
+                    if (attempt.needsRefresh) {
+                        needsFullRefresh = true;
+                    }
+                    if (attempt.outcome === "resolved") {
+                        resolvedCount += 1;
+                    } else if (
+                        attempt.outcome === "cancelled" ||
+                        attempt.outcome === "aborted"
+                    ) {
+                        break;
+                    }
                 }
-                const attempt: ActiveConflictAttemptResult =
-                    await this.resolveActiveConflictItem(item, false);
-                if (attempt.needsRefresh) {
-                    needsFullRefresh = true;
-                }
-                if (attempt.outcome === "resolved") {
-                    resolvedCount += 1;
-                } else if (
-                    attempt.outcome === "cancelled" ||
-                    attempt.outcome === "aborted"
-                ) {
-                    break;
-                }
-            }
-        } catch (err: unknown) {
-            if (
-                !this.host.isUnloaded() &&
-                this.host.getLifecycleVersion() === sessionVersion
-            ) {
-                log.warn("Failed to resolve active conflicts:", err);
-                log.notify("Failed to apply conflict resolution.");
-            }
-        } finally {
-            if (this.host.getLifecycleVersion() === sessionVersion) {
-                this.resolvingConflict = false;
-                if (!this.host.isUnloaded()) {
-                    this.host.refreshSyncLogViews(!needsFullRefresh);
-                }
-                if (!this.host.isUnloaded() && resolvedCount > 0) {
+                return { needsFullRefresh, value: undefined };
+            },
+            (): void => {
+                if (resolvedCount > 0) {
                     log.notify(
                         `Resolved ${resolvedCount} ${resolvedCount === 1 ? "conflict copy" : "conflict copies"}.`
                     );
                 }
             }
-        }
-    }
-
-    private resolveIndexedConflictFile(
-        normalizedPath: string,
-        configDir: string
-    ): TFile | null {
-        const fileManager: FileManager | null = this.host.getFileManager();
-        if (
-            typeof fileManager?.trashFile !== "function" ||
-            typeof this.host.app.vault.getAbstractFileByPath !== "function"
-        ) {
-            return null;
-        }
-        const candidate: TAbstractFile | null =
-            this.host.app.vault.getAbstractFileByPath(normalizedPath);
-        if (candidate === null) {
-            return null;
-        }
-        if (isFolderLikeAbstractFile(candidate)) {
-            throw new Error(
-                `Conflict copy delete refused because target is a directory: ${normalizedPath}`
-            );
-        }
-        if (!(candidate instanceof TFile)) {
-            throw new Error(
-                `Conflict copy delete refused because indexed target is not a file: ${normalizedPath}`
-            );
-        }
-        const candidatePath: string = util.normalizeVaultPath(candidate.path);
-        if (
-            candidatePath !== normalizedPath ||
-            util.isExcludedPath(candidatePath, configDir)
-        ) {
-            throw new Error(
-                `Conflict copy delete refused because indexed file failed identity check: ${normalizedPath}`
-            );
-        }
-        return candidate;
-    }
-
-    private async trashResolvedConflictCopy(
-        normalizedPath: string,
-        configDir: string,
-        signal?: AbortSignal
-    ): Promise<void> {
-        const safePath: string = util.normalizeVaultPath(normalizedPath);
-        if (
-            safePath === "" ||
-            safePath !== normalizedPath ||
-            util.isExcludedPath(safePath, configDir)
-        ) {
-            throw new Error(
-                `Conflict copy delete refused on invalid or excluded path: ${normalizedPath}`
-            );
-        }
-        const exists: boolean =
-            await this.host.app.vault.adapter.exists(safePath);
-        if (!exists || this.host.isUnloaded() || isSignalAborted(signal)) {
-            return;
-        }
-        if (typeof this.host.app.vault.adapter.stat === "function") {
-            const targetStat: Stat | null =
-                (await this.host.app.vault.adapter.stat(safePath)) ?? null;
-            if (this.host.isUnloaded() || isSignalAborted(signal)) {
-                return;
-            }
-            if (targetStat === null) {
-                return;
-            }
-            if (targetStat.type !== "file") {
-                throw new Error(
-                    `Conflict copy delete refused because target is not a file: ${safePath}`
-                );
-            }
-        }
-        const indexedFile: TFile | null = this.resolveIndexedConflictFile(
-            safePath,
-            configDir
         );
-        const fileManager: FileManager | null = this.host.getFileManager();
-        if (
-            indexedFile !== null &&
-            typeof fileManager?.trashFile === "function"
-        ) {
-            await fileManager.trashFile(indexedFile);
-            return;
-        }
-        if (typeof this.host.app.vault.adapter.trashLocal === "function") {
-            await this.host.app.vault.adapter.trashLocal(safePath);
-            return;
-        }
-        await this.host.app.vault.adapter.remove(safePath);
     }
 
-    private async verifyOriginalExistsForKeepLocal(
-        normalizedOriginal: string
-    ): Promise<boolean> {
-        if (typeof this.host.app.vault.adapter.stat === "function") {
-            const currentStat: Stat | null =
-                (await this.host.app.vault.adapter.stat(normalizedOriginal)) ??
-                null;
-            return currentStat !== null && currentStat.type === "file";
-        }
-        return await this.host.app.vault.adapter.exists(normalizedOriginal);
-    }
-
-    private async writeResolvedOriginal(
-        normalizedOriginal: string,
-        contentToWrite: ArrayBuffer,
-        initialOriginalStat: Stat | null,
-        signal: AbortSignal
-    ): Promise<ActiveConflictAttemptResult | null> {
+    private async runResolutionSession<T>(
+        fallback: T,
+        errorLogMessage: string,
+        execute: (
+            sessionVersion: number
+        ) => Promise<ResolutionSessionOutcome<T>>,
+        onAfterRefresh?: () => void
+    ): Promise<T> {
+        const sessionVersion: number = this.host.getLifecycleVersion();
+        this.resolvingConflict = true;
+        let needsFullRefresh: boolean = false;
         try {
-            if (typeof this.host.app.vault.adapter.stat === "function") {
-                const targetStat: Stat | null =
-                    (await this.host.app.vault.adapter.stat(
-                        normalizedOriginal
-                    )) ?? null;
-                if (isSignalAborted(signal) || this.host.isUnloaded()) {
-                    return { needsRefresh: false, outcome: "aborted" };
-                }
-                if (targetStat !== null && targetStat.type !== "file") {
-                    throw new Error(
-                        `Conflict target is not a file: ${normalizedOriginal}`
-                    );
-                }
-                if (hasOriginalStatChanged(initialOriginalStat, targetStat)) {
-                    log.warn(
-                        "Aborted conflict resolution because original file changed while modal was open:",
-                        normalizedOriginal
-                    );
-                    log.notify(
-                        "Original file changed while modal was open; conflict resolution aborted."
-                    );
-                    return { needsRefresh: true, outcome: "error" };
-                }
-            }
-            await this.host.app.vault.adapter.writeBinary(
-                normalizedOriginal,
-                contentToWrite
-            );
+            this.host.refreshSyncLogViews(true);
+            const outcome: ResolutionSessionOutcome<T> =
+                await execute(sessionVersion);
+            needsFullRefresh = outcome.needsFullRefresh;
+            return outcome.value;
         } catch (err: unknown) {
-            if (isSignalAborted(signal) || this.host.isUnloaded()) {
-                return { needsRefresh: false, outcome: "aborted" };
+            if (
+                !this.host.isUnloaded() &&
+                this.host.getLifecycleVersion() === sessionVersion
+            ) {
+                log.warn(errorLogMessage, err);
+                log.notify("Failed to apply conflict resolution.");
             }
-            log.warn("Failed to apply conflict resolution:", err);
-            log.notify("Failed to apply conflict resolution.");
-            return { needsRefresh: true, outcome: "error" };
+            return fallback;
+        } finally {
+            if (this.host.getLifecycleVersion() === sessionVersion) {
+                this.resolvingConflict = false;
+                if (!this.host.isUnloaded()) {
+                    this.host.refreshSyncLogViews(!needsFullRefresh);
+                    onAfterRefresh?.();
+                }
+            }
         }
-        if (isSignalAborted(signal) || this.host.isUnloaded()) {
-            return { needsRefresh: false, outcome: "aborted" };
-        }
-        return null;
     }
 }

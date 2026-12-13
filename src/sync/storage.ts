@@ -14,6 +14,21 @@ const FORBIDDEN_STORE_SEGMENTS_LOWER: ReadonlySet<string> = new Set<string>([
     "thumbs.db"
 ]);
 
+export function addSafeNonNegativeInt(base: number, delta: number): number {
+    const safeBase: number =
+        Number.isFinite(base) && base > 0
+            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(base))
+            : 0;
+    const safeDelta: number =
+        Number.isFinite(delta) && delta > 0
+            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(delta))
+            : 0;
+    if (safeBase >= Number.MAX_SAFE_INTEGER - safeDelta) {
+        return Number.MAX_SAFE_INTEGER;
+    }
+    return safeBase + safeDelta;
+}
+
 export function defineOwnProperty<T>(
     target: Record<string, T>,
     key: string,
@@ -34,17 +49,20 @@ export async function ensureStoreParentDirectory(
     const levels: string[] = util.getFolderLevels(filePath, false);
     for (const folder of levels) {
         const exists: boolean = await adapter.exists(folder);
-        if (!exists) {
-            try {
-                await adapter.mkdir(folder);
-            } catch (err: unknown) {
-                const existsAfterError: boolean = await adapter
-                    .exists(folder)
-                    .catch(() => false);
-                if (!existsAfterError) {
-                    throw err;
-                }
+        if (exists) {
+            await assertParentFolderNotFile(adapter, folder);
+            continue;
+        }
+        try {
+            await adapter.mkdir(folder);
+        } catch (err: unknown) {
+            const existsAfterError: boolean = await adapter
+                .exists(folder)
+                .catch(() => false);
+            if (!existsAfterError) {
+                throw err;
             }
+            await assertParentFolderNotFile(adapter, folder);
         }
     }
 }
@@ -87,39 +105,31 @@ export async function readBoundedJsonStoreFile(
     if (!exists) {
         return null;
     }
-
-    if (typeof adapter.stat === "function") {
-        let fileStat: Stat | null = null;
-        try {
-            fileStat = await adapter.stat(filePath);
-        } catch (err: unknown) {
-            log.error(`Failed to read ${storeLabel} file:`, err);
-            throw err;
-        }
-        if (fileStat !== null) {
-            if (fileStat.type !== undefined && fileStat.type !== "file") {
-                log.warn(
-                    `Expected file for ${storeLabel} store; resetting ${storeLabel}.`
-                );
-                return null;
-            }
-            if (Number.isFinite(fileStat.size) && fileStat.size > maxBytes) {
-                log.warn(
-                    `${capitalizeFirst(storeLabel)} file exceeds maximum allowed size; resetting ${storeLabel}.`
-                );
-                return null;
-            }
-        }
+    const statOk: boolean = await validateBoundedFileStat(
+        adapter,
+        filePath,
+        maxBytes,
+        storeLabel
+    );
+    if (!statOk) {
+        return null;
     }
 
-    const raw: string = await adapter
-        .read(filePath)
-        .catch((err: unknown): never => {
-            log.error(`Failed to read ${storeLabel} file:`, err);
-            throw err;
-        });
+    let raw: string = "";
+    try {
+        raw = await adapter.read(filePath);
+    } catch (err: unknown) {
+        if (await isFileMissing(adapter, filePath)) {
+            return null;
+        }
+        log.error(`Failed to read ${storeLabel} file:`, err);
+        throw err;
+    }
 
-    if (raw.length > maxBytes || measureUtf8ByteLength(raw) > maxBytes) {
+    if (
+        raw.length > maxBytes ||
+        (raw.length * 3 > maxBytes && measureUtf8ByteLength(raw) > maxBytes)
+    ) {
         log.warn(
             `${capitalizeFirst(storeLabel)} file exceeds maximum allowed size; resetting ${storeLabel}.`
         );
@@ -220,11 +230,89 @@ export function stripNullPadding(raw: string): string {
     return raw.slice(start, end);
 }
 
+export async function writeJsonStoreFile(
+    adapter: DataAdapter,
+    parentDirEnsurer: ParentDirEnsurer,
+    filePath: string,
+    payload: unknown
+): Promise<void> {
+    await parentDirEnsurer.ensure();
+    const serialized: string = JSON.stringify(payload);
+    try {
+        await adapter.write(filePath, serialized);
+    } catch (err: unknown) {
+        parentDirEnsurer.reset();
+        throw err;
+    }
+}
+
+async function assertParentFolderNotFile(
+    adapter: DataAdapter,
+    folder: string
+): Promise<void> {
+    if (typeof adapter.stat !== "function") {
+        return;
+    }
+    const folderStat: Stat | null = await adapter.stat(folder);
+    if (folderStat?.type === "file") {
+        throw new Error(
+            `Expected directory for store parent path, found file: ${folder}`
+        );
+    }
+}
+
 function capitalizeFirst(value: string): string {
     if (value === "") {
         return value;
     }
     return `${value.charAt(0).toUpperCase()}${value.slice(1)}`;
+}
+
+async function isFileMissing(
+    adapter: DataAdapter,
+    filePath: string
+): Promise<boolean> {
+    const stillExists: boolean = await adapter
+        .exists(filePath)
+        .catch(() => true);
+    return !stillExists;
+}
+
+async function validateBoundedFileStat(
+    adapter: DataAdapter,
+    filePath: string,
+    maxBytes: number,
+    storeLabel: string
+): Promise<boolean> {
+    if (typeof adapter.stat !== "function") {
+        return true;
+    }
+    let fileStat: Stat | null = null;
+    try {
+        fileStat = await adapter.stat(filePath);
+    } catch (err: unknown) {
+        if (await isFileMissing(adapter, filePath)) {
+            return false;
+        }
+        log.error(`Failed to read ${storeLabel} file:`, err);
+        throw err;
+    }
+    if (fileStat === null) {
+        return !(await isFileMissing(adapter, filePath));
+    }
+    if (fileStat.type !== undefined && fileStat.type !== "file") {
+        log.warn(
+            `Expected file for ${storeLabel} store; resetting ${storeLabel}.`
+        );
+        return false;
+    }
+    if (Number.isFinite(fileStat.size) && fileStat.size > maxBytes) {
+        log.warn(
+            `${capitalizeFirst(storeLabel)} file exceeds maximum allowed size; resetting ${storeLabel}.`
+        );
+        return false;
+    }
+    return true;
 }
 
 export class AsyncOperationQueue {
@@ -244,6 +332,7 @@ export class ParentDirEnsurer {
     private readonly adapter: DataAdapter;
     private ensured: boolean = false;
     private readonly filePath: string;
+    private generation: number = 0;
     private inFlight: Promise<void> | null = null;
 
     public constructor(adapter: DataAdapter, filePath: string) {
@@ -259,22 +348,30 @@ export class ParentDirEnsurer {
             await this.inFlight;
             return;
         }
+        const myGeneration: number = this.generation;
         const task = async (): Promise<void> => {
             await ensureStoreParentDirectory(this.adapter, this.filePath);
-            this.ensured = true;
+            if (this.generation === myGeneration) {
+                this.ensured = true;
+            }
         };
         const promise: Promise<void> = task();
         this.inFlight = promise;
         try {
             await promise;
         } finally {
-            if (this.inFlight === promise) {
+            if (
+                this.generation === myGeneration &&
+                this.inFlight === promise
+            ) {
                 this.inFlight = null;
             }
         }
     }
 
     public reset(): void {
+        this.generation += 1;
         this.ensured = false;
+        this.inFlight = null;
     }
 }

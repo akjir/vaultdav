@@ -1,5 +1,6 @@
 import type { RequestUrlResponse } from "obsidian";
 import { log } from "../log";
+import { MAX_CHUNK_SIZE_MB, MAX_CHUNKING_THRESHOLD_MB } from "../settings_schema";
 import {
     type DownloadedFile,
     isSyncCancelledError,
@@ -10,7 +11,9 @@ import {
 } from "../types";
 import { util } from "../utilities";
 import {
+    type ExtractedHeaderEtag,
     extractHeaderEtag,
+    extractHeaderEtagInfo,
     extractHeaderValue,
     formatStatusError
 } from "./http";
@@ -48,8 +51,6 @@ const CHUNK_UPLOAD_TIMEOUT_MS: number = 60000;
 const CONTENT_RANGE_REGEX: RegExp = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
 const DEFAULT_CHUNKING_THRESHOLD_MB: number = 90;
 const DEFAULT_CHUNK_SIZE_MB: number = 10;
-const MAX_CHUNKING_THRESHOLD_MB: number = 512;
-const MAX_CHUNK_SIZE_MB: number = 512;
 const OCTET_STREAM_CONTENT_TYPE: string = "application/octet-stream";
 const TRANSFER_TIMEOUT_MS: number = 60000;
 
@@ -233,6 +234,9 @@ export async function downloadFileChunked(
             if (state.fullBodyReceived) {
                 return;
             }
+            if (state.failed && isSyncCancelledError(err)) {
+                return;
+            }
             state.failed = true;
             runController.abort();
             throw err;
@@ -299,7 +303,9 @@ export async function downloadFileWithMetadata(
                 `WebDAV GET refused on oversized file (${byteLength} bytes exceeds ${util.MAX_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
             );
         }
-        const etag: string = extractHeaderEtag(response.headers);
+        const headerEtagInfo: ExtractedHeaderEtag = extractHeaderEtagInfo(
+            response.headers
+        );
         const rawLastModified: string = extractHeaderValue(
             response.headers,
             "last-modified"
@@ -312,7 +318,8 @@ export async function downloadFileWithMetadata(
                 : 0;
         return {
             content: response.arrayBuffer,
-            etag,
+            etag: headerEtagInfo.etag,
+            ...(headerEtagInfo.isWeak ? { isWeakEtag: true } : {}),
             mtime
         };
     }
@@ -358,12 +365,14 @@ async function reconcileUploadedRemoteItem(
     totalBytes: number,
     signal?: AbortSignal
 ): Promise<RemoteItem> {
-    const headerEtag: string = extractHeaderEtag(responseHeaders);
-    if (headerEtag !== "") {
+    const headerEtagInfo: ExtractedHeaderEtag =
+        extractHeaderEtagInfo(responseHeaders);
+    if (headerEtagInfo.etag !== "") {
         return {
-            etag: headerEtag,
+            etag: headerEtagInfo.etag,
             href: destinationUrl,
             isDirectory: false,
+            ...(headerEtagInfo.isWeak ? { isWeakEtag: true } : {}),
             mtime: safeMtime,
             path: normalizedPath,
             size: totalBytes
@@ -583,6 +592,7 @@ export async function uploadFileChunked(
             (inMovePhase &&
                 moveResp === null &&
                 (isWebDavTimeoutError(err) || err instanceof Error)) ||
+            moveResp?.status === 502 ||
             moveResp?.status === 504;
         const skipCleanup: boolean =
             isMoveTransportOrTimeout ||
@@ -613,7 +623,9 @@ function validateContentRange(
 ): void {
     const contentRange: string = extractHeaderValue(headers, "content-range");
     if (contentRange === "") {
-        return;
+        throw new Error(
+            `WebDAV GET ${normalizedPath} returned 206 Partial Content without Content-Range header`
+        );
     }
     const rangeMatch: RegExpExecArray | null =
         CONTENT_RANGE_REGEX.exec(contentRange);

@@ -1,6 +1,6 @@
 ---
 name: proposal-verification-loop
-description: Bounded (max 5 iterations), single-agent, non-oscillating verification loop on VaultDAV proposals and docs until 0 defects or hard abort. Triggered by /verify-proposal <filepath> or /verify-spec <filepath>.
+description: Bounded single-agent verification loop (max 5 passes) on proposals and docs (`/verify-proposal` or `/verify-spec`).
 ---
 
 # Bounded Proposal and Documentation Verification Loop
@@ -15,7 +15,7 @@ Run on any VaultDAV proposal (`.agents/proposals/NNN-<slug>.md`, editable only w
    `[DECISION-XX | Iter N | LOCKED | <Target Section/Lines>]: <Committed rule and rationale>`
    Later iterations MUST NOT question, reopen, or reverse any `LOCKED` entry.
 5. **Circuit Breaker (`ERR_OSCILLATION_DETECTED`):** Abort immediately at any `iteration >= 2` if a `LOCKED` decision is modified or reopened, a prior defect reappears, or `defect_count >= previous_defect_count`.
-6. **Architectural Boundaries (`AGENTS.md`):** Never silently relax VaultDAV hard constraints (zero external runtime dependencies, restricted `devDependencies`, `isDesktopOnly: false`, Nextcloud WebDAV only, `requestUrl`-only networking, `SecretStorage`-only credentials, dynamic `Vault#configDir` isolation, `minAppVersion: 1.13.2`, `eslint-plugin-obsidianmd` compliance) or change a proposal `Status` (`Draft` -> `Approved`/`Implemented`/`Rejected`) without explicit user confirmation.
+6. **Architectural Boundaries (`AGENTS.md`):** Never silently relax `AGENTS.md` hard constraints or change a proposal `Status` (`Draft` -> `Approved`/`Implemented`/`Rejected`) without explicit user confirmation.
 7. **Draft-Only Proposal Edits:** Under `.agents/proposals/`, edit ONLY `- **Status:** Draft` proposals (`NNN-<short-kebab-title>.md`), never `BOARD.md` or `Approved`/`Implemented`/`Rejected` proposals. If invoked on an `Approved`, `Implemented`, or `Rejected` proposal, NEVER edit it in place: run Pass 1 read-only and report findings (Format A if `0` defects, or Format B with `READ_ONLY_IMMUTABLE_PROPOSAL` instructing the user to create a new `NNN-<slug>.md` `Draft` proposal before applying fixes).
 
 ## 2. Pre-Loop Alignment and Pillars

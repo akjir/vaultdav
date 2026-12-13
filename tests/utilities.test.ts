@@ -1686,6 +1686,61 @@ describe("utilities and logging", () => {
         expect(util.isExcludedPath("desktop.ini", "custom-config", emptyMatchers)).toBe(true);
         expect(util.isExcludedPath("Notes/hello.md", "custom-config", emptyMatchers)).toBe(false);
     });
+
+    it("matches built-in exclusions without splitting when customMatchers is empty and keeps isExcludedNormalizedPath aligned with isExcludedPath", () => {
+        const splitSpy = vi.spyOn(String.prototype, "split");
+        try {
+            expect(
+                util.isExcludedNormalizedPath("Notes/Archive/Daily.md", "custom-config")
+            ).toBe(false);
+            expect(
+                util.isExcludedNormalizedPath(
+                    "Notes/thumbs.dx/desktop.inx/node_modulex/file.md",
+                    "custom-config"
+                )
+            ).toBe(false);
+            expect(
+                util.isExcludedNormalizedPath("Notes/THUMBS.DB", "custom-config")
+            ).toBe(true);
+            expect(
+                util.isExcludedNormalizedPath("Sub/Desktop.ini", "custom-config")
+            ).toBe(true);
+            expect(
+                util.isExcludedNormalizedPath("Pkg/NODE_MODULES/a.js", "custom-config")
+            ).toBe(true);
+            expect(
+                util.isExcludedNormalizedPath("Notes/.secret/file.md", "custom-config")
+            ).toBe(true);
+            expect(
+                util.isExcludedNormalizedPath("custom-config/app.json", "custom-config")
+            ).toBe(true);
+            expect(
+                util.isExcludedNormalizedPath(
+                    "custom-config-notes/app.json",
+                    "custom-config"
+                )
+            ).toBe(false);
+            expect(
+                util.isExcludedNormalizedPath("Notes/Daily.md", "custom-config", [])
+            ).toBe(false);
+            expect(splitSpy).not.toHaveBeenCalled();
+        } finally {
+            splitSpy.mockRestore();
+        }
+
+        const customMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            compileIgnorePatterns(["*.pdf"]);
+        expect(
+            util.isExcludedNormalizedPath(
+                "Notes/file.pdf",
+                "custom-config",
+                customMatchers
+            )
+        ).toBe(true);
+        expect(
+            util.isExcludedPath("Notes/file.pdf", "../bad-config", customMatchers)
+        ).toBe(true);
+    });
 });
 
 describe("auto-sync network and battery eligibility probes", () => {

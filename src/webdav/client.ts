@@ -31,11 +31,12 @@ import {
 import { walkRemote as runWalkRemote, type WebDavWalkContext } from "./walk";
 import {
     buildPropfindBody,
-    isRemoteDirectoryEmpty,
+    inspectRemoteDirectoryEmpty,
     type ParsedSingleStatResult,
     parseMultiStatusWithSelf,
     parseSingleStat,
-    parseSingleStatDetailed
+    parseSingleStatDetailed,
+    type RemoteDirectoryEmptyCheck
 } from "./xml_parser";
 
 export { MAX_CHUNKED_FILE_SIZE_BYTES };
@@ -257,9 +258,10 @@ export class WebDavClient {
 
     public async deleteItem(
         path: string,
-        isDirectory: boolean,
+        isDirectory: boolean = false,
         signal?: AbortSignal,
-        expectedEtag?: string
+        expectedEtag?: string,
+        expectedEtagIsWeak?: boolean
     ): Promise<void> {
         util.throwIfAborted(signal);
         const normalizedPath: string = this.resolveScopedPath(
@@ -267,69 +269,26 @@ export class WebDavClient {
             false,
             "DELETE"
         );
-        let ifMatchEtag: string = "";
-        if (isDirectory) {
-            const listResp: RequestUrlResponse = await this.requestWithRetry(
-                {
-                    body: buildPropfindBody(),
-                    contentType: XML_CONTENT_TYPE,
-                    depth: "1",
-                    method: "PROPFIND",
-                    path: normalizedPath,
-                    signal
-                },
-                true
-            );
-            util.throwIfAborted(signal);
-            if (listResp.status === 404) {
-                return;
-            }
-            if (listResp.status !== 207 && listResp.status !== 200) {
-                throw formatStatusError(
-                    "PROPFIND",
-                    normalizedPath,
-                    listResp.status
-                );
-            }
-            const isEmpty: boolean = isRemoteDirectoryEmpty(
-                listResp.text,
-                this.settings.username,
-                this.settings.remoteBaseDir,
-                normalizedPath,
-                this.expectedOrigin
-            );
-            if (!isEmpty) {
-                throw new Error(
-                    `ENOTEMPTY: Remote directory not empty: ${normalizedPath}`
-                );
-            }
-        } else {
-            ifMatchEtag = sanitizeIfMatchEtag(expectedEtag);
-            if (ifMatchEtag === "") {
-                const statResult: ParsedSingleStatResult =
-                    await this.statRemoteDetailed(
-                        normalizedPath,
-                        false,
-                        signal
-                    );
-                util.throwIfAborted(signal);
-                if (statResult.item === null) {
-                    return;
-                }
-                if (statResult.item.isDirectory) {
-                    throw new Error(
-                        `WebDAV DELETE refused because remote target is a directory: ${normalizedPath}`
-                    );
-                }
-                if (!statResult.isWeakEtag) {
-                    ifMatchEtag = sanitizeIfMatchEtag(statResult.item.etag);
-                }
-            }
+        const precondition: { ifMatchEtag: string; missing: boolean } =
+            isDirectory
+                ? await this.resolveDirectoryDeleteIfMatch(
+                      normalizedPath,
+                      signal
+                  )
+                : await this.resolveFileDeleteIfMatch(
+                      normalizedPath,
+                      signal,
+                      expectedEtag,
+                      expectedEtagIsWeak
+                  );
+        if (precondition.missing) {
+            return;
         }
         const deleteHeaders: Record<string, string> | undefined =
-            !isDirectory && ifMatchEtag !== ""
-                ? { "If-Match": `"${ifMatchEtag}"` }
+            precondition.ifMatchEtag !== ""
+                ? { "If-Match": `"${precondition.ifMatchEtag}"` }
                 : undefined;
+        const canRetryTransport: boolean = deleteHeaders !== undefined;
         const response: RequestUrlResponse = await this.requestWithRetry(
             {
                 ...(deleteHeaders !== undefined
@@ -337,6 +296,8 @@ export class WebDavClient {
                     : {}),
                 method: "DELETE",
                 path: normalizedPath,
+                retryOnNetworkError: canRetryTransport,
+                retryOnTimeout: canRetryTransport,
                 signal
             },
             isDirectory
@@ -399,41 +360,32 @@ export class WebDavClient {
             const encodedLevel: string = util.encodeWebDavPath(levelPath);
             const targetUrl: string = `${this.userRootUrl}/${encodedLevel}/`;
 
-            const propfindResp: RequestUrlResponse =
-                await this.requestWithRetry(
-                    {
-                        body: buildPropfindBody(),
-                        contentType: XML_CONTENT_TYPE,
-                        depth: "0",
-                        method: "PROPFIND",
-                        path: levelPath,
-                        signal
-                    },
-                    true,
-                    targetUrl
-                );
+            const propfindResp: RequestUrlResponse = await this.sendPropfind(
+                levelPath,
+                "0",
+                true,
+                signal,
+                targetUrl
+            );
             util.throwIfAborted(signal);
 
             if (propfindResp.status === 207 || propfindResp.status === 200) {
-                const trimmedBody: string = propfindResp.text.trim();
-                if (propfindResp.status === 200 && trimmedBody === "") {
+                if (propfindResp.text.trim() === "") {
                     throw new Error(
-                        `WebDAV PROPFIND ${levelPath} failed (empty 200 response)`
+                        `WebDAV PROPFIND ${levelPath} failed (empty ${propfindResp.status} response)`
                     );
                 }
-                if (trimmedBody !== "") {
-                    const item: RemoteItem | null = parseSingleStat(
-                        propfindResp.text,
-                        this.settings.username,
-                        "",
-                        levelPath,
-                        this.expectedOrigin
+                const item: RemoteItem | null = parseSingleStat(
+                    propfindResp.text,
+                    this.settings.username,
+                    "",
+                    levelPath,
+                    this.expectedOrigin
+                );
+                if (item !== null && !item.isDirectory) {
+                    throw new Error(
+                        `WebDAV PROPFIND ${levelPath} failed (remote path is not a directory)`
                     );
-                    if (item !== null && !item.isDirectory) {
-                        throw new Error(
-                            `WebDAV PROPFIND ${levelPath} failed (remote path is not a directory)`
-                        );
-                    }
                 }
                 continue;
             }
@@ -448,14 +400,18 @@ export class WebDavClient {
                         true,
                         targetUrl
                     );
-                if (mkcolResp.status !== 201 && mkcolResp.status !== 405) {
-                    throw formatStatusError(
-                        "MKCOL",
-                        levelPath,
-                        mkcolResp.status
-                    );
+                if (mkcolResp.status === 201) {
+                    continue;
                 }
-                continue;
+                if (mkcolResp.status === 405) {
+                    await this.verifyRemoteBaseDirLevel(
+                        levelPath,
+                        targetUrl,
+                        signal
+                    );
+                    continue;
+                }
+                throw formatStatusError("MKCOL", levelPath, mkcolResp.status);
             }
             throw formatStatusError("PROPFIND", levelPath, propfindResp.status);
         }
@@ -500,16 +456,11 @@ export class WebDavClient {
             true,
             "PROPFIND"
         );
-        const response: RequestUrlResponse = await this.requestWithRetry(
-            {
-                body: buildPropfindBody(),
-                contentType: XML_CONTENT_TYPE,
-                depth: "1",
-                method: "PROPFIND",
-                path: normalizedDir,
-                signal
-            },
-            true
+        const response: RequestUrlResponse = await this.sendPropfind(
+            normalizedDir,
+            "1",
+            true,
+            signal
         );
         util.throwIfAborted(signal);
 
@@ -614,16 +565,11 @@ export class WebDavClient {
         util.throwIfAborted(signal);
         const normalizedBaseDir: string = this.assertValidRemoteBaseDir();
 
-        const rootResp: RequestUrlResponse = await this.requestWithRetry(
-            {
-                body: buildPropfindBody(),
-                contentType: XML_CONTENT_TYPE,
-                depth: "0",
-                method: "PROPFIND",
-                path: "/",
-                signal
-            },
+        const rootResp: RequestUrlResponse = await this.sendPropfind(
+            "/",
+            "0",
             true,
+            signal,
             `${this.userRootUrl}/`
         );
         util.throwIfAborted(signal);
@@ -646,16 +592,11 @@ export class WebDavClient {
         }
 
         const targetUrl: string = this.buildResourceUrl("", true);
-        const baseResp: RequestUrlResponse = await this.requestWithRetry(
-            {
-                body: buildPropfindBody(),
-                contentType: XML_CONTENT_TYPE,
-                depth: "0",
-                method: "PROPFIND",
-                path: normalizedBaseDir,
-                signal
-            },
+        const baseResp: RequestUrlResponse = await this.sendPropfind(
+            normalizedBaseDir,
+            "0",
             true,
+            signal,
             targetUrl
         );
         util.throwIfAborted(signal);
@@ -704,6 +645,86 @@ export class WebDavClient {
         );
     }
 
+    private async resolveDirectoryDeleteIfMatch(
+        normalizedPath: string,
+        signal?: AbortSignal
+    ): Promise<{ ifMatchEtag: string; missing: boolean }> {
+        const listResp: RequestUrlResponse = await this.sendPropfind(
+            normalizedPath,
+            "1",
+            true,
+            signal
+        );
+        util.throwIfAborted(signal);
+        if (listResp.status === 404) {
+            return { ifMatchEtag: "", missing: true };
+        }
+        if (listResp.status !== 207 && listResp.status !== 200) {
+            throw formatStatusError("PROPFIND", normalizedPath, listResp.status);
+        }
+        const emptyCheck: RemoteDirectoryEmptyCheck =
+            inspectRemoteDirectoryEmpty(
+                listResp.text,
+                this.settings.username,
+                this.settings.remoteBaseDir,
+                normalizedPath,
+                this.expectedOrigin
+            );
+        if (!emptyCheck.isEmpty) {
+            throw new Error(
+                `ENOTEMPTY: Remote directory not empty: ${normalizedPath}`
+            );
+        }
+        const ifMatchEtag: string = emptyCheck.isWeakEtag
+            ? ""
+            : sanitizeIfMatchEtag(emptyCheck.selfEtag);
+        return { ifMatchEtag, missing: false };
+    }
+
+    private async resolveFileDeleteIfMatch(
+        normalizedPath: string,
+        signal?: AbortSignal,
+        expectedEtag?: string,
+        expectedEtagIsWeak?: boolean
+    ): Promise<{ ifMatchEtag: string; missing: boolean }> {
+        const trimmedExpected: string =
+            typeof expectedEtag === "string" ? expectedEtag.trim() : "";
+        const isWeakExpected: boolean =
+            expectedEtagIsWeak === true ||
+            trimmedExpected.startsWith("W/") ||
+            trimmedExpected.startsWith("w/");
+        const normalizedExpected: string = util.normalizeEtag(trimmedExpected);
+        const hasValidWeakExpected: boolean =
+            isWeakExpected &&
+            normalizedExpected !== "" &&
+            normalizedExpected !== "*" &&
+            !util.hasControlChars(normalizedExpected);
+        if (hasValidWeakExpected) {
+            return { ifMatchEtag: "", missing: false };
+        }
+        if (!isWeakExpected) {
+            const sanitized: string = sanitizeIfMatchEtag(trimmedExpected);
+            if (sanitized !== "") {
+                return { ifMatchEtag: sanitized, missing: false };
+            }
+        }
+        const statResult: ParsedSingleStatResult =
+            await this.statRemoteDetailed(normalizedPath, false, signal);
+        util.throwIfAborted(signal);
+        if (statResult.item === null) {
+            return { ifMatchEtag: "", missing: true };
+        }
+        if (statResult.item.isDirectory) {
+            throw new Error(
+                `WebDAV DELETE refused because remote target is a directory: ${normalizedPath}`
+            );
+        }
+        const ifMatchEtag: string = statResult.isWeakEtag
+            ? ""
+            : sanitizeIfMatchEtag(statResult.item.etag);
+        return { ifMatchEtag, missing: false };
+    }
+
     private resolveScopedPath(
         path: string,
         allowRoot: boolean,
@@ -728,6 +749,27 @@ export class WebDavClient {
         return normalizedPath;
     }
 
+    private sendPropfind(
+        path: string,
+        depth: "0" | "1",
+        isDirectory: boolean,
+        signal?: AbortSignal,
+        urlOverride?: string
+    ): Promise<RequestUrlResponse> {
+        return this.requestWithRetry(
+            {
+                body: buildPropfindBody(),
+                contentType: XML_CONTENT_TYPE,
+                depth,
+                method: "PROPFIND",
+                path,
+                signal
+            },
+            isDirectory,
+            urlOverride
+        );
+    }
+
     public async statRemote(
         path: string,
         isDirectory: boolean = false,
@@ -746,16 +788,11 @@ export class WebDavClient {
             true,
             "PROPFIND"
         );
-        const response: RequestUrlResponse = await this.requestWithRetry(
-            {
-                body: buildPropfindBody(),
-                contentType: XML_CONTENT_TYPE,
-                depth: "0",
-                method: "PROPFIND",
-                path: normalizedPath,
-                signal
-            },
-            isDirectory
+        const response: RequestUrlResponse = await this.sendPropfind(
+            normalizedPath,
+            "0",
+            isDirectory,
+            signal
         );
         util.throwIfAborted(signal);
 
@@ -805,6 +842,42 @@ export class WebDavClient {
             onProgress,
             signal
         );
+    }
+
+    private async verifyRemoteBaseDirLevel(
+        levelPath: string,
+        targetUrl: string,
+        signal?: AbortSignal
+    ): Promise<void> {
+        const verifyResp: RequestUrlResponse = await this.sendPropfind(
+            levelPath,
+            "0",
+            true,
+            signal,
+            targetUrl
+        );
+        util.throwIfAborted(signal);
+        if (verifyResp.status === 404) {
+            throw formatStatusError("MKCOL", levelPath, 405);
+        }
+        if (verifyResp.status !== 207 && verifyResp.status !== 200) {
+            throw formatStatusError("PROPFIND", levelPath, verifyResp.status);
+        }
+        const item: RemoteItem | null = parseSingleStat(
+            verifyResp.text,
+            this.settings.username,
+            "",
+            levelPath,
+            this.expectedOrigin
+        );
+        if (item === null) {
+            throw formatStatusError("MKCOL", levelPath, 405);
+        }
+        if (!item.isDirectory) {
+            throw new Error(
+                `WebDAV MKCOL ${levelPath} failed (remote path is not a directory)`
+            );
+        }
     }
 
     public walkRemote(options?: RemoteWalkOptions): Promise<RemoteItem[]> {

@@ -87,6 +87,7 @@ export interface ConnectionCheckResult {
 export interface DownloadedFile {
     content: ArrayBuffer;
     etag: string;
+    isWeakEtag?: boolean;
     mtime: number;
 }
 
@@ -155,6 +156,7 @@ export interface RemoteItem {
     etag: string;
     href: string;
     isDirectory: boolean;
+    isWeakEtag?: boolean;
     mtime: number;
     path: string;
     size: number;

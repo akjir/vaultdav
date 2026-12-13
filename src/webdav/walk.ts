@@ -112,7 +112,12 @@ function ingestPrunedDescendants(
         const isDescDir: boolean = Boolean(descendant.isDirectory);
         const depth: number = util.countNormalizedPathDepth(normDescPath);
         if (depth > util.MAX_WALK_DEPTH) {
-            recordDepthExceededWarning(normDescPath, isDescDir, state);
+            recordDepthLimitWarning(
+                normDescPath,
+                isDescDir,
+                "exceeded",
+                state
+            );
             continue;
         }
         const descLower: string = normDescPath.toLowerCase();
@@ -124,7 +129,7 @@ function ingestPrunedDescendants(
                 !state.visitedLowerDirs.has(descLower) &&
                 depth >= util.MAX_WALK_DEPTH
             ) {
-                recordMaxDepthFolderWarning(normDescPath, state);
+                recordDepthLimitWarning(normDescPath, true, "at_max", state);
             }
             state.visitedLowerDirs.add(descLower);
         }
@@ -150,6 +155,7 @@ function ingestPrunedDescendants(
             etag: safeEtag,
             href: safeHref,
             isDirectory: isDescDir,
+            ...(descendant.isWeakEtag === true ? { isWeakEtag: true } : {}),
             mtime: util.toSecondPrecision(descendant.mtime),
             path: normDescPath,
             size: safeSize
@@ -198,7 +204,12 @@ function processWalkDirectoryChildren(
         }
         const depth: number = util.countNormalizedPathDepth(item.path);
         if (depth > util.MAX_WALK_DEPTH) {
-            recordDepthExceededWarning(item.path, item.isDirectory, state);
+            recordDepthLimitWarning(
+                item.path,
+                item.isDirectory,
+                "exceeded",
+                state
+            );
             continue;
         }
         const lowerPath: string = item.path.toLowerCase();
@@ -211,7 +222,7 @@ function processWalkDirectoryChildren(
         }
         state.visitedLowerDirs.add(lowerPath);
         if (depth >= util.MAX_WALK_DEPTH) {
-            recordMaxDepthFolderWarning(item.path, state);
+            recordDepthLimitWarning(item.path, true, "at_max", state);
             continue;
         }
         if (
@@ -229,9 +240,10 @@ function processWalkDirectoryChildren(
     }
 }
 
-function recordDepthExceededWarning(
+function recordDepthLimitWarning(
     itemPath: string,
     isDirectory: boolean,
+    mode: "at_max" | "exceeded",
     state: WalkLoopState
 ): void {
     if (state.walkTracker.emitted >= state.walkTracker.maxWarnings) {
@@ -241,28 +253,13 @@ function recordDepthExceededWarning(
     const safeDisplay: string = redactSensitiveText(
         util.formatSkippedPathForLog(itemPath)
     );
+    const message: string =
+        mode === "at_max"
+            ? `Skipping descendants of remote folder at maximum depth (${util.MAX_WALK_DEPTH}): ${safeDisplay}`
+            : `Skipping remote ${isDirectory ? "folder" : "file"} exceeding maximum depth (${util.MAX_WALK_DEPTH}): ${safeDisplay}`;
     recordSkippedWalkWarning(
         isDirectory,
-        `Skipping remote ${isDirectory ? "folder" : "file"} exceeding maximum depth (${util.MAX_WALK_DEPTH}): ${safeDisplay}`,
-        state.walkTracker,
-        state.targetWarnings
-    );
-}
-
-function recordMaxDepthFolderWarning(
-    folderPath: string,
-    state: WalkLoopState
-): void {
-    if (state.walkTracker.emitted >= state.walkTracker.maxWarnings) {
-        state.walkTracker.omitted += 1;
-        return;
-    }
-    const safeDisplay: string = redactSensitiveText(
-        util.formatSkippedPathForLog(folderPath)
-    );
-    recordSkippedWalkWarning(
-        true,
-        `Skipping descendants of remote folder at maximum depth (${util.MAX_WALK_DEPTH}): ${safeDisplay}`,
+        message,
         state.walkTracker,
         state.targetWarnings
     );

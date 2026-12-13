@@ -16,6 +16,7 @@ import {
 } from "../src/types";
 import { util } from "../src/utilities";
 import { WebDavClient } from "../src/webdav/client";
+import { extractHeaderEtagInfo } from "../src/webdav/http";
 
 function createMockResponse(
     status: number,
@@ -907,7 +908,14 @@ describe("WebDavClient", () => {
                 const start: number = Number(match[1]);
                 const end: number = Number(match[2]);
                 const slice: ArrayBuffer = fullPayload.buffer.slice(start, end + 1);
-                return createMockResponse(206, "", {}, slice);
+                return createMockResponse(
+                    206,
+                    "",
+                    {
+                        "Content-Range": `bytes ${start}-${end}/${fullPayload.byteLength}`
+                    },
+                    slice
+                );
             }
         );
 
@@ -978,7 +986,7 @@ describe("WebDavClient", () => {
                 return createMockResponse(
                     206,
                     "",
-                    {},
+                    { "Content-Range": "bytes 0-3/8" },
                     new Uint8Array([10, 11]).buffer
                 );
             }
@@ -1523,12 +1531,16 @@ describe("WebDavClient", () => {
                         new Uint8Array([4, 5, 6, 7]).buffer
                     );
                 }
+                const delayedRangeBounds: string = range.replace("bytes=", "");
                 const delayedResp: Promise<RequestUrlResponse> = new Promise(
                     (resolve) => {
                         setTimeout(() => {
                             resolve({
                                 arrayBuffer: new Uint8Array([8, 9, 10, 11]).buffer,
-                                headers: { ETag: '"etag-10"' },
+                                headers: {
+                                    "Content-Range": `bytes ${delayedRangeBounds}/40`,
+                                    ETag: '"etag-10"'
+                                },
                                 json: {},
                                 status: 206,
                                 text: ""
@@ -1824,7 +1836,7 @@ describe("WebDavClient", () => {
         }
     });
 
-    it("retries transient 502 Bad Gateway up to max retries, formats 502 errors, throws in statRemote and walkRemote on persistent 502, and retries 502 on chunked MOVE", async () => {
+    it("retries transient 502 Bad Gateway up to max retries on idempotent requests, formats 502 errors, throws in statRemote and walkRemote on persistent 502, and suppresses 502 retry and staging cleanup on chunked MOVE", async () => {
         vi.spyOn(util, "delay").mockResolvedValue(undefined);
         const client: WebDavClient = new WebDavClient(
             {
@@ -1891,41 +1903,14 @@ describe("WebDavClient", () => {
         );
         expect(walkAttempts).toBe(4);
 
-        // 3. Transient 502 on chunked MOVE /.file still retries (retryOnTimeout: false stays scoped to timeouts and 504)
-        let moveAttempts: number = 0;
-        vi.spyOn(obsidian, "requestUrl").mockImplementation(
-            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
-                const param: RequestUrlParam =
-                    typeof req === "string" ? { url: req } : req;
-                if (param.method === "MKCOL" || param.method === "PUT") {
-                    return createMockResponse(201);
-                }
-                if (param.method === "MOVE") {
-                    moveAttempts += 1;
-                    if (moveAttempts === 1) {
-                        return createMockResponse(502, "Bad Gateway");
-                    }
-                    return createMockResponse(201, "", { ETag: '"move-502-ok"' });
-                }
-                return createMockResponse(500);
-            }
-        );
-        const uploaded: RemoteItem = await client.uploadFileChunked(
-            "Notes/RetryMove502.bin",
-            new Uint8Array([1, 2, 3, 4]).buffer,
-            1728928291000
-        );
-        expect(moveAttempts).toBe(2);
-        expect(uploaded.etag).toBe("move-502-ok");
-
-        // 4. Persistent 502 on chunked MOVE retries 4 times and cleans up staging dir via DELETE
-        const persistentMoveMethods: string[] = [];
+        // 3. 502 on chunked MOVE /.file does NOT retry MOVE and does NOT delete active staging dir
+        const move502Methods: string[] = [];
         vi.spyOn(obsidian, "requestUrl").mockImplementation(
             (req: RequestUrlParam | string): RequestUrlResponsePromise => {
                 const param: RequestUrlParam =
                     typeof req === "string" ? { url: req } : req;
                 const method: string = param.method ?? "GET";
-                persistentMoveMethods.push(method);
+                move502Methods.push(method);
                 if (method === "MKCOL" || method === "PUT") {
                     return createMockResponse(201);
                 }
@@ -1937,22 +1922,29 @@ describe("WebDavClient", () => {
         );
         await expect(
             client.uploadFileChunked(
-                "Notes/PersistentMove502.bin",
+                "Notes/Move502NoRetry.bin",
                 new Uint8Array([1, 2, 3, 4]).buffer,
                 1728928291000
             )
         ).rejects.toThrow(
-            "WebDAV MOVE Notes/PersistentMove502.bin failed (502 Bad Gateway)"
+            "WebDAV MOVE Notes/Move502NoRetry.bin failed (502 Bad Gateway)"
         );
-        expect(persistentMoveMethods).toEqual([
-            "MKCOL",
-            "PUT",
-            "MOVE",
-            "MOVE",
-            "MOVE",
-            "MOVE",
-            "DELETE"
-        ]);
+        expect(move502Methods).toEqual(["MKCOL", "PUT", "MOVE"]);
+
+        // 4. 502 on moveItem does NOT retry because retryOnNetworkError is false
+        let renameMove502Calls: number = 0;
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (): RequestUrlResponsePromise => {
+                renameMove502Calls += 1;
+                return createMockResponse(502, "Bad Gateway");
+            }
+        );
+        await expect(
+            client.moveItem("Notes/Old.md", "Notes/New.md", false)
+        ).rejects.toThrow(
+            "WebDAV MOVE Notes/Old.md failed (502 Bad Gateway)"
+        );
+        expect(renameMove502Calls).toBe(1);
     });
 
     it("parses Retry-After integer seconds and RFC 9110 HTTP-dates with clamping and rejects invalid or control-character headers", () => {
@@ -5458,7 +5450,7 @@ ${childrenXml}
         await expect(stalledPromise).rejects.toThrow(SyncCancelledError);
         expect(performance.now() - stalledStart).toBeLessThan(500);
 
-        // 5. Weak ETag is not sent as strong If-Match in deleteItem()
+        // 5. Weak ETag is not sent as strong If-Match in deleteItem() and skips redundant PROPFIND when provided
         let sawDeleteIfMatch: string | undefined = undefined;
         let statCalledForWeak: boolean = false;
         requestSpy.mockImplementation(
@@ -5480,6 +5472,14 @@ ${childrenXml}
             }
         );
         await client.deleteItem("Weak.md", false, undefined, 'W/"weak-etag"');
+        expect(statCalledForWeak).toBe(false);
+        expect(sawDeleteIfMatch).toBeUndefined();
+
+        await client.deleteItem("Weak.md", false, undefined, "weak-etag", true);
+        expect(statCalledForWeak).toBe(false);
+        expect(sawDeleteIfMatch).toBeUndefined();
+
+        await client.deleteItem("Weak.md", false);
         expect(statCalledForWeak).toBe(true);
         expect(sawDeleteIfMatch).toBeUndefined();
 
@@ -5547,5 +5547,385 @@ ${childrenXml}
         );
         expect(new Uint8Array(downloaded)).toEqual(fullData);
     });
-});
 
+    it("preserves weak ETag metadata in transfers, guards directory DELETE with If-Match and conditional retries, hardens ensureRemoteBaseDir, urlOverride, timeout clamp, 206 Content-Range, sync abort, and sibling-abort preservation", async () => {
+        const client: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                chunkSizeMB: 4 / (1024 * 1024)
+            },
+            0
+        );
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+
+        // 1. extractHeaderEtagInfo, downloadFileWithMetadata, and uploadFile preserve isWeakEtag only when weak
+        expect(extractHeaderEtagInfo({ ETag: 'W/"wk-1"' })).toEqual({
+            etag: "wk-1",
+            isWeak: true
+        });
+        expect(extractHeaderEtagInfo({ "OC-ETag": 'w/"wk-2"' })).toEqual({
+            etag: "wk-2",
+            isWeak: true
+        });
+        expect(extractHeaderEtagInfo({ ETag: '"strong-1"' })).toEqual({
+            etag: "strong-1",
+            isWeak: false
+        });
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+            createMockResponse(
+                200,
+                "",
+                { ETag: 'W/"dl-weak"' },
+                new Uint8Array([1, 2]).buffer
+            )
+        );
+        const weakDownload = await client.downloadFileWithMetadata("Notes/W.md");
+        expect(weakDownload.etag).toBe("dl-weak");
+        expect(weakDownload.isWeakEtag).toBe(true);
+
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+            createMockResponse(
+                200,
+                "",
+                { ETag: '"dl-strong"' },
+                new Uint8Array([1, 2]).buffer
+            )
+        );
+        const strongDownload = await client.downloadFileWithMetadata("Notes/S.md");
+        expect(strongDownload.etag).toBe("dl-strong");
+        expect(Object.hasOwn(strongDownload, "isWeakEtag")).toBe(false);
+
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+            createMockResponse(201, "", { ETag: 'W/"up-weak"' })
+        );
+        const weakUpload: RemoteItem = await client.uploadFile(
+            "Notes/UpW.md",
+            new Uint8Array([1]).buffer,
+            1728928291000
+        );
+        expect(weakUpload.etag).toBe("up-weak");
+        expect(weakUpload.isWeakEtag).toBe(true);
+
+        // 2. Directory DELETE attaches If-Match for strong selfEtag, omits for weak selfEtag, and disables transport retries when unconditional
+        const strongDirXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/DirStrong/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"dir-strong-1"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        let strongDirDeleteAttempts: number = 0;
+        let strongDirIfMatch: string | undefined = undefined;
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                if (param.method === "PROPFIND") {
+                    return createMockResponse(207, strongDirXml);
+                }
+                strongDirDeleteAttempts += 1;
+                strongDirIfMatch = param.headers?.["If-Match"];
+                if (strongDirDeleteAttempts === 1) {
+                    return Promise.reject(
+                        new Error("ECONNRESET")
+                    ) as unknown as RequestUrlResponsePromise;
+                }
+                return createMockResponse(204);
+            }
+        );
+        await client.deleteItem("DirStrong", true);
+        expect(strongDirIfMatch).toBe('"dir-strong-1"');
+        expect(strongDirDeleteAttempts).toBe(2);
+
+        const weakDirXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/DirWeak/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>W/"dir-weak-1"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        let weakDirDeleteAttempts: number = 0;
+        let weakDirIfMatch: string | undefined = undefined;
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                if (param.method === "PROPFIND") {
+                    return createMockResponse(207, weakDirXml);
+                }
+                weakDirDeleteAttempts += 1;
+                weakDirIfMatch = param.headers?.["If-Match"];
+                return Promise.reject(
+                    new Error("ECONNRESET")
+                ) as unknown as RequestUrlResponsePromise;
+            }
+        );
+        await expect(client.deleteItem("DirWeak", true)).rejects.toThrow(
+            /ECONNRESET/
+        );
+        expect(weakDirIfMatch).toBeUndefined();
+        expect(weakDirDeleteAttempts).toBe(1);
+
+        let weakFileDeleteAttempts: number = 0;
+        requestSpy.mockImplementation((): RequestUrlResponsePromise => {
+            weakFileDeleteAttempts += 1;
+            return createMockResponse(504);
+        });
+        await expect(
+            client.deleteItem("WeakFile.md", false, undefined, "wk-1", true)
+        ).rejects.toThrow(/504 Gateway Timeout/);
+        expect(weakFileDeleteAttempts).toBe(1);
+
+        // Conditional file DELETE with strong ETag retries transient network errors and succeeds; default isDirectory=false works
+        let conditionalFileAttempts: number = 0;
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                if (param.method === "PROPFIND") {
+                    return createMockResponse(
+                        207,
+                        `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/DefaultArg.md</d:href><d:propstat><d:prop><d:getetag>"strong-default"</d:getetag><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+                    );
+                }
+                conditionalFileAttempts += 1;
+                if (conditionalFileAttempts === 1) {
+                    return Promise.reject(
+                        new Error("ECONNRESET")
+                    ) as unknown as RequestUrlResponsePromise;
+                }
+                return createMockResponse(204);
+            }
+        );
+        await client.deleteItem("DefaultArg.md");
+        expect(conditionalFileAttempts).toBe(2);
+
+        // Empty weak ETag W/"" still performs pre-flight PROPFIND instead of skipping type check
+        let emptyWeakStatCalled: boolean = false;
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                if (param.method === "PROPFIND") {
+                    emptyWeakStatCalled = true;
+                    return createMockResponse(404);
+                }
+                return createMockResponse(204);
+            }
+        );
+        await client.deleteItem("EmptyWeak.md", false, undefined, 'W/""');
+        expect(emptyWeakStatCalled).toBe(true);
+
+        // 3. ensureRemoteBaseDir rejects empty 207 response and verifies MKCOL 405 via Depth: 0 PROPFIND
+        const singleDirClient: WebDavClient = new WebDavClient(
+            { ...DEFAULT_TEST_SETTINGS, remoteBaseDir: "Vault" },
+            0
+        );
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+            createMockResponse(207, "   ")
+        );
+        await expect(singleDirClient.ensureRemoteBaseDir()).rejects.toThrow(
+            /empty 207 response/i
+        );
+
+        const mkcol405DirCalls: string[] = [];
+        let mkcol405Step: number = 0;
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                mkcol405Step += 1;
+                mkcol405DirCalls.push(`${param.method ?? "GET"} ${param.url}`);
+                if (mkcol405Step === 1) {
+                    return createMockResponse(404);
+                }
+                if (mkcol405Step === 2) {
+                    return createMockResponse(405);
+                }
+                return createMockResponse(
+                    207,
+                    `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/Vault/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+                );
+            }
+        );
+        await expect(
+            singleDirClient.ensureRemoteBaseDir()
+        ).resolves.toBeUndefined();
+        expect(mkcol405DirCalls).toEqual([
+            "PROPFIND https://cloud.example.com/remote.php/dav/files/alice/Vault/",
+            "MKCOL https://cloud.example.com/remote.php/dav/files/alice/Vault/",
+            "PROPFIND https://cloud.example.com/remote.php/dav/files/alice/Vault/"
+        ]);
+
+        let mkcol405FileStep: number = 0;
+        requestSpy.mockImplementation((): RequestUrlResponsePromise => {
+            mkcol405FileStep += 1;
+            if (mkcol405FileStep === 1) {
+                return createMockResponse(404);
+            }
+            if (mkcol405FileStep === 2) {
+                return createMockResponse(405);
+            }
+            return createMockResponse(
+                207,
+                `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/Vault</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+            );
+        });
+        await expect(singleDirClient.ensureRemoteBaseDir()).rejects.toThrow(
+            /not a directory/i
+        );
+
+        let mkcol405MissingStep: number = 0;
+        requestSpy.mockImplementation((): RequestUrlResponsePromise => {
+            mkcol405MissingStep += 1;
+            if (mkcol405MissingStep === 1) {
+                return createMockResponse(404);
+            }
+            if (mkcol405MissingStep === 2) {
+                return createMockResponse(405);
+            }
+            return createMockResponse(404);
+        });
+        await expect(singleDirClient.ensureRemoteBaseDir()).rejects.toThrow(
+            /405/
+        );
+
+        // 4. urlOverride rejects embedded credentials and non-HTTP(S) schemes; timeoutMs clamps to 2_147_483_647
+        requestSpy.mockClear();
+        await expect(
+            client.requestWithRetry(
+                { method: "GET", path: "a.md" },
+                false,
+                "https://alice:secret@cloud.example.com/remote.php/dav/files/alice/Vault/a.md"
+            )
+        ).rejects.toThrow(/credentials/i);
+        await expect(
+            client.requestWithRetry(
+                { method: "GET", path: "a.md" },
+                false,
+                "ftp://cloud.example.com/remote.php/dav/files/alice/Vault/a.md"
+            )
+        ).rejects.toThrow(/HTTP or HTTPS/i);
+        await expect(
+            client.requestWithRetry(
+                { method: "GET", path: "a.md" },
+                false,
+                "file:///etc/passwd"
+            )
+        ).rejects.toThrow(/HTTP or HTTPS/i);
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+        try {
+            requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+                createMockResponse(200)
+            );
+            await client.requestWithRetry(
+                { method: "GET", path: "a.md", timeoutMs: 5_000_000_000 },
+                false
+            );
+            expect(setTimeoutSpy).toHaveBeenCalledWith(
+                expect.any(Function),
+                2_147_483_647
+            );
+        } finally {
+            setTimeoutSpy.mockRestore();
+        }
+
+        // 5. executeRequest synchronous abort during requestUrl does not stall on a pending promise
+        const syncAbortController: AbortController = new AbortController();
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise => {
+            syncAbortController.abort();
+            return new Promise<never>(
+                () => undefined
+            ) as unknown as RequestUrlResponsePromise;
+        });
+        const syncAbortStart: number = performance.now();
+        await expect(
+            client.requestWithRetry(
+                {
+                    method: "GET",
+                    path: "Notes/SyncAbortStall.md",
+                    signal: syncAbortController.signal,
+                    timeoutMs: 30000
+                },
+                false
+            )
+        ).rejects.toThrow(SyncCancelledError);
+        expect(performance.now() - syncAbortStart).toBeLessThan(200);
+
+        // 6. HTTP 206 without Content-Range header throws
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+            createMockResponse(
+                206,
+                "",
+                {},
+                new Uint8Array([1, 2, 3, 4]).buffer
+            )
+        );
+        await expect(
+            client.downloadFileChunked("Notes/MissingContentRange.bin", 4)
+        ).rejects.toThrow(/Content-Range/i);
+
+        // 7. Chunked download sibling-abort guard preserves root chunk failure instead of SyncCancelledError
+        let releaseChunk2Hang: () => void = (): void => undefined;
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                const range: string = param.headers?.["Range"] ?? "";
+                if (range === "bytes=0-3") {
+                    return createMockResponse(
+                        206,
+                        "",
+                        { "Content-Range": "bytes 0-3/12", ETag: '"e1"' },
+                        new Uint8Array([0, 1, 2, 3]).buffer
+                    );
+                }
+                if (range === "bytes=4-7") {
+                    return new Promise<RequestUrlResponse>((resolve) => {
+                        setTimeout(() => {
+                            resolve({
+                                arrayBuffer: new ArrayBuffer(0),
+                                headers: {},
+                                json: {},
+                                status: 500,
+                                text: "Internal Server Error"
+                            });
+                        }, 5);
+                    }) as unknown as RequestUrlResponsePromise;
+                }
+                return new Promise<RequestUrlResponse>((resolve) => {
+                    releaseChunk2Hang = (): void => {
+                        resolve({
+                            arrayBuffer: new Uint8Array([8, 9, 10, 11]).buffer,
+                            headers: {
+                                "Content-Range": "bytes 8-11/12",
+                                ETag: '"e1"'
+                            },
+                            json: {},
+                            status: 206,
+                            text: ""
+                        });
+                    };
+                }) as unknown as RequestUrlResponsePromise;
+            }
+        );
+        await expect(
+            client.downloadFileChunked("Notes/SiblingAbort.bin", 12)
+        ).rejects.toThrow(/HTTP 500/);
+        releaseChunk2Hang();
+    });
+});

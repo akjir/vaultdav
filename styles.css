@@ -212,7 +212,6 @@
 
 .vaultdav-log-conflict-footer:empty,
 .vaultdav-log-run-footer:empty,
-.vaultdav-safety-list:empty,
 .vaultdav-status:empty {
     display: none;
 }
@@ -521,8 +520,6 @@
 }
 
 .vaultdav-safety-list {
-    margin: 0;
-    list-style-position: inside;
     max-height: 240px;
     overflow-y: auto;
     overscroll-behavior: contain;
@@ -530,6 +527,12 @@
     border: var(--border-width) solid var(--background-modifier-border);
     border-radius: var(--radius-s);
     background-color: var(--background-primary);
+}
+
+.vaultdav-safety-list-items {
+    list-style: none;
+    margin: 0;
+    padding: 0;
 }
 
 .vaultdav-safety-path {

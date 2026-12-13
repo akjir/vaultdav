@@ -7,8 +7,11 @@ import {
     resolveRemoteBaseDir,
     sanitizeAppPassword,
     sanitizeSecretId,
-    sanitizeSettings
+    sanitizeServerUrl,
+    sanitizeSettings,
+    sanitizeUsername
 } from "./settings_schema";
+import { AsyncOperationQueue } from "./sync/storage";
 import type { VaultDavSettings, WebDavClientConfig } from "./types";
 
 export interface ActiveCredentialsResult {
@@ -35,7 +38,8 @@ const MAX_MIGRATION_SECRET_ATTEMPTS: number = 1000;
 
 export class SettingsStore {
     private readonly host: SettingsStoreHost;
-    private saveSettingsPromise: Promise<void> = Promise.resolve();
+    private readonly saveSettingsQueue: AsyncOperationQueue =
+        new AsyncOperationQueue();
 
     public constructor(host: SettingsStoreHost) {
         this.host = host;
@@ -96,10 +100,6 @@ export class SettingsStore {
             return null;
         }
         return storage;
-    }
-
-    public hasSecretStorage(): boolean {
-        return this.getSecretStorage() !== null;
     }
 
     public isConfigured(settings: VaultDavSettings): boolean {
@@ -242,19 +242,23 @@ export class SettingsStore {
     }
 
     public persistSettingsData(settings: VaultDavSettings): Promise<void> {
+        if (this.host.isUnloaded()) {
+            return Promise.resolve();
+        }
+        const saveVersion: number = this.host.getLifecycleVersion();
         const snapshot: VaultDavSettings = sanitizeSettings(
             settings,
             this.host.getConfigDir()
         );
-        const writeTask = async (): Promise<void> => {
+        return this.saveSettingsQueue.enqueue(async (): Promise<void> => {
+            if (
+                this.host.isUnloaded() ||
+                this.host.getLifecycleVersion() !== saveVersion
+            ) {
+                return;
+            }
             await this.host.saveData(snapshot);
-        };
-        const nextPromise: Promise<void> = this.saveSettingsPromise.then(
-            writeTask,
-            writeTask
-        );
-        this.saveSettingsPromise = nextPromise.catch(() => undefined);
-        return nextPromise;
+        });
     }
 
     private readSecretPassword(
@@ -285,8 +289,10 @@ export class SettingsStore {
         }
         const secretId: string = sanitizeSecretId(settings.appPasswordSecret);
         if (
-            settings.url.trim() === "" ||
-            settings.username.trim() === "" ||
+            typeof settings.url !== "string" ||
+            sanitizeServerUrl(settings.url) === "" ||
+            typeof settings.username !== "string" ||
+            sanitizeUsername(settings.username) === "" ||
             secretId === ""
         ) {
             return {
@@ -345,14 +351,20 @@ export class SettingsStore {
                 attempt === 1
                     ? DEFAULT_APP_PASSWORD_SECRET_ID
                     : `${DEFAULT_APP_PASSWORD_SECRET_ID}-${attempt}`;
-            const existingValue: string | null = storage.getSecret(candidate);
+            const existingValue: string | null | undefined =
+                storage.getSecret(candidate);
             if (
                 typeof existingValue === "string" &&
                 sanitizeAppPassword(existingValue) === legacyAppPassword
             ) {
                 return { secretId: candidate, shouldWrite: false };
             }
-            if (!listedIds.has(candidate) && existingValue === null) {
+            const isAvailableSlot: boolean =
+                existingValue === null ||
+                existingValue === undefined ||
+                (typeof existingValue === "string" &&
+                    sanitizeAppPassword(existingValue) === "");
+            if (!listedIds.has(candidate) && isAvailableSlot) {
                 return { secretId: candidate, shouldWrite: true };
             }
         }

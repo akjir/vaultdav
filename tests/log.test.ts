@@ -363,4 +363,90 @@ describe("log", () => {
         expect(errorSpy.mock.calls[0]?.[3]).toBe("[Binary]");
         expect(errorSpy.mock.calls[0]?.[4]).toBe("[Unreadable]");
     });
+
+    it("scrubs sensitive URL query params and redacts credentials in plain object, Error, and URLSearchParams keys", () => {
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+        const sensitiveQueryUrl: URL = new URL(
+            "https://alice:pw123@cloud.example.com/remote.php/dav?token=tok_secret&password=my-pw&safe=ok&next=https%3A%2F%2Fbob%3Apw456%40other.example.com%2Fp&Bearer%20key_tok=val"
+        );
+        const queryOnlySecretUrl: URL = new URL(
+            "https://cloud.example.com/remote.php/dav?secret=only_query_secret#Bearer%20frag_tok"
+        );
+        const safeQueryUrl: URL = new URL(
+            "https://cloud.example.com/remote.php/dav?page=1&sort=asc"
+        );
+        const objWithSecretKeys: Record<string, unknown> = {
+            "Authorization: Basic c2VjcmV0OnB3": "header-note",
+            "https://carol:keypw@cloud.example.com/dav": "endpoint-note",
+            safe: "ok"
+        };
+        const errWithSecretKey: Error = new Error("Request failed");
+        Object.defineProperty(errWithSecretKey, "Bearer err_key_secret", {
+            configurable: true,
+            enumerable: true,
+            value: "err-val",
+            writable: true
+        });
+        const paramsWithSecretKey: URLSearchParams = new URLSearchParams([
+            ["https://dave:param-key-pw@cloud.example.com/dav", "1"],
+            ["Bearer param_key_tok", "2"],
+            ["token", "param-secret"],
+            ["safe", "ok"]
+        ]);
+
+        log.error(
+            "Key and URL query redaction",
+            sensitiveQueryUrl,
+            safeQueryUrl,
+            objWithSecretKeys,
+            errWithSecretKey,
+            paramsWithSecretKey,
+            queryOnlySecretUrl
+        );
+
+        const args: unknown[] = errorSpy.mock.calls[0] ?? [];
+        const loggedUrl: string = String(args[1]);
+        expect(loggedUrl).not.toContain("pw123");
+        expect(loggedUrl).not.toContain("tok_secret");
+        expect(loggedUrl).not.toContain("my-pw");
+        expect(loggedUrl).not.toContain("pw456");
+        expect(loggedUrl).not.toContain("key_tok");
+        expect(loggedUrl).toContain("https://[REDACTED]@cloud.example.com/remote.php/dav");
+        expect(loggedUrl).toContain("token=[REDACTED]");
+        expect(loggedUrl).toContain("password=[REDACTED]");
+        expect(loggedUrl).toContain("safe=ok");
+        expect(sensitiveQueryUrl.searchParams.get("token")).toBe("tok_secret");
+        expect(args[2]).toBe(safeQueryUrl);
+
+        const loggedQueryOnlyUrl: string = String(args[6]);
+        expect(loggedQueryOnlyUrl).toContain("secret=[REDACTED]");
+        expect(loggedQueryOnlyUrl).not.toContain("only_query_secret");
+
+        const loggedObj: Record<string, unknown> = args[3] as Record<string, unknown>;
+        expect(Object.keys(loggedObj)).toEqual([
+            "Authorization: Basic [REDACTED]",
+            "https://[REDACTED]@cloud.example.com/dav",
+            "safe"
+        ]);
+        expect(loggedObj["safe"]).toBe("ok");
+
+        const loggedErr: Error & Record<string, unknown> = args[4] as Error &
+            Record<string, unknown>;
+        expect(loggedErr).toBeInstanceOf(Error);
+        expect(Object.getPrototypeOf(loggedErr)).toBe(Error.prototype);
+        expect(Object.hasOwn(loggedErr, "Bearer [REDACTED]")).toBe(true);
+        expect(loggedErr["Bearer [REDACTED]"]).toBe("err-val");
+        expect(Object.hasOwn(loggedErr, "Bearer err_key_secret")).toBe(false);
+
+        const loggedParams: URLSearchParams = args[5] as URLSearchParams;
+        expect(loggedParams).toBeInstanceOf(URLSearchParams);
+        expect(loggedParams.get("https://[REDACTED]@cloud.example.com/dav")).toBe("1");
+        expect(loggedParams.get("Bearer [REDACTED]")).toBe("2");
+        expect(loggedParams.get("token")).toBe("[REDACTED]");
+        expect(loggedParams.get("safe")).toBe("ok");
+        expect(loggedParams.toString()).not.toContain("param-key-pw");
+        expect(loggedParams.toString()).not.toContain("param_key_tok");
+        expect(loggedParams.toString()).not.toContain("param-secret");
+    });
 });

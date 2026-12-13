@@ -27,46 +27,6 @@ const LINE_SPLIT_REGEX: RegExp = /\r\n?|\n/;
 const MULTI_STAR_REGEX: RegExp = /\*{2,}/g;
 const PATH_SEPARATOR_REGEX: RegExp = /[/\\]/;
 
-function checkSegmentsExcluded(
-    joinedLower: string,
-    segments: ReadonlyArray<string>,
-    configDir: string,
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
-): boolean {
-    if (configDir !== "") {
-        const normalizedConfigDir: string =
-            normalizeVaultPath(configDir).toLowerCase();
-        if (normalizedConfigDir === "") {
-            return true;
-        }
-        if (
-            joinedLower === normalizedConfigDir ||
-            (joinedLower.length > normalizedConfigDir.length &&
-                joinedLower.charCodeAt(normalizedConfigDir.length) === 47 &&
-                joinedLower.startsWith(normalizedConfigDir))
-        ) {
-            return true;
-        }
-    }
-
-    for (const segment of segments) {
-        if (
-            segment.startsWith(".") ||
-            IGNORED_SEGMENTS_LOWER.has(segment)
-        ) {
-            return true;
-        }
-    }
-    if (customMatchers !== undefined && customMatchers.length > 0) {
-        for (const rule of customMatchers) {
-            if (matchesCompiledIgnoreRule(rule, segments)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 function compileIgnoreInputChunk(
     rawInput: string,
     compiled: CompiledIgnoreRule[],
@@ -253,6 +213,32 @@ function fnv1a32HashReverse(text: string): number {
     return hash >>> 0;
 }
 
+function hasExcludedBuiltInSegment(lowerPath: string): boolean {
+    const pathLen: number = lowerPath.length;
+    let segStart: number = 0;
+    while (segStart <= pathLen) {
+        const slashIdx: number = lowerPath.indexOf("/", segStart);
+        const segEnd: number = slashIdx === -1 ? pathLen : slashIdx;
+        const segLen: number = segEnd - segStart;
+        if (segLen > 0) {
+            if (lowerPath.charCodeAt(segStart) === 46) {
+                return true;
+            }
+            if (
+                (segLen === 9 || segLen === 11 || segLen === 12) &&
+                IGNORED_SEGMENTS_LOWER.has(lowerPath.slice(segStart, segEnd))
+            ) {
+                return true;
+            }
+        }
+        if (slashIdx === -1) {
+            break;
+        }
+        segStart = slashIdx + 1;
+    }
+    return false;
+}
+
 export function isExcludedNormalizedPath(
     normalizedPath: string,
     normalizedConfigDirLower: string = "",
@@ -262,29 +248,19 @@ export function isExcludedNormalizedPath(
         return true;
     }
     const lower: string = normalizedPath.toLowerCase();
-    if (
-        normalizedConfigDirLower !== "" &&
-        (lower === normalizedConfigDirLower ||
-            (lower.length > normalizedConfigDirLower.length &&
-                lower.charCodeAt(normalizedConfigDirLower.length) === 47 &&
-                lower.startsWith(normalizedConfigDirLower)))
-    ) {
+    if (matchesConfigDirPrefix(lower, normalizedConfigDirLower)) {
         return true;
     }
-    const segments: string[] = lower.split("/");
-    for (const segment of segments) {
-        if (
-            segment.startsWith(".") ||
-            IGNORED_SEGMENTS_LOWER.has(segment)
-        ) {
-            return true;
-        }
+    if (hasExcludedBuiltInSegment(lower)) {
+        return true;
     }
-    if (customMatchers !== undefined && customMatchers.length > 0) {
-        for (const rule of customMatchers) {
-            if (matchesCompiledIgnoreRule(rule, segments)) {
-                return true;
-            }
+    if (customMatchers === undefined || customMatchers.length === 0) {
+        return false;
+    }
+    const segments: string[] = lower.split("/");
+    for (const rule of customMatchers) {
+        if (matchesCompiledIgnoreRule(rule, segments)) {
+            return true;
         }
     }
     return false;
@@ -302,8 +278,16 @@ export function isExcludedPath(
     if (normalized === "") {
         return true;
     }
-    const lower: string = normalized.toLowerCase();
-    return checkSegmentsExcluded(lower, lower.split("/"), configDir, customMatchers);
+    const normalizedConfigDirLower: string | null =
+        normalizeConfigDirForExclusion(configDir);
+    if (normalizedConfigDirLower === null) {
+        return true;
+    }
+    return isExcludedNormalizedPath(
+        normalized,
+        normalizedConfigDirLower,
+        customMatchers
+    );
 }
 
 export function isRawPathExcluded(
@@ -311,6 +295,11 @@ export function isRawPathExcluded(
     configDir: string = "",
     customMatchers?: ReadonlyArray<CompiledIgnoreRule>
 ): boolean {
+    const normalizedConfigDirLower: string | null =
+        normalizeConfigDirForExclusion(configDir);
+    if (normalizedConfigDirLower === null) {
+        return true;
+    }
     const segments: string[] = [];
     for (const part of rawPath.split(PATH_SEPARATOR_REGEX)) {
         if (part !== "") {
@@ -320,10 +309,9 @@ export function isRawPathExcluded(
     if (segments.length === 0) {
         return true;
     }
-    return checkSegmentsExcluded(
+    return isExcludedNormalizedPath(
         segments.join("/"),
-        segments,
-        configDir,
+        normalizedConfigDirLower,
         customMatchers
     );
 }
@@ -402,6 +390,21 @@ function matchesCompiledIgnoreRule(
     return matchAnchoredRule(rule, pathSegments);
 }
 
+function matchesConfigDirPrefix(
+    lowerPath: string,
+    normalizedConfigDirLower: string
+): boolean {
+    if (normalizedConfigDirLower === "") {
+        return false;
+    }
+    return (
+        lowerPath === normalizedConfigDirLower ||
+        (lowerPath.length > normalizedConfigDirLower.length &&
+            lowerPath.charCodeAt(normalizedConfigDirLower.length) === 47 &&
+            lowerPath.startsWith(normalizedConfigDirLower))
+    );
+}
+
 function matchGlobSegment(
     pattern: string,
     text: string,
@@ -446,4 +449,12 @@ function matchGlobSegment(
         patternIndex += 1;
     }
     return patternIndex === patternLen;
+}
+
+function normalizeConfigDirForExclusion(configDir: string): string | null {
+    if (configDir === "") {
+        return "";
+    }
+    const normalized: string = normalizeVaultPath(configDir).toLowerCase();
+    return normalized === "" ? null : normalized;
 }

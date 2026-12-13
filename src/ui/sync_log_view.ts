@@ -1,4 +1,5 @@
 import {
+    Component,
     ItemView,
     type TAbstractFile,
     type TFile,
@@ -8,6 +9,7 @@ import { log } from "../log";
 import type VaultDavPlugin from "../main";
 import type { ActiveConflictItem, SyncRunRecord } from "../types";
 import { util } from "../utilities";
+import { renderRunDetails, type RunDetailsRefs } from "./sync_log_details_panel";
 import {
     formatRunSummaryMarkdown,
     MAX_MARKDOWN_CONFLICTS,
@@ -18,6 +20,7 @@ import {
     buildSummaryPills,
     calculateTotalTransferBytes,
     collectActiveConflicts,
+    CONFLICT_MARKER_REGEX,
     CONFLICT_PAGE_SIZE,
     EVENT_PAGE_SIZE,
     formatDateGroupLabel,
@@ -37,11 +40,9 @@ import {
     type TransferByteTotals
 } from "./sync_log_model";
 import {
-    type ChipButtonEntry,
     createRunHistorySection,
     createToolbar,
     renderActiveConflictsSection,
-    renderRunDetails,
     renderRunFilterBar,
     renderRunList,
     type RunHistorySectionRefs,
@@ -49,10 +50,16 @@ import {
     type ToolbarFocusTarget,
     type ToolbarRefs,
     type ToolbarState,
-    updateChipButtonStates,
     updateToolbar
 } from "./sync_log_panels";
-import { clearElement, formatTimestamp } from "./ui_utils";
+import {
+    type ChipButtonEntry,
+    clearElement,
+    formatTimestamp,
+    type InputSelectionSnapshot,
+    restoreInputFocusAndSelection,
+    updateChipButtonStates
+} from "./ui_utils";
 
 export {
     buildSummaryPills,
@@ -79,6 +86,10 @@ export {
     type TransferByteTotals
 };
 
+interface SearchFocusSnapshot extends InputSelectionSnapshot {
+    target: "event" | "run";
+}
+
 const CONFLICT_REFRESH_DEBOUNCE_MS: number = 250;
 const LINKTEXT_META_REGEX: RegExp = /[#|[\]]/;
 
@@ -88,9 +99,11 @@ export class SyncLogView extends ItemView {
     private activeEventFilter: SyncLogFilter = "all";
     private activeRunFilter: SyncRunFilter = "all";
     private confirmingClear: boolean = false;
+    private conflictListEl: HTMLElement | null = null;
     private conflictRefreshTimerId: number | null = null;
     private conflictResolveButtons: HTMLButtonElement[] = [];
     private detailsSectionEl: HTMLElement | null = null;
+    private eventSearchInputEl: HTMLInputElement | null = null;
     private eventSearchQuery: string = "";
     private eventsListEl: HTMLElement | null = null;
     private filteredRunsCache: SyncRunRecord[] = [];
@@ -110,7 +123,7 @@ export class SyncLogView extends ItemView {
     private runSearchQuery: string = "";
     private selectedRunId: string | null = null;
     private toolbarRefs: ToolbarRefs | null = null;
-    private vaultEventsRegistered: boolean = false;
+    private vaultEventsComponent: Component | null = null;
     private visibleConflictLimit: number = CONFLICT_PAGE_SIZE;
     private visibleEventLimit: number = EVENT_PAGE_SIZE;
     private visibleRunLimit: number = RUN_PAGE_SIZE;
@@ -119,6 +132,36 @@ export class SyncLogView extends ItemView {
     public constructor(leaf: WorkspaceLeaf, plugin: VaultDavPlugin) {
         super(leaf);
         this.plugin = plugin;
+    }
+
+    private applyWorkspaceGridRunClasses(layoutState: RunListLayoutState): void {
+        if (this.workspaceGridEl !== null) {
+            this.workspaceGridEl.classList.toggle("is-has-runs", layoutState.hasRuns);
+            this.workspaceGridEl.classList.toggle("is-has-multi-runs", layoutState.hasMultiRuns);
+        }
+    }
+
+    private captureSearchFocusState(): SearchFocusSnapshot | null {
+        if (typeof activeDocument === "undefined" || activeDocument.activeElement === null) {
+            return null;
+        }
+        const activeEl: Element = activeDocument.activeElement;
+        const runSearchEl: HTMLInputElement | null = this.runHistoryRefs?.runSearchInputEl ?? null;
+        if (runSearchEl !== null && activeEl === runSearchEl) {
+            return {
+                selectionEnd: runSearchEl.selectionEnd,
+                selectionStart: runSearchEl.selectionStart,
+                target: "run"
+            };
+        }
+        if (this.eventSearchInputEl !== null && activeEl === this.eventSearchInputEl) {
+            return {
+                selectionEnd: this.eventSearchInputEl.selectionEnd,
+                selectionStart: this.eventSearchInputEl.selectionStart,
+                target: "event"
+            };
+        }
+        return null;
     }
 
     private clearConflictRefreshTimer(): void {
@@ -130,8 +173,10 @@ export class SyncLogView extends ItemView {
 
     private clearDomReferences(): void {
         this.activeConflictsEl = null;
+        this.conflictListEl = null;
         this.conflictResolveButtons = [];
         this.detailsSectionEl = null;
+        this.eventSearchInputEl = null;
         this.eventsListEl = null;
         this.hasRenderedDetails = false;
         this.renderedDetailsRunId = null;
@@ -159,6 +204,16 @@ export class SyncLogView extends ItemView {
 
     public getIcon(): string {
         return "history";
+    }
+
+    private getRunSearchHaystack(run: SyncRunRecord): string {
+        const cached: string | undefined = this.runSearchHaystacks.get(run);
+        if (cached !== undefined) {
+            return cached;
+        }
+        const built: string = buildRunSearchHaystack(run);
+        this.runSearchHaystacks.set(run, built);
+        return built;
     }
 
     private getSelectedRun(runs: ReadonlyArray<SyncRunRecord>): SyncRunRecord | null {
@@ -344,7 +399,11 @@ export class SyncLogView extends ItemView {
     }
 
     private isTrackedConflictPath(candidatePath: unknown): boolean {
-        if (typeof candidatePath !== "string" || candidatePath === "") {
+        if (
+            typeof candidatePath !== "string" ||
+            candidatePath === "" ||
+            !CONFLICT_MARKER_REGEX.test(candidatePath)
+        ) {
             return false;
         }
         const configDir: string = this.getConfigDir();
@@ -362,6 +421,11 @@ export class SyncLogView extends ItemView {
         this.hasLoadedInitialHistory = false;
         this.lifecycleVersion += 1;
         this.clearConflictRefreshTimer();
+        if (this.vaultEventsComponent !== null) {
+            const existing: Component = this.vaultEventsComponent;
+            this.vaultEventsComponent = null;
+            this.removeChild(existing);
+        }
         this.confirmingClear = false;
         this.isClearingHistory = false;
         this.runsCache = [];
@@ -409,25 +473,28 @@ export class SyncLogView extends ItemView {
 
     private registerVaultConflictListeners(): void {
         if (
-            this.vaultEventsRegistered ||
+            this.vaultEventsComponent !== null ||
             this.app.vault === undefined ||
             this.app.vault === null ||
             typeof this.app.vault.on !== "function"
         ) {
             return;
         }
-        this.vaultEventsRegistered = true;
-        this.registerEvent(
+        const child: Component = new Component();
+        child.load();
+        this.addChild(child);
+        this.vaultEventsComponent = child;
+        child.registerEvent(
             this.app.vault.on("create", (file: TAbstractFile): void => {
                 this.handleVaultConflictEvent(file);
             })
         );
-        this.registerEvent(
+        child.registerEvent(
             this.app.vault.on("delete", (file: TAbstractFile): void => {
                 this.handleVaultConflictEvent(file);
             })
         );
-        this.registerEvent(
+        child.registerEvent(
             this.app.vault.on("rename", (file: TAbstractFile, oldPath: string): void => {
                 this.handleVaultConflictEvent(file, oldPath);
             })
@@ -436,6 +503,8 @@ export class SyncLogView extends ItemView {
 
     private render(): void {
         const container: HTMLElement = this.contentEl;
+        const savedSearchFocus: SearchFocusSnapshot | null = this.captureSearchFocusState();
+        const savedConflictListScrollTop: number = this.conflictListEl?.scrollTop ?? 0;
         const savedRunListScrollTop: number = this.runHistoryRefs?.runListEl.scrollTop ?? 0;
         const savedEventsScrollTop: number = this.eventsListEl?.scrollTop ?? 0;
         const savedContentScrollTop: number = container.scrollTop;
@@ -449,9 +518,6 @@ export class SyncLogView extends ItemView {
         this.runsCache = runs;
         this.activeConflictsCache = this.getActiveConflicts();
         this.runSearchHaystacks.clear();
-        for (const run of runs) {
-            this.runSearchHaystacks.set(run, buildRunSearchHaystack(run));
-        }
         if (runs.length === 0) {
             this.confirmingClear = false;
         }
@@ -469,7 +535,7 @@ export class SyncLogView extends ItemView {
                 newestRun,
                 this.activeRunFilter,
                 queryLower,
-                this.runSearchHaystacks.get(newestRun)
+                queryLower !== "" ? this.getRunSearchHaystack(newestRun) : undefined
             )
         ) {
             this.selectedRunId = newestRunId;
@@ -481,7 +547,7 @@ export class SyncLogView extends ItemView {
 
         this.renderToolbarSection(container);
         this.activeConflictsEl = container.createDiv({ cls: "vaultdav-log-section" });
-        this.renderActiveConflictsPanel();
+        this.renderActiveConflictsPanel(savedConflictListScrollTop);
 
         if (runs.length === 0) {
             const emptySection: HTMLElement = container.createDiv({ cls: "vaultdav-log-section" });
@@ -528,29 +594,42 @@ export class SyncLogView extends ItemView {
                 ? savedEventsScrollTop
                 : undefined;
         this.updateRunListView(false, savedRunListScrollTop, initialEventsScrollTop);
+        if (savedSearchFocus !== null) {
+            const targetInput: HTMLInputElement | null =
+                savedSearchFocus.target === "run"
+                    ? (this.runHistoryRefs?.runSearchInputEl ?? null)
+                    : this.eventSearchInputEl;
+            restoreInputFocusAndSelection(targetInput, savedSearchFocus);
+        }
         container.scrollTop = savedContentScrollTop;
     }
 
-    private renderActiveConflictsPanel(): void {
+    private renderActiveConflictsPanel(initialScrollTop?: number): void {
         if (this.activeConflictsEl === null) {
             return;
         }
-        renderActiveConflictsSection(this.activeConflictsEl, this.activeConflictsCache, {
-            getVisibleLimit: (): number => this.visibleConflictLimit,
-            isResolveDisabled: (): boolean => this.isConflictResolutionDisabled(),
-            onOpenPath: (path: string): void => {
-                void this.handleOpenVaultPath(path);
-            },
-            onResolveConflict: (item: ActiveConflictItem): void => {
-                void this.handleResolveConflict(item);
-            },
-            onShowMore: (): void => {
-                this.visibleConflictLimit += CONFLICT_PAGE_SIZE;
-            },
-            onUpdateResolveButtons: (buttons: HTMLButtonElement[]): void => {
-                this.conflictResolveButtons = buttons;
+        const preservedScrollTop: number = initialScrollTop ?? this.conflictListEl?.scrollTop ?? 0;
+        this.conflictListEl = renderActiveConflictsSection(
+            this.activeConflictsEl,
+            this.activeConflictsCache,
+            {
+                getVisibleLimit: (): number => this.visibleConflictLimit,
+                initialScrollTop: preservedScrollTop,
+                isResolveDisabled: (): boolean => this.isConflictResolutionDisabled(),
+                onOpenPath: (path: string): void => {
+                    void this.handleOpenVaultPath(path);
+                },
+                onResolveConflict: (item: ActiveConflictItem): void => {
+                    void this.handleResolveConflict(item);
+                },
+                onShowMore: (): void => {
+                    this.visibleConflictLimit += CONFLICT_PAGE_SIZE;
+                },
+                onUpdateResolveButtons: (buttons: HTMLButtonElement[]): void => {
+                    this.conflictResolveButtons = buttons;
+                }
             }
-        });
+        );
     }
 
     private renderDetailsSection(initialEventsScrollTop?: number): void {
@@ -558,7 +637,7 @@ export class SyncLogView extends ItemView {
             return;
         }
         const selectedRun: SyncRunRecord | null = this.getSelectedRun(this.filteredRunsCache);
-        this.eventsListEl = renderRunDetails(this.detailsSectionEl, selectedRun, {
+        const detailsRefs: RunDetailsRefs = renderRunDetails(this.detailsSectionEl, selectedRun, {
             getActiveFilter: (): SyncLogFilter => this.activeEventFilter,
             getSearchQuery: (): string => this.eventSearchQuery,
             getVisibleEventLimit: (): number => this.visibleEventLimit,
@@ -587,6 +666,8 @@ export class SyncLogView extends ItemView {
                 }
             }
         });
+        this.eventsListEl = detailsRefs.eventsListEl;
+        this.eventSearchInputEl = detailsRefs.searchInputEl;
         this.hasRenderedDetails = true;
         this.renderedDetailsRunId = selectedRun?.id ?? null;
     }
@@ -597,24 +678,23 @@ export class SyncLogView extends ItemView {
         }
         const layoutState: RunListLayoutState = renderRunList(this.runHistoryRefs, {
             filteredRuns: this.filteredRunsCache,
+            getSelectedRunId: (): string | null => this.selectedRunId,
+            getVisibleRunLimit: (): number => this.visibleRunLimit,
             initialScrollTop,
+            onLayoutChange: (nextLayout: RunListLayoutState): void => {
+                this.applyWorkspaceGridRunClasses(nextLayout);
+            },
             onSelectRun: (runId: string): void => {
                 this.handleSelectRun(runId);
             },
             onShowMoreRuns: (): void => {
                 this.visibleRunLimit += RUN_PAGE_SIZE;
-                this.renderHistoryList(true);
             },
             preserveScroll,
             runButtonMap: this.runButtonMap,
-            selectedRunId: this.selectedRunId,
-            totalRunsCount: this.runsCache.length,
-            visibleRunLimit: this.visibleRunLimit
+            totalRunsCount: this.runsCache.length
         });
-        if (this.workspaceGridEl !== null) {
-            this.workspaceGridEl.classList.toggle("is-has-runs", layoutState.hasRuns);
-            this.workspaceGridEl.classList.toggle("is-has-multi-runs", layoutState.hasMultiRuns);
-        }
+        this.applyWorkspaceGridRunClasses(layoutState);
     }
 
     private renderToolbarSection(container: HTMLElement): void {
@@ -743,7 +823,7 @@ export class SyncLogView extends ItemView {
                 run,
                 this.activeRunFilter,
                 queryLower,
-                this.runSearchHaystacks.get(run)
+                queryLower !== "" ? this.getRunSearchHaystack(run) : undefined
             )
         );
 

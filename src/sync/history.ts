@@ -3,52 +3,57 @@ import { log } from "../log";
 import type { SyncHistoryData, SyncRunRecord } from "../types";
 import { util } from "../utilities";
 import {
-    capRunEvents,
-    clampSafeNonNegativeAdd,
-    cloneRunRecord,
     computeRetentionCutoffMs,
+    DEFAULT_HISTORY_RETENTION_DAYS,
+    MAX_HISTORY_FILE_BYTES,
+    MAX_HISTORY_RUNS,
+    pruneHistoryRuns
+} from "./history_retention";
+import {
+    capRunEvents,
+    cloneRunRecord,
     createEmptyRunSummary,
     CURRENT_HISTORY_VERSION,
-    DEFAULT_HISTORY_RETENTION_DAYS,
     isCriticalRun,
     isNoopRun,
     MAX_EVENT_MESSAGE_LENGTH,
     MAX_EVENTS_PER_RUN,
-    MAX_HISTORY_BYTES,
-    MAX_HISTORY_FILE_BYTES,
-    MAX_HISTORY_RETENTION_DAYS,
-    MAX_HISTORY_RUNS,
-    MIN_HISTORY_RETENTION_DAYS,
-    pruneHistoryRuns,
     sanitizeRunRecord
-} from "./history_retention";
+} from "./history_sanitize";
 import {
+    addSafeNonNegativeInt,
     AsyncOperationQueue,
     isPlainRecord,
     ParentDirEnsurer,
     readBoundedJsonStoreFile,
     readOwn,
-    resolvePluginStoreFilePath
+    resolvePluginStoreFilePath,
+    writeJsonStoreFile
 } from "./storage";
 
 export {
     capRunEvents,
     createEmptyRunSummary,
     CURRENT_HISTORY_VERSION,
-    DEFAULT_HISTORY_RETENTION_DAYS,
     isCriticalRun,
     isNoopRun,
     MAX_EVENT_MESSAGE_LENGTH,
     MAX_EVENTS_PER_RUN,
-    MAX_HISTORY_BYTES,
-    MAX_HISTORY_FILE_BYTES,
-    MAX_HISTORY_RETENTION_DAYS,
     MAX_HISTORY_RUNS,
-    MIN_HISTORY_RETENTION_DAYS,
     pruneHistoryRuns
 };
 
 const MAX_PARSED_HISTORY_RUNS: number = 50_000;
+
+function isSupportedHistoryVersion(rawVersion: unknown): boolean {
+    return (
+        rawVersion === undefined ||
+        (typeof rawVersion === "number" &&
+            Number.isSafeInteger(rawVersion) &&
+            rawVersion >= 1 &&
+            rawVersion <= CURRENT_HISTORY_VERSION)
+    );
+}
 
 export class SyncHistoryStore {
     private readonly adapter: DataAdapter;
@@ -79,14 +84,21 @@ export class SyncHistoryStore {
 
     public clear(): Promise<void> {
         return this.queue.enqueue(async (): Promise<void> => {
+            await this.writeSnapshotInternal([]);
             this.runs = [];
             this.isLoaded = true;
-            await this.writeSnapshotInternal(this.runs);
         });
     }
 
-    public ensureParentDirectory(): Promise<void> {
-        return this.parentDirEnsurer.ensure();
+    public async ensureLoaded(
+        retentionDays: number = DEFAULT_HISTORY_RETENTION_DAYS,
+        now: number = Date.now()
+    ): Promise<void> {
+        return this.queue.enqueue(async (): Promise<void> => {
+            if (!this.isLoaded) {
+                await this.loadStateInternal(retentionDays, now);
+            }
+        });
     }
 
     public getRuns(): SyncRunRecord[] {
@@ -122,50 +134,56 @@ export class SyncHistoryStore {
             return;
         }
 
+        let parsed: unknown = null;
         try {
-            const parsed: unknown = JSON.parse(sanitizedRaw);
-            if (isPlainRecord(parsed)) {
-                const rawVersion: unknown = readOwn(parsed, "version");
-                if (
-                    typeof rawVersion === "number" &&
-                    Number.isFinite(rawVersion) &&
-                    rawVersion > CURRENT_HISTORY_VERSION
-                ) {
-                    log.warn(
-                        `Unsupported sync history schema version (${rawVersion}); resetting history.`
-                    );
-                    this.runs = [];
-                    this.isLoaded = true;
-                    return;
-                }
-                const parsedRuns: unknown = readOwn(parsed, "runs");
-                if (Array.isArray(parsedRuns)) {
-                    const limit: number = Math.min(
-                        parsedRuns.length,
-                        MAX_PARSED_HISTORY_RUNS
-                    );
-                    const validated: SyncRunRecord[] = [];
-                    for (let i: number = 0; i < limit; i += 1) {
-                        const run: SyncRunRecord | null = sanitizeRunRecord(
-                            parsedRuns[i]
-                        );
-                        if (run !== null) {
-                            validated.push(run);
-                        }
-                    }
-                    this.runs = pruneHistoryRuns(validated, now, retentionDays);
-                    this.isLoaded = true;
-                    return;
-                }
-            }
+            parsed = JSON.parse(sanitizedRaw);
         } catch (err: unknown) {
             log.warn(
                 "Failed to parse sync history file; resetting history.",
                 err
             );
+            this.runs = [];
+            this.isLoaded = true;
+            return;
         }
 
-        this.runs = [];
+        if (!isPlainRecord(parsed)) {
+            this.runs = [];
+            this.isLoaded = true;
+            return;
+        }
+        const rawVersion: unknown = readOwn(parsed, "version");
+        if (!isSupportedHistoryVersion(rawVersion)) {
+            const versionLabel: string =
+                typeof rawVersion === "number"
+                    ? String(rawVersion)
+                    : typeof rawVersion;
+            log.warn(
+                `Unsupported sync history schema version (${versionLabel}); resetting history.`
+            );
+            this.runs = [];
+            this.isLoaded = true;
+            return;
+        }
+        const parsedRuns: unknown = readOwn(parsed, "runs");
+        if (!Array.isArray(parsedRuns)) {
+            this.runs = [];
+            this.isLoaded = true;
+            return;
+        }
+
+        const limit: number = Math.min(
+            parsedRuns.length,
+            MAX_PARSED_HISTORY_RUNS
+        );
+        const validated: SyncRunRecord[] = [];
+        for (let i: number = 0; i < limit; i += 1) {
+            const run: SyncRunRecord | null = sanitizeRunRecord(parsedRuns[i]);
+            if (run !== null) {
+                validated.push(run);
+            }
+        }
+        this.runs = pruneHistoryRuns(validated, now, retentionDays);
         this.isLoaded = true;
     }
 
@@ -175,74 +193,96 @@ export class SyncHistoryStore {
         now: number = Date.now()
     ): Promise<SyncRunRecord[]> {
         return this.queue.enqueue(async (): Promise<SyncRunRecord[]> => {
-            if (!this.isLoaded) {
-                await this.loadStateInternal(retentionDays, now);
-            }
-            const sanitized: SyncRunRecord | null = sanitizeRunRecord(run);
-            if (sanitized === null) {
-                return this.getRuns();
-            }
-            const cutoffMs: number = computeRetentionCutoffMs(
-                now,
-                retentionDays
-            );
-            const latest: SyncRunRecord | undefined = this.runs[0];
-            const latestWithinWindow: boolean =
-                latest !== undefined &&
-                (cutoffMs === 0 ||
-                    latest.finishedAt === 0 ||
-                    latest.finishedAt >= cutoffMs);
-            if (
-                latest !== undefined &&
-                latestWithinWindow &&
-                isNoopRun(sanitized) &&
-                isNoopRun(latest)
-            ) {
-                const earliestStart: number = Math.min(
-                    latest.firstCollapsedAt ?? latest.startedAt,
-                    sanitized.firstCollapsedAt ?? sanitized.startedAt
-                );
-                const folded: SyncRunRecord = {
-                    ...cloneRunRecord(latest),
-                    collapsedCount: clampSafeNonNegativeAdd(
-                        latest.collapsedCount,
-                        sanitized.collapsedCount
-                    ),
-                    durationMs: sanitized.durationMs,
-                    finishedAt: Math.max(
-                        latest.finishedAt,
-                        sanitized.finishedAt
-                    ),
-                    firstCollapsedAt: earliestStart,
-                    id: sanitized.id,
-                    startedAt: sanitized.startedAt,
-                    trigger: sanitized.trigger
-                };
-                this.runs = [folded, ...this.runs.slice(1)];
-            } else {
-                this.runs = [sanitized, ...this.runs];
-            }
-
-            this.runs = pruneHistoryRuns(this.runs, now, retentionDays);
-            await this.writeSnapshotInternal(this.runs);
+            await this.recordRunInternal(run, retentionDays, now);
             return this.getRuns();
         });
     }
 
-    private async writeSnapshotInternal(
+    private async recordRunInternal(
+        run: SyncRunRecord,
+        retentionDays: number,
+        now: number
+    ): Promise<void> {
+        if (!this.isLoaded) {
+            await this.loadStateInternal(retentionDays, now);
+        }
+        const sanitized: SyncRunRecord | null = sanitizeRunRecord(run);
+        if (sanitized === null) {
+            return;
+        }
+        const cutoffMs: number = computeRetentionCutoffMs(now, retentionDays);
+        const latest: SyncRunRecord | undefined = this.runs[0];
+        const latestWithinWindow: boolean =
+            latest !== undefined &&
+            (cutoffMs === 0 ||
+                latest.finishedAt === 0 ||
+                latest.finishedAt >= cutoffMs);
+        const sanitizedWithinWindow: boolean =
+            cutoffMs === 0 ||
+            sanitized.finishedAt === 0 ||
+            sanitized.finishedAt >= cutoffMs;
+
+        let candidateRuns: SyncRunRecord[] = [];
+        if (
+            latest !== undefined &&
+            latestWithinWindow &&
+            sanitizedWithinWindow &&
+            isNoopRun(sanitized) &&
+            isNoopRun(latest)
+        ) {
+            const earliestStart: number = Math.min(
+                latest.firstCollapsedAt ?? latest.startedAt,
+                sanitized.firstCollapsedAt ?? sanitized.startedAt
+            );
+            const folded: SyncRunRecord = {
+                ...cloneRunRecord(latest),
+                collapsedCount: addSafeNonNegativeInt(
+                    latest.collapsedCount,
+                    sanitized.collapsedCount
+                ),
+                durationMs: sanitized.durationMs,
+                finishedAt: Math.max(latest.finishedAt, sanitized.finishedAt),
+                firstCollapsedAt: earliestStart,
+                id: sanitized.id,
+                startedAt: sanitized.startedAt,
+                trigger: sanitized.trigger
+            };
+            candidateRuns = [folded, ...this.runs.slice(1)];
+        } else {
+            candidateRuns = [sanitized, ...this.runs];
+        }
+
+        const nextRuns: SyncRunRecord[] = pruneHistoryRuns(
+            candidateRuns,
+            now,
+            retentionDays
+        );
+        await this.writeSnapshotInternal(nextRuns);
+        this.runs = nextRuns;
+    }
+
+    public async recordRunWithoutSnapshot(
+        run: SyncRunRecord,
+        retentionDays: number = DEFAULT_HISTORY_RETENTION_DAYS,
+        now: number = Date.now()
+    ): Promise<void> {
+        return this.queue.enqueue((): Promise<void> =>
+            this.recordRunInternal(run, retentionDays, now)
+        );
+    }
+
+    private writeSnapshotInternal(
         runsSnapshot: SyncRunRecord[]
     ): Promise<void> {
-        await this.ensureParentDirectory();
         const payload: SyncHistoryData = {
             runs: runsSnapshot,
             version: CURRENT_HISTORY_VERSION
         };
-        const serialized: string = JSON.stringify(payload);
-        try {
-            await this.adapter.write(this.historyFilePath, serialized);
-        } catch (err: unknown) {
-            this.parentDirEnsurer.reset();
-            throw err;
-        }
+        return writeJsonStoreFile(
+            this.adapter,
+            this.parentDirEnsurer,
+            this.historyFilePath,
+            payload
+        );
     }
 }

@@ -1,4 +1,9 @@
 import { log } from "../log";
+import {
+    DEFAULT_SETTINGS,
+    MAX_REALTIME_DEBOUNCE_SECONDS,
+    MIN_REALTIME_DEBOUNCE_SECONDS
+} from "../settings_schema";
 import type {
     CompiledIgnoreRule,
     QueuedVaultEvent,
@@ -6,8 +11,14 @@ import type {
 } from "../types";
 import { util } from "../utilities";
 import { MAX_SAFE_TIMESTAMP_MS } from "./storage";
+import {
+    MAX_PENDING_WATCHER_EVENTS,
+    WatcherEventCoalescer
+} from "./watcher_coalescer";
 
-export interface VaultWatcherOptions {
+export { MAX_PENDING_WATCHER_EVENTS };
+
+interface VaultWatcherOptions {
     configDir: string;
     customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>;
     debounceSeconds: number;
@@ -17,18 +28,8 @@ export interface VaultWatcherOptions {
     onOverflow?: () => void | Promise<void>;
 }
 
-interface OverwrittenTarget {
-    isDirectory: boolean;
-    path: string;
-}
-
 export const LOCAL_MUTATION_SUPPRESSION_MS: number = 2000;
 export const MAX_IGNORED_MUTATION_PATHS: number = 2000;
-export const MAX_PENDING_WATCHER_EVENTS: number = 100;
-
-const DEFAULT_REALTIME_DEBOUNCE_SECONDS: number = 5;
-const MAX_REALTIME_DEBOUNCE_SECONDS: number = 300;
-const MIN_REALTIME_DEBOUNCE_SECONDS: number = 1;
 
 function clampDebounceSeconds(seconds: number): number {
     if (
@@ -38,7 +39,20 @@ function clampDebounceSeconds(seconds: number): number {
     ) {
         return Math.min(MAX_REALTIME_DEBOUNCE_SECONDS, Math.floor(seconds));
     }
-    return DEFAULT_REALTIME_DEBOUNCE_SECONDS;
+    return DEFAULT_SETTINGS.realtimeDebounceSeconds;
+}
+
+function invokeAsyncCallback(
+    callback: () => void | Promise<void>,
+    errorMessage: string
+): void {
+    try {
+        void Promise.resolve(callback()).catch((err: unknown): void => {
+            log.error(errorMessage, err);
+        });
+    } catch (err: unknown) {
+        log.error(errorMessage, err);
+    }
 }
 
 function resolveSafeTimestamp(timestamp: number): number {
@@ -54,6 +68,8 @@ function resolveSafeTimestamp(timestamp: number): number {
 
 export class VaultWatcher {
     private active: boolean = true;
+    private readonly coalescer: WatcherEventCoalescer =
+        new WatcherEventCoalescer();
     private readonly configDirLower: string;
     private customIgnoreMatchers: ReadonlyArray<CompiledIgnoreRule>;
     private debounceSeconds: number;
@@ -66,13 +82,6 @@ export class VaultWatcher {
         events: QueuedVaultEvent[]
     ) => void | Promise<void>;
     private readonly onOverflow: (() => void | Promise<void>) | undefined;
-    private overflowed: boolean = false;
-    private readonly overwrittenTargetByKey: Map<string, OverwrittenTarget> =
-        new Map<string, OverwrittenTarget>();
-    private readonly pendingEvents: Map<string, QueuedVaultEvent> = new Map<
-        string,
-        QueuedVaultEvent
-    >();
     private timerId: number | null = null;
 
     public constructor(options: VaultWatcherOptions) {
@@ -100,399 +109,6 @@ export class VaultWatcher {
         this.onOverflow = options.onOverflow;
     }
 
-    private applyCreate(
-        path: string,
-        isDirectory: boolean,
-        timestamp: number
-    ): void {
-        const key: string = path.toLowerCase();
-        const existing: QueuedVaultEvent | undefined =
-            this.pendingEvents.get(key);
-        if (existing === undefined) {
-            this.setPendingEvent(key, {
-                isDirectory,
-                path,
-                timestamp,
-                type: "create"
-            });
-            return;
-        }
-        switch (existing.type) {
-            case "delete":
-                if (
-                    existing.path !== path &&
-                    existing.isDirectory === isDirectory
-                ) {
-                    const renameEvent: QueuedVaultEvent = {
-                        isDirectory,
-                        oldPath: existing.path,
-                        path,
-                        timestamp,
-                        type: "rename"
-                    };
-                    if (!isDirectory) {
-                        renameEvent.hasLocalModification = true;
-                    }
-                    this.setPendingEvent(key, renameEvent);
-                    return;
-                }
-                this.setPendingEvent(key, {
-                    isDirectory,
-                    path,
-                    timestamp,
-                    type: isDirectory ? "create" : "modify"
-                });
-                return;
-            case "create":
-            case "modify":
-                this.setPendingEvent(key, {
-                    isDirectory,
-                    path,
-                    timestamp,
-                    type: existing.type
-                });
-                return;
-            case "rename": {
-                const nextEvent: QueuedVaultEvent = {
-                    isDirectory,
-                    oldPath: existing.oldPath,
-                    path,
-                    timestamp,
-                    type: "rename"
-                };
-                if (!isDirectory) {
-                    nextEvent.hasLocalModification = true;
-                }
-                this.setPendingEvent(key, nextEvent);
-                return;
-            }
-            default: {
-                const exhaustive: never = existing.type;
-                return exhaustive;
-            }
-        }
-    }
-
-    private applyDelete(
-        path: string,
-        isDirectory: boolean,
-        timestamp: number
-    ): void {
-        const key: string = path.toLowerCase();
-        const existing: QueuedVaultEvent | undefined =
-            this.pendingEvents.get(key);
-        if (existing === undefined) {
-            this.setPendingEvent(key, {
-                isDirectory,
-                path,
-                timestamp,
-                type: "delete"
-            });
-            return;
-        }
-        switch (existing.type) {
-            case "create":
-                if (
-                    existing.path !== path &&
-                    existing.isDirectory === isDirectory
-                ) {
-                    const renameEvent: QueuedVaultEvent = {
-                        isDirectory,
-                        oldPath: path,
-                        path: existing.path,
-                        timestamp,
-                        type: "rename"
-                    };
-                    if (!isDirectory) {
-                        renameEvent.hasLocalModification = true;
-                    }
-                    this.setPendingEvent(key, renameEvent);
-                    return;
-                }
-                this.pendingEvents.delete(key);
-                return;
-            case "modify":
-            case "delete":
-                this.setPendingEvent(key, {
-                    isDirectory,
-                    path,
-                    timestamp,
-                    type: "delete"
-                });
-                return;
-            case "rename": {
-                this.pendingEvents.delete(key);
-                this.restoreOverwrittenTarget(key, timestamp);
-                const origPath: string | undefined = existing.oldPath;
-                if (origPath !== undefined) {
-                    this.applyDelete(origPath, existing.isDirectory, timestamp);
-                }
-                return;
-            }
-            default: {
-                const exhaustive: never = existing.type;
-                return exhaustive;
-            }
-        }
-    }
-
-    private applyModify(path: string, timestamp: number): void {
-        const key: string = path.toLowerCase();
-        const existing: QueuedVaultEvent | undefined =
-            this.pendingEvents.get(key);
-        if (existing === undefined) {
-            this.setPendingEvent(key, {
-                isDirectory: false,
-                path,
-                timestamp,
-                type: "modify"
-            });
-            return;
-        }
-        switch (existing.type) {
-            case "create":
-            case "modify":
-                this.setPendingEvent(key, {
-                    isDirectory: existing.isDirectory,
-                    path,
-                    timestamp,
-                    type: existing.type
-                });
-                return;
-            case "delete":
-                this.setPendingEvent(key, {
-                    isDirectory: false,
-                    path,
-                    timestamp,
-                    type: "modify"
-                });
-                return;
-            case "rename":
-                this.setPendingEvent(key, {
-                    hasLocalModification: true,
-                    isDirectory: existing.isDirectory,
-                    oldPath: existing.oldPath,
-                    path,
-                    timestamp,
-                    type: "rename"
-                });
-                return;
-            default: {
-                const exhaustive: never = existing.type;
-                return exhaustive;
-            }
-        }
-    }
-
-    private applyRebuildRenameToDelete(
-        oldPath: string,
-        isDirectory: boolean,
-        timestamp: number
-    ): void {
-        const oldKey: string = oldPath.toLowerCase();
-        const existing: QueuedVaultEvent | undefined =
-            this.pendingEvents.get(oldKey);
-        if (existing === undefined) {
-            this.setPendingEvent(oldKey, {
-                isDirectory,
-                path: oldPath,
-                timestamp,
-                type: "delete"
-            });
-            return;
-        }
-        if (existing.type === "create") {
-            this.setPendingEvent(oldKey, {
-                isDirectory: existing.isDirectory,
-                path: existing.path,
-                timestamp: Math.max(existing.timestamp, timestamp),
-                type: existing.isDirectory ? "create" : "modify"
-            });
-        }
-    }
-
-    private applyRename(
-        oldPath: string,
-        newPath: string,
-        isDirectory: boolean,
-        timestamp: number
-    ): void {
-        const oldKey: string = oldPath.toLowerCase();
-        const newKey: string = newPath.toLowerCase();
-        if (oldKey === newKey) {
-            this.applyRenameCaseOnly(
-                oldKey,
-                oldPath,
-                newPath,
-                isDirectory,
-                timestamp
-            );
-            return;
-        }
-        this.applyRenameDistinct(
-            oldKey,
-            newKey,
-            oldPath,
-            newPath,
-            isDirectory,
-            timestamp
-        );
-    }
-
-    private applyRenameCaseOnly(
-        key: string,
-        oldPath: string,
-        newPath: string,
-        isDirectory: boolean,
-        timestamp: number
-    ): void {
-        const existing: QueuedVaultEvent | undefined =
-            this.pendingEvents.get(key);
-        if (existing === undefined || existing.type === "delete") {
-            this.setPendingEvent(key, {
-                isDirectory,
-                oldPath,
-                path: newPath,
-                timestamp,
-                type: "rename"
-            });
-            return;
-        }
-        if (existing.type === "create") {
-            this.setPendingEvent(key, {
-                isDirectory,
-                path: newPath,
-                timestamp,
-                type: "create"
-            });
-            return;
-        }
-        if (existing.type === "modify") {
-            this.setPendingEvent(key, {
-                hasLocalModification: true,
-                isDirectory,
-                oldPath,
-                path: newPath,
-                timestamp,
-                type: "rename"
-            });
-            return;
-        }
-        const orig: string = existing.oldPath ?? oldPath;
-        const modified: boolean =
-            existing.hasLocalModification === true && !isDirectory;
-        if (orig === newPath) {
-            if (modified) {
-                this.setPendingEvent(key, {
-                    isDirectory,
-                    path: newPath,
-                    timestamp,
-                    type: "modify"
-                });
-            } else {
-                this.pendingEvents.delete(key);
-            }
-            return;
-        }
-        const nextEvent: QueuedVaultEvent = {
-            isDirectory,
-            oldPath: orig,
-            path: newPath,
-            timestamp,
-            type: "rename"
-        };
-        if (modified) {
-            nextEvent.hasLocalModification = true;
-        }
-        this.setPendingEvent(key, nextEvent);
-    }
-
-    private applyRenameDistinct(
-        oldKey: string,
-        newKey: string,
-        oldPath: string,
-        newPath: string,
-        isDirectory: boolean,
-        timestamp: number
-    ): void {
-        const priorAtOld: QueuedVaultEvent | undefined =
-            this.pendingEvents.get(oldKey);
-        if (priorAtOld !== undefined) {
-            this.pendingEvents.delete(oldKey);
-        }
-        const overwrittenAtOld: OverwrittenTarget | undefined =
-            this.overwrittenTargetByKey.get(oldKey);
-        if (overwrittenAtOld !== undefined) {
-            this.overwrittenTargetByKey.delete(oldKey);
-        }
-
-        let resolvedOldPath: string = oldPath;
-        let resolvedHasLocalMod: boolean = false;
-        if (priorAtOld?.type === "create") {
-            this.applyCreate(newPath, isDirectory, timestamp);
-            this.emitOverwrittenTarget(overwrittenAtOld, timestamp);
-            return;
-        }
-        if (priorAtOld?.type === "modify") {
-            resolvedHasLocalMod = !isDirectory;
-        } else if (priorAtOld?.type === "rename") {
-            const orig: string = priorAtOld.oldPath ?? oldPath;
-            const modified: boolean =
-                priorAtOld.hasLocalModification === true && !isDirectory;
-            if (orig === newPath) {
-                this.evictOverwrittenRenameSource(
-                    newKey,
-                    orig.toLowerCase(),
-                    timestamp
-                );
-                if (modified) {
-                    this.setPendingEvent(newKey, {
-                        isDirectory,
-                        path: newPath,
-                        timestamp,
-                        type: "modify"
-                    });
-                } else {
-                    this.pendingEvents.delete(newKey);
-                }
-                this.emitOverwrittenTarget(overwrittenAtOld, timestamp);
-                return;
-            }
-            resolvedOldPath = orig;
-            resolvedHasLocalMod = modified;
-        }
-
-        this.evictOverwrittenRenameSource(
-            newKey,
-            resolvedOldPath.toLowerCase(),
-            timestamp
-        );
-        const priorAtNew: QueuedVaultEvent | undefined =
-            this.pendingEvents.get(newKey);
-        if (
-            priorAtNew !== undefined &&
-            (priorAtNew.type === "delete" || priorAtNew.type === "modify")
-        ) {
-            this.overwrittenTargetByKey.set(newKey, {
-                isDirectory: priorAtNew.isDirectory,
-                path: priorAtNew.path
-            });
-        }
-
-        const resolvedEvent: QueuedVaultEvent = {
-            isDirectory,
-            oldPath: resolvedOldPath,
-            path: newPath,
-            timestamp,
-            type: "rename"
-        };
-        if (resolvedHasLocalMod) {
-            resolvedEvent.hasLocalModification = true;
-        }
-        this.setPendingEvent(newKey, resolvedEvent);
-        this.emitOverwrittenTarget(overwrittenAtOld, timestamp);
-    }
-
     private cancelTimer(): void {
         if (this.timerId !== null) {
             window.clearTimeout(this.timerId);
@@ -503,20 +119,9 @@ export class VaultWatcher {
     public dispose(): void {
         this.active = false;
         this.cancelTimer();
-        this.pendingEvents.clear();
-        this.overwrittenTargetByKey.clear();
-        this.overflowed = false;
+        this.coalescer.clear();
         this.ignoredLocalMutationExpiryByLower.clear();
         this.lastSuppressionNow = 0;
-    }
-
-    private emitOverwrittenTarget(
-        target: OverwrittenTarget | undefined,
-        timestamp: number
-    ): void {
-        if (target !== undefined) {
-            this.applyDelete(target.path, target.isDirectory, timestamp);
-        }
     }
 
     public enqueueEvent(
@@ -551,13 +156,13 @@ export class VaultWatcher {
         }
         switch (type) {
             case "create":
-                this.applyCreate(normalizedPath, isDirectory, safeNow);
+                this.coalescer.applyCreate(normalizedPath, isDirectory, safeNow);
                 break;
             case "modify":
-                this.applyModify(normalizedPath, safeNow);
+                this.coalescer.applyModify(normalizedPath, safeNow);
                 break;
             case "delete":
-                this.applyDelete(normalizedPath, isDirectory, safeNow);
+                this.coalescer.applyDelete(normalizedPath, isDirectory, safeNow);
                 break;
             default: {
                 const exhaustive: never = type;
@@ -594,7 +199,7 @@ export class VaultWatcher {
             if (this.rearmIfOverflowed()) {
                 return;
             }
-            this.applyCreate(normalizedNew, isDirectory, safeNow);
+            this.coalescer.applyCreate(normalizedNew, isDirectory, safeNow);
             this.updateTimerAfterMutation();
             return;
         }
@@ -605,7 +210,7 @@ export class VaultWatcher {
             if (this.rearmIfOverflowed()) {
                 return;
             }
-            this.applyDelete(normalizedOld, isDirectory, safeNow);
+            this.coalescer.applyDelete(normalizedOld, isDirectory, safeNow);
             this.updateTimerAfterMutation();
             return;
         }
@@ -618,32 +223,13 @@ export class VaultWatcher {
         if (this.rearmIfOverflowed()) {
             return;
         }
-        this.applyRename(normalizedOld, normalizedNew, isDirectory, safeNow);
+        this.coalescer.applyRename(
+            normalizedOld,
+            normalizedNew,
+            isDirectory,
+            safeNow
+        );
         this.updateTimerAfterMutation();
-    }
-
-    private evictOverwrittenRenameSource(
-        newKey: string,
-        excludedSourceLower: string,
-        timestamp: number
-    ): void {
-        const priorAtNew: QueuedVaultEvent | undefined =
-            this.pendingEvents.get(newKey);
-        if (
-            priorAtNew === undefined ||
-            priorAtNew.type !== "rename" ||
-            priorAtNew.oldPath === undefined
-        ) {
-            return;
-        }
-        const prevSource: string = priorAtNew.oldPath;
-        const prevSourceLower: string = prevSource.toLowerCase();
-        if (
-            prevSourceLower !== newKey &&
-            prevSourceLower !== excludedSourceLower
-        ) {
-            this.applyDelete(prevSource, priorAtNew.isDirectory, timestamp);
-        }
     }
 
     private flush(): void {
@@ -655,47 +241,29 @@ export class VaultWatcher {
             this.scheduleFlush();
             return;
         }
-        if (this.overflowed) {
-            this.overflowed = false;
-            this.pendingEvents.clear();
-            this.overwrittenTargetByKey.clear();
+        if (this.coalescer.consumeOverflow()) {
             if (this.onOverflow !== undefined) {
-                try {
-                    void Promise.resolve(this.onOverflow()).catch(
-                        (err: unknown): void => {
-                            log.error(
-                                "Real-time sync overflow handler failed:",
-                                err
-                            );
-                        }
-                    );
-                } catch (err: unknown) {
-                    log.error("Real-time sync overflow handler failed:", err);
-                }
+                const overflowHandler: () => void | Promise<void> =
+                    this.onOverflow;
+                invokeAsyncCallback(
+                    overflowHandler,
+                    "Real-time sync overflow handler failed:"
+                );
             }
             return;
         }
-        if (this.pendingEvents.size === 0) {
+        if (this.coalescer.getPendingCount() === 0) {
             return;
         }
-        const batch: QueuedVaultEvent[] = Array.from(
-            this.pendingEvents.values()
+        const batch: QueuedVaultEvent[] = this.coalescer.drainEvents();
+        invokeAsyncCallback(
+            (): void | Promise<void> => this.onFlush(batch),
+            "Real-time sync flush handler failed:"
         );
-        this.pendingEvents.clear();
-        this.overwrittenTargetByKey.clear();
-        try {
-            void Promise.resolve(this.onFlush(batch)).catch(
-                (err: unknown): void => {
-                    log.error("Real-time sync flush handler failed:", err);
-                }
-            );
-        } catch (err: unknown) {
-            log.error("Real-time sync flush handler failed:", err);
-        }
     }
 
     public getPendingCount(): number {
-        return this.pendingEvents.size;
+        return this.coalescer.getPendingCount();
     }
 
     public isActive(): boolean {
@@ -717,7 +285,7 @@ export class VaultWatcher {
         if (expiry === undefined) {
             return false;
         }
-        if (expiry >= now) {
+        if (expiry >= now && expiry <= now + LOCAL_MUTATION_SUPPRESSION_MS) {
             return true;
         }
         this.ignoredLocalMutationExpiryByLower.delete(lowerPath);
@@ -725,11 +293,12 @@ export class VaultWatcher {
     }
 
     private pruneExpiredSuppressions(now: number, monotonic: boolean): void {
+        const maxValidExpiry: number = now + LOCAL_MUTATION_SUPPRESSION_MS;
         for (const [
             lowerPath,
             expiry
         ] of this.ignoredLocalMutationExpiryByLower.entries()) {
-            if (expiry < now) {
+            if (expiry < now || expiry > maxValidExpiry) {
                 this.ignoredLocalMutationExpiryByLower.delete(lowerPath);
             } else if (monotonic) {
                 break;
@@ -738,65 +307,11 @@ export class VaultWatcher {
     }
 
     private rearmIfOverflowed(): boolean {
-        if (!this.overflowed) {
+        if (!this.coalescer.isOverflowed()) {
             return false;
         }
         this.scheduleFlush();
         return true;
-    }
-
-    private rebuildPendingEventForNewMatchers(event: QueuedVaultEvent): void {
-        if (event.type === "rename" && event.oldPath !== undefined) {
-            const oldExcluded: boolean = this.isExcluded(event.oldPath);
-            const newExcluded: boolean = this.isExcluded(event.path);
-            if (oldExcluded && newExcluded) {
-                return;
-            }
-            if (oldExcluded) {
-                this.applyCreate(
-                    event.path,
-                    event.isDirectory,
-                    event.timestamp
-                );
-                return;
-            }
-            if (newExcluded) {
-                this.applyRebuildRenameToDelete(
-                    event.oldPath,
-                    event.isDirectory,
-                    event.timestamp
-                );
-                return;
-            }
-            this.setPendingEvent(event.path.toLowerCase(), event);
-            return;
-        }
-        if (this.isExcluded(event.path)) {
-            return;
-        }
-        if (event.type === "create") {
-            this.applyCreate(event.path, event.isDirectory, event.timestamp);
-        } else if (event.type === "modify") {
-            this.applyModify(event.path, event.timestamp);
-        } else {
-            const key: string = event.path.toLowerCase();
-            if (!this.pendingEvents.has(key)) {
-                this.setPendingEvent(key, event);
-            }
-        }
-    }
-
-    private restoreOverwrittenTarget(key: string, timestamp: number): void {
-        const overwritten: OverwrittenTarget | undefined =
-            this.overwrittenTargetByKey.get(key);
-        if (overwritten !== undefined) {
-            this.overwrittenTargetByKey.delete(key);
-            this.applyDelete(
-                overwritten.path,
-                overwritten.isDirectory,
-                timestamp
-            );
-        }
     }
 
     private scheduleFlush(): void {
@@ -813,17 +328,12 @@ export class VaultWatcher {
         matchers: ReadonlyArray<CompiledIgnoreRule>
     ): void {
         this.customIgnoreMatchers = [...matchers];
-        if (!this.active || this.overflowed) {
+        if (!this.active || this.coalescer.isOverflowed()) {
             return;
         }
-        const snapshot: QueuedVaultEvent[] = Array.from(
-            this.pendingEvents.values()
+        this.coalescer.rebuildForExcludedPredicate((normalizedPath: string) =>
+            this.isExcluded(normalizedPath)
         );
-        this.pendingEvents.clear();
-        this.overwrittenTargetByKey.clear();
-        for (const event of snapshot) {
-            this.rebuildPendingEventForNewMatchers(event);
-        }
         this.updateTimerAfterMutation();
     }
 
@@ -832,22 +342,6 @@ export class VaultWatcher {
         if (this.active && this.timerId !== null) {
             this.scheduleFlush();
         }
-    }
-
-    private setPendingEvent(key: string, event: QueuedVaultEvent): void {
-        if (this.overflowed) {
-            return;
-        }
-        if (
-            !this.pendingEvents.has(key) &&
-            this.pendingEvents.size >= MAX_PENDING_WATCHER_EVENTS
-        ) {
-            this.overflowed = true;
-            this.pendingEvents.clear();
-            this.overwrittenTargetByKey.clear();
-            return;
-        }
-        this.pendingEvents.set(key, event);
     }
 
     public suppressLocalMutation(path: string, now: number = Date.now()): void {
@@ -860,9 +354,7 @@ export class VaultWatcher {
         }
         const safeNow: number = resolveSafeTimestamp(now);
         const monotonic: boolean = safeNow >= this.lastSuppressionNow;
-        if (monotonic) {
-            this.lastSuppressionNow = safeNow;
-        }
+        this.lastSuppressionNow = safeNow;
         this.pruneExpiredSuppressions(safeNow, monotonic);
         const lowerPath: string = normalized.toLowerCase();
         if (this.ignoredLocalMutationExpiryByLower.has(lowerPath)) {
@@ -884,7 +376,7 @@ export class VaultWatcher {
     }
 
     private updateTimerAfterMutation(): void {
-        if (this.overflowed || this.pendingEvents.size > 0) {
+        if (this.coalescer.hasPendingWork()) {
             this.scheduleFlush();
         } else {
             this.cancelTimer();

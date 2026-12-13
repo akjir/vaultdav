@@ -132,7 +132,7 @@ fi
 
 if [[ "$FAST_MODE" == "true" ]]; then
     echo "[1/2] Checking repository rules and hygiene..."
-    node scripts/check-rules.mjs "${RULE_ARGS[@]}"
+    node scripts/check-rules.mjs ${RULE_ARGS[@]+"${RULE_ARGS[@]}"}
 
     echo "[2/2] Running TypeScript typecheck..."
     npm run typecheck
@@ -147,7 +147,7 @@ if [[ "$RUN_ESLINT" == "true" ]]; then
 fi
 
 echo "[1/${TOTAL_STEPS}] Checking repository rules and hygiene..."
-node scripts/check-rules.mjs "${RULE_ARGS[@]}"
+node scripts/check-rules.mjs ${RULE_ARGS[@]+"${RULE_ARGS[@]}"}
 
 echo "[2/${TOTAL_STEPS}] Running TypeScript typecheck..."
 npm run typecheck

@@ -1,6 +1,6 @@
 ---
 name: proposal-workflow
-description: Creates, reviews, updates, and archives VaultDAV technical proposals in .agents/proposals/. Use for feature planning or proposal status changes.
+description: Creates, reviews, updates, and archives VaultDAV technical proposals in `.agents/proposals/`.
 ---
 
 # Proposal Workflow

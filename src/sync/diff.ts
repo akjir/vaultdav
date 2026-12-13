@@ -70,8 +70,11 @@ export function analyzeConflictBuffers(
         return { isTextDiff: false, reason: "too_large" };
     }
     const localText: string | null = decodeTextIfValid(localContent);
+    if (localText === null) {
+        return { isTextDiff: false, reason: "binary" };
+    }
     const remoteText: string | null = decodeTextIfValid(remoteContent);
-    if (localText === null || remoteText === null) {
+    if (remoteText === null) {
         return { isTextDiff: false, reason: "binary" };
     }
     const lines: DiffLine[] | null = computeLineDiff(localText, remoteText);

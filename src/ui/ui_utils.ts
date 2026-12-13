@@ -2,11 +2,60 @@ import { type App, Modal } from "obsidian";
 import { log } from "../log";
 import { MAX_SAFE_TIMESTAMP_MS } from "../sync/storage";
 
+export interface ChipButtonEntry<T extends string> {
+    btn: HTMLButtonElement;
+    id: T;
+}
+
+export interface InputSelectionSnapshot {
+    selectionEnd: number | null;
+    selectionStart: number | null;
+}
+
+export interface PagerRefs {
+    countEl: HTMLSpanElement;
+    moreBtn: HTMLButtonElement;
+    pagerEl: HTMLElement;
+}
+
 export function clearElement(el: HTMLElement): void {
     if (typeof el.empty === "function") {
         el.empty();
     } else {
         el.replaceChildren();
+    }
+}
+
+export function configureSearchInput(
+    inputEl: HTMLInputElement,
+    label: string,
+    value: string
+): void {
+    inputEl.type = "search";
+    inputEl.autocapitalize = "none";
+    inputEl.setAttribute("autocapitalize", "none");
+    inputEl.setAttribute("autocorrect", "off");
+    inputEl.autocomplete = "off";
+    inputEl.spellcheck = false;
+    inputEl.placeholder = label;
+    inputEl.setAttribute("aria-label", label);
+    inputEl.value = value;
+}
+
+export function createSearchInput(
+    container: HTMLElement,
+    cls: string,
+    label: string,
+    value: string
+): HTMLInputElement {
+    const inputEl: HTMLInputElement = container.createEl("input", { cls });
+    configureSearchInput(inputEl, label, value);
+    return inputEl;
+}
+
+export function focusElementIfPossible(el: HTMLElement | null): void {
+    if (el !== null && typeof el.focus === "function") {
+        el.focus();
     }
 }
 
@@ -37,6 +86,96 @@ export function parseSafeDate(timestampMs: number): Date | null {
         return null;
     }
     return date;
+}
+
+export function removePagerPreservingFocus(
+    pager: PagerRefs,
+    fallbackTarget: HTMLElement | null
+): void {
+    if (
+        typeof activeDocument !== "undefined" &&
+        activeDocument.activeElement === pager.moreBtn
+    ) {
+        focusElementIfPossible(fallbackTarget);
+    }
+    pager.pagerEl.remove();
+}
+
+export function renderPager(
+    container: HTMLElement,
+    summaryText: string,
+    buttonText: string,
+    onMore: () => void
+): PagerRefs {
+    const pagerEl: HTMLElement = container.createDiv({ cls: "vaultdav-log-pagination" });
+    const countEl: HTMLSpanElement = pagerEl.createSpan({
+        cls: "vaultdav-log-meta",
+        text: summaryText
+    });
+    const moreBtn: HTMLButtonElement = pagerEl.createEl("button", {
+        cls: "vaultdav-log-mini-btn",
+        text: buttonText
+    });
+    moreBtn.type = "button";
+    moreBtn.addEventListener("click", onMore);
+    return { countEl, moreBtn, pagerEl };
+}
+
+export function restoreInputFocusAndSelection(
+    inputEl: HTMLInputElement | null,
+    snapshot: InputSelectionSnapshot
+): void {
+    if (inputEl === null) {
+        return;
+    }
+    focusElementIfPossible(inputEl);
+    if (
+        snapshot.selectionStart === null ||
+        snapshot.selectionEnd === null ||
+        typeof inputEl.setSelectionRange !== "function"
+    ) {
+        return;
+    }
+    const maxLen: number = inputEl.value.length;
+    const start: number = Math.max(0, Math.min(maxLen, snapshot.selectionStart));
+    const end: number = Math.max(start, Math.min(maxLen, snapshot.selectionEnd));
+    try {
+        inputEl.setSelectionRange(start, end);
+    } catch (err: unknown) {
+        log.debug("Could not restore search input selection:", err);
+    }
+}
+
+export function updateChipButtonStates<T extends string>(
+    chipButtons: ReadonlyArray<ChipButtonEntry<T>>,
+    activeId: T
+): void {
+    for (const item of chipButtons) {
+        const active: boolean = item.id === activeId;
+        item.btn.classList.toggle("is-active", active);
+        item.btn.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+}
+
+export function updateOrExhaustPager(
+    pager: PagerRefs,
+    renderedCount: number,
+    totalCount: number,
+    summaryText: string,
+    buttonText: string,
+    firstNewFocusable: HTMLElement | null,
+    fallbackContainer: HTMLElement
+): PagerRefs | null {
+    if (totalCount > renderedCount) {
+        pager.countEl.textContent = summaryText;
+        pager.moreBtn.textContent = buttonText;
+        return pager;
+    }
+    if (firstNewFocusable === null) {
+        fallbackContainer.setAttribute("tabindex", "-1");
+    }
+    removePagerPreservingFocus(pager, firstNewFocusable ?? fallbackContainer);
+    return null;
 }
 
 export abstract class AbortableModal<T> extends Modal {
@@ -122,6 +261,7 @@ export abstract class AbortableModal<T> extends Modal {
     }
 
     protected settleAndClose(result: T): void {
+        this.detachAbortListener();
         this.settle(result);
         this.safeClose();
     }

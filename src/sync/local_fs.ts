@@ -662,16 +662,28 @@ function removeVanishedFolders(
     discovered: LocalItem[],
     vanishedDirFsPaths: ReadonlySet<string>
 ): void {
-    for (let i: number = discovered.length - 1; i >= 0; i -= 1) {
-        const item: LocalItem | undefined = discovered[i];
-        if (item === undefined || !item.isDirectory) {
+    let writeIndex: number = 0;
+    for (
+        let readIndex: number = 0;
+        readIndex < discovered.length;
+        readIndex += 1
+    ) {
+        const item: LocalItem | undefined = discovered[readIndex];
+        if (item === undefined) {
             continue;
         }
-        const itemFsPath: string = item.fsPath ?? item.path;
-        if (vanishedDirFsPaths.has(itemFsPath)) {
-            discovered.splice(i, 1);
+        if (
+            item.isDirectory &&
+            vanishedDirFsPaths.has(item.fsPath ?? item.path)
+        ) {
+            continue;
         }
+        if (writeIndex !== readIndex) {
+            discovered[writeIndex] = item;
+        }
+        writeIndex += 1;
     }
+    discovered.length = writeIndex;
 }
 
 async function statWalkCandidate(
@@ -694,6 +706,12 @@ async function statWalkCandidate(
         if (rawStat !== null) {
             stat = rawStat;
             resolvedFsPath = candidate.rawPath;
+        } else if (candidate.isDirectory) {
+            resolvedFsPath = resolveLocalFsPath(
+                candidate.normalizedPath,
+                undefined,
+                candidate.rawPath
+            );
         }
     }
     return { resolvedFsPath, stat };

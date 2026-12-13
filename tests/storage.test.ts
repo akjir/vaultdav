@@ -1,11 +1,16 @@
-import type { DataAdapter } from "obsidian";
+import type { DataAdapter, Stat } from "obsidian";
 import { describe, expect, it, vi } from "vitest";
+import { log } from "../src/log";
 import {
+    addSafeNonNegativeInt,
     ensureStoreParentDirectory,
     MAX_SAFE_TIMESTAMP_MS,
+    ParentDirEnsurer,
+    readBoundedJsonStoreFile,
     resolvePluginStoreFilePath,
     sanitizePositiveTimestamp,
-    stripNullPadding
+    stripNullPadding,
+    writeJsonStoreFile
 } from "../src/sync/storage";
 import { util } from "../src/utilities";
 
@@ -143,5 +148,248 @@ describe("sync/storage persistence helpers", () => {
         expect(stripNullPadding("\0\0\0\0")).toBe("");
         expect(stripNullPadding("")).toBe("");
         expect(stripNullPadding('\0{"a":"\0"}\0')).toBe('{"a":"\0"}');
+    });
+
+    it("adds non-negative safe integers with saturation in addSafeNonNegativeInt()", () => {
+        expect(addSafeNonNegativeInt(10, 25)).toBe(35);
+        expect(addSafeNonNegativeInt(10.9, 2.7)).toBe(12);
+        expect(addSafeNonNegativeInt(-5, 7)).toBe(7);
+        expect(addSafeNonNegativeInt(Number.NaN, 3)).toBe(3);
+        expect(addSafeNonNegativeInt(Number.POSITIVE_INFINITY, 3)).toBe(3);
+        expect(addSafeNonNegativeInt(Number.MAX_SAFE_INTEGER, 1)).toBe(
+            Number.MAX_SAFE_INTEGER
+        );
+        expect(addSafeNonNegativeInt(Number.MAX_SAFE_INTEGER - 2, 10)).toBe(
+            Number.MAX_SAFE_INTEGER
+        );
+    });
+
+    it("ensures parent directory, writes compact JSON, and resets ParentDirEnsurer on failure in writeJsonStoreFile()", async () => {
+        const createdDirs: string[] = [];
+        const written: Map<string, string> = new Map<string, string>();
+        let failNextWrite: boolean = false;
+        const adapter: DataAdapter = {
+            exists: vi.fn(async (targetPath: string): Promise<boolean> =>
+                createdDirs.includes(targetPath)
+            ),
+            mkdir: vi.fn(async (targetPath: string): Promise<void> => {
+                createdDirs.push(targetPath);
+            }),
+            write: vi.fn(async (targetPath: string, data: string): Promise<void> => {
+                if (failNextWrite) {
+                    failNextWrite = false;
+                    throw new Error("EIO: disk full");
+                }
+                written.set(targetPath, data);
+            })
+        } as unknown as DataAdapter;
+        const filePath: string = ".obsidian/plugins/vaultdav/sync-state.json";
+        const ensurer: ParentDirEnsurer = new ParentDirEnsurer(adapter, filePath);
+
+        await writeJsonStoreFile(adapter, ensurer, filePath, { a: 1, version: 1 });
+        expect(written.get(filePath)).toBe('{"a":1,"version":1}');
+        expect(createdDirs).toHaveLength(3);
+
+        failNextWrite = true;
+        await expect(
+            writeJsonStoreFile(adapter, ensurer, filePath, { a: 2, version: 1 })
+        ).rejects.toThrow("EIO: disk full");
+
+        createdDirs.length = 0;
+        await writeJsonStoreFile(adapter, ensurer, filePath, { a: 3, version: 1 });
+        expect(createdDirs).toHaveLength(3);
+        expect(written.get(filePath)).toBe('{"a":3,"version":1}');
+    });
+
+    it("invalidates in-flight ParentDirEnsurer.ensure() calls when reset() occurs mid-flight", async () => {
+        const gates: Array<() => void> = [];
+        let mkdirCalls: number = 0;
+        const adapter: DataAdapter = {
+            exists: vi.fn(async (): Promise<boolean> => false),
+            mkdir: vi.fn(async (): Promise<void> => {
+                mkdirCalls += 1;
+                await new Promise<void>((resolve) => {
+                    gates.push(resolve);
+                });
+            })
+        } as unknown as DataAdapter;
+        const ensurer: ParentDirEnsurer = new ParentDirEnsurer(
+            adapter,
+            ".obsidian/sync-state.json"
+        );
+
+        const firstEnsure: Promise<void> = ensurer.ensure();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mkdirCalls).toBe(1);
+
+        // Reset while first ensure() is still in-flight
+        ensurer.reset();
+        const secondEnsure: Promise<void> = ensurer.ensure();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mkdirCalls).toBe(2);
+
+        // First ensure resolves AFTER reset: must NOT mark ensured or clobber secondEnsure
+        gates[0]?.();
+        await firstEnsure;
+
+        // A third ensure while secondEnsure is in-flight joins secondEnsure instead of spawning a 3rd mkdir
+        const thirdEnsure: Promise<void> = ensurer.ensure();
+        await Promise.resolve();
+        expect(mkdirCalls).toBe(2);
+
+        gates[1]?.();
+        await Promise.all([secondEnsure, thirdEnsure]);
+
+        // Subsequent ensure uses cached ensured=true
+        await ensurer.ensure();
+        expect(mkdirCalls).toBe(2);
+
+        // Also test reset() with no overlapping second ensure: completion must NOT cache ensured=true
+        ensurer.reset();
+        const fourthEnsure: Promise<void> = ensurer.ensure();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mkdirCalls).toBe(3);
+        ensurer.reset();
+        gates[2]?.();
+        await fourthEnsure;
+
+        const fifthEnsure: Promise<void> = ensurer.ensure();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mkdirCalls).toBe(4);
+        gates[3]?.();
+        await fifthEnsure;
+    });
+
+    it("throws in ensureStoreParentDirectory() when an existing parent segment is a file", async () => {
+        const adapter: DataAdapter = {
+            exists: vi.fn(async (targetPath: string): Promise<boolean> =>
+                targetPath === ".obsidian" || targetPath === ".obsidian/plugins"
+            ),
+            mkdir: vi.fn(async (): Promise<void> => undefined),
+            stat: vi.fn(
+                async (targetPath: string): Promise<Stat | null> =>
+                    targetPath === ".obsidian/plugins"
+                        ? { ctime: 0, mtime: 0, size: 12, type: "file" }
+                        : { ctime: 0, mtime: 0, size: 0, type: "folder" }
+            )
+        } as unknown as DataAdapter;
+
+        await expect(
+            ensureStoreParentDirectory(
+                adapter,
+                ".obsidian/plugins/vaultdav/sync-state.json"
+            )
+        ).rejects.toThrow(/file/i);
+    });
+
+    it("handles TOCTOU deletions between exists(), stat(), and read() while preserving real I/O errors and UTF-8 bounds", async () => {
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        try {
+            // 1. Deleted between exists() and stat() returning null -> returns null without reading
+            let existsCalls1: number = 0;
+            const readSpy1 = vi.fn(async (): Promise<string> => "{}");
+            const vanishedBeforeStat: DataAdapter = {
+                exists: vi.fn(async (): Promise<boolean> => {
+                    existsCalls1 += 1;
+                    return existsCalls1 === 1;
+                }),
+                read: readSpy1,
+                stat: vi.fn(async (): Promise<Stat | null> => null)
+            } as unknown as DataAdapter;
+            expect(
+                await readBoundedJsonStoreFile(
+                    vanishedBeforeStat,
+                    ".obsidian/plugins/vaultdav/sync-state.json",
+                    1024,
+                    "sync state"
+                )
+            ).toBeNull();
+            expect(readSpy1).not.toHaveBeenCalled();
+
+            // 2. Mock adapter where stat() returns null while exists() remains true -> reads normally
+            const mockNullStat: DataAdapter = {
+                exists: vi.fn(async (): Promise<boolean> => true),
+                read: vi.fn(async (): Promise<string> => '{"version":1}'),
+                stat: vi.fn(async (): Promise<Stat | null> => null)
+            } as unknown as DataAdapter;
+            expect(
+                await readBoundedJsonStoreFile(
+                    mockNullStat,
+                    ".obsidian/plugins/vaultdav/sync-state.json",
+                    1024,
+                    "sync state"
+                )
+            ).toBe('{"version":1}');
+
+            // 3. Deleted between exists() and read() throwing ENOENT -> returns null
+            let existsCalls3: number = 0;
+            const vanishedBeforeRead: DataAdapter = {
+                exists: vi.fn(async (): Promise<boolean> => {
+                    existsCalls3 += 1;
+                    return existsCalls3 === 1;
+                }),
+                read: vi.fn(async (): Promise<string> => {
+                    throw new Error("ENOENT: vanished");
+                })
+            } as unknown as DataAdapter;
+            expect(
+                await readBoundedJsonStoreFile(
+                    vanishedBeforeRead,
+                    ".obsidian/plugins/vaultdav/sync-state.json",
+                    1024,
+                    "sync state"
+                )
+            ).toBeNull();
+
+            // 4. Real I/O error while file still exists -> rethrows error
+            const realIoError: DataAdapter = {
+                exists: vi.fn(async (): Promise<boolean> => true),
+                read: vi.fn(async (): Promise<string> => {
+                    throw new Error("EIO: disk failure");
+                })
+            } as unknown as DataAdapter;
+            await expect(
+                readBoundedJsonStoreFile(
+                    realIoError,
+                    ".obsidian/plugins/vaultdav/sync-state.json",
+                    1024,
+                    "sync state"
+                )
+            ).rejects.toThrow("EIO: disk failure");
+
+            // 5. Multibyte UTF-8 bound check: length <= maxBytes but UTF-8 bytes > maxBytes -> returns null
+            const multibyteAdapter: DataAdapter = {
+                exists: vi.fn(async (): Promise<boolean> => true),
+                read: vi.fn(async (): Promise<string> => "€".repeat(5))
+            } as unknown as DataAdapter;
+            expect(
+                await readBoundedJsonStoreFile(
+                    multibyteAdapter,
+                    ".obsidian/plugins/vaultdav/sync-state.json",
+                    14,
+                    "sync state"
+                )
+            ).toBeNull();
+            expect(
+                await readBoundedJsonStoreFile(
+                    multibyteAdapter,
+                    ".obsidian/plugins/vaultdav/sync-state.json",
+                    15,
+                    "sync state"
+                )
+            ).toBe("€".repeat(5));
+        } finally {
+            errorSpy.mockRestore();
+            warnSpy.mockRestore();
+        }
     });
 });

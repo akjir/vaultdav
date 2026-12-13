@@ -1,5 +1,6 @@
 import type { DataAdapter } from "obsidian";
 import { log } from "../log";
+import { MAX_USER_FILE_SIZE_MB } from "../settings_schema";
 import type {
     CompiledIgnoreRule,
     SyncStateData,
@@ -14,16 +15,44 @@ import {
     readBoundedJsonStoreFile,
     readOwn,
     resolvePluginStoreFilePath,
-    sanitizePositiveTimestamp
+    sanitizePositiveTimestamp,
+    writeJsonStoreFile
 } from "./storage";
+
+export type SyncStateMetadata = Omit<SyncStateData, "records">;
+
+interface ParsedStateRecords {
+    descendantCounts: Map<string, number>;
+    lowerKeyMap: Map<string, string>;
+    records: Map<string, SyncStateRecord>;
+}
 
 export const MAX_SYNCS_SINCE_FULL_WALK: number = 1000;
 
 const CURRENT_STATE_VERSION: number = 1;
 const IGNORE_RULES_SIGNATURE_REGEX: RegExp = /^[a-z0-9:_-]{1,64}$/;
+const MAX_RECORD_ETAG_LENGTH: number = 512;
 const MAX_STATE_RECORDS: number = util.MAX_WALK_ITEMS * 2;
-const MAX_USER_FILE_SIZE_MB: number = 1024;
 const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
+
+function adjustAncestorCounts(
+    descendantCounts: Map<string, number>,
+    lowerKey: string,
+    delta: 1 | -1
+): void {
+    let slashIndex: number = lowerKey.indexOf("/");
+    while (slashIndex !== -1) {
+        const ancestorLower: string = lowerKey.slice(0, slashIndex);
+        const nextCount: number =
+            (descendantCounts.get(ancestorLower) ?? 0) + delta;
+        if (nextCount <= 0) {
+            descendantCounts.delete(ancestorLower);
+        } else {
+            descendantCounts.set(ancestorLower, nextCount);
+        }
+        slashIndex = lowerKey.indexOf("/", slashIndex + 1);
+    }
+}
 
 function buildRecordObject(
     source: ReadonlyMap<string, SyncStateRecord>,
@@ -40,10 +69,9 @@ function buildSanitizedRecord(
     normalizedPath: string,
     raw: Readonly<Record<string, unknown>>
 ): SyncStateRecord {
-    const rawEtag: unknown = readOwn(raw, "etag");
     return {
-        etag: util.normalizeEtag(typeof rawEtag === "string" ? rawEtag : ""),
-        isDirectory: Boolean(readOwn(raw, "isDirectory")),
+        etag: sanitizeRecordEtag(readOwn(raw, "etag")),
+        isDirectory: readOwn(raw, "isDirectory") === true,
         lastSyncTime: sanitizePositiveTimestamp(readOwn(raw, "lastSyncTime")),
         localMtime: sanitizePositiveTimestamp(readOwn(raw, "localMtime")),
         path: normalizedPath,
@@ -64,20 +92,29 @@ function cloneRecord(record: SyncStateRecord): SyncStateRecord {
     };
 }
 
+function isSupportedStateVersion(rawVersion: unknown): boolean {
+    return (
+        rawVersion === undefined ||
+        (typeof rawVersion === "number" &&
+            Number.isSafeInteger(rawVersion) &&
+            rawVersion >= 1 &&
+            rawVersion <= CURRENT_STATE_VERSION)
+    );
+}
+
 function parseStateRecords(
     rawRecords: Readonly<Record<string, unknown>>,
     configDirLower: string
-): {
-    lowerKeyMap: Map<string, string>;
-    records: Map<string, SyncStateRecord>;
-} | null {
+): ParsedStateRecords | null {
     const records: Map<string, SyncStateRecord> = new Map<
         string,
         SyncStateRecord
     >();
     const lowerKeyMap: Map<string, string> = new Map<string, string>();
+    const descendantCounts: Map<string, number> = new Map<string, number>();
 
-    for (const [key, val] of Object.entries(rawRecords)) {
+    for (const key of Object.keys(rawRecords)) {
+        const val: unknown = rawRecords[key];
         if (!isPlainRecord(val)) {
             continue;
         }
@@ -99,11 +136,14 @@ function parseStateRecords(
             );
             return null;
         }
+        if (existingKey === undefined) {
+            adjustAncestorCounts(descendantCounts, lowerKey, 1);
+        }
         lowerKeyMap.set(lowerKey, normalizedKey);
         records.set(normalizedKey, buildSanitizedRecord(normalizedKey, val));
     }
 
-    return { lowerKeyMap, records };
+    return { descendantCounts, lowerKeyMap, records };
 }
 
 function sanitizeIgnoreRulesSignature(value: unknown): string {
@@ -114,6 +154,17 @@ function sanitizeIgnoreRulesSignature(value: unknown): string {
         return "";
     }
     return value;
+}
+
+function sanitizeRecordEtag(value: unknown): string {
+    if (
+        typeof value !== "string" ||
+        value.length > MAX_RECORD_ETAG_LENGTH ||
+        util.hasControlChars(value)
+    ) {
+        return "";
+    }
+    return util.normalizeEtag(value);
 }
 
 function sanitizeRecordSize(value: unknown): number {
@@ -186,6 +237,7 @@ function sanitizeSyncsSinceFullWalk(value: unknown): number | undefined {
 export class SyncStateStore {
     private readonly adapter: DataAdapter;
     private readonly configDirLower: string;
+    private descendantCounts: Map<string, number> = new Map<string, number>();
     private ignoreRulesSignature: string = "";
     private lowerKeyMap: Map<string, string> = new Map<string, string>();
     private maxFileSizeMB: number = 0;
@@ -221,30 +273,45 @@ export class SyncStateStore {
         );
     }
 
-    private buildStatePayload(cloneEntries: boolean): SyncStateData {
-        const payload: SyncStateData = {
-            records: buildRecordObject(this.records, cloneEntries),
+    private buildStateMetadata(): SyncStateMetadata {
+        const metadata: SyncStateMetadata = {
             version: CURRENT_STATE_VERSION
         };
         if (this.ignoreRulesSignature !== "") {
-            payload.ignoreRulesSignature = this.ignoreRulesSignature;
+            metadata.ignoreRulesSignature = this.ignoreRulesSignature;
         }
         if (this.maxFileSizeMB > 0) {
-            payload.maxFileSizeMB = this.maxFileSizeMB;
+            metadata.maxFileSizeMB = this.maxFileSizeMB;
         }
         if (this.remoteTarget !== "") {
-            payload.remoteTarget = this.remoteTarget;
+            metadata.remoteTarget = this.remoteTarget;
         }
         if (this.syncsSinceFullWalk !== undefined) {
-            payload.syncsSinceFullWalk = this.syncsSinceFullWalk;
+            metadata.syncsSinceFullWalk = this.syncsSinceFullWalk;
         }
-        return payload;
+        return metadata;
+    }
+
+    private buildStatePayload(cloneEntries: boolean): SyncStateData {
+        return {
+            ...this.buildStateMetadata(),
+            records: buildRecordObject(this.records, cloneEntries)
+        };
     }
 
     public clear(): Promise<void> {
         return this.queue.enqueue(async (): Promise<void> => {
+            const emptyPayload: SyncStateData = {
+                records: {},
+                version: CURRENT_STATE_VERSION
+            };
+            await writeJsonStoreFile(
+                this.adapter,
+                this.parentDirEnsurer,
+                this.stateFilePath,
+                emptyPayload
+            );
             this.resetFields("");
-            await this.writeCurrentStateInternal();
         });
     }
 
@@ -329,22 +396,17 @@ export class SyncStateStore {
         if (normalized === "") {
             return false;
         }
-        const prefixLower: string = `${normalized.toLowerCase()}/`;
-        for (const lowerKey of this.lowerKeyMap.keys()) {
-            if (lowerKey.startsWith(prefixLower)) {
-                return true;
-            }
-        }
-        return false;
+        return (this.descendantCounts.get(normalized.toLowerCase()) ?? 0) > 0;
     }
 
     public load(): Promise<SyncStateData> {
-        return this.queue.enqueue((): Promise<SyncStateData> =>
-            this.loadInternal()
-        );
+        return this.queue.enqueue(async (): Promise<SyncStateData> => {
+            await this.loadIntoMemoryInternal();
+            return this.buildStatePayload(true);
+        });
     }
 
-    private async loadInternal(): Promise<SyncStateData> {
+    private async loadIntoMemoryInternal(): Promise<void> {
         const sanitizedRaw: string | null = await readBoundedJsonStoreFile(
             this.adapter,
             this.stateFilePath,
@@ -352,54 +414,68 @@ export class SyncStateStore {
             "sync state"
         );
         if (sanitizedRaw === null) {
-            return this.resetInMemoryState();
+            this.resetFields("");
+            return;
         }
 
+        let parsed: unknown = null;
         try {
-            const parsed: unknown = JSON.parse(sanitizedRaw);
-            if (isPlainRecord(parsed)) {
-                const rawVersion: unknown = readOwn(parsed, "version");
-                if (
-                    typeof rawVersion === "number" &&
-                    Number.isFinite(rawVersion) &&
-                    rawVersion > CURRENT_STATE_VERSION
-                ) {
-                    log.warn(
-                        `Unsupported sync state schema version (${rawVersion}); resetting state.`
-                    );
-                    return this.resetInMemoryState();
-                }
-                const rawRecords: unknown = readOwn(parsed, "records");
-                if (isPlainRecord(rawRecords)) {
-                    const parsedState = parseStateRecords(
-                        rawRecords,
-                        this.configDirLower
-                    );
-                    if (parsedState === null) {
-                        return this.resetInMemoryState();
-                    }
-                    this.records = parsedState.records;
-                    this.lowerKeyMap = parsedState.lowerKeyMap;
-                    this.ignoreRulesSignature = sanitizeIgnoreRulesSignature(
-                        readOwn(parsed, "ignoreRulesSignature")
-                    );
-                    this.maxFileSizeMB = sanitizeStateMaxFileSizeMB(
-                        readOwn(parsed, "maxFileSizeMB")
-                    );
-                    this.remoteTarget = sanitizeRemoteTarget(
-                        readOwn(parsed, "remoteTarget")
-                    );
-                    this.syncsSinceFullWalk = sanitizeSyncsSinceFullWalk(
-                        readOwn(parsed, "syncsSinceFullWalk")
-                    );
-                    return this.buildStatePayload(true);
-                }
-            }
+            parsed = JSON.parse(sanitizedRaw);
         } catch (err: unknown) {
             log.warn("Failed to parse sync state file; resetting state.", err);
+            this.resetFields("");
+            return;
         }
 
-        return this.resetInMemoryState();
+        if (!isPlainRecord(parsed)) {
+            this.resetFields("");
+            return;
+        }
+        const rawVersion: unknown = readOwn(parsed, "version");
+        if (!isSupportedStateVersion(rawVersion)) {
+            const versionLabel: string =
+                typeof rawVersion === "number"
+                    ? String(rawVersion)
+                    : typeof rawVersion;
+            log.warn(
+                `Unsupported sync state schema version (${versionLabel}); resetting state.`
+            );
+            this.resetFields("");
+            return;
+        }
+        const rawRecords: unknown = readOwn(parsed, "records");
+        if (!isPlainRecord(rawRecords)) {
+            this.resetFields("");
+            return;
+        }
+        const parsedState: ParsedStateRecords | null = parseStateRecords(
+            rawRecords,
+            this.configDirLower
+        );
+        if (parsedState === null) {
+            this.resetFields("");
+            return;
+        }
+        this.records = parsedState.records;
+        this.lowerKeyMap = parsedState.lowerKeyMap;
+        this.descendantCounts = parsedState.descendantCounts;
+        this.ignoreRulesSignature = sanitizeIgnoreRulesSignature(
+            readOwn(parsed, "ignoreRulesSignature")
+        );
+        this.maxFileSizeMB = sanitizeStateMaxFileSizeMB(
+            readOwn(parsed, "maxFileSizeMB")
+        );
+        this.remoteTarget = sanitizeRemoteTarget(readOwn(parsed, "remoteTarget"));
+        this.syncsSinceFullWalk = sanitizeSyncsSinceFullWalk(
+            readOwn(parsed, "syncsSinceFullWalk")
+        );
+    }
+
+    public async loadMetadata(): Promise<SyncStateMetadata> {
+        return this.queue.enqueue(async (): Promise<SyncStateMetadata> => {
+            await this.loadIntoMemoryInternal();
+            return this.buildStateMetadata();
+        });
     }
 
     public pruneExcludedRecords(
@@ -415,7 +491,10 @@ export class SyncStateStore {
                 )
             ) {
                 this.records.delete(path);
-                this.lowerKeyMap.delete(path.toLowerCase());
+                const lower: string = path.toLowerCase();
+                if (this.lowerKeyMap.delete(lower)) {
+                    adjustAncestorCounts(this.descendantCounts, lower, -1);
+                }
                 removed += 1;
             }
         }
@@ -432,6 +511,7 @@ export class SyncStateStore {
         if (existingKey !== undefined) {
             this.records.delete(existingKey);
             this.lowerKeyMap.delete(lower);
+            adjustAncestorCounts(this.descendantCounts, lower, -1);
         } else {
             this.records.delete(normalized);
         }
@@ -440,6 +520,7 @@ export class SyncStateStore {
     private resetFields(target: string): void {
         this.records.clear();
         this.lowerKeyMap.clear();
+        this.descendantCounts.clear();
         this.ignoreRulesSignature = "";
         this.maxFileSizeMB = 0;
         this.remoteTarget = target;
@@ -448,14 +529,6 @@ export class SyncStateStore {
 
     public resetForRemoteTarget(target: string): void {
         this.resetFields(sanitizeRemoteTarget(target));
-    }
-
-    private resetInMemoryState(): SyncStateData {
-        this.resetFields("");
-        return {
-            records: {},
-            version: CURRENT_STATE_VERSION
-        };
     }
 
     public save(): Promise<void> {
@@ -500,6 +573,9 @@ export class SyncStateStore {
         if (existingKey !== undefined && existingKey !== normalized) {
             this.records.delete(existingKey);
         }
+        if (existingKey === undefined) {
+            adjustAncestorCounts(this.descendantCounts, lower, 1);
+        }
         this.lowerKeyMap.set(lower, normalized);
         this.records.set(
             normalized,
@@ -510,15 +586,13 @@ export class SyncStateStore {
         );
     }
 
-    private async writeCurrentStateInternal(): Promise<void> {
-        await this.ensureParentDirectory();
+    private writeCurrentStateInternal(): Promise<void> {
         // Use unformatted JSON to save space and I/O time on mobile
-        const serialized: string = JSON.stringify(this.buildStatePayload(false));
-        try {
-            await this.adapter.write(this.stateFilePath, serialized);
-        } catch (err: unknown) {
-            this.parentDirEnsurer.reset();
-            throw err;
-        }
+        return writeJsonStoreFile(
+            this.adapter,
+            this.parentDirEnsurer,
+            this.stateFilePath,
+            this.buildStatePayload(false)
+        );
     }
 }

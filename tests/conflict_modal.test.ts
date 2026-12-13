@@ -729,4 +729,93 @@ describe("ConflictResolutionModal and resolveConflictModal", () => {
         controller.abort();
         await expect(promise).resolves.toEqual({ choice: "keep_both" });
     });
+
+    it("preserves keyboard focus across intermediate diff pagination and moves focus to diff region on final page exhaustion", () => {
+        const app: App = createMockApp();
+        const localLines: string = Array.from(
+            { length: 700 },
+            (_u: unknown, i: number): string => `line-${i}`
+        ).join("\n");
+        const remoteLines: string = Array.from(
+            { length: 700 },
+            (_u: unknown, i: number): string =>
+                i === 0 ? "changed-0" : `line-${i}`
+        ).join("\n");
+        const modal: ConflictResolutionModal = new ConflictResolutionModal(
+            app,
+            createTextContext({
+                localContent: encodeUtf8(localLines),
+                remoteContent: encodeUtf8(remoteLines)
+            }),
+            vi.fn()
+        );
+        document.body.appendChild(modal.contentEl);
+        try {
+            modal.open();
+            const diffEl: HTMLElement | null = modal.contentEl.querySelector(
+                ".vaultdav-conflict-diff"
+            );
+            const moreBtn: HTMLButtonElement | null =
+                modal.contentEl.querySelector(
+                    ".vaultdav-conflict-diff-pager button"
+                );
+            expect(diffEl).not.toBeNull();
+            expect(moreBtn).not.toBeNull();
+
+            moreBtn?.focus();
+            expect(activeDocument.activeElement).toBe(moreBtn);
+
+            // Intermediate page (300 -> 600): button stays mounted and keeps focus
+            moreBtn?.click();
+            expect(
+                modal.contentEl.querySelectorAll(".vaultdav-conflict-diff-line")
+                    .length
+            ).toBe(600);
+            expect(
+                modal.contentEl.querySelector(
+                    ".vaultdav-conflict-diff-pager button"
+                )
+            ).toBe(moreBtn);
+            expect(activeDocument.activeElement).toBe(moreBtn);
+
+            // Final page exhaustion (600 -> 701): focus moves to diffEl before pager removal
+            moreBtn?.click();
+            expect(
+                modal.contentEl.querySelectorAll(".vaultdav-conflict-diff-line")
+                    .length
+            ).toBe(701);
+            expect(
+                modal.contentEl.querySelector(".vaultdav-conflict-diff-pager")
+            ).toBeNull();
+            expect(activeDocument.activeElement).toBe(diffEl);
+        } finally {
+            modal.close();
+            modal.contentEl.remove();
+        }
+    });
+
+    it("detaches AbortSignal listener immediately in settleAndClose even when modal.close() skips onClose()", async () => {
+        const app: App = createMockApp();
+        const controller: AbortController = new AbortController();
+        const removeListenerSpy = vi.spyOn(
+            controller.signal,
+            "removeEventListener"
+        );
+        const promise: Promise<ConflictResolutionDecision> =
+            resolveConflictModal(app, createTextContext(), controller.signal);
+        const modalInstance: MockModal | undefined =
+            MockModal.instances[MockModal.instances.length - 1];
+        expect(modalInstance).toBeDefined();
+        const closeSpy = vi
+            .spyOn(modalInstance as MockModal, "close")
+            .mockImplementation((): void => undefined);
+
+        MockSetting.instances[0]?.buttons[0]?.buttonEl.click();
+        await expect(promise).resolves.toEqual({ choice: "keep_local" });
+        expect(removeListenerSpy).toHaveBeenCalledTimes(1);
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+
+        controller.abort();
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+    });
 });

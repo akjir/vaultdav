@@ -1,7 +1,11 @@
 import type { DataAdapter } from "obsidian";
 import { describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
-import { MAX_SYNCS_SINCE_FULL_WALK, SyncStateStore } from "../src/sync/state";
+import {
+    MAX_SYNCS_SINCE_FULL_WALK,
+    type SyncStateMetadata,
+    SyncStateStore
+} from "../src/sync/state";
 import type { CompiledIgnoreRule, SyncStateData, SyncStateRecord } from "../src/types";
 import { util } from "../src/utilities";
 
@@ -121,7 +125,7 @@ describe("SyncStateStore", () => {
 
         expect(store.getRecord("Notes/InvalidFields.md")).toEqual({
             etag: "",
-            isDirectory: true,
+            isDirectory: false,
             lastSyncTime: 0,
             localMtime: 0,
             path: "Notes/InvalidFields.md",
@@ -1363,5 +1367,218 @@ describe("SyncStateStore", () => {
         } finally {
             warnSpy.mockRestore();
         }
+    });
+
+    it("enforces atomic write-before-mutate in clear(), strict schema version & boolean/ETag hardening, O(1) hasDescendants(), and loadMetadata()", async () => {
+        const { adapter, files } = createMockAdapter();
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+
+        // 1. Atomic write-before-mutate on clear()
+        store.setRemoteTarget(
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault"
+        );
+        store.setIgnoreRulesSignature("v1:1:abcdef");
+        store.setMaxFileSizeMB(20);
+        store.setSyncsSinceFullWalk(3);
+        store.upsertRecord({
+            etag: "etag-keep",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: "Notes/Sub/Keep.md",
+            remoteMtime: 1000,
+            size: 42
+        });
+        await store.save();
+
+        vi.spyOn(adapter, "write").mockRejectedValueOnce(
+            new Error("EIO: clear write failed")
+        );
+        await expect(store.clear()).rejects.toThrow("EIO: clear write failed");
+        expect(store.getRecord("Notes/Sub/Keep.md")?.etag).toBe("etag-keep");
+        expect(store.getRemoteTarget()).toBe(
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault"
+        );
+        expect(store.getIgnoreRulesSignature()).toBe("v1:1:abcdef");
+        expect(store.getMaxFileSizeMB()).toBe(20);
+        expect(store.getSyncsSinceFullWalk()).toBe(3);
+        expect(store.hasDescendants("Notes")).toBe(true);
+        expect(store.hasDescendants("Notes/Sub")).toBe(true);
+
+        // 2. loadMetadata() loads internal records and returns metadata envelope without records property
+        const metaStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const metadata: SyncStateMetadata = await metaStore.loadMetadata();
+        expect(metadata).toEqual({
+            ignoreRulesSignature: "v1:1:abcdef",
+            maxFileSizeMB: 20,
+            remoteTarget:
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+            syncsSinceFullWalk: 3,
+            version: 1
+        });
+        expect(Object.hasOwn(metadata, "records")).toBe(false);
+        expect(metaStore.getRecord("Notes/Sub/Keep.md")?.etag).toBe("etag-keep");
+        expect(metaStore.hasDescendants("Notes")).toBe(true);
+        expect(metaStore.hasDescendants("Notes/Sub")).toBe(true);
+        expect(metaStore.hasDescendants("Note")).toBe(false);
+
+        // 3. Strict schema version validation rejects 0, -1, 1.5, "1", null, 2
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        try {
+            for (const badVersion of [0, -1, 1.5, "1", null, 2]) {
+                files.set(
+                    SYNC_STATE_FILE_PATH,
+                    JSON.stringify({
+                        records: {
+                            "Notes/Valid.md": {
+                                etag: "v1",
+                                isDirectory: false,
+                                lastSyncTime: 1000,
+                                localMtime: 1000,
+                                path: "Notes/Valid.md",
+                                remoteMtime: 1000,
+                                size: 5
+                            }
+                        },
+                        version: badVersion
+                    })
+                );
+                const badLoaded: SyncStateData = await metaStore.load();
+                expect(
+                    badLoaded.records,
+                    `version ${JSON.stringify(badVersion)} must reset state`
+                ).toEqual({});
+            }
+
+            // Omitted version (undefined) remains supported
+            files.set(
+                SYNC_STATE_FILE_PATH,
+                JSON.stringify({
+                    records: {
+                        "Notes/Legacy.md": {
+                            etag: "legacy-e1",
+                            isDirectory: false,
+                            lastSyncTime: 1000,
+                            localMtime: 1000,
+                            path: "Notes/Legacy.md",
+                            remoteMtime: 1000,
+                            size: 5
+                        }
+                    }
+                })
+            );
+            const legacyLoaded: SyncStateData = await metaStore.load();
+            expect(legacyLoaded.records["Notes/Legacy.md"]?.etag).toBe(
+                "legacy-e1"
+            );
+        } finally {
+            warnSpy.mockRestore();
+        }
+
+        // 4. Strict boolean isDirectory and ETag control-char / >512-char rejection
+        const valid512Etag: string = "e".repeat(512);
+        const oversized513Etag: string = "e".repeat(513);
+        files.set(
+            SYNC_STATE_FILE_PATH,
+            JSON.stringify({
+                records: {
+                    "Notes/BoolStr.md": {
+                        etag: "ok",
+                        isDirectory: "false",
+                        lastSyncTime: 1000,
+                        localMtime: 1000,
+                        path: "Notes/BoolStr.md",
+                        remoteMtime: 1000,
+                        size: 1
+                    },
+                    "Notes/CtrlEtag.md": {
+                        etag: "bad\netag",
+                        isDirectory: true,
+                        lastSyncTime: 1000,
+                        localMtime: 1000,
+                        path: "Notes/CtrlEtag.md",
+                        remoteMtime: 1000,
+                        size: 0
+                    },
+                    "Notes/LongEtag.md": {
+                        etag: oversized513Etag,
+                        isDirectory: false,
+                        lastSyncTime: 1000,
+                        localMtime: 1000,
+                        path: "Notes/LongEtag.md",
+                        remoteMtime: 1000,
+                        size: 1
+                    },
+                    "Notes/MaxEtag.md": {
+                        etag: valid512Etag,
+                        isDirectory: false,
+                        lastSyncTime: 1000,
+                        localMtime: 1000,
+                        path: "Notes/MaxEtag.md",
+                        remoteMtime: 1000,
+                        size: 1
+                    }
+                },
+                version: 1
+            })
+        );
+        await metaStore.load();
+        expect(metaStore.getRecord("Notes/BoolStr.md")?.isDirectory).toBe(false);
+        expect(metaStore.getRecord("Notes/CtrlEtag.md")?.isDirectory).toBe(true);
+        expect(metaStore.getRecord("Notes/CtrlEtag.md")?.etag).toBe("");
+        expect(metaStore.getRecord("Notes/LongEtag.md")?.etag).toBe("");
+        expect(metaStore.getRecord("Notes/MaxEtag.md")?.etag).toBe(valid512Etag);
+
+        // 5. O(1) hasDescendants accuracy across case-only overwrite, removeRecord, pruneExcludedRecords, and reset
+        await metaStore.clear();
+        expect(metaStore.hasDescendants("Notes")).toBe(false);
+        metaStore.upsertRecord({
+            etag: "e1",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: "Deep/Nested/File.md",
+            remoteMtime: 1000,
+            size: 10
+        });
+        metaStore.upsertRecord({
+            etag: "e2",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: "deep/nested/file.md",
+            remoteMtime: 1000,
+            size: 10
+        });
+        expect(metaStore.hasDescendants("Deep")).toBe(true);
+        expect(metaStore.hasDescendants("Deep/Nested")).toBe(true);
+        metaStore.removeRecord("DEEP/NESTED/FILE.MD");
+        expect(metaStore.hasDescendants("Deep/Nested")).toBe(false);
+        expect(metaStore.hasDescendants("Deep")).toBe(false);
+
+        metaStore.upsertRecord({
+            etag: "e3",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: "Assets/Img/Pic.png",
+            remoteMtime: 1000,
+            size: 10
+        });
+        expect(metaStore.hasDescendants("Assets")).toBe(true);
+        expect(metaStore.hasDescendants("Assets/Img")).toBe(true);
+        metaStore.pruneExcludedRecords(util.compileIgnorePatterns(["Assets/**"]));
+        expect(metaStore.hasDescendants("Assets")).toBe(false);
+        expect(metaStore.hasDescendants("Assets/Img")).toBe(false);
     });
 });

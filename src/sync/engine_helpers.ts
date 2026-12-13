@@ -1,41 +1,86 @@
 import type { DataAdapter, DataWriteOptions, Stat } from "obsidian";
 import { log, redactSensitiveText } from "../log";
+import {
+    DEFAULT_SETTINGS,
+    MAX_CHUNKING_THRESHOLD_MB,
+    MAX_MASS_DELETE_FILE_THRESHOLD,
+    MAX_MASS_DELETE_PERCENT_THRESHOLD,
+    MAX_USER_FILE_SIZE_MB
+} from "../settings_schema";
 import type {
     CompiledIgnoreRule,
     ConflictOutcome,
     LocalItem,
     RemoteItem,
     SkippedPathWarningTracker,
+    SyncAction,
     SyncLogEvent,
     SyncResult,
     SyncStateRecord,
     VaultDavSettings
 } from "../types";
 import { util } from "../utilities";
+import type { WebDavClient } from "../webdav/client";
 import type { SyncStateStore } from "./state";
+import { addSafeNonNegativeInt } from "./storage";
 
-export const BYTES_PER_MB: number = 1024 * 1024;
-export const DEFAULT_CHUNKING_THRESHOLD_MB: number = 90;
-export const DEFAULT_MASS_DELETE_FILE_THRESHOLD: number = 50;
-export const DEFAULT_MASS_DELETE_PERCENT_THRESHOLD: number = 10;
+export interface SyncFileTransferExecutors {
+    readonly executeDownload: (
+        path: string,
+        remoteMap: ReadonlyMap<string, RemoteItem>,
+        now: number,
+        fileIndex?: number,
+        totalFiles?: number,
+        localMap?: ReadonlyMap<string, LocalItem>,
+        localDirFsPathByLower?: ReadonlyMap<string, string>,
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    ) => Promise<number>;
+    readonly executeUpload: (
+        path: string,
+        localMap: ReadonlyMap<string, LocalItem>,
+        now: number,
+        fileIndex?: number,
+        totalFiles?: number,
+        remoteMap?: ReadonlyMap<string, RemoteItem>,
+        remoteDirCasingByLower?: ReadonlyMap<string, string>,
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    ) => Promise<number>;
+}
+
+export interface SyncTransferExecutors extends SyncFileTransferExecutors {
+    readonly executeConflict: (
+        action: SyncAction,
+        localMap: ReadonlyMap<string, LocalItem>,
+        remoteMap: ReadonlyMap<string, RemoteItem>,
+        existingPaths: Set<string>,
+        now: number,
+        fileIndex?: number,
+        totalFiles?: number,
+        remoteDirCasingByLower?: ReadonlyMap<string, string>,
+        localDirFsPathByLower?: ReadonlyMap<string, string>,
+        existingLowerPaths?: Set<string>,
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+        reservedConflictPaths?: Set<string>,
+        onWarning?: (warning: SyncLogEvent) => void
+    ) => Promise<ConflictOutcome | null>;
+}
+
 export const FULL_WALK_CADENCE: number = 10;
-export const MAX_CHUNKED_FILE_SIZE_BYTES: number = 1024 * 1024 * 1024;
-export const MAX_CHUNKING_THRESHOLD_MB: number = 512;
-export const MAX_FILE_SIZE_BYTES: number = util.MAX_FILE_SIZE_BYTES;
-export const MAX_MASS_DELETE_FILE_THRESHOLD: number = 10000;
-export const MAX_MASS_DELETE_PERCENT_THRESHOLD: number = 100;
-export const MAX_SAFE_PERCENT_TRACKED_FILES: number = Math.floor(
-    Number.MAX_SAFE_INTEGER / MAX_MASS_DELETE_PERCENT_THRESHOLD
-);
-export const MAX_USER_FILE_SIZE_MB: number = 1024;
 export const MIN_TRACKED_FILES_FOR_PERCENT_GUARD: number = 10;
-export const OVERSIZED_FILE_WARNING_MESSAGE: string =
-    "Skipped file exceeding maximum file size limit.";
 export const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: number = 5 * 1024 * 1024;
 export const STATE_CHECKPOINT_INTERVAL: number = 25;
 export const TRANSFER_CONCURRENCY: number = 4;
 export const WALK_STAT_CONCURRENCY: number = 5;
 
+const BYTES_PER_MB: number = 1024 * 1024;
+const MAX_SAFE_PERCENT_TRACKED_FILES: number = Math.floor(
+    Number.MAX_SAFE_INTEGER / MAX_MASS_DELETE_PERCENT_THRESHOLD
+);
+const OVERSIZED_FILE_WARNING_MESSAGE: string =
+    "Skipped file exceeding maximum file size limit.";
 const TARGET_DRIFT_WARNING_MESSAGE: string =
     "Remote WebDAV target changed; local sync state was reset to prevent unintended deletions.";
 const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
@@ -104,21 +149,6 @@ export function addProtectedAndTaintedAncestors(
         const lastSlash: number = cursor.lastIndexOf("/");
         cursor = lastSlash === -1 ? "" : cursor.slice(0, lastSlash);
     }
-}
-
-export function addSafeNonNegativeInt(current: number, delta: number): number {
-    const safeCurrent: number =
-        Number.isFinite(current) && current > 0
-            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(current))
-            : 0;
-    const safeDelta: number =
-        Number.isFinite(delta) && delta > 0
-            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(delta))
-            : 0;
-    if (safeCurrent >= Number.MAX_SAFE_INTEGER - safeDelta) {
-        return Number.MAX_SAFE_INTEGER;
-    }
-    return safeCurrent + safeDelta;
 }
 
 export function addTaintedDirectoryChain(
@@ -244,36 +274,6 @@ export function buildWriteOptions(
     return options;
 }
 
-export function countTrackedFiles(
-    records: Readonly<Record<string, SyncStateRecord>>,
-    configDir: string = "",
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
-    maxFileSizeBytes: number = 0
-): number {
-    const configDirLower: string = normalizeConfigDirLower(configDir);
-    if (configDir !== "" && configDirLower === "") {
-        return 0;
-    }
-    const effectiveMaxFileSizeBytes: number =
-        Number.isFinite(maxFileSizeBytes) && maxFileSizeBytes > 0
-            ? Math.floor(maxFileSizeBytes)
-            : 0;
-    let count: number = 0;
-    for (const record of Object.values(records)) {
-        if (
-            isCountableTrackedFile(
-                record,
-                configDirLower,
-                customMatchers,
-                effectiveMaxFileSizeBytes
-            )
-        ) {
-            count += 1;
-        }
-    }
-    return count;
-}
-
 export function countTrackedFilesInStore(
     stateStore: SyncStateStore,
     configDirLower: string,
@@ -300,6 +300,28 @@ export function countTrackedFilesInStore(
     return count;
 }
 
+export async function deleteRemoteFileItem(
+    client: WebDavClient,
+    remotePath: string,
+    signal: AbortSignal | undefined,
+    expectedEtag: string,
+    expectedEtagIsWeak: boolean
+): Promise<void> {
+    const normalizedExpected: string | undefined =
+        expectedEtag !== "" ? expectedEtag : undefined;
+    if (expectedEtagIsWeak) {
+        await client.deleteItem(
+            remotePath,
+            false,
+            signal,
+            normalizedExpected,
+            true
+        );
+        return;
+    }
+    await client.deleteItem(remotePath, false, signal, normalizedExpected);
+}
+
 export function exceedsMassDeletionThresholds(
     totalDeletions: number,
     totalTrackedFiles: number,
@@ -323,7 +345,7 @@ export function exceedsMassDeletionThresholds(
                   MAX_MASS_DELETE_FILE_THRESHOLD,
                   Math.floor(settings.massDeleteFileThreshold)
               )
-            : DEFAULT_MASS_DELETE_FILE_THRESHOLD;
+            : DEFAULT_SETTINGS.massDeleteFileThreshold;
     const percentThreshold: number =
         Number.isFinite(settings.massDeletePercentThreshold) &&
         settings.massDeletePercentThreshold >= 0
@@ -331,7 +353,7 @@ export function exceedsMassDeletionThresholds(
                   MAX_MASS_DELETE_PERCENT_THRESHOLD,
                   Math.floor(settings.massDeletePercentThreshold)
               )
-            : DEFAULT_MASS_DELETE_PERCENT_THRESHOLD;
+            : DEFAULT_SETTINGS.massDeletePercentThreshold;
     const exceedsFileThreshold: boolean =
         fileThreshold > 0 && safeDeletions >= fileThreshold;
     const deletionPercentage: number =
@@ -412,7 +434,7 @@ export function getChunkingThresholdBytes(
                   MAX_CHUNKING_THRESHOLD_MB,
                   Math.floor(settings.chunkingThresholdMB)
               )
-            : DEFAULT_CHUNKING_THRESHOLD_MB;
+            : DEFAULT_SETTINGS.chunkingThresholdMB;
     return thresholdMB * BYTES_PER_MB;
 }
 
@@ -495,11 +517,15 @@ export function isMetadataEqual(
     local: LocalItem,
     remote: RemoteItem
 ): boolean {
-    return (
-        local.size === remote.size &&
-        util.toSecondPrecision(local.mtime) ===
-            util.toSecondPrecision(remote.mtime)
-    );
+    if (local.size !== remote.size) {
+        return false;
+    }
+    const localMtime: number = util.toSecondPrecision(local.mtime);
+    const remoteMtime: number = util.toSecondPrecision(remote.mtime);
+    if (localMtime !== remoteMtime) {
+        return false;
+    }
+    return localMtime > 0 || local.size === 0;
 }
 
 export function isOversizedFileSkipError(
@@ -680,7 +706,10 @@ export function resolveLocalFsPath(
         }
     }
     if (local !== undefined) {
-        const normLocal: string = util.normalizeVaultPath(local.path);
+        const normLocal: string = resolveNormalizedIdentity(
+            local.path,
+            normalizedPath.toLowerCase()
+        );
         if (normLocal !== "") {
             return normLocal;
         }
@@ -716,12 +745,18 @@ export function resolveLocalWritePath(
             }
         }
         if (localDirPath === "" && localDirFsPathByLower !== undefined) {
-            localDirPath =
-                localDirFsPathByLower.get(ancestor.toLowerCase()) ?? "";
+            const candidateDirPath: string | undefined =
+                localDirFsPathByLower.get(ancestor.toLowerCase());
+            if (
+                candidateDirPath !== undefined &&
+                resolveLocalFsPath(ancestor, undefined, candidateDirPath) ===
+                    candidateDirPath
+            ) {
+                localDirPath = candidateDirPath;
+            }
         }
         if (localDirPath !== "") {
-            const suffix: string = normalizedPath.slice(ancestor.length);
-            return `${localDirPath}${suffix}`;
+            return `${localDirPath}${normalizedPath.slice(ancestor.length)}`;
         }
     }
     return normalizedPath;
@@ -758,8 +793,9 @@ export function resolveRemotePathCasing(
         const directRemote: RemoteItem | undefined =
             remoteMap.get(normalizedPath);
         if (directRemote !== undefined) {
-            const normDirect: string = util.normalizeVaultPath(
-                directRemote.path
+            const normDirect: string = resolveNormalizedIdentity(
+                directRemote.path,
+                normalizedPath.toLowerCase()
             );
             if (normDirect !== "") {
                 return normDirect;
@@ -775,20 +811,29 @@ export function resolveRemotePathCasing(
         if (ancestor === undefined) {
             continue;
         }
+        const ancestorLower: string = ancestor.toLowerCase();
         let remoteDirPath: string = "";
         if (remoteMap !== undefined) {
             const remoteDir: RemoteItem | undefined = remoteMap.get(ancestor);
             if (remoteDir !== undefined && remoteDir.isDirectory) {
-                remoteDirPath = util.normalizeVaultPath(remoteDir.path);
+                remoteDirPath = resolveNormalizedIdentity(
+                    remoteDir.path,
+                    ancestorLower
+                );
             }
         }
         if (remoteDirPath === "" && remoteDirCasingByLower !== undefined) {
-            remoteDirPath =
-                remoteDirCasingByLower.get(ancestor.toLowerCase()) ?? "";
+            const cachedDir: string | undefined =
+                remoteDirCasingByLower.get(ancestorLower);
+            if (cachedDir !== undefined) {
+                remoteDirPath = resolveNormalizedIdentity(
+                    cachedDir,
+                    ancestorLower
+                );
+            }
         }
         if (remoteDirPath !== "") {
-            const suffix: string = normalizedPath.slice(ancestor.length);
-            return `${remoteDirPath}${suffix}`;
+            return `${remoteDirPath}${normalizedPath.slice(ancestor.length)}`;
         }
     }
     return normalizedPath;
@@ -801,7 +846,7 @@ export async function statLocalPathSafe(
     if (typeof adapter.stat !== "function") {
         return null;
     }
-    return await adapter.stat(path);
+    return (await adapter.stat(path)) ?? null;
 }
 
 function isCountableTrackedFile(
@@ -825,4 +870,14 @@ function isCountableTrackedFile(
             customMatchers
         )
     );
+}
+
+function resolveNormalizedIdentity(
+    rawPath: string,
+    expectedLower: string
+): string {
+    const normalized: string = util.normalizeVaultPath(rawPath);
+    return normalized !== "" && normalized.toLowerCase() === expectedLower
+        ? normalized
+        : "";
 }

@@ -1330,4 +1330,220 @@ describe("SyncHistoryStore and Hybrid Tiered Retention", () => {
             warnSpy.mockRestore();
         }
     });
+
+    it("prevents expired incoming no-ops from folding into fresh latest, enforces atomic writes, validates schema versions & strict booleans, and exposes ensureLoaded()/recordRunWithoutSnapshot()", async () => {
+        const { adapter, files } = createMockHistoryAdapter();
+        const store: SyncHistoryStore = new SyncHistoryStore(
+            adapter,
+            historyPath,
+            ".obsidian"
+        );
+
+        // 1. Expired/backdated incoming no-op must NOT fold into fresh latest
+        await store.recordRun(
+            makeRun({
+                finishedAt: baseNow,
+                id: "fresh-noop",
+                startedAt: baseNow - 100,
+                trigger: "auto"
+            }),
+            7,
+            baseNow
+        );
+        const afterBackdated: SyncRunRecord[] = await store.recordRun(
+            makeRun({
+                finishedAt: baseNow - 10 * dayMs,
+                id: "expired-incoming-noop",
+                startedAt: baseNow - 10 * dayMs - 100,
+                trigger: "auto"
+            }),
+            7,
+            baseNow
+        );
+        expect(afterBackdated).toHaveLength(1);
+        expect(afterBackdated[0]?.id).toBe("fresh-noop");
+        expect(afterBackdated[0]?.collapsedCount).toBe(1);
+        expect(afterBackdated[0]?.firstCollapsedAt).toBeUndefined();
+
+        // 2. Atomic write-before-mutate on clear(), recordRun(), and recordRunWithoutSnapshot()
+        const writeSpy = vi.spyOn(adapter, "write");
+        writeSpy.mockRejectedValueOnce(new Error("EIO: clear failed"));
+        await expect(store.clear()).rejects.toThrow("EIO: clear failed");
+        expect(store.getRuns().map((r: SyncRunRecord) => r.id)).toEqual([
+            "fresh-noop"
+        ]);
+
+        writeSpy.mockRejectedValueOnce(new Error("EIO: recordRun failed"));
+        await expect(
+            store.recordRun(
+                makeRun({
+                    finishedAt: baseNow + 1000,
+                    id: "failed-fold",
+                    startedAt: baseNow + 900,
+                    trigger: "auto"
+                }),
+                7,
+                baseNow + 1000
+            )
+        ).rejects.toThrow("EIO: recordRun failed");
+        expect(store.getRuns()).toHaveLength(1);
+        expect(store.getRuns()[0]?.id).toBe("fresh-noop");
+        expect(store.getRuns()[0]?.collapsedCount).toBe(1);
+
+        writeSpy.mockRejectedValueOnce(new Error("EIO: recordNoSnap failed"));
+        await expect(
+            store.recordRunWithoutSnapshot(
+                makeRun({
+                    events: [{ kind: "upload", path: "Doc.md", size: 10 }],
+                    finishedAt: baseNow + 2000,
+                    id: "failed-nosnap",
+                    summary: { ...createEmptyRunSummary(), uploaded: 1 }
+                }),
+                7,
+                baseNow + 2000
+            )
+        ).rejects.toThrow("EIO: recordNoSnap failed");
+        expect(store.getRuns().map((r: SyncRunRecord) => r.id)).toEqual([
+            "fresh-noop"
+        ]);
+
+        // 3. recordRunWithoutSnapshot() persists and updates state cleanly; ensureLoaded() reads disk once
+        await store.recordRunWithoutSnapshot(
+            makeRun({
+                events: [{ kind: "upload", path: "Ok.md", size: 12 }],
+                finishedAt: baseNow + 3000,
+                id: "ok-nosnap",
+                summary: { ...createEmptyRunSummary(), uploaded: 1 }
+            }),
+            7,
+            baseNow + 3000
+        );
+        expect(store.getRuns().map((r: SyncRunRecord) => r.id)).toEqual([
+            "ok-nosnap",
+            "fresh-noop"
+        ]);
+
+        const readSpy = vi.spyOn(adapter, "read");
+        const coldStore: SyncHistoryStore = new SyncHistoryStore(
+            adapter,
+            historyPath,
+            ".obsidian"
+        );
+        await coldStore.ensureLoaded(7, baseNow + 3000);
+        await coldStore.ensureLoaded(7, baseNow + 3000);
+        expect(readSpy).toHaveBeenCalledTimes(1);
+        expect(coldStore.getRuns().map((r: SyncRunRecord) => r.id)).toEqual([
+            "ok-nosnap",
+            "fresh-noop"
+        ]);
+
+        // 4. Strict schema version validation rejects 0, -1, 1.5, "1", null, 2
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        try {
+            for (const badVersion of [0, -1, 1.5, "1", null, 2]) {
+                files.set(
+                    historyPath,
+                    JSON.stringify({
+                        runs: [makeRun({ finishedAt: baseNow, id: "kept-if-bad" })],
+                        version: badVersion
+                    })
+                );
+                const badLoaded = await coldStore.load(30, baseNow);
+                expect(
+                    badLoaded.runs,
+                    `history version ${JSON.stringify(badVersion)} must reset`
+                ).toEqual([]);
+            }
+        } finally {
+            warnSpy.mockRestore();
+        }
+
+        // 5. Strict detailsPruned boolean, clamped firstCollapsedAt, bounded/redacted run.id, and isNoopRun() checks
+        const hugeSecretId: string = `https://alice:${"p".repeat(30_000)}@cloud.example.com/dav`;
+        files.set(
+            historyPath,
+            JSON.stringify({
+                runs: [
+                    {
+                        collapsedCount: 4,
+                        detailsPruned: "false",
+                        durationMs: 100,
+                        events: [],
+                        finishedAt: baseNow,
+                        firstCollapsedAt: baseNow + 999_999,
+                        id: hugeSecretId,
+                        omittedEvents: 0,
+                        startedAt: baseNow - 500,
+                        status: "success",
+                        summary: createEmptyRunSummary(),
+                        trigger: "auto"
+                    }
+                ],
+                version: CURRENT_HISTORY_VERSION
+            })
+        );
+        const startIdMs: number = performance.now();
+        const sanitizedLoaded = await coldStore.load(30, baseNow);
+        expect(performance.now() - startIdMs).toBeLessThan(200);
+        expect(sanitizedLoaded.runs).toHaveLength(1);
+        expect(sanitizedLoaded.runs[0]?.detailsPruned).toBe(false);
+        expect(sanitizedLoaded.runs[0]?.firstCollapsedAt).toBe(baseNow - 500);
+        expect(sanitizedLoaded.runs[0]?.id).not.toContain("alice:");
+        expect(sanitizedLoaded.runs[0]?.id).not.toContain("pppppp");
+        expect(sanitizedLoaded.runs[0]?.id).toContain("https://[REDACTED]");
+
+        expect(
+            isNoopRun(
+                makeRun({
+                    detailsPruned: true,
+                    finishedAt: baseNow,
+                    id: "pruned-noop"
+                })
+            )
+        ).toBe(false);
+        for (const conflictField of [
+            "conflictsIdentical",
+            "conflictsInteractive",
+            "conflictsKeepBoth",
+            "conflictsNewestWins"
+        ] as const) {
+            expect(
+                isNoopRun(
+                    makeRun({
+                        finishedAt: baseNow,
+                        id: `conflict-${conflictField}`,
+                        summary: {
+                            ...createEmptyRunSummary(),
+                            [conflictField]: 1
+                        }
+                    })
+                ),
+                `isNoopRun must return false when ${conflictField} > 0`
+            ).toBe(false);
+        }
+
+        // 6. pruneHistoryRuns() preserves input immutability even with deferred cloning
+        const inputRun: SyncRunRecord = makeRun({
+            events: Array.from({ length: 30 }, (_unused, index: number) => ({
+                kind: "upload" as const,
+                path: `Folder/LongInputImmutabilityPath-${index}.md`,
+                size: 512
+            })),
+            finishedAt: baseNow,
+            id: "immutable-input",
+            summary: { ...createEmptyRunSummary(), uploaded: 30 }
+        });
+        const prunedImmutable: SyncRunRecord[] = pruneHistoryRuns(
+            [inputRun],
+            baseNow,
+            30,
+            100,
+            1200
+        );
+        expect(prunedImmutable[0]?.events.length).toBeLessThan(30);
+        expect(inputRun.events.length).toBe(30);
+        expect(inputRun.detailsPruned).toBe(false);
+    });
 });

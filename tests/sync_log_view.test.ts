@@ -1,4 +1,4 @@
-import type { App, TFile, WorkspaceLeaf } from "obsidian";
+import type { App, EventRef, TAbstractFile, TFile, WorkspaceLeaf } from "obsidian";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
 import type VaultDavPlugin from "../src/main";
@@ -10,6 +10,11 @@ import type {
     SyncLogEvent,
     SyncRunRecord
 } from "../src/types";
+import { util } from "../src/utilities";
+import {
+    addSafeBytes,
+    normalizeRunSummaryMetrics
+} from "../src/ui/sync_log_model";
 import {
     calculateTotalTransferBytes,
     collectActiveConflicts,
@@ -2622,5 +2627,734 @@ describe("SyncLogView and formatting helpers", () => {
         expect(els.gridEl.classList.contains("is-has-runs")).toBe(false);
         expect(els.gridEl.classList.contains("is-has-multi-runs")).toBe(false);
         expect(els.gridEl.classList.contains("is-has-multi-events")).toBe(false);
+    });
+
+    it("detaches vault conflict listeners in onClose() via child Component and re-registers cleanly on re-open", async () => {
+        vi.useFakeTimers();
+        try {
+            const handlers: Map<string, Array<(...args: unknown[]) => void>> =
+                new Map();
+            const offSpies: Array<ReturnType<typeof vi.fn>> = [];
+            const vaultOnSpy = vi.fn(
+                (
+                    eventName: string,
+                    callback: (...args: unknown[]) => void
+                ): EventRef => {
+                    const list: Array<(...args: unknown[]) => void> =
+                        handlers.get(eventName) ?? [];
+                    list.push(callback);
+                    handlers.set(eventName, list);
+                    const off = vi.fn((): void => {
+                        const existing = handlers.get(eventName);
+                        if (existing !== undefined) {
+                            const idx: number = existing.indexOf(callback);
+                            if (idx !== -1) {
+                                existing.splice(idx, 1);
+                            }
+                        }
+                    });
+                    offSpies.push(off);
+                    return { off } as unknown as EventRef;
+                }
+            );
+
+            let vaultFiles: TFile[] = [];
+            const mockApp: App = {
+                vault: {
+                    configDir: ".obsidian",
+                    getFiles: (): TFile[] => vaultFiles,
+                    on: vaultOnSpy
+                },
+                workspace: {
+                    getLeaf: vi.fn(),
+                    openLinkText: vi.fn()
+                }
+            } as unknown as App;
+            const plugin: VaultDavPlugin = {
+                clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+                getSyncHistoryRuns: (): SyncRunRecord[] => [],
+                isSyncing: false,
+                loadSyncHistory: vi.fn().mockResolvedValue([]),
+                triggerSync: vi.fn().mockResolvedValue(null)
+            } as unknown as VaultDavPlugin;
+
+            const view: SyncLogView = new SyncLogView(
+                new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+                plugin
+            );
+
+            // Direct onOpen() without view.load() registers 3 listeners
+            await view.onOpen();
+            expect(vaultOnSpy).toHaveBeenCalledTimes(3);
+            expect(offSpies.length).toBe(3);
+
+            // onClose() immediately detaches all 3 listeners without waiting for unload()
+            await view.onClose();
+            for (const off of offSpies) {
+                expect(off).toHaveBeenCalledTimes(1);
+            }
+            expect(handlers.get("create")?.length ?? 0).toBe(0);
+            expect(handlers.get("delete")?.length ?? 0).toBe(0);
+            expect(handlers.get("rename")?.length ?? 0).toBe(0);
+
+            // Re-opening re-registers fresh listeners (no stale latch) and handles conflict events
+            await view.onOpen();
+            expect(vaultOnSpy).toHaveBeenCalledTimes(6);
+            expect(handlers.get("create")?.length ?? 0).toBe(1);
+
+            const conflictFile: TFile = createMockTFile(
+                "Notes/Live.conflict-20261213-120000.md",
+                2000,
+                128
+            );
+            vaultFiles = [conflictFile];
+            const createHandler = handlers.get("create")?.[0];
+            expect(createHandler).toBeDefined();
+            createHandler?.(conflictFile as unknown as TAbstractFile);
+            vi.advanceTimersByTime(300);
+
+            expect(view.contentEl.textContent).toContain(
+                "Active conflict copies (1)"
+            );
+            expect(view.contentEl.textContent).toContain(
+                "Notes/Live.conflict-20261213-120000.md"
+            );
+
+            await view.onClose();
+            for (const off of offSpies.slice(3)) {
+                expect(off).toHaveBeenCalledTimes(1);
+            }
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("preserves search input focus, caret selection, and conflict list scrollTop across render()", async () => {
+        const conflictFiles: TFile[] = [
+            createMockTFile(
+                "Notes/Alpha.conflict-20261213-100001.md",
+                3000,
+                200
+            ),
+            createMockTFile(
+                "Notes/Beta.conflict-20261213-100002.md",
+                2000,
+                200
+            )
+        ];
+        const sampleRun: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "upload",
+                    path: "Notes/AlphaNote.md",
+                    size: 128
+                }
+            ],
+            id: "run-focus-1",
+            summary: { ...createEmptyRunSummary(), uploaded: 1 }
+        });
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFiles: (): TFile[] => conflictFiles
+            },
+            workspace: {
+                getLeaf: vi.fn(),
+                openLinkText: vi.fn()
+            }
+        } as unknown as App;
+        const plugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [sampleRun],
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue([sampleRun]),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            plugin
+        );
+        document.body.appendChild(view.contentEl);
+        try {
+            await view.onOpen();
+
+            // 1. Run search input focus + selection + conflict list scrollTop survive refresh()
+            const conflictListBefore: HTMLElement | null =
+                view.contentEl.querySelector(".vaultdav-log-conflict-list");
+            expect(conflictListBefore).not.toBeNull();
+            if (conflictListBefore !== null) {
+                conflictListBefore.scrollTop = 120;
+            }
+            const runSearchBefore: HTMLInputElement | null =
+                view.contentEl.querySelector(".vaultdav-log-run-search-input");
+            expect(runSearchBefore).not.toBeNull();
+            if (runSearchBefore !== null) {
+                runSearchBefore.value = "Alpha";
+                runSearchBefore.dispatchEvent(new Event("input"));
+                runSearchBefore.focus();
+                runSearchBefore.setSelectionRange(1, 4);
+            }
+            expect(activeDocument.activeElement).toBe(runSearchBefore);
+
+            view.refresh();
+
+            const conflictListAfter: HTMLElement | null =
+                view.contentEl.querySelector(".vaultdav-log-conflict-list");
+            const runSearchAfter: HTMLInputElement | null =
+                view.contentEl.querySelector(".vaultdav-log-run-search-input");
+            expect(conflictListAfter?.scrollTop).toBe(120);
+            expect(runSearchAfter).not.toBeNull();
+            expect(activeDocument.activeElement).toBe(runSearchAfter);
+            expect(runSearchAfter?.selectionStart).toBe(1);
+            expect(runSearchAfter?.selectionEnd).toBe(4);
+
+            // 2. Event search input focus + selection survive refresh()
+            const eventSearchBefore: HTMLInputElement | null =
+                view.contentEl.querySelector(".vaultdav-log-search-input");
+            expect(eventSearchBefore).not.toBeNull();
+            if (eventSearchBefore !== null) {
+                eventSearchBefore.value = "Note";
+                eventSearchBefore.dispatchEvent(new Event("input"));
+                eventSearchBefore.focus();
+                eventSearchBefore.setSelectionRange(2, 4);
+            }
+            expect(activeDocument.activeElement).toBe(eventSearchBefore);
+
+            view.refresh();
+
+            const eventSearchAfter: HTMLInputElement | null =
+                view.contentEl.querySelector(".vaultdav-log-search-input");
+            expect(eventSearchAfter).not.toBeNull();
+            expect(activeDocument.activeElement).toBe(eventSearchAfter);
+            expect(eventSearchAfter?.selectionStart).toBe(2);
+            expect(eventSearchAfter?.selectionEnd).toBe(4);
+        } finally {
+            await view.onClose();
+            view.contentEl.remove();
+        }
+    });
+
+    it("paginates conflicts, run history, and run events incrementally with focus preservation, exhaustion handoff, and zero redundant recomputation", async () => {
+        const baseNow: number = Date.now();
+        const conflictFiles: TFile[] = Array.from(
+            { length: CONFLICT_PAGE_SIZE * 2 + 2 },
+            (_u: unknown, i: number): TFile => {
+                const pad: string = String(i).padStart(2, "0");
+                return createMockTFile(
+                    `Notes/Conf-${pad}.conflict-20261213-1000${pad}.md`,
+                    baseNow - i * 1000,
+                    256
+                );
+            }
+        );
+        const openableEvents: SyncLogEvent[] = Array.from(
+            { length: EVENT_PAGE_SIZE * 2 + 2 },
+            (_u: unknown, i: number): SyncLogEvent => ({
+                isDirectory: false,
+                kind: "upload",
+                path: `Docs/File-${String(i).padStart(3, "0")}.md`,
+                size: 64
+            })
+        );
+        const nonOpenableEvents: SyncLogEvent[] = Array.from(
+            { length: EVENT_PAGE_SIZE + 2 },
+            (_u: unknown, i: number): SyncLogEvent => ({
+                isDirectory: false,
+                kind: "delete_local",
+                path: `Deleted/File-${String(i).padStart(3, "0")}.md`
+            })
+        );
+        const runs: SyncRunRecord[] = Array.from(
+            { length: RUN_PAGE_SIZE * 2 + 2 },
+            (_u: unknown, i: number): SyncRunRecord =>
+                createSampleRun({
+                    events:
+                        i === 0
+                            ? openableEvents
+                            : i === 1
+                              ? nonOpenableEvents
+                              : [],
+                    finishedAt: baseNow - i * 60_000,
+                    id: `run-page-${i}`,
+                    omittedEvents: i === 0 ? 5 : 0,
+                    summary: {
+                        ...createEmptyRunSummary(),
+                        bytesUploaded: i === 0 ? 64 * openableEvents.length : 0,
+                        deletedLocal: i === 1 ? nonOpenableEvents.length : 0,
+                        uploaded: i === 0 ? openableEvents.length : 0
+                    }
+                })
+        );
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFiles: (): TFile[] => conflictFiles
+            },
+            workspace: {
+                getLeaf: vi.fn(),
+                openLinkText: vi.fn()
+            }
+        } as unknown as App;
+        const plugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => runs,
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue(runs),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            plugin
+        );
+        document.body.appendChild(view.contentEl);
+        try {
+            await view.onOpen();
+
+            // 1. Active conflicts incremental pagination & focus
+            const firstConflictRow: Element | null = view.contentEl.querySelector(
+                ".vaultdav-log-conflict-item"
+            );
+            const moreConflictsBtn: HTMLButtonElement | null =
+                view.contentEl.querySelector(
+                    ".vaultdav-log-conflict-footer button"
+                );
+            expect(firstConflictRow).not.toBeNull();
+            expect(moreConflictsBtn).not.toBeNull();
+            moreConflictsBtn?.focus();
+            expect(activeDocument.activeElement).toBe(moreConflictsBtn);
+
+            moreConflictsBtn?.click();
+            expect(
+                view.contentEl.querySelector(".vaultdav-log-conflict-item")
+            ).toBe(firstConflictRow);
+            expect(
+                view.contentEl.querySelectorAll(".vaultdav-log-conflict-item")
+                    .length
+            ).toBe(CONFLICT_PAGE_SIZE * 2);
+            expect(
+                view.contentEl.querySelector(
+                    ".vaultdav-log-conflict-footer button"
+                )
+            ).toBe(moreConflictsBtn);
+            expect(activeDocument.activeElement).toBe(moreConflictsBtn);
+
+            moreConflictsBtn?.click();
+            const allConflictRows: Element[] = Array.from(
+                view.contentEl.querySelectorAll(".vaultdav-log-conflict-item")
+            );
+            expect(allConflictRows.length).toBe(CONFLICT_PAGE_SIZE * 2 + 2);
+            expect(allConflictRows[0]).toBe(firstConflictRow);
+            expect(
+                view.contentEl.querySelector(
+                    ".vaultdav-log-conflict-footer button"
+                )
+            ).toBeNull();
+            const firstNewConflictBtn: HTMLButtonElement | null =
+                allConflictRows[CONFLICT_PAGE_SIZE * 2]?.querySelector(
+                    "button"
+                ) ?? null;
+            expect(firstNewConflictBtn).not.toBeNull();
+            expect(activeDocument.activeElement).toBe(firstNewConflictBtn);
+
+            // 2. Run history incremental pagination, focus, and skipped totals rebuild
+            const firstRunRow: Element | null = view.contentEl.querySelector(
+                ".vaultdav-log-run-item"
+            );
+            const totalsFirstChild: Element | null =
+                view.contentEl.querySelector(
+                    ".vaultdav-log-totals-bar"
+                )?.firstElementChild ?? null;
+            const showMoreRunsBtn: HTMLButtonElement | null =
+                view.contentEl.querySelector(".vaultdav-log-run-footer button");
+            expect(firstRunRow).not.toBeNull();
+            expect(totalsFirstChild).not.toBeNull();
+            expect(showMoreRunsBtn).not.toBeNull();
+
+            showMoreRunsBtn?.focus();
+            expect(activeDocument.activeElement).toBe(showMoreRunsBtn);
+
+            showMoreRunsBtn?.click();
+            expect(view.contentEl.querySelector(".vaultdav-log-run-item")).toBe(
+                firstRunRow
+            );
+            expect(
+                view.contentEl.querySelector(".vaultdav-log-totals-bar")
+                    ?.firstElementChild
+            ).toBe(totalsFirstChild);
+            expect(
+                view.contentEl.querySelectorAll(".vaultdav-log-run-item").length
+            ).toBe(RUN_PAGE_SIZE * 2);
+            expect(
+                view.contentEl.querySelector(".vaultdav-log-run-footer button")
+            ).toBe(showMoreRunsBtn);
+            expect(activeDocument.activeElement).toBe(showMoreRunsBtn);
+
+            showMoreRunsBtn?.click();
+            const allRunRows: Element[] = Array.from(
+                view.contentEl.querySelectorAll(".vaultdav-log-run-item")
+            );
+            expect(allRunRows.length).toBe(RUN_PAGE_SIZE * 2 + 2);
+            expect(allRunRows[0]).toBe(firstRunRow);
+            expect(
+                view.contentEl.querySelector(".vaultdav-log-totals-bar")
+                    ?.firstElementChild
+            ).toBe(totalsFirstChild);
+            expect(
+                view.contentEl.querySelector(".vaultdav-log-run-footer button")
+            ).toBeNull();
+            expect(activeDocument.activeElement).toBe(
+                allRunRows[RUN_PAGE_SIZE * 2]
+            );
+
+            // 3. Run events incremental pagination skips re-filtering, preserves focus, keeps omission notice at bottom
+            const eventsFilterSpy = vi.spyOn(openableEvents, "filter");
+            const firstEventRow: Element | null = view.contentEl.querySelector(
+                ".vaultdav-log-event-row"
+            );
+            const omissionNoticeBefore: Element | null =
+                view.contentEl.querySelector(
+                    ".vaultdav-log-events .vaultdav-log-notice-box"
+                );
+            const showMoreEventsBtn: HTMLButtonElement | null =
+                view.contentEl.querySelector(
+                    ".vaultdav-log-events .vaultdav-log-pagination button"
+                );
+            expect(firstEventRow).not.toBeNull();
+            expect(omissionNoticeBefore).not.toBeNull();
+            expect(showMoreEventsBtn).not.toBeNull();
+
+            showMoreEventsBtn?.focus();
+            expect(activeDocument.activeElement).toBe(showMoreEventsBtn);
+
+            showMoreEventsBtn?.click();
+            expect(eventsFilterSpy).not.toHaveBeenCalled();
+            expect(
+                view.contentEl.querySelector(".vaultdav-log-event-row")
+            ).toBe(firstEventRow);
+            expect(
+                view.contentEl.querySelectorAll(".vaultdav-log-event-row").length
+            ).toBe(EVENT_PAGE_SIZE * 2);
+            expect(
+                view.contentEl.querySelector(
+                    ".vaultdav-log-events .vaultdav-log-pagination button"
+                )
+            ).toBe(showMoreEventsBtn);
+            expect(activeDocument.activeElement).toBe(showMoreEventsBtn);
+            const eventsContainer: HTMLElement | null =
+                view.contentEl.querySelector(".vaultdav-log-events");
+            expect(eventsContainer?.lastElementChild).toBe(omissionNoticeBefore);
+
+            showMoreEventsBtn?.click();
+            expect(eventsFilterSpy).not.toHaveBeenCalled();
+            const allEventRows: Element[] = Array.from(
+                view.contentEl.querySelectorAll(".vaultdav-log-event-row")
+            );
+            expect(allEventRows.length).toBe(EVENT_PAGE_SIZE * 2 + 2);
+            expect(allEventRows[0]).toBe(firstEventRow);
+            expect(eventsContainer?.lastElementChild).toBe(omissionNoticeBefore);
+            const firstNewEventBtn: HTMLButtonElement | null =
+                allEventRows[EVENT_PAGE_SIZE * 2]?.querySelector("button") ??
+                null;
+            expect(firstNewEventBtn).not.toBeNull();
+            expect(activeDocument.activeElement).toBe(firstNewEventBtn);
+
+            // 4. Exhaustion fallback when newly appended event rows have no interactive buttons focuses events container
+            const secondRunBtn: HTMLButtonElement | undefined =
+                allRunRows[1] as HTMLButtonElement | undefined;
+            secondRunBtn?.click();
+            const nonOpenableEventsList: HTMLElement | null =
+                view.contentEl.querySelector(".vaultdav-log-events");
+            const showMoreDeletedBtn: HTMLButtonElement | null =
+                view.contentEl.querySelector(
+                    ".vaultdav-log-events .vaultdav-log-pagination button"
+                );
+            expect(nonOpenableEventsList).not.toBeNull();
+            expect(showMoreDeletedBtn).not.toBeNull();
+            showMoreDeletedBtn?.focus();
+            showMoreDeletedBtn?.click();
+            expect(
+                view.contentEl.querySelector(
+                    ".vaultdav-log-events .vaultdav-log-pagination"
+                )
+            ).toBeNull();
+            expect(nonOpenableEventsList?.getAttribute("tabindex")).toBe("-1");
+            expect(activeDocument.activeElement).toBe(nonOpenableEventsList);
+        } finally {
+            await view.onClose();
+            view.contentEl.remove();
+        }
+    });
+
+    it("renders explicit omission and failure notices when selectedRun.events is empty", async () => {
+        const omittedSingularRun: SyncRunRecord = createSampleRun({
+            detailsPruned: false,
+            events: [],
+            finishedAt: 1_760_000_030_000,
+            id: "run-omitted-1",
+            omittedEvents: 1,
+            status: "success",
+            summary: { ...createEmptyRunSummary(), uploaded: 1 }
+        });
+        const omittedPluralRun: SyncRunRecord = createSampleRun({
+            detailsPruned: false,
+            events: [],
+            finishedAt: 1_760_000_020_000,
+            id: "run-omitted-7",
+            omittedEvents: 7,
+            status: "failed",
+            summary: { ...createEmptyRunSummary(), errors: 7 }
+        });
+        const failedBeforeEventsRun: SyncRunRecord = createSampleRun({
+            detailsPruned: false,
+            events: [],
+            finishedAt: 1_760_000_010_000,
+            id: "run-failed-empty",
+            omittedEvents: 0,
+            status: "failed",
+            summary: { ...createEmptyRunSummary(), errors: 1 }
+        });
+        const runs: SyncRunRecord[] = [
+            omittedSingularRun,
+            omittedPluralRun,
+            failedBeforeEventsRun
+        ];
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFiles: (): TFile[] => []
+            },
+            workspace: {
+                getLeaf: vi.fn(),
+                openLinkText: vi.fn()
+            }
+        } as unknown as App;
+        const plugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => runs,
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue(runs),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            plugin
+        );
+        await view.onOpen();
+
+        // 1. omittedEvents === 1 renders singular omission notice box
+        const detailsEl: HTMLElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-details-section"
+        );
+        expect(
+            detailsEl?.querySelector(".vaultdav-log-notice-box")?.textContent
+        ).toBe("1 additional event omitted to stay within history limits.");
+        expect(detailsEl?.textContent).not.toContain(
+            "No changes were needed during this sync."
+        );
+
+        // 2. omittedEvents === 7 renders plural omission notice box even if failed
+        const runButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-run-item"
+            )
+        );
+        runButtons[1]?.click();
+        expect(
+            detailsEl?.querySelector(".vaultdav-log-notice-box")?.textContent
+        ).toBe("7 additional events omitted to stay within history limits.");
+
+        // 3. failed run with 0 events and 0 omittedEvents renders failure empty notice
+        runButtons[2]?.click();
+        expect(
+            detailsEl?.querySelector(".vaultdav-log-empty")?.textContent
+        ).toBe(
+            "Synchronization failed before any detailed events were recorded."
+        );
+        expect(detailsEl?.textContent).not.toContain(
+            "No changes were needed during this sync."
+        );
+        await view.onClose();
+    });
+
+    it("short-circuits non-conflict paths before normalization, fails closed on invalid configDir, and builds run search haystacks lazily", async () => {
+        const normalizeSpy = vi.spyOn(util, "normalizeVaultPath");
+        const vaultFiles: TFile[] = [
+            createMockTFile("Notes/One.md", 1000, 100),
+            createMockTFile("Notes/Two.md", 2000, 100),
+            createMockTFile("Notes/Three.md", 3000, 100),
+            createMockTFile(
+                "Notes/Hit.conflict-20261213-120000.md",
+                4000,
+                256
+            )
+        ];
+
+        const active: ActiveConflictItem[] = collectActiveConflicts(
+            vaultFiles,
+            ".obsidian"
+        );
+        expect(active.length).toBe(1);
+        // Should normalize configDir once + Hit conflict file (and its parsed originalPath), NOT One/Two/Three
+        const normalizedInputs: string[] = normalizeSpy.mock.calls.map(
+            (call): string => call[0]
+        );
+        expect(normalizedInputs).not.toContain("Notes/One.md");
+        expect(normalizedInputs).not.toContain("Notes/Two.md");
+        expect(normalizedInputs).not.toContain("Notes/Three.md");
+
+        // Invalid non-empty configDir fails closed to []
+        normalizeSpy.mockClear();
+        expect(collectActiveConflicts(vaultFiles, "../invalid")).toEqual([]);
+        expect(normalizeSpy).toHaveBeenCalledTimes(1);
+
+        // Lazy runSearchHaystacks: unselected run events are NOT read until search query is non-empty, then cached
+        let messageReads: number = 0;
+        const lazyEvent: SyncLogEvent = {
+            isDirectory: false,
+            kind: "error",
+            path: "Notes/LazyTarget.md"
+        };
+        Object.defineProperty(lazyEvent, "message", {
+            enumerable: true,
+            get: (): string => {
+                messageReads += 1;
+                return "UniqueNeedleToken";
+            }
+        });
+        const firstRun: SyncRunRecord = createSampleRun({
+            events: [],
+            finishedAt: 1_760_000_020_000,
+            id: "run-first"
+        });
+        const secondRun: SyncRunRecord = createSampleRun({
+            events: [lazyEvent],
+            finishedAt: 1_760_000_010_000,
+            id: "run-second",
+            status: "partial",
+            summary: { ...createEmptyRunSummary(), errors: 1 }
+        });
+
+        let createCallback: ((file: TAbstractFile) => void) | null = null;
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFiles: (): TFile[] => [],
+                on: (
+                    eventName: string,
+                    cb: (file: TAbstractFile) => void
+                ): EventRef => {
+                    if (eventName === "create") {
+                        createCallback = cb;
+                    }
+                    return { off: vi.fn() } as unknown as EventRef;
+                }
+            },
+            workspace: {
+                getLeaf: vi.fn(),
+                openLinkText: vi.fn()
+            }
+        } as unknown as App;
+        const plugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [firstRun, secondRun],
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue([firstRun, secondRun]),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            plugin
+        );
+        await view.onOpen();
+
+        // With empty search query, unselected run's event message was never read for haystack indexing
+        expect(messageReads).toBe(0);
+
+        // Non-conflict vault event short-circuits before normalizeVaultPath
+        normalizeSpy.mockClear();
+        (createCallback as ((file: TAbstractFile) => void) | null)?.({
+            path: "Notes/NormalEdit.md"
+        } as unknown as TAbstractFile);
+        expect(normalizeSpy).not.toHaveBeenCalled();
+
+        // Typing a search query builds haystack lazily once and reuses it on subsequent queries
+        const runSearchInput: HTMLInputElement | null =
+            view.contentEl.querySelector(".vaultdav-log-run-search-input");
+        expect(runSearchInput).not.toBeNull();
+        if (runSearchInput !== null) {
+            runSearchInput.value = "UniqueNeedle";
+            runSearchInput.dispatchEvent(new Event("input"));
+        }
+        expect(messageReads).toBeGreaterThan(0);
+        const readsAfterFirstQuery: number = messageReads;
+        expect(
+            view.contentEl.querySelectorAll(".vaultdav-log-run-item").length
+        ).toBe(1);
+
+        if (runSearchInput !== null) {
+            runSearchInput.value = "UniqueNeedleToken";
+            runSearchInput.dispatchEvent(new Event("input"));
+        }
+        expect(messageReads).toBe(readsAfterFirstQuery);
+        expect(
+            view.contentEl.querySelectorAll(".vaultdav-log-run-item").length
+        ).toBe(1);
+
+        await view.onClose();
+    });
+
+    it("normalizes run summary metrics safely across non-finite inputs and MAX_SAFE_INTEGER overflow", () => {
+        const run: SyncRunRecord = createSampleRun({
+            collapsedCount: 3.9,
+            events: [],
+            id: "run-metrics",
+            summary: {
+                bytesDownloaded: 2048.7,
+                bytesUploaded: 1024.4,
+                conflictsIdentical: 1,
+                conflictsInteractive: 2,
+                conflictsKeepBoth: 3,
+                conflictsNewestWins: 4,
+                conflictsResolved: 10,
+                deletedLocal: Number.MAX_SAFE_INTEGER - 1,
+                deletedLocalDirs: 5,
+                deletedRemote: Number.NaN,
+                deletedRemoteDirs: -2,
+                dirsCreatedLocal: 2,
+                dirsCreatedRemote: Number.POSITIVE_INFINITY,
+                downloaded: 4,
+                errors: 1,
+                uploaded: 5,
+                warnings: -9
+            }
+        });
+
+        expect(normalizeRunSummaryMetrics(run)).toEqual({
+            bytes: { downloaded: 2048, uploaded: 1024 },
+            collapsedCount: 3,
+            conflictsIdentical: 1,
+            conflictsInteractive: 2,
+            conflictsKeepBoth: 3,
+            conflictsNewestWins: 4,
+            conflictsResolved: 10,
+            deletedLocal: Number.MAX_SAFE_INTEGER - 1,
+            deletedLocalDirs: 5,
+            deletedRemote: 0,
+            deletedRemoteDirs: 0,
+            deletedTotal: Number.MAX_SAFE_INTEGER,
+            dirsCreatedTotal: 2,
+            downloaded: 4,
+            errors: 1,
+            uploaded: 5,
+            warnings: 0
+        });
+        expect(addSafeBytes(Number.MAX_SAFE_INTEGER - 2, 10)).toBe(
+            Number.MAX_SAFE_INTEGER
+        );
     });
 });

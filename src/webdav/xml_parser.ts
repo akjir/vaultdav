@@ -8,6 +8,17 @@ import type {
 } from "../types";
 import { type ParsedWebDavScope, util } from "../utilities";
 
+export interface ParsedSingleStatResult {
+    isWeakEtag: boolean;
+    item: RemoteItem | null;
+}
+
+export interface RemoteDirectoryEmptyCheck {
+    isEmpty: boolean;
+    isWeakEtag: boolean;
+    selfEtag: string;
+}
+
 interface ExtractedPropValues {
     etag: string;
     isDirectory: boolean;
@@ -16,9 +27,11 @@ interface ExtractedPropValues {
     rawSize: string;
 }
 
-export interface ParsedSingleStatResult {
-    isWeakEtag: boolean;
-    item: RemoteItem | null;
+interface PreparedDirectoryMultiStatus {
+    lowerQueriedDir: string;
+    normalizedQueriedDir: string;
+    responses: Element[];
+    scope: ParsedWebDavScope | null;
 }
 
 export const MAX_XML_BODY_LENGTH: number = 10 * 1024 * 1024;
@@ -226,59 +239,53 @@ function hasCollectionResourceType(
     return false;
 }
 
-export function isRemoteDirectoryEmpty(
+export function inspectRemoteDirectoryEmpty(
     xmlText: string,
     username: string,
     remoteBaseDir: string,
     queriedDirPath: string,
     expectedOrigin?: string
-): boolean {
-    const doc: Document = parseXmlDocument(xmlText);
-    const normalizedBase: string = util.normalizeVaultPath(remoteBaseDir);
-    if (normalizedBase === "" && !util.isExplicitRootPath(remoteBaseDir)) {
-        throw new Error("Invalid WebDAV remote base directory path");
-    }
-    const normalizedQueriedDir: string =
-        util.normalizeVaultPath(queriedDirPath);
-    if (
-        normalizedQueriedDir === "" &&
-        !util.isExplicitRootPath(queriedDirPath)
-    ) {
-        throw new Error("Invalid WebDAV queried directory path");
-    }
-    const scope: ParsedWebDavScope | null = util.createWebDavScope(
+): RemoteDirectoryEmptyCheck {
+    const prepared: PreparedDirectoryMultiStatus = prepareDirectoryMultiStatus(
+        xmlText,
         username,
-        remoteBaseDir
+        remoteBaseDir,
+        queriedDirPath
     );
-    const lowerQueriedDir: string = normalizedQueriedDir.toLowerCase();
-    const responses: Element[] = findChildrenByLocalName(doc, "response");
     let selfCount: number = 0;
+    let selfEtag: string = "";
+    let isWeakEtag: boolean = false;
 
-    for (const responseEl of responses) {
-        const parsed: RemoteItem | null =
-            scope !== null
-                ? parseResponseElementWithScope(
+    for (const responseEl of prepared.responses) {
+        const parsed: ParsedSingleStatResult | null =
+            prepared.scope !== null
+                ? parseResponseElementDetailed(
                       responseEl,
-                      scope,
+                      prepared.scope,
                       expectedOrigin
                   )
                 : null;
-        if (parsed === null) {
-            return false;
+        if (parsed === null || parsed.item === null) {
+            return { isEmpty: false, isWeakEtag: false, selfEtag: "" };
         }
+        const item: RemoteItem = parsed.item;
         if (
-            parsed.path === normalizedQueriedDir ||
-            parsed.path.toLowerCase() === lowerQueriedDir
+            item.path === prepared.normalizedQueriedDir ||
+            item.path.toLowerCase() === prepared.lowerQueriedDir
         ) {
-            if (!parsed.isDirectory) {
+            if (!item.isDirectory) {
                 throw new Error(
                     "Invalid WebDAV XML response: queried path is not a directory"
                 );
             }
+            if (selfCount === 0) {
+                selfEtag = item.etag;
+                isWeakEtag = parsed.isWeakEtag;
+            }
             selfCount += 1;
             continue;
         }
-        return false;
+        return { isEmpty: false, isWeakEtag: false, selfEtag: "" };
     }
 
     if (selfCount === 0) {
@@ -286,7 +293,23 @@ export function isRemoteDirectoryEmpty(
             "Invalid WebDAV XML response: no in-scope responses for queried directory"
         );
     }
-    return true;
+    return { isEmpty: true, isWeakEtag, selfEtag };
+}
+
+export function isRemoteDirectoryEmpty(
+    xmlText: string,
+    username: string,
+    remoteBaseDir: string,
+    queriedDirPath: string,
+    expectedOrigin?: string
+): boolean {
+    return inspectRemoteDirectoryEmpty(
+        xmlText,
+        username,
+        remoteBaseDir,
+        queriedDirPath,
+        expectedOrigin
+    ).isEmpty;
 }
 
 export function parseMultiStatus(
@@ -312,25 +335,14 @@ export function parseMultiStatusWithSelf(
     queriedDirPath: string = "",
     options?: MultiStatusParseOptions
 ): MultiStatusResult {
-    const doc: Document = parseXmlDocument(xmlText);
-    const normalizedBase: string = util.normalizeVaultPath(remoteBaseDir);
-    if (normalizedBase === "" && !util.isExplicitRootPath(remoteBaseDir)) {
-        throw new Error("Invalid WebDAV remote base directory path");
-    }
-    const normalizedQueriedDir: string =
-        util.normalizeVaultPath(queriedDirPath);
-    if (
-        normalizedQueriedDir === "" &&
-        !util.isExplicitRootPath(queriedDirPath)
-    ) {
-        throw new Error("Invalid WebDAV queried directory path");
-    }
-    const scope: ParsedWebDavScope | null = util.createWebDavScope(
+    const prepared: PreparedDirectoryMultiStatus = prepareDirectoryMultiStatus(
+        xmlText,
         username,
-        remoteBaseDir
+        remoteBaseDir,
+        queriedDirPath
     );
-    const lowerQueriedDir: string = normalizedQueriedDir.toLowerCase();
-    const responses: Element[] = findChildrenByLocalName(doc, "response");
+    const { lowerQueriedDir, normalizedQueriedDir, responses, scope } =
+        prepared;
     const seenPaths: Set<string> = new Set<string>();
     const trackWarnings: boolean =
         options?.warnings !== undefined || options?.tracker !== undefined;
@@ -485,6 +497,7 @@ function parseResponseElementDetailed(
             etag: props.etag,
             href,
             isDirectory: props.isDirectory,
+            ...(props.isWeakEtag ? { isWeakEtag: true } : {}),
             mtime,
             path: decodedPath,
             size
@@ -595,6 +608,37 @@ function parseXmlDocument(xmlText: string): Document {
     }
 
     return doc;
+}
+
+function prepareDirectoryMultiStatus(
+    xmlText: string,
+    username: string,
+    remoteBaseDir: string,
+    queriedDirPath: string
+): PreparedDirectoryMultiStatus {
+    const doc: Document = parseXmlDocument(xmlText);
+    const normalizedBase: string = util.normalizeVaultPath(remoteBaseDir);
+    if (normalizedBase === "" && !util.isExplicitRootPath(remoteBaseDir)) {
+        throw new Error("Invalid WebDAV remote base directory path");
+    }
+    const normalizedQueriedDir: string =
+        util.normalizeVaultPath(queriedDirPath);
+    if (
+        normalizedQueriedDir === "" &&
+        !util.isExplicitRootPath(queriedDirPath)
+    ) {
+        throw new Error("Invalid WebDAV queried directory path");
+    }
+    const scope: ParsedWebDavScope | null = util.createWebDavScope(
+        username,
+        remoteBaseDir
+    );
+    return {
+        lowerQueriedDir: normalizedQueriedDir.toLowerCase(),
+        normalizedQueriedDir,
+        responses: findChildrenByLocalName(doc, "response"),
+        scope
+    };
 }
 
 function recordInvalidResponseWarning(

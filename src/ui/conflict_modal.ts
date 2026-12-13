@@ -12,7 +12,11 @@ import type {
     ConflictResolutionDecision
 } from "../types";
 import { util } from "../utilities";
-import { AbortableModal, formatTimestamp } from "./ui_utils";
+import {
+    AbortableModal,
+    focusElementIfPossible,
+    formatTimestamp
+} from "./ui_utils";
 
 export const DIFF_PAGE_SIZE: number = 300;
 
@@ -300,6 +304,12 @@ export class ConflictResolutionModal extends AbortableModal<ConflictResolutionDe
             );
             renderedCount = nextCount;
             if (renderedCount >= lines.length) {
+                if (
+                    typeof activeDocument !== "undefined" &&
+                    activeDocument.activeElement === moreBtn
+                ) {
+                    focusElementIfPossible(diffEl);
+                }
                 pagerEl.remove();
                 return;
             }

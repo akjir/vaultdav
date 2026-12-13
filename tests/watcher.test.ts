@@ -876,4 +876,248 @@ describe("VaultWatcher event coalescing, suppression, and debounce", () => {
 
         watcher.dispose();
     });
+
+    it("prevents illegal directory modify, self-renames, and file/dir type corruption during create/modify coalescing", () => {
+        const flushed: QueuedVaultEvent[][] = [];
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 2,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushed.push(events);
+            }
+        });
+        const t0: number = 1_700_000_000_000;
+
+        // 1. file modify + dir create -> dir create (never illegal dir modify)
+        watcher.enqueueEvent("modify", "Notes/SwapDir", false, undefined, t0);
+        watcher.enqueueEvent("create", "Notes/SwapDir", true, undefined, t0 + 10);
+
+        // 2. rename(file A -> X) + create(dir X) -> delete(file A) + create(dir X)
+        watcher.enqueueEvent("rename", "Notes/TypeX", false, "Notes/FileA.md", t0);
+        watcher.enqueueEvent("create", "Notes/TypeX", true, undefined, t0 + 10);
+
+        // 3. rename(dir B -> Y) + create(file Y) -> delete(dir B) + create(file Y)
+        watcher.enqueueEvent("rename", "Notes/TypeY", true, "Notes/DirB", t0);
+        watcher.enqueueEvent("create", "Notes/TypeY", false, undefined, t0 + 10);
+
+        // 4. Case-only rename(note.md -> Note.md) + create(note.md) -> modify(note.md) (never self-rename)
+        watcher.enqueueEvent("rename", "Notes/Note.md", false, "Notes/note.md", t0);
+        watcher.enqueueEvent("create", "Notes/note.md", false, undefined, t0 + 10);
+
+        // 5. Case-only rename(dir -> Dir) + create(dir) -> create(dir) (never self-rename)
+        watcher.enqueueEvent("rename", "Notes/DirCase", true, "Notes/dircase", t0);
+        watcher.enqueueEvent("create", "Notes/dircase", true, undefined, t0 + 10);
+
+        // 6. Directory rename + stray file modify -> preserves directory rename untouched
+        watcher.enqueueEvent("rename", "Notes/DirDest", true, "Notes/DirSrc", t0);
+        watcher.enqueueEvent("modify", "Notes/DirDest", false, undefined, t0 + 10);
+
+        // 7. Case-only rename(mod.md -> Mod.md) + modify(mod.md) -> modify(mod.md) (never self-rename)
+        watcher.enqueueEvent("rename", "Notes/Mod.md", false, "Notes/mod.md", t0);
+        watcher.enqueueEvent("modify", "Notes/mod.md", false, undefined, t0 + 10);
+
+        // 8. delete(Z, file) -> rename(DirZ -> Z, dir) -> create(Z, file) evicts DirZ and coalesces restored delete(Z) + create(Z) -> modify(Z)
+        watcher.enqueueEvent("delete", "Notes/TypeZ", false, undefined, t0);
+        watcher.enqueueEvent("rename", "Notes/TypeZ", true, "Notes/DirZ", t0 + 10);
+        watcher.enqueueEvent("create", "Notes/TypeZ", false, undefined, t0 + 20);
+
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(1);
+        const byLower: Map<string, QueuedVaultEvent> = new Map<
+            string,
+            QueuedVaultEvent
+        >(
+            (flushed[0] ?? []).map((evt: QueuedVaultEvent) => [
+                evt.path.toLowerCase(),
+                evt
+            ])
+        );
+
+        expect(byLower.get("notes/swapdir")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/SwapDir",
+            type: "create"
+        });
+        expect(byLower.get("notes/filea.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/FileA.md",
+            type: "delete"
+        });
+        expect(byLower.get("notes/typex")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/TypeX",
+            type: "create"
+        });
+        expect(byLower.get("notes/dirb")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/DirB",
+            type: "delete"
+        });
+        expect(byLower.get("notes/typey")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/TypeY",
+            type: "create"
+        });
+        expect(byLower.get("notes/note.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/note.md",
+            type: "modify"
+        });
+        expect(byLower.get("notes/note.md")?.oldPath).toBeUndefined();
+        expect(byLower.get("notes/dircase")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/dircase",
+            type: "create"
+        });
+        expect(byLower.get("notes/dircase")?.oldPath).toBeUndefined();
+        expect(byLower.get("notes/dirdest")).toMatchObject({
+            isDirectory: true,
+            oldPath: "Notes/DirSrc",
+            path: "Notes/DirDest",
+            type: "rename"
+        });
+        expect(byLower.get("notes/dirdest")?.hasLocalModification).toBeUndefined();
+        expect(byLower.get("notes/mod.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/mod.md",
+            type: "modify"
+        });
+        expect(byLower.get("notes/mod.md")?.oldPath).toBeUndefined();
+        expect(byLower.get("notes/dirz")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/DirZ",
+            type: "delete"
+        });
+        expect(byLower.get("notes/typez")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/TypeZ",
+            type: "modify"
+        });
+
+        watcher.dispose();
+    });
+
+    it("preserves overwritten targets and case-only renames across setCustomIgnoreMatchers() rebuilds in all Map orders", () => {
+        const flushed: QueuedVaultEvent[][] = [];
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 2,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushed.push(events);
+            }
+        });
+        const t0: number = 1_700_000_000_000;
+
+        // 1. Surviving rename preserves pre-existing overwrittenTargetByKey across setCustomIgnoreMatchers()
+        watcher.enqueueEvent("delete", "Notes/b.md", false, undefined, t0);
+        watcher.enqueueEvent("rename", "Notes/b.md", false, "Notes/a.md", t0 + 10);
+        watcher.setCustomIgnoreMatchers(util.compileIgnorePatterns(["Ignored/**"]));
+        watcher.enqueueEvent("delete", "Notes/b.md", false, undefined, t0 + 20);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(1);
+        expect(
+            flushed[0]
+                ?.map((evt: QueuedVaultEvent) => `${evt.type}:${evt.path}`)
+                .sort()
+        ).toEqual(["delete:Notes/a.md", "delete:Notes/b.md"]);
+
+        // 2. Case-only collision during rebuild in reverse Map order (create BEFORE rename -> Ignored)
+        watcher.setCustomIgnoreMatchers([]);
+        watcher.enqueueEvent("rename", "Ignored/case-1.md", false, "Notes/case.md", t0);
+        watcher.enqueueEvent("create", "Notes/CASE.md", false, undefined, t0 + 10);
+        watcher.enqueueEvent("rename", "Ignored/case-2.md", false, "Ignored/case-1.md", t0 + 20);
+        watcher.setCustomIgnoreMatchers(util.compileIgnorePatterns(["Ignored/**"]));
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(2);
+        expect(flushed[1]).toEqual([
+            expect.objectContaining({
+                hasLocalModification: true,
+                isDirectory: false,
+                oldPath: "Notes/case.md",
+                path: "Notes/CASE.md",
+                type: "rename"
+            })
+        ]);
+
+        // 3. Rebuild rename-to-delete colliding with surviving rename in BOTH Map orders preserves overwritten delete(f)
+        // Order A: rename(f -> Ignored) precedes rename(g -> f)
+        watcher.setCustomIgnoreMatchers([]);
+        watcher.enqueueEvent("rename", "Ignored/f-old.md", false, "Notes/f.md", t0);
+        watcher.enqueueEvent("rename", "Notes/f.md", false, "Notes/g.md", t0 + 10);
+        watcher.setCustomIgnoreMatchers(util.compileIgnorePatterns(["Ignored/**"]));
+        watcher.enqueueEvent("delete", "Notes/f.md", false, undefined, t0 + 20);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(3);
+        expect(
+            flushed[2]
+                ?.map((evt: QueuedVaultEvent) => `${evt.type}:${evt.path}`)
+                .sort()
+        ).toEqual(["delete:Notes/f.md", "delete:Notes/g.md"]);
+
+        // Order B: rename(g -> f) precedes rename(f -> Ignored/f-2.md)
+        watcher.setCustomIgnoreMatchers([]);
+        watcher.enqueueEvent("rename", "Ignored/f-1.md", false, "Notes/f.md", t0);
+        watcher.enqueueEvent("rename", "Notes/f.md", false, "Notes/g.md", t0 + 10);
+        watcher.enqueueEvent("rename", "Ignored/f-2.md", false, "Ignored/f-1.md", t0 + 20);
+        watcher.setCustomIgnoreMatchers(util.compileIgnorePatterns(["Ignored/**"]));
+        watcher.enqueueEvent("delete", "Notes/f.md", false, undefined, t0 + 30);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(4);
+        expect(
+            flushed[3]
+                ?.map((evt: QueuedVaultEvent) => `${evt.type}:${evt.path}`)
+                .sort()
+        ).toEqual(["delete:Notes/f.md", "delete:Notes/g.md"]);
+
+        watcher.dispose();
+    });
+
+    it("unblocks suppressed paths and resets monotonic watermark on backward clock steps", () => {
+        const flushed: QueuedVaultEvent[][] = [];
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 2,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushed.push(events);
+            }
+        });
+
+        const t0: number = 1_700_000_000_000;
+        watcher.suppressLocalMutation("Notes/a.md", t0);
+        for (let i: number = 0; i < 50; i += 1) {
+            watcher.suppressLocalMutation(`Notes/batch-${i}.md`, t0);
+        }
+
+        // Clock steps backward by 1 hour
+        const tBack: number = t0 - 3_600_000;
+        // Direct event at backward time must NOT be frozen for 1 hour
+        watcher.enqueueEvent("modify", "Notes/a.md", false, undefined, tBack);
+        expect(watcher.getPendingCount()).toBe(1);
+
+        // New suppression at backward time purges future-expiry entries and resets watermark
+        watcher.suppressLocalMutation("Notes/fresh.md", tBack);
+        watcher.enqueueEvent("modify", "Notes/fresh.md", false, undefined, tBack + 100);
+        expect(watcher.getPendingCount()).toBe(1);
+
+        // Previously suppressed batch item is no longer stuck
+        watcher.enqueueEvent("modify", "Notes/batch-0.md", false, undefined, tBack + 100);
+        expect(watcher.getPendingCount()).toBe(2);
+
+        // Small backward step (500ms) keeps older still-valid entry while dropping future-expiry entry
+        const t1: number = tBack + 10_000;
+        watcher.suppressLocalMutation("Notes/older.md", t1 - 1000);
+        watcher.suppressLocalMutation("Notes/newer.md", t1);
+        watcher.suppressLocalMutation("Notes/trigger.md", t1 - 500);
+        // older.md expiry = t1 + 1000 <= (t1 - 500) + 2000 = t1 + 1500 -> still suppressed
+        watcher.enqueueEvent("modify", "Notes/older.md", false, undefined, t1 - 500);
+        expect(watcher.getPendingCount()).toBe(2);
+        // newer.md expiry = t1 + 2000 > t1 + 1500 -> purged, event accepted
+        watcher.enqueueEvent("modify", "Notes/newer.md", false, undefined, t1 - 500);
+        expect(watcher.getPendingCount()).toBe(3);
+
+        watcher.dispose();
+    });
 });

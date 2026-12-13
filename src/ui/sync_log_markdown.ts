@@ -1,22 +1,17 @@
 import { redactSensitiveText } from "../log";
-import type {
-    ActiveConflictItem,
-    SyncLogEvent,
-    SyncRunRecord,
-    SyncRunSummary
-} from "../types";
+import { addSafeNonNegativeInt } from "../sync/storage";
+import type { ActiveConflictItem, SyncLogEvent, SyncRunRecord } from "../types";
 import { util } from "../utilities";
 import {
-    addSafeBytes,
     computeRunEventStats,
     formatDuration,
     getConflictResolutionLabel,
     getEventKindLabel,
     getRunStatusMeta,
+    type NormalizedRunSummaryMetrics,
+    normalizeRunSummaryMetrics,
     normalizeVisibleVaultPath,
-    resolveRunTransferBytes,
-    toSafeCount,
-    type TransferByteTotals
+    toSafeCount
 } from "./sync_log_model";
 import { formatTimestamp } from "./ui_utils";
 
@@ -101,35 +96,8 @@ function appendRunMarkdownSection(
     run: SyncRunRecord,
     configDir: string
 ): void {
-    const summary: SyncRunSummary = run.summary;
-    const bytes: TransferByteTotals = resolveRunTransferBytes(run);
+    const metrics: NormalizedRunSummaryMetrics = normalizeRunSummaryMetrics(run);
     const statusLabel: string = getRunStatusMeta(run).label;
-    const uploadedCount: number = toSafeCount(summary.uploaded);
-    const downloadedCount: number = toSafeCount(summary.downloaded);
-    const conflictsResolved: number = toSafeCount(summary.conflictsResolved);
-    const conflictsKeepBoth: number = toSafeCount(summary.conflictsKeepBoth);
-    const conflictsNewestWins: number = toSafeCount(
-        summary.conflictsNewestWins
-    );
-    const conflictsIdentical: number = toSafeCount(summary.conflictsIdentical);
-    const conflictsInteractive: number = toSafeCount(
-        summary.conflictsInteractive
-    );
-    const deletedLocal: number = toSafeCount(summary.deletedLocal);
-    const deletedLocalDirs: number = toSafeCount(summary.deletedLocalDirs);
-    const deletedRemote: number = toSafeCount(summary.deletedRemote);
-    const deletedRemoteDirs: number = toSafeCount(summary.deletedRemoteDirs);
-    const totalDeleted: number = addSafeBytes(
-        addSafeBytes(deletedLocal, deletedLocalDirs),
-        addSafeBytes(deletedRemote, deletedRemoteDirs)
-    );
-    const totalDirsCreated: number = addSafeBytes(
-        summary.dirsCreatedLocal,
-        summary.dirsCreatedRemote
-    );
-    const warningsCount: number = toSafeCount(summary.warnings);
-    const errorsCount: number = toSafeCount(summary.errors);
-    const collapsedCount: number = toSafeCount(run.collapsedCount);
     const safeTrigger: string = sanitizeMarkdownInline(String(run.trigger));
 
     lines.push(
@@ -138,16 +106,16 @@ function appendRunMarkdownSection(
         `- Finished: ${formatTimestamp(run.finishedAt)}`,
         `- Trigger: ${safeTrigger}`,
         `- Duration: ${formatDuration(run.durationMs)}`,
-        `- Uploaded: ${uploadedCount} (${util.formatByteSize(bytes.uploaded)})`,
-        `- Downloaded: ${downloadedCount} (${util.formatByteSize(bytes.downloaded)})`,
-        `- Conflicts: ${conflictsResolved} (keep both: ${conflictsKeepBoth}, newest wins: ${conflictsNewestWins}, interactive: ${conflictsInteractive}, identical: ${conflictsIdentical})`,
-        `- Deleted: ${totalDeleted} (local files: ${deletedLocal}, remote files: ${deletedRemote}, local folders: ${deletedLocalDirs}, remote folders: ${deletedRemoteDirs})`,
-        `- Folders created: ${totalDirsCreated}`,
-        `- Warnings: ${warningsCount}`,
-        `- Errors: ${errorsCount}`
+        `- Uploaded: ${metrics.uploaded} (${util.formatByteSize(metrics.bytes.uploaded)})`,
+        `- Downloaded: ${metrics.downloaded} (${util.formatByteSize(metrics.bytes.downloaded)})`,
+        `- Conflicts: ${metrics.conflictsResolved} (keep both: ${metrics.conflictsKeepBoth}, newest wins: ${metrics.conflictsNewestWins}, interactive: ${metrics.conflictsInteractive}, identical: ${metrics.conflictsIdentical})`,
+        `- Deleted: ${metrics.deletedTotal} (local files: ${metrics.deletedLocal}, remote files: ${metrics.deletedRemote}, local folders: ${metrics.deletedLocalDirs}, remote folders: ${metrics.deletedRemoteDirs})`,
+        `- Folders created: ${metrics.dirsCreatedTotal}`,
+        `- Warnings: ${metrics.warnings}`,
+        `- Errors: ${metrics.errors}`
     );
-    if (collapsedCount > 1) {
-        lines.push(`- Consecutive no-op checks: ${collapsedCount}`);
+    if (metrics.collapsedCount > 1) {
+        lines.push(`- Consecutive no-op checks: ${metrics.collapsedCount}`);
     }
 
     let truncatedEvents: number = 0;
@@ -166,7 +134,7 @@ function appendRunMarkdownSection(
         }
     }
 
-    const totalOmittedEvents: number = addSafeBytes(
+    const totalOmittedEvents: number = addSafeNonNegativeInt(
         toSafeCount(run.omittedEvents),
         truncatedEvents
     );

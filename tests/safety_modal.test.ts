@@ -1,5 +1,6 @@
 import type { App } from "obsidian";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { log } from "../src/log";
 import type { MassDeletionSummary } from "../src/types";
 import {
     confirmMassDeletionModal,
@@ -78,13 +79,23 @@ describe("MassDeletionModal and confirmMassDeletionModal", () => {
             "Synchronization plans to delete 2 files (1 local, 1 on Nextcloud, 13.3% of tracked files). Do you want to proceed?"
         );
 
-        const listEl: Element | null = modal.contentEl.querySelector(
-            "ul.vaultdav-safety-list"
+        const listRegionEl: Element | null = modal.contentEl.querySelector(
+            "div.vaultdav-safety-list"
         );
+        expect(listRegionEl).not.toBeNull();
+        expect(listRegionEl?.getAttribute("role")).toBe("region");
+        expect(listRegionEl?.getAttribute("tabindex")).toBe("0");
+        expect(listRegionEl?.getAttribute("aria-label")).toBe(
+            "Files scheduled for deletion"
+        );
+        const listEl: Element | null = listRegionEl?.querySelector(
+            "ul.vaultdav-safety-list-items"
+        ) ?? null;
         expect(listEl).not.toBeNull();
-        const pathItems: NodeListOf<Element> = modal.contentEl.querySelectorAll(
-            "li.vaultdav-safety-path"
-        );
+        expect(listEl?.getAttribute("role")).toBeNull();
+        const pathItems: NodeListOf<Element> = listEl
+            ? listEl.querySelectorAll("li.vaultdav-safety-path")
+            : modal.contentEl.querySelectorAll("li.vaultdav-safety-path");
         expect(pathItems.length).toBe(2);
         expect(pathItems[0]?.textContent).toBe(
             "notes/<script>alert(1)</script>.md"
@@ -484,5 +495,40 @@ describe("MassDeletionModal and confirmMassDeletionModal", () => {
         );
         controller.abort();
         await expect(promise).resolves.toBe(false);
+    });
+
+    it("detaches AbortSignal listener immediately in settleAndClose even when modal.close() throws or skips onClose()", async () => {
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        const app: App = createMockApp();
+        const controller: AbortController = new AbortController();
+        const removeListenerSpy = vi.spyOn(
+            controller.signal,
+            "removeEventListener"
+        );
+
+        const promise: Promise<boolean> = confirmMassDeletionModal(
+            app,
+            createSummary(),
+            controller.signal
+        );
+        const modalInstance: MockModal | undefined =
+            MockModal.instances[MockModal.instances.length - 1];
+        expect(modalInstance).toBeDefined();
+        const closeSpy = vi
+            .spyOn(modalInstance as MockModal, "close")
+            .mockImplementation((): void => {
+                throw new Error("Simulated close failure");
+            });
+
+        MockSetting.instances[0]?.buttons[0]?.buttonEl.click();
+        await expect(promise).resolves.toBe(false);
+        expect(removeListenerSpy).toHaveBeenCalledTimes(1);
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+
+        controller.abort();
+        expect(closeSpy).toHaveBeenCalledTimes(1);
     });
 });

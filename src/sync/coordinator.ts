@@ -1,5 +1,9 @@
 import type { App, FileManager } from "obsidian";
-import { log, redactSensitiveText } from "../log";
+import { log } from "../log";
+import type {
+    ActiveCredentialsResult,
+    AutoConfigFailureState
+} from "../settings_store";
 import {
     type AutoSyncEligibility,
     type ConflictModalContext,
@@ -24,19 +28,18 @@ import { resolveConflictModal } from "../ui/conflict_modal";
 import { confirmMassDeletionModal } from "../ui/safety_modal";
 import { util } from "../utilities";
 import { WebDavClient } from "../webdav/client";
+import {
+    buildSyncRunRecord,
+    type CompletedSyncOutcome,
+    handleCompletedSyncResult,
+    handleSyncRunError,
+    notifyTestConnectionFailureState,
+    notifyTestConnectionResult,
+    type SyncResultRecordContext
+} from "./coordinator_results";
 import { SyncEngine } from "./engine";
-import { createEmptyRunSummary, SyncHistoryStore } from "./history";
+import { SyncHistoryStore } from "./history";
 import { SyncStateStore } from "./state";
-
-export type ConfigFailureState =
-    | "missing_app_password"
-    | "missing_secret_storage"
-    | "unconfigured";
-
-export interface CoordinatorCredentials {
-    appPassword: string;
-    failureState: ConfigFailureState | null;
-}
 
 export interface SyncCoordinatorHost {
     app: App;
@@ -59,11 +62,13 @@ export interface SyncCoordinatorHost {
     refreshSyncLogViews: (toolbarOnly: boolean) => void;
     reportProgress: (message: string) => void;
     resetSyncLogViewsAfterClear: () => void;
-    resolveActiveCredentials: () => CoordinatorCredentials;
+    resolveActiveCredentials: () => ActiveCredentialsResult;
     setStatusBarError: (message: string) => void;
     setSyncing: (syncing: boolean) => void;
     suppressLocalMutation: (path: string) => void;
 }
+
+type AutoSyncGateDecision = "allow" | "deny" | "needs_async";
 
 interface SyncExecutionOptions {
     allowInteractiveModals: boolean;
@@ -74,38 +79,13 @@ interface SyncExecutionOptions {
     trigger: SyncRunTrigger;
 }
 
-function createFallbackSummary(result: SyncResult): SyncRunSummary {
-    if (result.summary !== undefined) {
-        return { ...result.summary };
-    }
-    const summary: SyncRunSummary = createEmptyRunSummary();
-    summary.conflictsResolved = result.conflictsResolved;
-    summary.deletedLocal = result.deletedLocal;
-    summary.deletedRemote = result.deletedRemote;
-    summary.downloaded = result.downloaded;
-    summary.errors = result.errors.length;
-    summary.uploaded = result.uploaded;
-    return summary;
-}
-
-function hasVisibleSyncChanges(result: SyncResult): boolean {
-    return (
-        (Number.isFinite(result.uploaded) && result.uploaded > 0) ||
-        (Number.isFinite(result.downloaded) && result.downloaded > 0) ||
-        (Number.isFinite(result.conflictsResolved) &&
-            result.conflictsResolved > 0) ||
-        (Number.isFinite(result.deletedLocal) && result.deletedLocal > 0) ||
-        (Number.isFinite(result.deletedRemote) && result.deletedRemote > 0)
-    );
-}
-
 export class SyncCoordinator {
     private readonly activeConnectionProbes: Set<AbortController> =
         new Set<AbortController>();
     private activeSyncAbortController: AbortController | null = null;
     private historyStore: SyncHistoryStore | null = null;
     private readonly host: SyncCoordinatorHost;
-    private lastAutoConfigFailureState: ConfigFailureState | null = null;
+    private lastAutoConfigFailureState: AutoConfigFailureState | null = null;
     private runIdSequence: number = 0;
     private stateStore: SyncStateStore | null = null;
 
@@ -144,7 +124,31 @@ export class SyncCoordinator {
         }
     }
 
+    private checkAutoSyncGateSync(
+        settings: VaultDavSettings,
+        skipLogPrefix: string
+    ): AutoSyncGateDecision {
+        if (this.host.isAutoSyncPaused()) {
+            log.debug(`${skipLogPrefix}: automatic sync is paused.`);
+            return "deny";
+        }
+        const syncEligibility: AutoSyncEligibility | null =
+            util.checkAutoSyncEligibilitySync(settings);
+        if (syncEligibility === null) {
+            return "needs_async";
+        }
+        if (!syncEligibility.allowed) {
+            this.host.noteOfflineEligibilitySkip(syncEligibility.reason);
+            log.debug(`${skipLogPrefix}: ${syncEligibility.reason}`);
+            return "deny";
+        }
+        return "allow";
+    }
+
     public async clearSyncHistory(): Promise<void> {
+        if (this.host.isUnloaded()) {
+            return;
+        }
         const clearVersion: number = this.host.getLifecycleVersion();
         const store: SyncHistoryStore = this.getHistoryStore();
         await store.clear();
@@ -155,6 +159,34 @@ export class SyncCoordinator {
             this.host.reportProgress("");
         }
         this.host.resetSyncLogViewsAfterClear();
+    }
+
+    private createResultRecordContext(): SyncResultRecordContext {
+        return {
+            createRunRecord: (
+                trigger: SyncRunTrigger,
+                status: SyncRunStatus,
+                startedAt: number,
+                finishedAt: number,
+                summary: SyncRunSummary,
+                events: SyncLogEvent[]
+            ): SyncRunRecord =>
+                buildSyncRunRecord(
+                    this.createRunId(finishedAt),
+                    trigger,
+                    status,
+                    startedAt,
+                    finishedAt,
+                    summary,
+                    events
+                ),
+            isStale: (version: number): boolean => this.isStale(version),
+            recordRunSafely: (run: SyncRunRecord): Promise<void> =>
+                this.recordSyncRunSafely(run),
+            setStatusBarError: (message: string): void => {
+                this.host.setStatusBarError(message);
+            }
+        };
     }
 
     private createRunId(timestamp: number): string {
@@ -172,14 +204,10 @@ export class SyncCoordinator {
     ): SyncEngine {
         const resolvedSettings: VaultDavSettings =
             this.host.getResolvedSettings();
-        const clientConfig: WebDavClientConfig =
-            this.host.getResolvedClientConfig(resolvedSettings, appPassword);
-        const configDir: string = this.host.app.vault.configDir;
         const store: SyncStateStore = this.getStateStore();
-        const client: WebDavClient = new WebDavClient(
-            clientConfig,
-            undefined,
-            configDir
+        const client: WebDavClient = this.createWebDavClient(
+            resolvedSettings,
+            appPassword
         );
         const confirmMassDeletion: MassDeletionConfirmHandler | null =
             allowInteractiveModals
@@ -212,27 +240,17 @@ export class SyncCoordinator {
         );
     }
 
-    private createSyncRunRecord(
-        trigger: SyncRunTrigger,
-        status: SyncRunStatus,
-        startedAt: number,
-        finishedAt: number,
-        summary: SyncRunSummary,
-        events: SyncLogEvent[]
-    ): SyncRunRecord {
-        return {
-            collapsedCount: 1,
-            detailsPruned: false,
-            durationMs: Math.max(0, finishedAt - startedAt),
-            events,
-            finishedAt,
-            id: this.createRunId(finishedAt),
-            omittedEvents: 0,
-            startedAt,
-            status,
-            summary,
-            trigger
-        };
+    private createWebDavClient(
+        resolvedSettings: VaultDavSettings,
+        appPassword: string
+    ): WebDavClient {
+        const clientConfig: WebDavClientConfig =
+            this.host.getResolvedClientConfig(resolvedSettings, appPassword);
+        return new WebDavClient(
+            clientConfig,
+            undefined,
+            this.host.app.vault.configDir
+        );
     }
 
     private async executeSyncRun(
@@ -255,6 +273,8 @@ export class SyncCoordinator {
             this.host.reportProgress("Scanning vault...");
         }
         this.host.refreshSyncLogViews(true);
+        const resultContext: SyncResultRecordContext =
+            this.createResultRecordContext();
         try {
             const engine: SyncEngine = this.createSyncEngine(
                 appPassword,
@@ -267,23 +287,23 @@ export class SyncCoordinator {
             if (this.isStale(syncVersion)) {
                 return null;
             }
-            const completed: {
-                hasError: boolean;
-                result: SyncResult | null;
-            } = await this.handleCompletedSyncResult(
-                result,
-                trigger,
-                isTargeted,
-                startedAt,
-                syncVersion
-            );
+            const completed: CompletedSyncOutcome =
+                await handleCompletedSyncResult(
+                    resultContext,
+                    result,
+                    trigger,
+                    isTargeted,
+                    startedAt,
+                    syncVersion
+                );
             hasErrorStatus = completed.hasError;
             return completed.result;
         } catch (err: unknown) {
             if (this.isStale(syncVersion)) {
                 return null;
             }
-            hasErrorStatus = await this.handleSyncRunError(
+            hasErrorStatus = await handleSyncRunError(
+                resultContext,
                 err,
                 trigger,
                 isTargeted,
@@ -295,19 +315,29 @@ export class SyncCoordinator {
             if (this.activeSyncAbortController === controller) {
                 this.activeSyncAbortController = null;
             }
-            if (this.host.getLifecycleVersion() === syncVersion) {
-                if (!hasErrorStatus && !this.host.isUnloaded()) {
-                    this.host.reportProgress("");
-                }
-                this.host.setSyncing(false);
-                if (!this.host.isUnloaded()) {
-                    if (!isTargeted) {
-                        this.host.noteFullSyncFinished(Date.now());
-                    }
-                    this.host.refreshSyncLogViews(false);
-                }
-            }
+            this.finalizeSyncRun(syncVersion, hasErrorStatus, isTargeted);
         }
+    }
+
+    private finalizeSyncRun(
+        syncVersion: number,
+        hasErrorStatus: boolean,
+        isTargeted: boolean
+    ): void {
+        if (this.host.getLifecycleVersion() !== syncVersion) {
+            return;
+        }
+        if (!hasErrorStatus && !this.host.isUnloaded()) {
+            this.host.reportProgress("");
+        }
+        this.host.setSyncing(false);
+        if (this.host.isUnloaded()) {
+            return;
+        }
+        if (!isTargeted) {
+            this.host.noteFullSyncFinished(Date.now());
+        }
+        this.host.refreshSyncLogViews(false);
     }
 
     private getHistoryStore(): SyncHistoryStore {
@@ -338,165 +368,6 @@ export class SyncCoordinator {
         return this.historyStore !== null ? this.historyStore.getRuns() : [];
     }
 
-    private async handleCompletedSyncResult(
-        result: SyncResult,
-        trigger: SyncRunTrigger,
-        isTargeted: boolean,
-        startedAt: number,
-        syncVersion: number
-    ): Promise<{ hasError: boolean; result: SyncResult | null }> {
-        const finishedAt: number = Date.now();
-        const runSummary: SyncRunSummary = createFallbackSummary(result);
-        const events: SyncLogEvent[] = Array.isArray(result.events)
-            ? result.events
-            : [];
-
-        if (result.cancelled === true) {
-            const cancelledRecord: SyncRunRecord = this.createSyncRunRecord(
-                trigger,
-                "cancelled",
-                startedAt,
-                finishedAt,
-                runSummary,
-                events
-            );
-            await this.recordSyncRunSafely(cancelledRecord);
-            if (this.isStale(syncVersion)) {
-                return { hasError: false, result: null };
-            }
-            if (result.errors.length > 0) {
-                log.notify(
-                    `Sync cancelled with ${result.errors.length} error(s) (up: ${result.uploaded}, down: ${result.downloaded}).`
-                );
-            } else if (!isTargeted) {
-                if (hasVisibleSyncChanges(result)) {
-                    log.notify(
-                        `Sync cancelled (up: ${result.uploaded}, down: ${result.downloaded}, conflicts: ${result.conflictsResolved}, del: ${result.deletedLocal + result.deletedRemote}).`
-                    );
-                } else {
-                    log.notify("Sync cancelled.");
-                }
-            }
-            return { hasError: false, result };
-        }
-
-        if (result.aborted === true) {
-            const abortedRecord: SyncRunRecord = this.createSyncRunRecord(
-                trigger,
-                result.errors.length > 0 ? "failed" : "cancelled",
-                startedAt,
-                finishedAt,
-                runSummary,
-                events
-            );
-            await this.recordSyncRunSafely(abortedRecord);
-            if (this.isStale(syncVersion)) {
-                return { hasError: false, result: null };
-            }
-            if (isTargeted || result.errors.length > 0) {
-                this.host.setStatusBarError("VaultDAV: mass deletion blocked");
-                log.notify(
-                    "Mass deletion blocked by safety guard; run a manual sync to review and confirm."
-                );
-                return { hasError: true, result };
-            }
-            log.notify(
-                "Synchronization aborted by mass deletion safety guard."
-            );
-            return { hasError: false, result };
-        }
-
-        const runRecord: SyncRunRecord = this.createSyncRunRecord(
-            trigger,
-            result.errors.length > 0 ? "partial" : "success",
-            startedAt,
-            finishedAt,
-            runSummary,
-            events
-        );
-        await this.recordSyncRunSafely(runRecord);
-        if (this.isStale(syncVersion)) {
-            return { hasError: false, result: null };
-        }
-
-        if (result.errors.length > 0) {
-            const errorStatusText: string =
-                result.errors.length === 1
-                    ? "VaultDAV: 1 sync error"
-                    : `VaultDAV: ${result.errors.length} sync errors`;
-            this.host.setStatusBarError(errorStatusText);
-            log.notify(
-                `Sync completed with ${result.errors.length} error(s). Uploaded ${result.uploaded}, downloaded ${result.downloaded}.`
-            );
-            return { hasError: true, result };
-        }
-
-        if (!isTargeted && (trigger === "manual" || hasVisibleSyncChanges(result))) {
-            log.notify(
-                `Sync complete (up: ${result.uploaded}, down: ${result.downloaded}, conflicts: ${result.conflictsResolved}, del: ${result.deletedLocal + result.deletedRemote}).`
-            );
-        }
-        return { hasError: false, result };
-    }
-
-    private async handleSyncRunError(
-        err: unknown,
-        trigger: SyncRunTrigger,
-        isTargeted: boolean,
-        startedAt: number,
-        syncVersion: number
-    ): Promise<boolean> {
-        const finishedAt: number = Date.now();
-        if (isSyncCancelledError(err)) {
-            const cancelledRun: SyncRunRecord = this.createSyncRunRecord(
-                trigger,
-                "cancelled",
-                startedAt,
-                finishedAt,
-                createEmptyRunSummary(),
-                []
-            );
-            await this.recordSyncRunSafely(cancelledRun);
-            if (this.isStale(syncVersion)) {
-                return false;
-            }
-            if (!isTargeted) {
-                log.notify("Sync cancelled.");
-            }
-            return false;
-        }
-
-        const msg: string = err instanceof Error ? err.message : String(err);
-        const failedSummary: SyncRunSummary = createEmptyRunSummary();
-        failedSummary.errors = 1;
-        const failedRun: SyncRunRecord = this.createSyncRunRecord(
-            trigger,
-            "failed",
-            startedAt,
-            finishedAt,
-            failedSummary,
-            [
-                {
-                    kind: "error",
-                    message: redactSensitiveText(msg)
-                }
-            ]
-        );
-        await this.recordSyncRunSafely(failedRun);
-        if (this.isStale(syncVersion)) {
-            return false;
-        }
-        this.host.setStatusBarError("VaultDAV: sync failed");
-        log.error(
-            isTargeted
-                ? "Real-time synchronization failed:"
-                : "Synchronization failed:",
-            err
-        );
-        log.notify(`Sync failed: ${msg}`);
-        return true;
-    }
-
     public initializeStores(): void {
         const configDir: string = this.host.app.vault.configDir;
         this.stateStore = new SyncStateStore(
@@ -515,6 +386,22 @@ export class SyncCoordinator {
         return (
             this.activeSyncAbortController !== null &&
             this.activeSyncAbortController.signal.aborted
+        );
+    }
+
+    private isPostEligibilitySyncAllowed(
+        allowed: boolean,
+        syncVersion: number,
+        requireRealtimeEnabled: boolean
+    ): boolean {
+        return (
+            allowed &&
+            !this.isStale(syncVersion) &&
+            !this.host.isSyncing() &&
+            !this.host.isResolvingConflict() &&
+            !this.host.isAutoSyncPaused() &&
+            (!requireRealtimeEnabled ||
+                this.host.getSettings().enableRealtimeSync)
         );
     }
 
@@ -540,7 +427,7 @@ export class SyncCoordinator {
 
     private notifyConfigFailure(
         trigger: SyncRunTrigger,
-        failureState: ConfigFailureState
+        failureState: AutoConfigFailureState
     ): void {
         switch (failureState) {
             case "missing_secret_storage":
@@ -592,7 +479,7 @@ export class SyncCoordinator {
     private async recordSyncRunSafely(run: SyncRunRecord): Promise<void> {
         try {
             const store: SyncHistoryStore = this.getHistoryStore();
-            await store.recordRun(
+            await store.recordRunWithoutSnapshot(
                 run,
                 this.host.getSettings().syncLogRetentionDays,
                 run.finishedAt
@@ -608,7 +495,7 @@ export class SyncCoordinator {
 
     private shouldNotifyConfigFailure(
         trigger: SyncRunTrigger,
-        state: ConfigFailureState,
+        state: AutoConfigFailureState,
         debugMessage: string
     ): boolean {
         if (trigger === "manual") {
@@ -627,20 +514,10 @@ export class SyncCoordinator {
             return false;
         }
         const testVersion: number = this.host.getLifecycleVersion();
-        const creds: CoordinatorCredentials =
+        const creds: ActiveCredentialsResult =
             this.host.resolveActiveCredentials();
-        if (creds.failureState === "missing_secret_storage") {
-            log.notify(
-                "Obsidian 1.13.2 or newer is required for secure password storage."
-            );
-            return false;
-        }
-        if (creds.failureState === "unconfigured") {
-            log.notify("Configure server URL, username, and app password first.");
-            return false;
-        }
-        if (creds.failureState === "missing_app_password") {
-            log.notify("App password secret was not found in secret storage.");
+        if (creds.failureState !== null) {
+            notifyTestConnectionFailureState(creds.failureState);
             return false;
         }
 
@@ -658,17 +535,9 @@ export class SyncCoordinator {
         }
 
         try {
-            const resolvedSettings: VaultDavSettings =
-                this.host.getResolvedSettings();
-            const clientConfig: WebDavClientConfig =
-                this.host.getResolvedClientConfig(
-                    resolvedSettings,
-                    creds.appPassword
-                );
-            const client: WebDavClient = new WebDavClient(
-                clientConfig,
-                undefined,
-                this.host.app.vault.configDir
+            const client: WebDavClient = this.createWebDavClient(
+                this.host.getResolvedSettings(),
+                creds.appPassword
             );
             const result: ConnectionCheckResult = await client.probeConnection(
                 controller.signal
@@ -676,25 +545,7 @@ export class SyncCoordinator {
             if (this.isStale(testVersion) || controller.signal.aborted) {
                 return false;
             }
-            if (result.ok && result.baseDirExists) {
-                log.notify("Connection to Nextcloud WebDAV succeeded.");
-                return true;
-            }
-            if (result.ok) {
-                log.notify(
-                    "Connection succeeded; remote base directory will be created on first sync."
-                );
-                return true;
-            }
-            const reason: string = (result.reason ?? "").trim();
-            if (reason !== "") {
-                log.notify(`Connection failed: ${reason}`);
-            } else {
-                log.notify(
-                    "Connection failed: remote folder could not be verified."
-                );
-            }
-            return false;
+            return notifyTestConnectionResult(result);
         } catch (err: unknown) {
             if (
                 this.isStale(testVersion) ||
@@ -743,34 +594,30 @@ export class SyncCoordinator {
             return null;
         }
         if (trigger === "auto") {
-            if (this.host.isAutoSyncPaused()) {
-                log.debug("Skipping auto-sync: automatic sync is paused.");
+            const gate: AutoSyncGateDecision = this.checkAutoSyncGateSync(
+                this.host.getSettings(),
+                "Skipping auto-sync"
+            );
+            if (gate === "deny") {
                 return null;
             }
-            const syncEligibility: AutoSyncEligibility | null =
-                util.checkAutoSyncEligibilitySync(this.host.getSettings());
-            if (syncEligibility !== null && !syncEligibility.allowed) {
-                this.host.noteOfflineEligibilitySkip(syncEligibility.reason);
-                log.debug(`Skipping auto-sync: ${syncEligibility.reason}`);
-                return null;
-            }
-            if (syncEligibility === null) {
+            if (gate === "needs_async") {
                 const allowed: boolean =
                     await this.host.awaitAutoSyncEligibility(
                         "Skipping auto-sync"
                     );
                 if (
-                    !allowed ||
-                    this.isStale(syncVersion) ||
-                    this.host.isSyncing() ||
-                    this.host.isResolvingConflict() ||
-                    this.host.isAutoSyncPaused()
+                    !this.isPostEligibilitySyncAllowed(
+                        allowed,
+                        syncVersion,
+                        false
+                    )
                 ) {
                     return null;
                 }
             }
         }
-        const creds: CoordinatorCredentials =
+        const creds: ActiveCredentialsResult =
             this.host.resolveActiveCredentials();
         if (creds.failureState !== null) {
             this.notifyConfigFailure(trigger, creds.failureState);
@@ -805,33 +652,24 @@ export class SyncCoordinator {
             return null;
         }
         const syncVersion: number = this.host.getLifecycleVersion();
-        if (this.host.isAutoSyncPaused()) {
-            log.debug("Skipping real-time sync: automatic sync is paused.");
+        const gate: AutoSyncGateDecision = this.checkAutoSyncGateSync(
+            settings,
+            "Skipping real-time sync"
+        );
+        if (gate === "deny") {
             return null;
         }
-        const syncEligibility: AutoSyncEligibility | null =
-            util.checkAutoSyncEligibilitySync(settings);
-        if (syncEligibility !== null && !syncEligibility.allowed) {
-            this.host.noteOfflineEligibilitySkip(syncEligibility.reason);
-            log.debug(`Skipping real-time sync: ${syncEligibility.reason}`);
-            return null;
-        }
-        if (syncEligibility === null) {
+        if (gate === "needs_async") {
             const allowed: boolean = await this.host.awaitAutoSyncEligibility(
                 "Skipping real-time sync"
             );
             if (
-                !allowed ||
-                this.isStale(syncVersion) ||
-                this.host.isSyncing() ||
-                this.host.isResolvingConflict() ||
-                this.host.isAutoSyncPaused() ||
-                !this.host.getSettings().enableRealtimeSync
+                !this.isPostEligibilitySyncAllowed(allowed, syncVersion, true)
             ) {
                 return null;
             }
         }
-        const creds: CoordinatorCredentials =
+        const creds: ActiveCredentialsResult =
             this.host.resolveActiveCredentials();
         if (creds.failureState !== null) {
             if (creds.failureState === "missing_app_password") {

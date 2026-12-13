@@ -1,6 +1,6 @@
 ---
 name: implement
-description: Runs the 3-phase isolated proposal pipeline (verify/approve, TDD implement, independent review/reconcile) with per-phase commits. Triggered by /implement <proposal> [push].
+description: Runs the 3-phase isolated proposal pipeline (verify, implement, review) with per-phase commits (`/implement <proposal> [push]`).
 ---
 
 # Three-Phase Proposal Implementation Pipeline (`/implement`)

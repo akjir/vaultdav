@@ -12,6 +12,7 @@ interface Logger {
 const BASIC_AUTH_REDACT_REGEX: RegExp = /Basic\s+[A-Za-z0-9+/=]+/gi;
 const BEARER_AUTH_REDACT_REGEX: RegExp = /Bearer\s+[A-Za-z0-9._~+/=-]+/gi;
 const DEFAULT_NOTICE_DURATION_MS: number = 4000;
+const ENCODED_REDACTED_REGEX: RegExp = /%5BREDACTED%5D/g;
 const LOG_PREFIX: string = "[VaultDAV]";
 const MAX_LOG_SANITIZE_DEPTH: number = 6;
 const NOTICE_PREFIX: string = "VaultDAV:";
@@ -28,6 +29,16 @@ const SENSITIVE_LOG_KEYS_LOWER: ReadonlySet<string> = new Set<string>([
 ]);
 const WHITESPACE_CHAR_REGEX: RegExp = /\s/;
 
+function buildSanitizedQueryString(params: URLSearchParams): string {
+    const queryParts: string[] = [];
+    params.forEach((val: string, key: string): void => {
+        queryParts.push(
+            `${formatSanitizedQueryComponent(key)}=${formatSanitizedQueryComponent(val)}`
+        );
+    });
+    return queryParts.length > 0 ? `?${queryParts.join("&")}` : "";
+}
+
 function defineSafeOwnProperty(
     target: object,
     key: string,
@@ -39,6 +50,13 @@ function defineSafeOwnProperty(
         value,
         writable: true
     });
+}
+
+function formatSanitizedQueryComponent(raw: string): string {
+    return encodeURIComponent(raw).replace(
+        ENCODED_REDACTED_REGEX,
+        "[REDACTED]"
+    );
 }
 
 export function formatTransferProgress(
@@ -239,23 +257,13 @@ function sanitizeErrorValue(
     }
 
     const rawEntries: Array<[string, unknown]> | null = safeObjectEntries(arg);
-    let ownPropsChanged: boolean = rawEntries === null;
-    const sanitizedEntries: Array<[string, unknown]> = [];
-    if (rawEntries !== null) {
-        for (const [key, val] of rawEntries) {
-            if (SENSITIVE_LOG_KEYS_LOWER.has(key.toLowerCase())) {
-                ownPropsChanged = true;
-                sanitizedEntries.push([key, "[REDACTED]"]);
-            } else {
-                const sanitizedVal: { changed: boolean; value: unknown } =
-                    sanitizeLogValue(val, seen, depth + 1);
-                if (sanitizedVal.changed) {
-                    ownPropsChanged = true;
-                }
-                sanitizedEntries.push([key, sanitizedVal.value]);
-            }
-        }
-    }
+    const sanitizedOwnProps: {
+        changed: boolean;
+        entries: Array<[string, unknown]>;
+    } =
+        rawEntries !== null
+            ? sanitizeObjectEntries(rawEntries, seen, depth)
+            : { changed: true, entries: [] };
 
     const changed: boolean =
         redactedName !== arg.name ||
@@ -263,7 +271,7 @@ function sanitizeErrorValue(
         redactedStack !== arg.stack ||
         sanitizedCause.changed ||
         aggregateChanged ||
-        ownPropsChanged;
+        sanitizedOwnProps.changed;
     if (!changed) {
         return { changed: false, value: arg };
     }
@@ -277,7 +285,7 @@ function sanitizeErrorValue(
     if (hasCause) {
         sanitizedError.cause = sanitizedCause.value;
     }
-    for (const [key, val] of sanitizedEntries) {
+    for (const [key, val] of sanitizedOwnProps.entries) {
         defineSafeOwnProperty(sanitizedError, key, val);
     }
     return { changed: true, value: sanitizedError };
@@ -310,30 +318,13 @@ function sanitizeLogValue(
         return { changed: true, value: "[Binary]" };
     }
     if (arg instanceof URL) {
-        const redactedHref: string = redactSensitiveText(arg.href);
-        return redactedHref !== arg.href
-            ? { changed: true, value: redactedHref }
-            : { changed: false, value: arg };
+        return sanitizeUrlValue(arg);
     }
     if (
         typeof URLSearchParams !== "undefined" &&
         arg instanceof URLSearchParams
     ) {
-        let changed: boolean = false;
-        const sanitizedParams: URLSearchParams = new URLSearchParams();
-        arg.forEach((val: string, key: string): void => {
-            if (SENSITIVE_LOG_KEYS_LOWER.has(key.toLowerCase())) {
-                changed = true;
-                sanitizedParams.append(key, "[REDACTED]");
-            } else {
-                const redactedVal: string = redactSensitiveText(val);
-                if (redactedVal !== val) {
-                    changed = true;
-                }
-                sanitizedParams.append(key, redactedVal);
-            }
-        });
-        return { changed, value: changed ? sanitizedParams : arg };
+        return sanitizeSearchParams(arg);
     }
     if (seen.has(arg)) {
         return { changed: true, value: "[Circular]" };
@@ -430,25 +421,93 @@ function sanitizeLogValue(
         if (rawEntries === null) {
             return { changed: true, value: "[Unreadable]" };
         }
-        let changed: boolean = false;
-        const sanitizedRecord: Record<string, unknown> = {};
-        for (const [key, val] of rawEntries) {
-            if (SENSITIVE_LOG_KEYS_LOWER.has(key.toLowerCase())) {
-                changed = true;
-                defineSafeOwnProperty(sanitizedRecord, key, "[REDACTED]");
-            } else {
-                const entry: { changed: boolean; value: unknown } =
-                    sanitizeLogValue(val, seen, depth + 1);
-                if (entry.changed) {
-                    changed = true;
-                }
-                defineSafeOwnProperty(sanitizedRecord, key, entry.value);
-            }
+        const sanitizedOwnProps: {
+            changed: boolean;
+            entries: Array<[string, unknown]>;
+        } = sanitizeObjectEntries(rawEntries, seen, depth);
+        if (!sanitizedOwnProps.changed) {
+            return { changed: false, value: arg };
         }
-        return { changed, value: changed ? sanitizedRecord : arg };
+        const sanitizedRecord: Record<string, unknown> = {};
+        for (const [key, val] of sanitizedOwnProps.entries) {
+            defineSafeOwnProperty(sanitizedRecord, key, val);
+        }
+        return { changed: true, value: sanitizedRecord };
     } finally {
         seen.delete(arg);
     }
+}
+
+function sanitizeObjectEntries(
+    rawEntries: ReadonlyArray<readonly [string, unknown]>,
+    seen: WeakSet<object>,
+    depth: number
+): { changed: boolean; entries: Array<[string, unknown]> } {
+    let changed: boolean = false;
+    const entries: Array<[string, unknown]> = [];
+    for (const [key, val] of rawEntries) {
+        const redactedKey: string = redactSensitiveText(key);
+        if (redactedKey !== key) {
+            changed = true;
+        }
+        if (SENSITIVE_LOG_KEYS_LOWER.has(key.toLowerCase())) {
+            changed = true;
+            entries.push([redactedKey, "[REDACTED]"]);
+        } else {
+            const entry: { changed: boolean; value: unknown } =
+                sanitizeLogValue(val, seen, depth + 1);
+            if (entry.changed) {
+                changed = true;
+            }
+            entries.push([redactedKey, entry.value]);
+        }
+    }
+    return { changed, entries };
+}
+
+function sanitizeSearchParams(params: URLSearchParams): {
+    changed: boolean;
+    value: URLSearchParams;
+} {
+    let changed: boolean = false;
+    const sanitizedParams: URLSearchParams = new URLSearchParams();
+    params.forEach((val: string, key: string): void => {
+        const redactedKey: string = redactSensitiveText(key);
+        if (redactedKey !== key) {
+            changed = true;
+        }
+        if (SENSITIVE_LOG_KEYS_LOWER.has(key.toLowerCase())) {
+            changed = true;
+            sanitizedParams.append(redactedKey, "[REDACTED]");
+        } else {
+            const redactedVal: string = redactSensitiveText(val);
+            if (redactedVal !== val) {
+                changed = true;
+            }
+            sanitizedParams.append(redactedKey, redactedVal);
+        }
+    });
+    return { changed, value: changed ? sanitizedParams : params };
+}
+
+function sanitizeUrlValue(arg: URL): { changed: boolean; value: unknown } {
+    let hrefToRedact: string = arg.href;
+    let queryChanged: boolean = false;
+    if (arg.search !== "") {
+        const sanitizedParams: { changed: boolean; value: URLSearchParams } =
+            sanitizeSearchParams(arg.searchParams);
+        if (sanitizedParams.changed) {
+            queryChanged = true;
+            const cloned: URL = new URL(arg.href);
+            cloned.search = buildSanitizedQueryString(sanitizedParams.value);
+            hrefToRedact = cloned.href;
+        }
+    }
+    const redactedHref: string = redactSensitiveText(hrefToRedact);
+    if (queryChanged || redactedHref !== arg.href) {
+        return { changed: true, value: redactedHref };
+    }
+    return { changed: false, value: arg };
 }
 
 export const log: Logger = {

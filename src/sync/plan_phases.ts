@@ -10,25 +10,29 @@ import {
     type SyncAction,
     type SyncLogEvent,
     type SyncResult,
+    type SyncStateRecord,
     type VaultDavSettings
 } from "../types";
 import { util } from "../utilities";
 import type { WebDavClient } from "../webdav/client";
 import {
     addProtectedAncestors,
-    addSafeNonNegativeInt,
     addTaintedDirectoryChain,
     appendOversizedSummaryWarning,
+    deleteRemoteFileItem,
     isOversizedFileSkipError,
     isSignalAborted,
     recordConflictOutcome,
     recordOversizedFileWarning,
+    resolveLocalFsPath,
     resolveLocalWritePath,
     resolveRemotePathCasing,
     STATE_CHECKPOINT_INTERVAL,
+    type SyncTransferExecutors,
     TRANSFER_CONCURRENCY
 } from "./engine_helpers";
 import type { SyncStateStore } from "./state";
+import { addSafeNonNegativeInt } from "./storage";
 
 export interface PlanExecutionIndexes {
     existingPaths: Set<string>;
@@ -41,7 +45,7 @@ export interface PlanExecutionIndexes {
     remoteMap: Map<string, RemoteItem>;
 }
 
-export interface PlanExecutorRuntime {
+export interface PlanExecutorRuntime extends SyncTransferExecutors {
     readonly client: WebDavClient;
     readonly configDir: string;
     readonly configDirLower: string;
@@ -59,44 +63,6 @@ export interface PlanExecutorRuntime {
         signal?: AbortSignal,
         customMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ) => Promise<void>;
-    readonly executeConflict: (
-        action: SyncAction,
-        localMap: ReadonlyMap<string, LocalItem>,
-        remoteMap: ReadonlyMap<string, RemoteItem>,
-        existingPaths: Set<string>,
-        now: number,
-        fileIndex?: number,
-        totalFiles?: number,
-        remoteDirCasingByLower?: ReadonlyMap<string, string>,
-        localDirFsPathByLower?: ReadonlyMap<string, string>,
-        existingLowerPaths?: Set<string>,
-        signal?: AbortSignal,
-        customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
-        reservedConflictPaths?: Set<string>,
-        onWarning?: (warning: SyncLogEvent) => void
-    ) => Promise<ConflictOutcome | null>;
-    readonly executeDownload: (
-        path: string,
-        remoteMap: ReadonlyMap<string, RemoteItem>,
-        now: number,
-        fileIndex?: number,
-        totalFiles?: number,
-        localMap?: ReadonlyMap<string, LocalItem>,
-        localDirFsPathByLower?: ReadonlyMap<string, string>,
-        signal?: AbortSignal,
-        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
-    ) => Promise<number>;
-    readonly executeUpload: (
-        path: string,
-        localMap: ReadonlyMap<string, LocalItem>,
-        now: number,
-        fileIndex?: number,
-        totalFiles?: number,
-        remoteMap?: ReadonlyMap<string, RemoteItem>,
-        remoteDirCasingByLower?: ReadonlyMap<string, string>,
-        signal?: AbortSignal,
-        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
-    ) => Promise<number>;
     readonly settings: VaultDavSettings;
     readonly stateStore: SyncStateStore;
 }
@@ -282,7 +248,10 @@ export async function executeDirDeletionPhase(
                         await runtime.deleteLocalItem(
                             normalizedDir,
                             true,
-                            indexes.localMap.get(normalizedDir)?.fsPath,
+                            resolveLocalFsPath(
+                                normalizedDir,
+                                indexes.localMap.get(normalizedDir)
+                            ),
                             signal,
                             customMatchers
                         );
@@ -394,7 +363,10 @@ export async function executeFileDeletionPhase(
                     await runtime.deleteLocalItem(
                         normalizedPath,
                         false,
-                        indexes.localMap.get(normalizedPath)?.fsPath,
+                        resolveLocalFsPath(
+                            normalizedPath,
+                            indexes.localMap.get(normalizedPath)
+                        ),
                         signal,
                         customMatchers
                     );
@@ -411,17 +383,19 @@ export async function executeFileDeletionPhase(
                         indexes.remoteMap,
                         indexes.remoteDirCasingByLower
                     );
-                    const expectedDeleteEtag: string = util.normalizeEtag(
-                        indexes.remoteMap.get(normalizedPath)?.etag ??
-                            runtime.stateStore.getRecord(normalizedPath)?.etag
-                    );
-                    await runtime.client.deleteItem(
+                    const remoteItem: RemoteItem | undefined =
+                        indexes.remoteMap.get(normalizedPath);
+                    const stateRecord: SyncStateRecord | undefined =
+                        runtime.stateStore.getRecord(normalizedPath);
+                    const expectedDeleteEtag: string =
+                        util.normalizeEtag(remoteItem?.etag) ||
+                        util.normalizeEtag(stateRecord?.etag);
+                    await deleteRemoteFileItem(
+                        runtime.client,
                         remoteDeletePath,
-                        false,
                         signal,
-                        expectedDeleteEtag !== ""
-                            ? expectedDeleteEtag
-                            : undefined
+                        expectedDeleteEtag,
+                        remoteItem?.isWeakEtag === true
                     );
                     addTaintedDirectoryChain(
                         taintedDirsLower,

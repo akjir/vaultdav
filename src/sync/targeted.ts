@@ -10,7 +10,6 @@ import {
     type SyncPlan,
     type SyncResult,
     type SyncRunSummary,
-    type SyncStateData,
     type SyncStateRecord
 } from "../types";
 import { util } from "../utilities";
@@ -28,18 +27,18 @@ import {
 } from "./engine_helpers";
 import { createEmptyRunSummary } from "./history";
 import { evaluateMassDeletionRisk } from "./planner";
-import type { SyncStateStore } from "./state";
+import type { SyncStateMetadata, SyncStateStore } from "./state";
 import {
     executeTargetedCaseOnlyDirDelete,
     executeTargetedCreateOrModify,
     executeTargetedDelete,
     recordTargetedError,
+    taintTargetedCancelPaths,
     type TargetedSyncContext,
     type TargetedSyncRuntime
 } from "./targeted_events";
 import {
     filterTargetedEvents,
-    isCoveredByMovedDirectory,
     orderPhase1DirectoryEvents,
     partitionPhase2FileWaves,
     remapMovedPath,
@@ -47,8 +46,8 @@ import {
     type TargetedSyncEvent
 } from "./targeted_order";
 import {
-    executeTargetedFileEvent,
-    executeTargetedRename
+    dispatchRemappedTargetedRename,
+    executeTargetedFileEvent
 } from "./targeted_rename";
 import { enforceMassDeletionGuard } from "./transfers";
 
@@ -130,11 +129,14 @@ export async function runTargetedSync(
         return result;
     }
 
-    let stateData: SyncStateData = { records: {}, version: 1 };
+    let stateMetadata: SyncStateMetadata = { version: 1 };
     try {
         await runtime.client.ensureRemoteBaseDir(signal);
         util.throwIfAborted(signal);
-        stateData = await runtime.stateStore.load();
+        stateMetadata =
+            typeof runtime.stateStore.loadMetadata === "function"
+                ? await runtime.stateStore.loadMetadata()
+                : await runtime.stateStore.load();
         util.throwIfAborted(signal);
     } catch (err: unknown) {
         if (isSyncCancelledError(err) || isSignalAborted(signal)) {
@@ -149,8 +151,8 @@ export async function runTargetedSync(
             ? runtime.client.getRemoteTarget()
             : "";
     const previousTarget: string =
-        typeof stateData.remoteTarget === "string"
-            ? stateData.remoteTarget
+        typeof stateMetadata.remoteTarget === "string"
+            ? stateMetadata.remoteTarget
             : "";
     if (
         handleRemoteTargetDrift(
@@ -253,23 +255,36 @@ export async function runTargetedSync(
         }
     );
 
+    let phase1DirRenameCount: number = 0;
+    for (const dirEvent of phase1DirEvents) {
+        if (dirEvent.type === "rename") {
+            phase1DirRenameCount += 1;
+        }
+    }
+
     const ctx: TargetedSyncContext = {
         allowMassDeletion,
         batchPaths,
+        conflictExistingPaths: null,
+        conflictExistingPathsLower: null,
         customMatchers,
         ensuredRemoteDirPromisesLower: new Map<string, Promise<void>>(),
         fallbackCaseOnlyDeleteDirs: [],
         fallbackDeleteDirs: [],
+        listedConflictParentsLower: new Map<string, Promise<void>>(),
         maxFileSizeBytes,
         movedDirPrefixes: [],
         now,
         oversizedTracker: util.createSkippedPathWarningTracker(),
+        phase1DirRenameCount,
         plannedFileDeletePathsLower,
         protectedDeleteDirsLower: new Set<string>(),
         remoteDirCasingByLower,
         result,
         runtime,
         signal,
+        staleCaseOnlyRemoteDirCasingByLower: new Map<string, string>(),
+        stateChildrenByParentLower: null,
         taintedDirsLower: new Set<string>(),
         totalFiles: Math.max(1, activePhase2FileEvents.length),
         totalTrackedFiles,
@@ -354,22 +369,31 @@ function buildPhase4DirDeleteTasks(
     for (const entry of ctx.fallbackDeleteDirs) {
         const remappedPath: string = remapMovedPath(
             entry.path,
-            ctx.movedDirPrefixes.slice(entry.afterPrefixIndex)
+            ctx.movedDirPrefixes,
+            entry.afterPrefixIndex
         );
         const lower: string = remappedPath.toLowerCase();
         if (!dedupedRegular.has(lower)) {
-            dedupedRegular.set(lower, {
+            const task: Phase4DirDeleteTask = {
                 caseOnly: false,
                 path: remappedPath
-            });
+            };
+            if (remappedPath === entry.path && entry.fsPath !== undefined) {
+                task.fsPath = entry.fsPath;
+            }
+            dedupedRegular.set(lower, task);
         }
     }
     for (const entry of ctx.fallbackCaseOnlyDeleteDirs) {
         const remappedPath: string = remapMovedPath(
             entry.path,
-            ctx.movedDirPrefixes.slice(entry.afterPrefixIndex)
+            ctx.movedDirPrefixes,
+            entry.afterPrefixIndex
         );
-        if (!dedupedCaseOnly.has(remappedPath)) {
+        if (
+            !dedupedRegular.has(remappedPath.toLowerCase()) &&
+            !dedupedCaseOnly.has(remappedPath)
+        ) {
             dedupedCaseOnly.set(remappedPath, {
                 caseOnly: true,
                 path: remappedPath
@@ -511,43 +535,13 @@ async function runTargetedPhase1Dirs(
         let effectiveOldPath: string | undefined = dirEvent.oldPath;
         try {
             if (dirEvent.type === "rename" && dirEvent.oldPath !== undefined) {
-                if (
-                    isCoveredByMovedDirectory(
-                        dirEvent.oldPath,
-                        dirEvent.path,
-                        ctx.movedDirPrefixes
-                    )
-                ) {
-                    if (
-                        ctx.runtime.stateStore.getRecord(dirEvent.path)
-                            ?.isDirectory !== true
-                    ) {
-                        await executeTargetedCreateOrModify(
-                            dirEvent.path,
-                            1,
-                            ctx,
-                            dirEvent.fsPath
-                        );
-                    }
-                    continue;
-                }
-                effectiveOldPath = remapMovedPath(
-                    dirEvent.oldPath,
-                    ctx.movedDirPrefixes
-                );
-                const effectiveOldFsPath: string | undefined =
-                    effectiveOldPath === dirEvent.oldPath
-                        ? dirEvent.oldFsPath
-                        : undefined;
-                await executeTargetedRename(
-                    effectiveOldPath,
-                    dirEvent.path,
-                    true,
-                    dirEvent.hasLocalModification === true,
+                await dispatchRemappedTargetedRename(
+                    dirEvent,
                     1,
                     ctx,
-                    effectiveOldFsPath,
-                    dirEvent.fsPath
+                    (resolvedPath: string): void => {
+                        effectiveOldPath = resolvedPath;
+                    }
                 );
             } else {
                 await executeTargetedCreateOrModify(
@@ -559,28 +553,13 @@ async function runTargetedPhase1Dirs(
             }
         } catch (err: unknown) {
             if (isSyncCancelledError(err)) {
-                addTaintedDirectoryChain(
-                    ctx.taintedDirsLower,
+                taintTargetedCancelPaths(
+                    ctx,
                     dirEvent.path,
-                    true
+                    true,
+                    effectiveOldPath,
+                    dirEvent.oldPath
                 );
-                if (effectiveOldPath !== undefined) {
-                    addTaintedDirectoryChain(
-                        ctx.taintedDirsLower,
-                        effectiveOldPath,
-                        true
-                    );
-                }
-                if (
-                    dirEvent.oldPath !== undefined &&
-                    dirEvent.oldPath !== effectiveOldPath
-                ) {
-                    addTaintedDirectoryChain(
-                        ctx.taintedDirsLower,
-                        dirEvent.oldPath,
-                        true
-                    );
-                }
                 cancelled = true;
                 break;
             }
@@ -611,7 +590,8 @@ async function runTargetedPhase2Files(
         return cancelled;
     }
     const phase2Waves: TargetedSyncEvent[][] = partitionPhase2FileWaves(
-        activePhase2FileEvents
+        activePhase2FileEvents,
+        ctx.movedDirPrefixes
     );
     let nextFileIndex: number = 1;
     for (const wave of phase2Waves) {

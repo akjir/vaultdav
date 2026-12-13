@@ -1,6 +1,6 @@
 ---
 name: release
-description: Executes the end-to-end VaultDAV release workflow (verification, version alignment, changelog, tag/push, attested GitHub Release). Triggered by /release <version>.
+description: Runs the end-to-end release workflow (verify, version bump, changelog, tag, attested GitHub Release) via `/release <version>`.
 ---
 
 # VaultDAV Release Workflow (`/release`)
@@ -18,14 +18,7 @@ Execute this end-to-end workflow autonomously whenever the user invokes `/releas
 4. **Repository, Workflow, & Documentation Check:** Verify that required root files exist (`README.md`, `LICENSE`, `manifest.json`, `styles.css`, `versions.json`), `.github/workflows/release.yml` includes the zero-warning `eslint-plugin-obsidianmd` scan, `actions/attest-build-provenance`, and `gh release create` with `main.js`, `manifest.json`, and `styles.css`, `README.md` and `AGENTS.md` match `src/` (per `update-documentation`), and implemented proposals in `.agents/proposals/` have `- **Status:** Implemented` and match `.agents/proposals/BOARD.md`.
 
 ## 2. Pre-Release Verification Gate
-Run the full verification suite before modifying metadata via `scripts/verify.sh --eslint`:
-1. `node scripts/check-rules.mjs` (hygiene, zero-dependency imports, acyclic runtime DAG, CSS scoping, `AGENTS.md` budget, and proposal/board metadata).
-2. `npm run typecheck` (`tsc --noEmit`).
-3. `npm test` (`vitest run` — all unit, security, metadata, zero-dependency, rule-checker, and `tests/obsidian_linter.test.ts` checks must pass).
-4. `npm run build` (`node esbuild.config.mjs production`).
-5. **Obsidian ESLint Scanner Check (`eslint-plugin-obsidianmd`):**
-   Executed automatically by `scripts/verify.sh --eslint` in isolated temporary directories (`$TMP_REPO`, `$TMP_TOOLS`), never modifying `package.json`, `package-lock.json`, or repository `node_modules/`. Scans `src`, `vitest.config.ts`, `manifest.json`, `package.json`, and `LICENSE` with `obsidianmd.configs.recommended` (`projectService: true`) and requires `fatal === 0`, `errors === 0`, and `warnings === 0`.
-If any check fails, abort the release immediately and report the exact failure.
+Run `scripts/verify.sh --eslint` (rules, typecheck, Vitest, ESBuild bundle, and isolated zero-warning `eslint-plugin-obsidianmd` scan without modifying repo lockfiles or `node_modules/`). Abort immediately on any failure.
 
 ## 3. Version Alignment
 Set all version-bearing files to `"X.Y.Z"` (4-space indentation):
@@ -44,7 +37,7 @@ Set all version-bearing files to `"X.Y.Z"` (4-space indentation):
 2. Verify `main.js`, `manifest.json`, `styles.css`, `versions.json`, `README.md`, and `LICENSE` exist and are non-empty.
 
 ## 6. Git Commit, Tag (`X.Y.Z`), & Push
-1. Stage all changes (`git add -A`) and inspect `git status --short` to ensure no ignored or sensitive files (`main.js`, `main.js.map`, `data.json`, `sync-history.json`, `sync-state.json`) are staged.
+1. Stage all changes (`git add -A`) and apply `.agents/skills/commit/SKILL.md` forbidden-file guards via `git status --short`.
 2. Commit: `git commit -m "Release X.Y.Z"`
 3. Create an annotated tag without a `v` prefix: `git tag -a X.Y.Z -m "Release X.Y.Z"`
 4. Push branch and tag to `origin` to trigger `.github/workflows/release.yml`:

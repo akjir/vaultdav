@@ -200,10 +200,6 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         return this.coordinator.getSyncHistoryRuns();
     }
 
-    public hasSecretStorage(): boolean {
-        return this.settingsStore.hasSecretStorage();
-    }
-
     private hasStatusBarError(): boolean {
         return (
             this.statusBarItem !== null &&
@@ -248,6 +244,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.isAutoSyncPaused = false;
         this.isSyncing = false;
         this.statusBarMode = "idle";
+        this.coordinator.abortActiveOperations();
         this.coordinator.resetConfigFailureState();
         this.activeConflicts.resetOnLoad();
         this.scheduler.resetOnLoad();
@@ -455,11 +452,20 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     }
 
     public async saveSettings(): Promise<void> {
+        if (this.isUnloaded) {
+            return;
+        }
+        const saveVersion: number = this.lifecycleVersion;
         this.coordinator.resetConfigFailureState();
-        await this.settingsStore.persistSettingsData(this.settings);
-        this.configureAutoSync();
-        this.configureRealtimeSync();
-        this.configureLifecycleTriggers();
+        try {
+            await this.settingsStore.persistSettingsData(this.settings);
+        } finally {
+            if (!this.isUnloaded && this.lifecycleVersion === saveVersion) {
+                this.configureAutoSync();
+                this.configureRealtimeSync();
+                this.configureLifecycleTriggers();
+            }
+        }
     }
 
     public setAutoSyncPaused(paused: boolean): void {

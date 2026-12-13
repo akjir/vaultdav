@@ -1,4 +1,4 @@
-import type { Stat } from "obsidian";
+import type { ListedFiles, Stat } from "obsidian";
 import { log, redactSensitiveText } from "../log";
 import {
     type CompiledIgnoreRule,
@@ -15,6 +15,7 @@ import {
     type SyncLogEvent
 } from "../types";
 import { util } from "../utilities";
+import { MAX_CHUNKED_FILE_SIZE_BYTES } from "../webdav/transfers";
 import {
     assertWithinMaxFileSize,
     exceedsMaxFileSize,
@@ -22,79 +23,81 @@ import {
     hasCaseInsensitivePath,
     isOversizedFileSkipError,
     isSignalAborted,
-    MAX_CHUNKED_FILE_SIZE_BYTES,
     OversizedFileSkipError,
+    PARALLEL_DOWNLOAD_THRESHOLD_BYTES,
     resolveLocalFsPath,
     resolveLocalWritePath,
     resolveMaxFileSizeBytes,
     resolveRemotePathCasing,
-    statLocalPathSafe
+    statLocalPathSafe,
+    type SyncFileTransferExecutors
 } from "./engine_helpers";
 import { writeLocalFileAndResolveMtime } from "./local_fs";
 import {
     downloadContent,
+    TransferConcurrencyGate,
     type TransferContext,
-    uploadContent
+    uploadContent,
+    validatePreReadLocalFileStat
 } from "./transfers";
 
-export interface ConflictContext extends TransferContext {
+export interface ConflictContext
+    extends TransferContext,
+        SyncFileTransferExecutors {
     readonly conflictPromptQueue: ConflictPromptQueue;
-    readonly executeDownload: (
-        path: string,
-        remoteMap: ReadonlyMap<string, RemoteItem>,
-        now: number,
-        fileIndex?: number,
-        totalFiles?: number,
-        localMap?: ReadonlyMap<string, LocalItem>,
-        localDirFsPathByLower?: ReadonlyMap<string, string>,
-        signal?: AbortSignal,
-        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
-    ) => Promise<number>;
-    readonly executeUpload: (
-        path: string,
-        localMap: ReadonlyMap<string, LocalItem>,
-        now: number,
-        fileIndex?: number,
-        totalFiles?: number,
-        remoteMap?: ReadonlyMap<string, RemoteItem>,
-        remoteDirCasingByLower?: ReadonlyMap<string, string>,
-        signal?: AbortSignal,
-        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
-    ) => Promise<number>;
+    readonly largeConflictGate?: TransferConcurrencyGate;
     readonly resolveConflictInteractive: ConflictResolutionHandler | null;
 }
 
+interface ConflictBufferData {
+    effectiveRemoteEtag: string;
+    effectiveRemoteMtime: number;
+    localBuffer: ArrayBuffer;
+    localReadPath: string;
+    preReadStat: Stat | null;
+    remoteBuffer: ArrayBuffer;
+    resolvedLocalMtime: number;
+}
+
+interface ConflictRunParams {
+    action: SyncAction;
+    customMatchers: ReadonlyArray<CompiledIgnoreRule> | undefined;
+    existingLowerPaths: Set<string> | undefined;
+    existingPaths: Set<string>;
+    fileIndex: number;
+    interactiveResolver: ConflictResolutionHandler | null;
+    local: LocalItem;
+    localDirFsPathByLower: ReadonlyMap<string, string> | undefined;
+    localMap: ReadonlyMap<string, LocalItem>;
+    normalizedPath: string;
+    now: number;
+    onWarning: ((warning: SyncLogEvent) => void) | undefined;
+    remote: RemoteItem;
+    remoteDirCasingByLower: ReadonlyMap<string, string> | undefined;
+    remoteMap: ReadonlyMap<string, RemoteItem>;
+    reservedConflictPaths: Set<string> | undefined;
+    signal: AbortSignal | undefined;
+    totalFiles: number;
+}
+
+interface ResolvedConflictCopyPath {
+    conflictPath: string;
+    isConflictCopyCustomIgnored: boolean;
+    localConflictWritePath: string;
+}
+
+const MAX_CONFLICT_PATH_PROBES: number = 64;
 const RESERVED_CONFLICT_PATHS_BY_EXISTING_SET: WeakMap<
     Set<string>,
     Set<string>
 > = new WeakMap<Set<string>, Set<string>>();
 
 export class ConflictPromptQueue {
-    private tail: Promise<void> = Promise.resolve();
+    private readonly gate: TransferConcurrencyGate =
+        new TransferConcurrencyGate(1);
 
-    public async run<T>(
-        task: () => Promise<T>,
-        signal?: AbortSignal
-    ): Promise<T> {
-        util.throwIfAborted(signal);
-        const previous: Promise<void> = this.tail;
-        let release: () => void = (): void => undefined;
-        const current: Promise<void> = new Promise<void>(
-            (resolve: () => void): void => {
-                release = resolve;
-            }
-        );
-        this.tail = previous.then(
-            () => current,
-            () => current
-        );
-        try {
-            await previous;
-            util.throwIfAborted(signal);
-            return await task();
-        } finally {
-            release();
-        }
+    public run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+        return this.gate.run(1, task, signal);
     }
 }
 
@@ -125,11 +128,7 @@ export async function executeConflict(
     const normalizedPath: string = util.normalizeVaultPath(action.path);
     if (
         normalizedPath === "" ||
-        util.isExcludedNormalizedPath(
-            normalizedPath,
-            ctx.configDirLower,
-            customMatchers
-        )
+        util.isExcludedNormalizedPath(normalizedPath, ctx.configDirLower, customMatchers)
     ) {
         throw new Error(
             `Conflict resolution refused on invalid or excluded path: ${action.path}`
@@ -141,191 +140,120 @@ export async function executeConflict(
         return null;
     }
     if (local.isDirectory || remote.isDirectory) {
-        throw new Error(
-            `Conflict resolution refused on directory path: ${normalizedPath}`
-        );
+        throw new Error(`Conflict resolution refused on directory path: ${normalizedPath}`);
     }
 
     util.throwIfAborted(signal);
-    const maxFileSizeBytes: number = resolveMaxFileSizeBytes(
-        ctx.settings.maxFileSizeMB
-    );
-    const conflictOversizedSize: number | null = getOversizedFileSize(
+    const oversizedSize: number | null = getOversizedFileSize(
         local,
         remote,
-        maxFileSizeBytes
+        resolveMaxFileSizeBytes(ctx.settings.maxFileSizeMB)
     );
-    if (conflictOversizedSize !== null) {
-        throw new OversizedFileSkipError(normalizedPath, conflictOversizedSize);
+    if (oversizedSize !== null) {
+        throw new OversizedFileSkipError(normalizedPath, oversizedSize);
     }
 
+    const params: ConflictRunParams = {
+        action,
+        customMatchers,
+        existingLowerPaths,
+        existingPaths,
+        fileIndex,
+        interactiveResolver:
+            ctx.settings.conflictStrategy === "interactive"
+                ? ctx.resolveConflictInteractive
+                : null,
+        local,
+        localDirFsPathByLower,
+        localMap,
+        normalizedPath,
+        now,
+        onWarning,
+        remote,
+        remoteDirCasingByLower,
+        remoteMap,
+        reservedConflictPaths:
+            reservedConflictPaths ??
+            RESERVED_CONFLICT_PATHS_BY_EXISTING_SET.get(existingPaths),
+        signal,
+        totalFiles
+    };
+
     if (ctx.settings.conflictStrategy === "newest_wins") {
-        return await executeNewestWinsConflict(
-            ctx,
-            normalizedPath,
-            local,
-            remote,
-            localMap,
-            remoteMap,
-            now,
-            fileIndex,
-            totalFiles,
-            remoteDirCasingByLower,
-            localDirFsPathByLower,
-            signal,
-            customMatchers
-        );
+        return await executeNewestWinsConflict(ctx, params);
     }
 
     validateConflictMetadataSizes(normalizedPath, local, remote);
-
-    const effectiveReserved: Set<string> | undefined =
-        reservedConflictPaths ??
-        RESERVED_CONFLICT_PATHS_BY_EXISTING_SET.get(existingPaths);
-    const interactiveResolver: ConflictResolutionHandler | null =
-        ctx.settings.conflictStrategy === "interactive"
-            ? ctx.resolveConflictInteractive
-            : null;
     const runBody = (): Promise<ConflictOutcome> =>
-        executeBufferConflict(
-            ctx,
-            action,
-            normalizedPath,
-            local,
-            remote,
-            localMap,
-            remoteMap,
-            existingPaths,
-            now,
-            fileIndex,
-            totalFiles,
-            remoteDirCasingByLower,
-            localDirFsPathByLower,
-            existingLowerPaths,
-            signal,
-            customMatchers,
-            effectiveReserved,
-            interactiveResolver,
-            onWarning
-        );
+        executeBufferConflict(ctx, params);
 
-    if (interactiveResolver !== null) {
+    if (params.interactiveResolver !== null) {
         return await ctx.conflictPromptQueue.run(runBody, signal);
+    }
+    if (
+        ctx.largeConflictGate !== undefined &&
+        isLargeBufferConflict(local, remote)
+    ) {
+        return await ctx.largeConflictGate.run(1, runBody, signal);
     }
     return await runBody();
 }
 
+async function assertLocalUnchangedAfterInteractivePrompt(
+    ctx: ConflictContext,
+    params: ConflictRunParams,
+    buffers: ConflictBufferData
+): Promise<void> {
+    if (buffers.preReadStat === null && typeof ctx.vault.adapter.stat !== "function") {
+        return;
+    }
+    util.throwIfAborted(params.signal);
+    const currentStat: Stat | null = await statLocalPathSafe(ctx.vault.adapter, buffers.localReadPath);
+    util.throwIfAborted(params.signal);
+    const changed: boolean =
+        buffers.preReadStat !== null
+            ? currentStat === null ||
+              currentStat.type !== "file" ||
+              currentStat.mtime !== buffers.preReadStat.mtime ||
+              currentStat.size !== buffers.preReadStat.size
+            : currentStat !== null &&
+              (currentStat.type !== "file" || currentStat.size !== buffers.localBuffer.byteLength);
+    if (changed) {
+        throw new Error(
+            `Interactive conflict resolution aborted because local file changed on disk: ${params.normalizedPath}`
+        );
+    }
+}
+
 async function executeBufferConflict(
     ctx: ConflictContext,
-    action: SyncAction,
-    normalizedPath: string,
-    local: LocalItem,
-    remote: RemoteItem,
-    localMap: ReadonlyMap<string, LocalItem>,
-    remoteMap: ReadonlyMap<string, RemoteItem>,
-    existingPaths: Set<string>,
-    now: number,
-    fileIndex: number,
-    totalFiles: number,
-    remoteDirCasingByLower: ReadonlyMap<string, string> | undefined,
-    localDirFsPathByLower: ReadonlyMap<string, string> | undefined,
-    existingLowerPaths: Set<string> | undefined,
-    signal: AbortSignal | undefined,
-    customMatchers: ReadonlyArray<CompiledIgnoreRule> | undefined,
-    reservedConflictPaths: Set<string> | undefined,
-    interactiveResolver: ConflictResolutionHandler | null,
-    onWarning: ((warning: SyncLogEvent) => void) | undefined
+    params: ConflictRunParams
 ): Promise<ConflictOutcome> {
+    const { local, normalizedPath, now, remote, signal } = params;
     util.throwIfAborted(signal);
-    const maxFileSizeBytes: number = resolveMaxFileSizeBytes(
-        ctx.settings.maxFileSizeMB
-    );
+    const maxFileSizeBytes: number = resolveMaxFileSizeBytes(ctx.settings.maxFileSizeMB);
     const localReadPath: string = resolveLocalFsPath(normalizedPath, local);
-    const preReadStat: Stat | null = await statLocalPathSafe(
-        ctx.vault.adapter,
-        localReadPath
-    );
+    const preReadStat: Stat | null = await statLocalPathSafe(ctx.vault.adapter, localReadPath);
     util.throwIfAborted(signal);
-    if (preReadStat !== null) {
-        if (preReadStat.type === "folder") {
-            throw new Error(
-                `Conflict resolution refused on directory path: ${normalizedPath}`
-            );
-        }
-        assertWithinMaxFileSize(
-            normalizedPath,
-            preReadStat.size,
-            maxFileSizeBytes
-        );
-        if (
-            Number.isFinite(preReadStat.size) &&
-            preReadStat.size > MAX_CHUNKED_FILE_SIZE_BYTES
-        ) {
-            throw new Error(
-                `Conflict resolution refused on oversized local file (${preReadStat.size} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
-            );
-        }
-    }
+    validatePreReadLocalFileStat(preReadStat, normalizedPath, maxFileSizeBytes, "Conflict resolution");
     const rawLocalMtime: number =
-        preReadStat !== null &&
-        Number.isFinite(preReadStat.mtime) &&
-        preReadStat.mtime > 0
+        preReadStat !== null && Number.isFinite(preReadStat.mtime) && preReadStat.mtime > 0
             ? preReadStat.mtime
             : local.mtime;
     const resolvedLocalMtime: number = util.toSecondPrecision(rawLocalMtime);
-    const remoteDownloadPath: string =
-        util.normalizeVaultPath(remote.path) || normalizedPath;
+    const remoteDownloadPath: string = util.normalizeVaultPath(remote.path) || normalizedPath;
 
-    const [localResult, remoteResult]: [
-        PromiseSettledResult<ArrayBuffer>,
-        PromiseSettledResult<DownloadedFile>
-    ] = await Promise.allSettled([
-        ctx.vault.adapter.readBinary(localReadPath),
-        downloadContent(
-            ctx,
-            remoteDownloadPath,
-            normalizedPath,
-            remote.size,
-            fileIndex,
-            totalFiles,
-            remote.etag,
-            signal
-        )
-    ]);
-    if (
-        signal?.aborted === true ||
-        (localResult.status === "rejected" &&
-            isSyncCancelledError(localResult.reason)) ||
-        (remoteResult.status === "rejected" &&
-            isSyncCancelledError(remoteResult.reason))
-    ) {
-        throw new SyncCancelledError();
-    }
-    if (localResult.status === "rejected") {
-        throw localResult.reason;
-    }
-    if (remoteResult.status === "rejected") {
-        if (isOversizedFileSkipError(remoteResult.reason)) {
-            throw new OversizedFileSkipError(
-                normalizedPath,
-                Math.max(
-                    localResult.value.byteLength,
-                    remoteResult.reason.fileSize
-                )
-            );
-        }
-        throw remoteResult.reason;
-    }
-
-    const localBuffer: ArrayBuffer = localResult.value;
-    const downloadedRemote: DownloadedFile = remoteResult.value;
+    const { downloadedRemote, localBuffer } = await readConflictBufferPair(
+        ctx,
+        localReadPath,
+        remoteDownloadPath,
+        params
+    );
     util.throwIfAborted(signal);
 
     const remoteBuffer: ArrayBuffer = downloadedRemote.content;
     const effectiveRemoteEtag: string =
-        downloadedRemote.etag !== ""
-            ? downloadedRemote.etag
-            : util.normalizeEtag(remote.etag);
+        downloadedRemote.etag !== "" ? downloadedRemote.etag : util.normalizeEtag(remote.etag);
     const effectiveRemoteMtime: number =
         downloadedRemote.mtime > 0
             ? downloadedRemote.mtime
@@ -344,24 +272,22 @@ async function executeBufferConflict(
         localBuffer.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES ||
         remoteBuffer.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES
     ) {
-        throw new Error(
-            `Conflict resolution refused on oversized file buffer: ${normalizedPath}`
-        );
+        throw new Error(`Conflict resolution refused on oversized file buffer: ${normalizedPath}`);
     }
 
     if (
         localBuffer.byteLength === remoteBuffer.byteLength &&
         util.areArrayBuffersEqual(localBuffer, remoteBuffer)
     ) {
-        ctx.stateStore.upsertRecord({
-            etag: effectiveRemoteEtag,
-            isDirectory: false,
-            lastSyncTime: now,
-            localMtime: resolvedLocalMtime,
-            path: normalizedPath,
-            remoteMtime: effectiveRemoteMtime,
-            size: remoteBuffer.byteLength
-        });
+        upsertConflictFileState(
+            ctx,
+            normalizedPath,
+            effectiveRemoteEtag,
+            now,
+            resolvedLocalMtime,
+            effectiveRemoteMtime,
+            remoteBuffer.byteLength
+        );
         return {
             bytesDownloaded: remoteBuffer.byteLength,
             bytesUploaded: 0,
@@ -370,7 +296,17 @@ async function executeBufferConflict(
         };
     }
 
-    if (interactiveResolver !== null) {
+    const buffers: ConflictBufferData = {
+        effectiveRemoteEtag,
+        effectiveRemoteMtime,
+        localBuffer,
+        localReadPath,
+        preReadStat,
+        remoteBuffer,
+        resolvedLocalMtime
+    };
+
+    if (params.interactiveResolver !== null) {
         const modalContext: ConflictModalContext = {
             localContent: localBuffer,
             localMtime: resolvedLocalMtime,
@@ -380,201 +316,118 @@ async function executeBufferConflict(
             remoteMtime: effectiveRemoteMtime,
             remoteSize: remoteBuffer.byteLength
         };
-        const decision: ConflictResolutionDecision =
-            await invokeInteractiveResolver(
-                interactiveResolver,
-                modalContext,
-                signal
-            );
-        const interactiveOutcome: ConflictOutcome | null =
-            await executeInteractiveConflictChoice(
-                ctx,
-                decision,
-                normalizedPath,
-                localReadPath,
-                localBuffer,
-                resolvedLocalMtime,
-                remoteBuffer,
-                effectiveRemoteEtag,
-                effectiveRemoteMtime,
-                remoteMap,
-                now,
-                fileIndex,
-                totalFiles,
-                remoteDirCasingByLower,
-                signal
-            );
+        const decision: ConflictResolutionDecision = await invokeInteractiveResolver(
+            params.interactiveResolver,
+            modalContext,
+            signal
+        );
+        const interactiveOutcome: ConflictOutcome | null = await executeInteractiveConflictChoice(
+            ctx,
+            decision,
+            params,
+            buffers
+        );
         if (interactiveOutcome !== null) {
             return interactiveOutcome;
         }
     }
 
-    return await executeKeepBothConflict(
-        ctx,
-        action,
-        normalizedPath,
-        local,
-        localReadPath,
-        localBuffer,
-        resolvedLocalMtime,
-        remoteBuffer,
-        effectiveRemoteEtag,
-        effectiveRemoteMtime,
-        localMap,
-        remoteMap,
-        existingPaths,
-        now,
-        fileIndex,
-        totalFiles,
-        remoteDirCasingByLower,
-        localDirFsPathByLower,
-        existingLowerPaths,
-        signal,
-        customMatchers,
-        reservedConflictPaths,
-        onWarning
-    );
+    return await executeKeepBothConflict(ctx, params, buffers);
 }
 
 async function executeInteractiveConflictChoice(
     ctx: ConflictContext,
     decision: ConflictResolutionDecision,
-    normalizedPath: string,
-    localReadPath: string,
-    localBuffer: ArrayBuffer,
-    safeLocalMtime: number,
-    remoteBuffer: ArrayBuffer,
-    effectiveRemoteEtag: string,
-    effectiveRemoteMtime: number,
-    remoteMap: ReadonlyMap<string, RemoteItem>,
-    now: number,
-    fileIndex: number,
-    totalFiles: number,
-    remoteDirCasingByLower?: ReadonlyMap<string, string>,
-    signal?: AbortSignal
+    params: ConflictRunParams,
+    buffers: ConflictBufferData
 ): Promise<ConflictOutcome | null> {
     const maxFileSizeBytes: number = resolveMaxFileSizeBytes(
         ctx.settings.maxFileSizeMB
     );
     switch (decision.choice) {
         case "keep_local": {
-            const remoteUploadPath: string = resolveRemotePathCasing(
-                normalizedPath,
-                remoteMap,
-                remoteDirCasingByLower
-            );
-            const uploaded: RemoteItem = await uploadContent(
+            await uploadAndRecordConflictFile(
                 ctx,
-                remoteUploadPath,
-                localBuffer,
-                safeLocalMtime,
-                fileIndex,
-                totalFiles,
-                signal
+                params,
+                params.normalizedPath,
+                buffers.localBuffer,
+                buffers.resolvedLocalMtime,
+                buffers.resolvedLocalMtime
             );
-            ctx.stateStore.upsertRecord({
-                etag: util.normalizeEtag(uploaded.etag),
-                isDirectory: false,
-                lastSyncTime: now,
-                localMtime: safeLocalMtime,
-                path: normalizedPath,
-                remoteMtime: util.toSecondPrecision(uploaded.mtime),
-                size: localBuffer.byteLength
-            });
             return {
-                bytesDownloaded: remoteBuffer.byteLength,
-                bytesUploaded: localBuffer.byteLength,
+                bytesDownloaded: buffers.remoteBuffer.byteLength,
+                bytesUploaded: buffers.localBuffer.byteLength,
                 resolution: "interactive_local",
-                size: localBuffer.byteLength
+                size: buffers.localBuffer.byteLength
             };
         }
         case "keep_remote": {
-            const resolvedMainMtime: number =
-                await writeLocalFileAndResolveMtime(
-                    ctx,
-                    localReadPath,
-                    normalizedPath,
-                    remoteBuffer,
-                    effectiveRemoteMtime
-                );
-            ctx.stateStore.upsertRecord({
-                etag: effectiveRemoteEtag,
-                isDirectory: false,
-                lastSyncTime: now,
-                localMtime: resolvedMainMtime,
-                path: normalizedPath,
-                remoteMtime: effectiveRemoteMtime,
-                size: remoteBuffer.byteLength
-            });
+            await assertLocalUnchangedAfterInteractivePrompt(ctx, params, buffers);
+            const resolvedMainMtime: number = await writeLocalFileAndResolveMtime(
+                ctx,
+                buffers.localReadPath,
+                params.normalizedPath,
+                buffers.remoteBuffer,
+                buffers.effectiveRemoteMtime
+            );
+            upsertConflictFileState(
+                ctx,
+                params.normalizedPath,
+                buffers.effectiveRemoteEtag,
+                params.now,
+                resolvedMainMtime,
+                buffers.effectiveRemoteMtime,
+                buffers.remoteBuffer.byteLength
+            );
             return {
-                bytesDownloaded: remoteBuffer.byteLength,
+                bytesDownloaded: buffers.remoteBuffer.byteLength,
                 bytesUploaded: 0,
                 resolution: "interactive_remote",
-                size: remoteBuffer.byteLength
+                size: buffers.remoteBuffer.byteLength
             };
         }
         case "merge": {
             if (!(decision.mergedContent instanceof ArrayBuffer)) {
                 throw new Error(
-                    `Interactive merge resolution missing valid ArrayBuffer content: ${normalizedPath}`
+                    `Interactive merge resolution missing valid ArrayBuffer content: ${params.normalizedPath}`
                 );
             }
             const mergedContent: ArrayBuffer = decision.mergedContent;
-            assertWithinMaxFileSize(
-                normalizedPath,
-                mergedContent.byteLength,
-                maxFileSizeBytes
-            );
+            assertWithinMaxFileSize(params.normalizedPath, mergedContent.byteLength, maxFileSizeBytes);
             if (mergedContent.byteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
                 throw new Error(
-                    `Interactive merge content exceeds maximum allowed size (${mergedContent.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
+                    `Interactive merge content exceeds maximum allowed size (${mergedContent.byteLength} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${params.normalizedPath}`
                 );
             }
-            util.throwIfAborted(signal);
+            await assertLocalUnchangedAfterInteractivePrompt(ctx, params, buffers);
             const mergeMtime: number = util.toSecondPrecision(
-                Number.isFinite(now) && now > 0 ? now : Date.now()
+                Number.isFinite(params.now) && params.now > 0 ? params.now : Date.now()
             );
-            const resolvedMergedMtime: number =
-                await writeLocalFileAndResolveMtime(
-                    ctx,
-                    localReadPath,
-                    normalizedPath,
-                    mergedContent,
-                    mergeMtime
-                );
-            util.throwIfAborted(signal);
-            const remoteUploadPath: string = resolveRemotePathCasing(
-                normalizedPath,
-                remoteMap,
-                remoteDirCasingByLower
-            );
-            const uploaded: RemoteItem = await uploadContent(
+            const resolvedMergedMtime: number = await writeLocalFileAndResolveMtime(
                 ctx,
-                remoteUploadPath,
+                buffers.localReadPath,
+                params.normalizedPath,
+                mergedContent,
+                mergeMtime
+            );
+            util.throwIfAborted(params.signal);
+            await uploadAndRecordConflictFile(
+                ctx,
+                params,
+                params.normalizedPath,
                 mergedContent,
                 resolvedMergedMtime,
-                fileIndex,
-                totalFiles,
-                signal
+                resolvedMergedMtime
             );
-            ctx.stateStore.upsertRecord({
-                etag: util.normalizeEtag(uploaded.etag),
-                isDirectory: false,
-                lastSyncTime: now,
-                localMtime: resolvedMergedMtime,
-                path: normalizedPath,
-                remoteMtime: util.toSecondPrecision(uploaded.mtime),
-                size: mergedContent.byteLength
-            });
             return {
-                bytesDownloaded: remoteBuffer.byteLength,
+                bytesDownloaded: buffers.remoteBuffer.byteLength,
                 bytesUploaded: mergedContent.byteLength,
                 resolution: "interactive_merged",
                 size: mergedContent.byteLength
             };
         }
         case "keep_both":
-            util.throwIfAborted(signal);
+            await assertLocalUnchangedAfterInteractivePrompt(ctx, params, buffers);
             return null;
         default: {
             const exhaustive: never = decision.choice;
@@ -587,193 +440,101 @@ async function executeInteractiveConflictChoice(
 
 async function executeKeepBothConflict(
     ctx: ConflictContext,
-    action: SyncAction,
-    normalizedPath: string,
-    local: LocalItem,
-    localReadPath: string,
-    localBuffer: ArrayBuffer,
-    resolvedLocalMtime: number,
-    remoteBuffer: ArrayBuffer,
-    effectiveRemoteEtag: string,
-    effectiveRemoteMtime: number,
-    localMap: ReadonlyMap<string, LocalItem>,
-    remoteMap: ReadonlyMap<string, RemoteItem>,
-    existingPaths: Set<string>,
-    now: number,
-    fileIndex: number,
-    totalFiles: number,
-    remoteDirCasingByLower: ReadonlyMap<string, string> | undefined,
-    localDirFsPathByLower: ReadonlyMap<string, string> | undefined,
-    existingLowerPaths: Set<string> | undefined,
-    signal: AbortSignal | undefined,
-    customMatchers: ReadonlyArray<CompiledIgnoreRule> | undefined,
-    reservedConflictPaths: Set<string> | undefined,
-    onWarning: ((warning: SyncLogEvent) => void) | undefined
+    params: ConflictRunParams,
+    buffers: ConflictBufferData
 ): Promise<ConflictOutcome> {
-    existingPaths.add(normalizedPath);
-    existingLowerPaths?.add(normalizedPath.toLowerCase());
-    const normalizedPlannedConflict: string =
-        action.conflictCopyPath !== undefined
-            ? util.normalizeVaultPath(action.conflictCopyPath)
-            : "";
-    const plannedConflictLower: string =
-        normalizedPlannedConflict.toLowerCase();
-    const isPlannedConflictTaken: boolean =
-        existingLowerPaths !== undefined
-            ? existingLowerPaths.has(plannedConflictLower)
-            : hasCaseInsensitivePath(existingPaths, normalizedPlannedConflict);
-    const canUsePlannedConflictPath: boolean =
-        normalizedPlannedConflict !== "" &&
-        plannedConflictLower !== normalizedPath.toLowerCase() &&
-        !util.isExcludedNormalizedPath(
-            normalizedPlannedConflict,
-            ctx.configDirLower,
-            customMatchers
-        ) &&
-        ((reservedConflictPaths?.delete(normalizedPlannedConflict) ?? false) ||
-            !isPlannedConflictTaken);
-    const conflictPath: string = canUsePlannedConflictPath
-        ? normalizedPlannedConflict
-        : util.getConflictPath(
-              normalizedPath,
-              now,
-              existingPaths,
-              existingLowerPaths
-          );
-    if (util.isExcludedNormalizedPath(conflictPath, ctx.configDirLower)) {
-        throw new Error(
-            `Conflict copy refused on excluded path: ${conflictPath}`
-        );
-    }
-    const isConflictCopyCustomIgnored: boolean = util.isExcludedNormalizedPath(
+    const {
         conflictPath,
-        ctx.configDirLower,
-        customMatchers
-    );
-    existingPaths.add(conflictPath);
-    existingLowerPaths?.add(conflictPath.toLowerCase());
-
-    const localConflictWritePath: string = resolveLocalWritePath(
-        conflictPath,
-        localMap,
-        localDirFsPathByLower
-    );
+        isConflictCopyCustomIgnored,
+        localConflictWritePath
+    } = await resolveAvailableConflictCopyPath(ctx, params);
     const parentDir: string = util.getParentPathNormalized(conflictPath);
     if (parentDir !== "") {
-        const parentFsDir: string = util.getParentPathNormalized(
-            localConflictWritePath
-        );
         await ctx.createLocalDirectory(
             parentDir,
-            parentFsDir,
-            signal,
-            customMatchers
+            util.getParentPathNormalized(localConflictWritePath),
+            params.signal,
+            params.customMatchers
         );
-        util.throwIfAborted(signal);
+        util.throwIfAborted(params.signal);
     }
 
     const resolvedConflictMtime: number = await writeLocalFileAndResolveMtime(
         ctx,
         localConflictWritePath,
         conflictPath,
-        localBuffer,
-        resolvedLocalMtime,
-        local.ctime
+        buffers.localBuffer,
+        buffers.resolvedLocalMtime,
+        params.local.ctime
     );
 
     let conflictBytesUploaded: number = 0;
     if (isConflictCopyCustomIgnored) {
         const warningMsg: string = `Saved conflict copy locally without uploading because it matches ignore rules: ${redactSensitiveText(conflictPath)}`;
         log.warn(warningMsg);
-        onWarning?.({
+        params.onWarning?.({
             isDirectory: false,
             kind: "warning",
             message: warningMsg,
             path: conflictPath
         });
     } else {
-        const remoteConflictPath: string = resolveRemotePathCasing(
-            conflictPath,
-            remoteMap,
-            remoteDirCasingByLower
-        );
-        const uploadedConflict: RemoteItem = await uploadContent(
+        await uploadAndRecordConflictFile(
             ctx,
-            remoteConflictPath,
-            localBuffer,
-            resolvedLocalMtime,
-            fileIndex,
-            totalFiles,
-            signal
+            params,
+            conflictPath,
+            buffers.localBuffer,
+            buffers.resolvedLocalMtime,
+            resolvedConflictMtime
         );
-        ctx.stateStore.upsertRecord({
-            etag: util.normalizeEtag(uploadedConflict.etag),
-            isDirectory: false,
-            lastSyncTime: now,
-            localMtime: resolvedConflictMtime,
-            path: conflictPath,
-            remoteMtime: util.toSecondPrecision(uploadedConflict.mtime),
-            size: localBuffer.byteLength
-        });
-        conflictBytesUploaded = localBuffer.byteLength;
+        conflictBytesUploaded = buffers.localBuffer.byteLength;
     }
 
-    util.throwIfAborted(signal);
+    util.throwIfAborted(params.signal);
     const resolvedMainMtime: number = await writeLocalFileAndResolveMtime(
         ctx,
-        localReadPath,
-        normalizedPath,
-        remoteBuffer,
-        effectiveRemoteMtime
+        buffers.localReadPath,
+        params.normalizedPath,
+        buffers.remoteBuffer,
+        buffers.effectiveRemoteMtime
     );
 
-    ctx.stateStore.upsertRecord({
-        etag: effectiveRemoteEtag,
-        isDirectory: false,
-        lastSyncTime: now,
-        localMtime: resolvedMainMtime,
-        path: normalizedPath,
-        remoteMtime: effectiveRemoteMtime,
-        size: remoteBuffer.byteLength
-    });
+    upsertConflictFileState(
+        ctx,
+        params.normalizedPath,
+        buffers.effectiveRemoteEtag,
+        params.now,
+        resolvedMainMtime,
+        buffers.effectiveRemoteMtime,
+        buffers.remoteBuffer.byteLength
+    );
     return {
-        bytesDownloaded: remoteBuffer.byteLength,
+        bytesDownloaded: buffers.remoteBuffer.byteLength,
         bytesUploaded: conflictBytesUploaded,
         conflictCopyPath: conflictPath,
         resolution: "keep_both",
-        size: localBuffer.byteLength
+        size: buffers.localBuffer.byteLength
     };
 }
 
 async function executeNewestWinsConflict(
     ctx: ConflictContext,
-    normalizedPath: string,
-    local: LocalItem,
-    remote: RemoteItem,
-    localMap: ReadonlyMap<string, LocalItem>,
-    remoteMap: ReadonlyMap<string, RemoteItem>,
-    now: number,
-    fileIndex: number,
-    totalFiles: number,
-    remoteDirCasingByLower: ReadonlyMap<string, string> | undefined,
-    localDirFsPathByLower: ReadonlyMap<string, string> | undefined,
-    signal: AbortSignal | undefined,
-    customMatchers: ReadonlyArray<CompiledIgnoreRule> | undefined
+    params: ConflictRunParams
 ): Promise<ConflictOutcome> {
     if (
-        util.toSecondPrecision(local.mtime) >=
-        util.toSecondPrecision(remote.mtime)
+        util.toSecondPrecision(params.local.mtime) >=
+        util.toSecondPrecision(params.remote.mtime)
     ) {
         const uploadedSize: number = await ctx.executeUpload(
-            normalizedPath,
-            localMap,
-            now,
-            fileIndex,
-            totalFiles,
-            remoteMap,
-            remoteDirCasingByLower,
-            signal,
-            customMatchers
+            params.normalizedPath,
+            params.localMap,
+            params.now,
+            params.fileIndex,
+            params.totalFiles,
+            params.remoteMap,
+            params.remoteDirCasingByLower,
+            params.signal,
+            params.customMatchers
         );
         return {
             bytesDownloaded: 0,
@@ -783,15 +544,15 @@ async function executeNewestWinsConflict(
         };
     }
     const downloadedSize: number = await ctx.executeDownload(
-        normalizedPath,
-        remoteMap,
-        now,
-        fileIndex,
-        totalFiles,
-        localMap,
-        localDirFsPathByLower,
-        signal,
-        customMatchers
+        params.normalizedPath,
+        params.remoteMap,
+        params.now,
+        params.fileIndex,
+        params.totalFiles,
+        params.localMap,
+        params.localDirFsPathByLower,
+        params.signal,
+        params.customMatchers
     );
     return {
         bytesDownloaded: downloadedSize,
@@ -819,6 +580,270 @@ async function invokeInteractiveResolver(
         }
         throw err;
     }
+}
+
+function isLargeBufferConflict(local: LocalItem, remote: RemoteItem): boolean {
+    const localSize: number =
+        Number.isFinite(local.size) && local.size > 0 ? local.size : 0;
+    const remoteSize: number =
+        Number.isFinite(remote.size) && remote.size > 0 ? remote.size : 0;
+    return (
+        localSize > PARALLEL_DOWNLOAD_THRESHOLD_BYTES ||
+        remoteSize > PARALLEL_DOWNLOAD_THRESHOLD_BYTES ||
+        localSize + remoteSize > PARALLEL_DOWNLOAD_THRESHOLD_BYTES
+    );
+}
+
+async function listConflictParentSiblings(
+    ctx: ConflictContext,
+    parentFsDir: string,
+    existingPaths: Set<string>,
+    existingLowerPaths: Set<string> | undefined,
+    signal: AbortSignal | undefined
+): Promise<Set<string>> {
+    const diskLower: Set<string> = new Set<string>();
+    if (typeof ctx.vault.adapter.list !== "function") {
+        return diskLower;
+    }
+    try {
+        util.throwIfAborted(signal);
+        const listed: ListedFiles = await ctx.vault.adapter.list(parentFsDir);
+        util.throwIfAborted(signal);
+        for (const entry of [...listed.files, ...listed.folders]) {
+            const norm: string = util.normalizeVaultPath(entry);
+            if (norm !== "") {
+                const lower: string = norm.toLowerCase();
+                existingPaths.add(norm);
+                existingLowerPaths?.add(lower);
+                diskLower.add(lower);
+            }
+        }
+    } catch (listErr: unknown) {
+        if (isSyncCancelledError(listErr) || isSignalAborted(signal)) {
+            throw isSyncCancelledError(listErr)
+                ? listErr
+                : new SyncCancelledError();
+        }
+    }
+    return diskLower;
+}
+
+async function readConflictBufferPair(
+    ctx: ConflictContext,
+    localReadPath: string,
+    remoteDownloadPath: string,
+    params: ConflictRunParams
+): Promise<{ downloadedRemote: DownloadedFile; localBuffer: ArrayBuffer }> {
+    const { fileIndex, normalizedPath, remote, signal, totalFiles } = params;
+    const pairController: AbortController = new AbortController();
+    const onParentAbort = (): void => {
+        pairController.abort();
+    };
+    if (signal !== undefined) {
+        if (signal.aborted) {
+            throw new SyncCancelledError();
+        }
+        signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    let localResult: PromiseSettledResult<ArrayBuffer> = {
+        reason: undefined,
+        status: "rejected"
+    };
+    let remoteResult: PromiseSettledResult<DownloadedFile> = {
+        reason: undefined,
+        status: "rejected"
+    };
+    try {
+        const localReadPromise: Promise<ArrayBuffer> = ctx.vault.adapter
+            .readBinary(localReadPath)
+            .catch((err: unknown): never => {
+                pairController.abort();
+                throw err;
+            });
+        const remoteDownloadPromise: Promise<DownloadedFile> = downloadContent(
+            ctx,
+            remoteDownloadPath,
+            normalizedPath,
+            remote.size,
+            fileIndex,
+            totalFiles,
+            remote.etag,
+            pairController.signal
+        );
+        [localResult, remoteResult] = await Promise.allSettled([
+            localReadPromise,
+            remoteDownloadPromise
+        ]);
+    } finally {
+        signal?.removeEventListener("abort", onParentAbort);
+    }
+
+    if (signal?.aborted === true) {
+        throw new SyncCancelledError();
+    }
+    if (localResult.status === "rejected" && !isSyncCancelledError(localResult.reason)) {
+        throw localResult.reason;
+    }
+    if (remoteResult.status === "rejected" && !isSyncCancelledError(remoteResult.reason)) {
+        if (isOversizedFileSkipError(remoteResult.reason) && localResult.status === "fulfilled") {
+            throw new OversizedFileSkipError(
+                normalizedPath,
+                Math.max(localResult.value.byteLength, remoteResult.reason.fileSize)
+            );
+        }
+        throw remoteResult.reason;
+    }
+    if (localResult.status === "rejected" || remoteResult.status === "rejected") {
+        throw new SyncCancelledError();
+    }
+    return { downloadedRemote: remoteResult.value, localBuffer: localResult.value };
+}
+
+async function resolveAvailableConflictCopyPath(
+    ctx: ConflictContext,
+    params: ConflictRunParams
+): Promise<ResolvedConflictCopyPath> {
+    const {
+        action,
+        customMatchers,
+        existingLowerPaths,
+        existingPaths,
+        localDirFsPathByLower,
+        localMap,
+        normalizedPath,
+        now,
+        reservedConflictPaths,
+        signal
+    } = params;
+    existingPaths.add(normalizedPath);
+    existingLowerPaths?.add(normalizedPath.toLowerCase());
+    const normalizedPlanned: string =
+        action.conflictCopyPath !== undefined ? util.normalizeVaultPath(action.conflictCopyPath) : "";
+    const plannedLower: string = normalizedPlanned.toLowerCase();
+    const isPlannedTaken: boolean =
+        existingLowerPaths !== undefined
+            ? existingLowerPaths.has(plannedLower)
+            : hasCaseInsensitivePath(existingPaths, normalizedPlanned);
+    const canUsePlanned: boolean =
+        normalizedPlanned !== "" &&
+        plannedLower !== normalizedPath.toLowerCase() &&
+        !util.isExcludedNormalizedPath(normalizedPlanned, ctx.configDirLower, customMatchers) &&
+        ((reservedConflictPaths?.delete(normalizedPlanned) ?? false) || !isPlannedTaken);
+
+    const nextConflictPath = (): string =>
+        util.getConflictPath(normalizedPath, now, existingPaths, existingLowerPaths);
+    const reserveCandidate = (candidate: string): ResolvedConflictCopyPath => {
+        if (util.isExcludedNormalizedPath(candidate, ctx.configDirLower)) {
+            throw new Error(`Conflict copy refused on excluded path: ${candidate}`);
+        }
+        existingPaths.add(candidate);
+        existingLowerPaths?.add(candidate.toLowerCase());
+        return {
+            conflictPath: candidate,
+            isConflictCopyCustomIgnored: util.isExcludedNormalizedPath(
+                candidate,
+                ctx.configDirLower,
+                customMatchers
+            ),
+            localConflictWritePath: resolveLocalWritePath(candidate, localMap, localDirFsPathByLower)
+        };
+    };
+
+    let current: ResolvedConflictCopyPath = reserveCandidate(
+        canUsePlanned ? normalizedPlanned : nextConflictPath()
+    );
+    let listedParent: boolean = false;
+    const ensureParentListed = async (): Promise<Set<string>> => {
+        if (listedParent) {
+            return new Set<string>();
+        }
+        listedParent = true;
+        return await listConflictParentSiblings(
+            ctx,
+            util.getParentPathNormalized(current.localConflictWritePath),
+            existingPaths,
+            existingLowerPaths,
+            signal
+        );
+    };
+
+    if (current.isConflictCopyCustomIgnored) {
+        const diskLower: Set<string> = await ensureParentListed();
+        if (diskLower.has(current.conflictPath.toLowerCase())) {
+            current = reserveCandidate(nextConflictPath());
+        }
+    }
+
+    if (typeof ctx.vault.adapter.exists !== "function") {
+        return current;
+    }
+    for (let probe: number = 0; probe < MAX_CONFLICT_PATH_PROBES; probe += 1) {
+        util.throwIfAborted(signal);
+        const existsOnDisk: boolean = await ctx.vault.adapter.exists(current.localConflictWritePath);
+        util.throwIfAborted(signal);
+        if (!existsOnDisk) {
+            return current;
+        }
+        await ensureParentListed();
+        if (probe === MAX_CONFLICT_PATH_PROBES - 1) {
+            throw new Error(`Conflict copy path collision limit exceeded for ${normalizedPath}`);
+        }
+        current = reserveCandidate(nextConflictPath());
+    }
+    return current;
+}
+
+async function uploadAndRecordConflictFile(
+    ctx: ConflictContext,
+    params: ConflictRunParams,
+    targetPath: string,
+    content: ArrayBuffer,
+    uploadMtime: number,
+    recordedLocalMtime: number
+): Promise<void> {
+    const remoteUploadPath: string = resolveRemotePathCasing(
+        targetPath,
+        params.remoteMap,
+        params.remoteDirCasingByLower
+    );
+    const uploaded: RemoteItem = await uploadContent(
+        ctx,
+        remoteUploadPath,
+        content,
+        uploadMtime,
+        params.fileIndex,
+        params.totalFiles,
+        params.signal
+    );
+    upsertConflictFileState(
+        ctx,
+        targetPath,
+        util.normalizeEtag(uploaded.etag),
+        params.now,
+        recordedLocalMtime,
+        util.toSecondPrecision(uploaded.mtime),
+        content.byteLength
+    );
+}
+
+function upsertConflictFileState(
+    ctx: ConflictContext,
+    path: string,
+    etag: string,
+    lastSyncTime: number,
+    localMtime: number,
+    remoteMtime: number,
+    size: number
+): void {
+    ctx.stateStore.upsertRecord({
+        etag,
+        isDirectory: false,
+        lastSyncTime,
+        localMtime,
+        path,
+        remoteMtime,
+        size
+    });
 }
 
 function validateConflictMetadataSizes(

@@ -155,4 +155,3 @@
 4. Add `listDirectoryWithSelf()` and extend `walkRemote(options?: RemoteWalkOptions)` in `src/webdav/client.ts` with root ETag fallback and defense-in-depth descendant validation.
 5. Add `FULL_WALK_CADENCE` and `createDirectoryPruner()` in `src/sync/engine.ts`, reorder `runSync()` to evaluate read-only pruning eligibility before discovery and update `syncsSinceFullWalk` after execution, and replace early Phase 1 directory ETag persistence in `executePlan()` with post-execution directory ETag reconciliation.
 6. Add unit tests across `tests/xml_parser.test.ts`, `tests/client.test.ts`, `tests/state.test.ts`, and `tests/engine.test.ts`, then run `scripts/verify.sh` (mechanical rules, `typecheck`, `test`, and `build`).
-

@@ -11,7 +11,6 @@ import {
     DEFAULT_APP_PASSWORD_SECRET_ID,
     DEFAULT_SETTINGS,
     hasEmbeddedUrlCredentials,
-    hasServerUrlQueryOrHash,
     MAX_CHUNKING_THRESHOLD_MB,
     MAX_CHUNK_SIZE_MB,
     MAX_MASS_DELETE_FILE_THRESHOLD,
@@ -29,7 +28,6 @@ import {
     MIN_SYNC_LOG_RETENTION_DAYS,
     resolveRemoteBaseDir,
     resolveWebDavUrlPreview,
-    sanitizeAppPassword,
     sanitizeChunkingThresholdMB,
     sanitizeChunkSizeMB,
     sanitizeConflictStrategy,
@@ -61,7 +59,6 @@ export {
     DEFAULT_APP_PASSWORD_SECRET_ID,
     DEFAULT_SETTINGS,
     hasEmbeddedUrlCredentials,
-    hasServerUrlQueryOrHash,
     MAX_CHUNKING_THRESHOLD_MB,
     MAX_CHUNK_SIZE_MB,
     MAX_MASS_DELETE_FILE_THRESHOLD,
@@ -79,9 +76,6 @@ export {
     MIN_SYNC_LOG_RETENTION_DAYS,
     resolveRemoteBaseDir,
     resolveWebDavUrlPreview,
-    sanitizeAppPassword,
-    sanitizeChunkingThresholdMB,
-    sanitizeChunkSizeMB,
     sanitizeConflictStrategy,
     sanitizeEnableRealtimeSync,
     sanitizeIgnorePatterns,
@@ -90,20 +84,16 @@ export {
     sanitizeMaxFileSizeMB,
     sanitizePauseAutoSyncOnLowBattery,
     sanitizeRealtimeDebounceSeconds,
-    sanitizeRemoteBaseDir,
     sanitizeResumeSyncCooldownSeconds,
     sanitizeSecretId,
     sanitizeServerUrl,
     sanitizeSettings,
     sanitizeStartupSyncDelaySeconds,
-    sanitizeSyncInterval,
-    sanitizeSyncLogRetentionDays,
     sanitizeSyncOnlyOnWifi,
     sanitizeSyncOnReconnect,
     sanitizeSyncOnResume,
     sanitizeSyncOnStartup,
-    sanitizeUsername,
-    type WebDavUrlPreview
+    sanitizeUsername
 };
 
 type DraftSettingKey = "remoteBaseDir" | "url" | "username";
@@ -206,6 +196,7 @@ export class VaultDavSettingTab extends PluginSettingTab {
     }
 
     private attachTestConnectionButton(setting: Setting): () => void {
+        this.testConnectionCleanup?.();
         let activeController: AbortController | null = null;
         let disposed: boolean = false;
         const cleanup = (): void => {
@@ -247,10 +238,10 @@ export class VaultDavSettingTab extends PluginSettingTab {
                     } finally {
                         if (activeController === controller) {
                             activeController = null;
-                        }
-                        if (!disposed) {
-                            button.setDisabled(false);
-                            button.setButtonText("Test connection");
+                            if (!disposed) {
+                                button.setDisabled(false);
+                                button.setButtonText("Test connection");
+                            }
                         }
                     }
                 })

@@ -1,6 +1,6 @@
 ---
 name: code-audit-optimize
-description: Evidence-driven multi-domain codebase audit, hardening, runtime efficiency, maintainability, and token optimization workflow. Triggered by /audit-optimize [scope] [--report-only].
+description: Evidence-driven multi-domain audit, hardening, efficiency, and token optimization workflow (`/audit-optimize [scope] [--report-only]`).
 ---
 
 # Code Audit, Hardening, and Optimization Strategy (`/audit-optimize`)
@@ -25,12 +25,7 @@ Load [references/audit-playbooks.md](references/audit-playbooks.md) on demand fo
 2. Run `scripts/verify.sh --show-advisories` to establish a passing baseline (test count, rule advisories, bundle size). Abort if pre-existing failures are unrelated unless the user asks to repair them.
 
 ### Phase 1: Parallel Read-Only Domain Reconnaissance
-1. Partition the target scope into non-overlapping domains (see `references/audit-playbooks.md` Section 1):
-   - Core/Utilities/Protocol (`src/log.ts`, `src/sync/diff.ts`, `src/util*`, `src/webdav/`)
-   - Persistence & Watcher (`src/sync/{storage,state,history*,watcher}.ts`)
-   - Sync Engine (`src/sync/{engine*,planner,local_fs,transfers,targeted*}.ts`)
-   - Lifecycle & Settings (`src/main.ts`, `src/settings*.ts`, `src/sync/{active_conflicts,scheduler,coordinator}.ts`, `src/types.ts`)
-   - UI, CSS, Rules & Governance (`src/ui/`, `styles.css`, `scripts/rules/`, `tests/obsidian_linter.test.ts`, `AGENTS.md`, `.agents/skills/`)
+1. Partition the target scope into 3–5 non-overlapping domains per `references/audit-playbooks.md` Section 1 (Core/Protocol, Persistence/Watcher, Sync Engine, Lifecycle/Settings, UI/CSS/Governance).
 2. Launch parallel `invoke_subagent(TypeName="research", ...)` auditors using Template A in `references/audit-playbooks.md`. For single-file scopes, inspect directly.
 
 ### Phase 2: Zero-Trust Triage & Wave Planning

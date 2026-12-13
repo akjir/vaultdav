@@ -16,6 +16,11 @@ export interface MovedDirPrefix {
     oldSegmentCount: number;
 }
 
+export interface MovedPathResolution {
+    matched: boolean;
+    path: string;
+}
+
 export interface TargetedDirDeleteEntry {
     fsPath?: string;
     path: string;
@@ -25,6 +30,14 @@ export interface TargetedSyncEvent extends QueuedVaultEvent {
     fsPath?: string;
     oldFsPath?: string;
 }
+
+const BACKSLASH_REGEX: RegExp = /\\/g;
+const DOTS_ONLY_REGEX: RegExp = /^\.+$/;
+const FORBIDDEN_PATH_SEGMENTS: ReadonlySet<string> = new Set<string>([
+    "__proto__",
+    "constructor",
+    "prototype"
+]);
 
 export function filterTargetedEvents(
     events: ReadonlyArray<QueuedVaultEvent>,
@@ -65,37 +78,44 @@ export function filterTargetedEvents(
     };
 
     for (const rawEvent of events) {
-        const normalizedPath: string = util.normalizeVaultPath(rawEvent.path);
-        if (normalizedPath === "") {
-            continue;
-        }
-        const preservedFsPath: string | undefined = extractPreservedFsPath(
-            normalizedPath,
-            rawEvent.path
-        );
         if (rawEvent.type === "rename") {
             const rawOldPath: string =
                 typeof rawEvent.oldPath === "string" ? rawEvent.oldPath : "";
-            const candidateOld: string =
-                rawOldPath !== "" ? util.normalizeVaultPath(rawOldPath) : "";
-            if (candidateOld === "") {
+            if (
+                isMalformedRawPath(rawOldPath) ||
+                isMalformedRawPath(rawEvent.path)
+            ) {
                 continue;
             }
-            const preservedOldFsPath: string | undefined =
-                extractPreservedFsPath(candidateOld, rawOldPath);
-            const oldExcluded: boolean = util.isExcludedNormalizedPath(
-                candidateOld,
-                configDirLower,
-                customMatchers
+            const candidateOld: string = util.normalizeVaultPath(rawOldPath);
+            const normalizedPath: string = util.normalizeVaultPath(
+                rawEvent.path
             );
-            const newExcluded: boolean = util.isExcludedNormalizedPath(
-                normalizedPath,
-                configDirLower,
-                customMatchers
-            );
+            const oldExcluded: boolean =
+                candidateOld === "" ||
+                util.isExcludedNormalizedPath(
+                    candidateOld,
+                    configDirLower,
+                    customMatchers
+                );
+            const newExcluded: boolean =
+                normalizedPath === "" ||
+                util.isExcludedNormalizedPath(
+                    normalizedPath,
+                    configDirLower,
+                    customMatchers
+                );
             if (oldExcluded && newExcluded) {
                 continue;
             }
+            const preservedFsPath: string | undefined =
+                normalizedPath !== ""
+                    ? extractPreservedFsPath(normalizedPath, rawEvent.path)
+                    : undefined;
+            const preservedOldFsPath: string | undefined =
+                candidateOld !== ""
+                    ? extractPreservedFsPath(candidateOld, rawOldPath)
+                    : undefined;
             if (oldExcluded) {
                 const createEvent: TargetedSyncEvent = {
                     isDirectory: rawEvent.isDirectory,
@@ -122,6 +142,24 @@ export function filterTargetedEvents(
                 routeEvent(deleteEvent);
                 continue;
             }
+            if (candidateOld === normalizedPath) {
+                if (
+                    !rawEvent.isDirectory &&
+                    rawEvent.hasLocalModification === true
+                ) {
+                    const modifyEvent: TargetedSyncEvent = {
+                        isDirectory: false,
+                        path: normalizedPath,
+                        timestamp: rawEvent.timestamp,
+                        type: "modify"
+                    };
+                    if (preservedFsPath !== undefined) {
+                        modifyEvent.fsPath = preservedFsPath;
+                    }
+                    routeEvent(modifyEvent);
+                }
+                continue;
+            }
             const renameEvent: TargetedSyncEvent = {
                 isDirectory: rawEvent.isDirectory,
                 oldPath: candidateOld,
@@ -141,7 +179,9 @@ export function filterTargetedEvents(
             routeEvent(renameEvent);
             continue;
         }
+        const normalizedPath: string = util.normalizeVaultPath(rawEvent.path);
         if (
+            normalizedPath === "" ||
             util.isExcludedNormalizedPath(
                 normalizedPath,
                 configDirLower,
@@ -150,6 +190,10 @@ export function filterTargetedEvents(
         ) {
             continue;
         }
+        const preservedFsPath: string | undefined = extractPreservedFsPath(
+            normalizedPath,
+            rawEvent.path
+        );
         const filteredEvent: TargetedSyncEvent = {
             isDirectory: rawEvent.isDirectory,
             path: normalizedPath,
@@ -176,23 +220,11 @@ export function isCoveredByMovedDirectory(
     newPath: string,
     movedDirPrefixes: ReadonlyArray<MovedDirPrefix>
 ): boolean {
-    if (movedDirPrefixes.length === 0) {
-        return false;
-    }
-    let current: string = oldPath;
-    let matched: boolean = false;
-    for (const moved of movedDirPrefixes) {
-        const suffix: string | null = extractDescendantSuffix(
-            current,
-            moved.oldPathLower,
-            moved.oldSegmentCount
-        );
-        if (suffix !== null) {
-            current = `${moved.newPrefix}${suffix}`;
-            matched = true;
-        }
-    }
-    return matched && current === newPath;
+    const resolved: MovedPathResolution = resolveMovedPath(
+        oldPath,
+        movedDirPrefixes
+    );
+    return resolved.matched && resolved.path === newPath;
 }
 
 export function orderPhase1DirectoryEvents(
@@ -321,7 +353,8 @@ export function orderPhase1DirectoryEvents(
 }
 
 export function partitionPhase2FileWaves(
-    events: ReadonlyArray<TargetedSyncEvent>
+    events: ReadonlyArray<TargetedSyncEvent>,
+    movedDirPrefixes: ReadonlyArray<MovedDirPrefix> = []
 ): TargetedSyncEvent[][] {
     const count: number = events.length;
     if (count === 0) {
@@ -354,8 +387,15 @@ export function partitionPhase2FileWaves(
         ) {
             continue;
         }
+        const resolvedOld: MovedPathResolution = resolveMovedPath(
+            evt.oldPath,
+            movedDirPrefixes
+        );
+        if (resolvedOld.matched && resolvedOld.path === evt.path) {
+            continue;
+        }
         const blockedTargets: number[] | undefined = targetIndicesByLower.get(
-            evt.oldPath.toLowerCase()
+            resolvedOld.path.toLowerCase()
         );
         if (blockedTargets !== undefined) {
             for (const v of blockedTargets) {
@@ -433,13 +473,29 @@ export function partitionPhase2FileWaves(
 
 export function remapMovedPath(
     path: string,
-    movedDirPrefixes: ReadonlyArray<MovedDirPrefix>
+    movedDirPrefixes: ReadonlyArray<MovedDirPrefix>,
+    startIndex: number = 0
 ): string {
-    if (movedDirPrefixes.length === 0) {
-        return path;
+    return resolveMovedPath(path, movedDirPrefixes, startIndex).path;
+}
+
+export function resolveMovedPath(
+    path: string,
+    movedDirPrefixes: ReadonlyArray<MovedDirPrefix>,
+    startIndex: number = 0
+): MovedPathResolution {
+    const safeStart: number =
+        Number.isSafeInteger(startIndex) && startIndex > 0 ? startIndex : 0;
+    if (safeStart >= movedDirPrefixes.length) {
+        return { matched: false, path };
     }
     let current: string = path;
-    for (const moved of movedDirPrefixes) {
+    let matched: boolean = false;
+    for (let i: number = safeStart; i < movedDirPrefixes.length; i += 1) {
+        const moved: MovedDirPrefix | undefined = movedDirPrefixes[i];
+        if (moved === undefined) {
+            continue;
+        }
         const suffix: string | null = extractDescendantSuffix(
             current,
             moved.oldPathLower,
@@ -447,9 +503,10 @@ export function remapMovedPath(
         );
         if (suffix !== null) {
             current = `${moved.newPrefix}${suffix}`;
+            matched = true;
         }
     }
-    return current;
+    return { matched, path: current };
 }
 
 function addGraphEdge(
@@ -515,6 +572,32 @@ function extractPreservedFsPath(
         rawPath
     );
     return safeFsPath !== normalizedPath ? safeFsPath : undefined;
+}
+
+function isMalformedRawPath(rawPath: string): boolean {
+    if (rawPath === "" || util.hasControlChars(rawPath)) {
+        return true;
+    }
+    const trimmed: string = rawPath
+        .normalize("NFC")
+        .trim()
+        .replace(BACKSLASH_REGEX, "/");
+    if (trimmed === "" || trimmed === "/" || DOTS_ONLY_REGEX.test(trimmed)) {
+        return true;
+    }
+    for (const rawSegment of trimmed.split("/")) {
+        if (rawSegment === "") {
+            continue;
+        }
+        const trimmedSeg: string = rawSegment.trim();
+        if (
+            DOTS_ONLY_REGEX.test(trimmedSeg) ||
+            FORBIDDEN_PATH_SEGMENTS.has(trimmedSeg.toLowerCase())
+        ) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function popMinHeap(heap: number[]): number {

@@ -1854,4 +1854,63 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
 
         errorSpy.mockRestore();
     });
+
+    it("guards overlapping Test connection clicks against premature button reset and aborts prior probe on re-render", async () => {
+        const { app, plugin } = createTestPlugin();
+        const resolvers: Array<(ok: boolean) => void> = [];
+        const signals: Array<AbortSignal | undefined> = [];
+        vi.spyOn(plugin, "testConnection").mockImplementation(
+            (signal?: AbortSignal): Promise<boolean> => {
+                signals.push(signal);
+                return new Promise<boolean>((resolve) => {
+                    resolvers.push(resolve);
+                });
+            }
+        );
+
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+        renderDeclarativeTab(tab);
+
+        const testSetting: MockSetting = getSettingByName("Test connection");
+        const buttonComp = testSetting.buttonComponent;
+        expect(buttonComp).not.toBeNull();
+
+        // 1. Overlapping clicks: settling click 1 must NOT re-enable button while click 2 is still active
+        const click1: Promise<unknown> = Promise.resolve(
+            testSetting.buttonOnClick?.()
+        );
+        const click2: Promise<unknown> = Promise.resolve(
+            testSetting.buttonOnClick?.()
+        );
+        expect(signals).toHaveLength(2);
+        expect(signals[0]?.aborted).toBe(true);
+        expect(signals[1]?.aborted).toBe(false);
+        expect(buttonComp?.disabled).toBe(true);
+        expect(buttonComp?.buttonEl.textContent).toBe("Testing...");
+
+        resolvers[0]?.(false);
+        await click1;
+        expect(buttonComp?.disabled).toBe(true);
+        expect(buttonComp?.buttonEl.textContent).toBe("Testing...");
+
+        resolvers[1]?.(true);
+        await click2;
+        expect(buttonComp?.disabled).toBe(false);
+        expect(buttonComp?.buttonEl.textContent).toBe("Test connection");
+
+        // 2. Re-rendering without running previous cleanup aborts prior in-flight probe
+        const click3: Promise<unknown> = Promise.resolve(
+            testSetting.buttonOnClick?.()
+        );
+        expect(signals).toHaveLength(3);
+        expect(signals[2]?.aborted).toBe(false);
+
+        MockSetting.instances.length = 0;
+        renderDeclarativeTab(tab);
+        expect(signals[2]?.aborted).toBe(true);
+
+        resolvers[2]?.(false);
+        await click3;
+        tab.hide();
+    });
 });

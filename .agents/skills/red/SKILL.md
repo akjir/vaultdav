@@ -1,6 +1,6 @@
 ---
 name: red
-description: Adversarial Red Team security audit and TDD hardening workflow for VaultDAV. Triggered by /red, /red <filename>, or /red all.
+description: Adversarial Red Team security audit and TDD hardening workflow (`/red [<filename>|all]`).
 ---
 
 # Red Team Audit & Hardening Workflow

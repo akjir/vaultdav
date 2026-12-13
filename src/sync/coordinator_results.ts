@@ -1,0 +1,299 @@
+import { log, redactSensitiveText } from "../log";
+import type { AutoConfigFailureState } from "../settings_store";
+import {
+    type ConnectionCheckResult,
+    isSyncCancelledError,
+    type SyncLogEvent,
+    type SyncResult,
+    type SyncRunRecord,
+    type SyncRunStatus,
+    type SyncRunSummary,
+    type SyncRunTrigger
+} from "../types";
+import { createEmptyRunSummary } from "./history";
+
+export interface CompletedSyncOutcome {
+    hasError: boolean;
+    result: SyncResult | null;
+}
+
+export interface SyncResultRecordContext {
+    readonly createRunRecord: (
+        trigger: SyncRunTrigger,
+        status: SyncRunStatus,
+        startedAt: number,
+        finishedAt: number,
+        summary: SyncRunSummary,
+        events: SyncLogEvent[]
+    ) => SyncRunRecord;
+    readonly isStale: (version: number) => boolean;
+    readonly recordRunSafely: (run: SyncRunRecord) => Promise<void>;
+    readonly setStatusBarError: (message: string) => void;
+}
+
+export function buildSyncRunRecord(
+    id: string,
+    trigger: SyncRunTrigger,
+    status: SyncRunStatus,
+    startedAt: number,
+    finishedAt: number,
+    summary: SyncRunSummary,
+    events: SyncLogEvent[]
+): SyncRunRecord {
+    return {
+        collapsedCount: 1,
+        detailsPruned: false,
+        durationMs: Math.max(0, finishedAt - startedAt),
+        events,
+        finishedAt,
+        id,
+        omittedEvents: 0,
+        startedAt,
+        status,
+        summary,
+        trigger
+    };
+}
+
+export function createFallbackSummary(result: SyncResult): SyncRunSummary {
+    if (result.summary !== undefined) {
+        return { ...result.summary };
+    }
+    const summary: SyncRunSummary = createEmptyRunSummary();
+    summary.conflictsResolved = result.conflictsResolved;
+    summary.deletedLocal = result.deletedLocal;
+    summary.deletedRemote = result.deletedRemote;
+    summary.downloaded = result.downloaded;
+    summary.errors = result.errors.length;
+    summary.uploaded = result.uploaded;
+    return summary;
+}
+
+export async function handleCompletedSyncResult(
+    context: SyncResultRecordContext,
+    result: SyncResult,
+    trigger: SyncRunTrigger,
+    isTargeted: boolean,
+    startedAt: number,
+    syncVersion: number
+): Promise<CompletedSyncOutcome> {
+    const finishedAt: number = Date.now();
+    const runSummary: SyncRunSummary = createFallbackSummary(result);
+    const events: SyncLogEvent[] = Array.isArray(result.events)
+        ? result.events
+        : [];
+
+    if (result.cancelled === true) {
+        const cancelledRecord: SyncRunRecord = context.createRunRecord(
+            trigger,
+            "cancelled",
+            startedAt,
+            finishedAt,
+            runSummary,
+            events
+        );
+        await context.recordRunSafely(cancelledRecord);
+        if (context.isStale(syncVersion)) {
+            return { hasError: false, result: null };
+        }
+        notifyCancelledSyncResult(result, isTargeted);
+        return { hasError: false, result };
+    }
+
+    if (result.aborted === true) {
+        const abortedRecord: SyncRunRecord = context.createRunRecord(
+            trigger,
+            result.errors.length > 0 ? "failed" : "cancelled",
+            startedAt,
+            finishedAt,
+            runSummary,
+            events
+        );
+        await context.recordRunSafely(abortedRecord);
+        if (context.isStale(syncVersion)) {
+            return { hasError: false, result: null };
+        }
+        if (isTargeted || result.errors.length > 0) {
+            context.setStatusBarError("VaultDAV: mass deletion blocked");
+            log.notify(
+                "Mass deletion blocked by safety guard; run a manual sync to review and confirm."
+            );
+            return { hasError: true, result };
+        }
+        log.notify("Synchronization aborted by mass deletion safety guard.");
+        return { hasError: false, result };
+    }
+
+    const runRecord: SyncRunRecord = context.createRunRecord(
+        trigger,
+        result.errors.length > 0 ? "partial" : "success",
+        startedAt,
+        finishedAt,
+        runSummary,
+        events
+    );
+    await context.recordRunSafely(runRecord);
+    if (context.isStale(syncVersion)) {
+        return { hasError: false, result: null };
+    }
+
+    if (result.errors.length > 0) {
+        const errorStatusText: string =
+            result.errors.length === 1
+                ? "VaultDAV: 1 sync error"
+                : `VaultDAV: ${result.errors.length} sync errors`;
+        context.setStatusBarError(errorStatusText);
+        log.notify(
+            `Sync completed with ${result.errors.length} error(s). Uploaded ${result.uploaded}, downloaded ${result.downloaded}.`
+        );
+        return { hasError: true, result };
+    }
+
+    if (
+        !isTargeted &&
+        (trigger === "manual" || hasVisibleSyncChanges(result))
+    ) {
+        log.notify(
+            `Sync complete (up: ${result.uploaded}, down: ${result.downloaded}, conflicts: ${result.conflictsResolved}, del: ${result.deletedLocal + result.deletedRemote}).`
+        );
+    }
+    return { hasError: false, result };
+}
+
+export async function handleSyncRunError(
+    context: SyncResultRecordContext,
+    err: unknown,
+    trigger: SyncRunTrigger,
+    isTargeted: boolean,
+    startedAt: number,
+    syncVersion: number
+): Promise<boolean> {
+    const finishedAt: number = Date.now();
+    if (isSyncCancelledError(err)) {
+        const cancelledRun: SyncRunRecord = context.createRunRecord(
+            trigger,
+            "cancelled",
+            startedAt,
+            finishedAt,
+            createEmptyRunSummary(),
+            []
+        );
+        await context.recordRunSafely(cancelledRun);
+        if (context.isStale(syncVersion)) {
+            return false;
+        }
+        if (!isTargeted) {
+            log.notify("Sync cancelled.");
+        }
+        return false;
+    }
+
+    const msg: string = err instanceof Error ? err.message : String(err);
+    const failedSummary: SyncRunSummary = createEmptyRunSummary();
+    failedSummary.errors = 1;
+    const failedRun: SyncRunRecord = context.createRunRecord(
+        trigger,
+        "failed",
+        startedAt,
+        finishedAt,
+        failedSummary,
+        [
+            {
+                kind: "error",
+                message: redactSensitiveText(msg)
+            }
+        ]
+    );
+    await context.recordRunSafely(failedRun);
+    if (context.isStale(syncVersion)) {
+        return false;
+    }
+    context.setStatusBarError("VaultDAV: sync failed");
+    log.error(
+        isTargeted
+            ? "Real-time synchronization failed:"
+            : "Synchronization failed:",
+        err
+    );
+    log.notify(`Sync failed: ${msg}`);
+    return true;
+}
+
+export function hasVisibleSyncChanges(result: SyncResult): boolean {
+    return (
+        (Number.isFinite(result.uploaded) && result.uploaded > 0) ||
+        (Number.isFinite(result.downloaded) && result.downloaded > 0) ||
+        (Number.isFinite(result.conflictsResolved) &&
+            result.conflictsResolved > 0) ||
+        (Number.isFinite(result.deletedLocal) && result.deletedLocal > 0) ||
+        (Number.isFinite(result.deletedRemote) && result.deletedRemote > 0)
+    );
+}
+
+export function notifyTestConnectionFailureState(
+    failureState: AutoConfigFailureState
+): void {
+    switch (failureState) {
+        case "missing_secret_storage":
+            log.notify(
+                "Obsidian 1.13.2 or newer is required for secure password storage."
+            );
+            return;
+        case "unconfigured":
+            log.notify(
+                "Configure server URL, username, and app password first."
+            );
+            return;
+        case "missing_app_password":
+            log.notify("App password secret was not found in secret storage.");
+            return;
+        default: {
+            const exhaustive: never = failureState;
+            return exhaustive;
+        }
+    }
+}
+
+export function notifyTestConnectionResult(
+    result: ConnectionCheckResult
+): boolean {
+    if (result.ok && result.baseDirExists) {
+        log.notify("Connection to Nextcloud WebDAV succeeded.");
+        return true;
+    }
+    if (result.ok) {
+        log.notify(
+            "Connection succeeded; remote base directory will be created on first sync."
+        );
+        return true;
+    }
+    const reason: string = (result.reason ?? "").trim();
+    if (reason !== "") {
+        log.notify(`Connection failed: ${reason}`);
+    } else {
+        log.notify("Connection failed: remote folder could not be verified.");
+    }
+    return false;
+}
+
+function notifyCancelledSyncResult(
+    result: SyncResult,
+    isTargeted: boolean
+): void {
+    if (result.errors.length > 0) {
+        log.notify(
+            `Sync cancelled with ${result.errors.length} error(s) (up: ${result.uploaded}, down: ${result.downloaded}).`
+        );
+        return;
+    }
+    if (isTargeted) {
+        return;
+    }
+    if (hasVisibleSyncChanges(result)) {
+        log.notify(
+            `Sync cancelled (up: ${result.uploaded}, down: ${result.downloaded}, conflicts: ${result.conflictsResolved}, del: ${result.deletedLocal + result.deletedRemote}).`
+        );
+        return;
+    }
+    log.notify("Sync cancelled.");
+}
