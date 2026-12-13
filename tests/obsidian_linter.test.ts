@@ -60,6 +60,8 @@ const EXPLICIT_ANY_REGEX: RegExp =
     /(:\s*any\b|\bas\s+any\b|<any\b|,\s*any\b|\bany\s*\[\])/;
 const FORBIDDEN_CONSOLE_REGEX: RegExp = /\bconsole\.(log|info)\s*\(/;
 const FORBIDDEN_DOM_HTML_REGEX: RegExp = /\.(innerHTML|outerHTML|insertAdjacentHTML)\b/;
+const FORBIDDEN_GLOBAL_DOCUMENT_REGEX: RegExp =
+    /(?:^|[^.\w$])document\b|\b(?:window|globalThis)\.document\b/;
 const FORBIDDEN_GLOBAL_NETWORK_REGEX: RegExp = /\b(fetch\s*\(|XMLHttpRequest\b)/;
 const FORBIDDEN_INLINE_STYLE_REGEX: RegExp =
     /(\.style(?:\.[a-zA-Z_$][a-zA-Z0-9_$]*\s*=|\.(?:setProperty|cssText)\b)|\.setAttribute\(\s*["']style["']|\.setAttr\(\s*["']style["']|\.setCssStyles\s*\(|\battr\s*:\s*\{[^}]*\bstyle\s*:)/;
@@ -581,15 +583,38 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         }
     });
 
-    it("enforces window-prefixed timers in src/ (prefer-window-timers)", () => {
+    it("enforces window-prefixed timers and activeDocument in src/ (prefer-window-timers, prefer-active-doc)", () => {
         expect(BARE_TIMER_CALL_REGEX.test("setTimeout(resolve, 10);")).toBe(true);
         expect(BARE_TIMER_CALL_REGEX.test("clearTimeout(timerId);")).toBe(true);
         expect(BARE_TIMER_CALL_REGEX.test("window.setTimeout(resolve, 10);")).toBe(false);
         expect(BARE_TIMER_CALL_REGEX.test("window.clearTimeout(timerId);")).toBe(false);
+        expect(
+            FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test(
+                'child.registerDomEvent(document, "visibilitychange", fn);'
+            )
+        ).toBe(true);
+        expect(
+            FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test("window.document.visibilityState")
+        ).toBe(true);
+        expect(
+            FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test("globalThis.document")
+        ).toBe(true);
+        expect(
+            FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test(
+                'child.registerDomEvent(activeDocument, "visibilitychange", fn);'
+            )
+        ).toBe(false);
+        expect(
+            FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test("parent.documentElement")
+        ).toBe(false);
         for (const file of sourceFiles) {
             expect(
                 BARE_TIMER_CALL_REGEX.test(file.content),
                 `${file.relativePath} must use window.setTimeout/clearTimeout/setInterval/clearInterval`
+            ).toBe(false);
+            expect(
+                FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test(file.content),
+                `${file.relativePath} must use activeDocument instead of document (obsidianmd/prefer-active-doc)`
             ).toBe(false);
         }
     });

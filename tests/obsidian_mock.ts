@@ -751,3 +751,16 @@ export function requestUrl(_request: RequestUrlParam | string): RequestUrlRespon
         text: Promise.reject(new Error("requestUrl must be mocked in unit tests"))
     });
 }
+
+if (
+    typeof globalThis !== "undefined" &&
+    typeof document !== "undefined" &&
+    typeof (globalThis as { activeDocument?: Document }).activeDocument ===
+        "undefined"
+) {
+    Object.defineProperty(globalThis, "activeDocument", {
+        configurable: true,
+        value: document,
+        writable: true
+    });
+}

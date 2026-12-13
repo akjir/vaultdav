@@ -570,19 +570,18 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             sanitizeResumeSyncCooldownSeconds(
                 this.settings.resumeSyncCooldownSeconds
             ) * 1000;
+        if (this.lastResumeTriggerAt > now) {
+            this.lastResumeTriggerAt = 0;
+        }
+        if (this.lastFullSyncFinishedAt > now) {
+            this.lastFullSyncFinishedAt = 0;
+        }
         const lastActivityAt: number = Math.max(
             this.lastResumeTriggerAt,
             this.lastFullSyncFinishedAt
         );
-        if (
-            lastActivityAt > 0 &&
-            now >= lastActivityAt &&
-            now - lastActivityAt < cooldownMs
-        ) {
+        if (lastActivityAt > 0 && now - lastActivityAt < cooldownMs) {
             return;
-        }
-        if (this.lastFullSyncFinishedAt > now) {
-            this.lastFullSyncFinishedAt = 0;
         }
         this.lastResumeTriggerAt = now;
         void this.triggerSync("auto");
@@ -608,8 +607,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     }
 
     public async loadSettings(): Promise<void> {
+        const loadVersion: number = this.lifecycleVersion;
         const loaded: unknown = await this.loadData();
-        if (this.isUnloaded) {
+        if (this.isUnloaded || this.lifecycleVersion !== loadVersion) {
             return;
         }
         const record: Record<string, unknown> =
@@ -734,7 +734,11 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             username
         };
 
-        if (shouldPersistScrubbedSettings && !this.isUnloaded) {
+        if (
+            shouldPersistScrubbedSettings &&
+            !this.isUnloaded &&
+            this.lifecycleVersion === loadVersion
+        ) {
             try {
                 await this.persistSettingsData();
             } catch (err: unknown) {
@@ -817,13 +821,14 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
 
     public async onload(): Promise<void> {
         this.lifecycleVersion += 1;
+        const loadVersion: number = this.lifecycleVersion;
         this.isUnloaded = false;
         this.isCheckingAutoSyncEligibility = false;
         this.isLayoutReady = false;
         this.lastAutoConfigFailureState = null;
         this.clearLifecycleTriggers();
         await this.loadSettings();
-        if (this.isUnloaded) {
+        if (this.isUnloaded || this.lifecycleVersion !== loadVersion) {
             return;
         }
         const configDir: string = this.app.vault.configDir;
@@ -900,7 +905,6 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.app.workspace !== undefined &&
             typeof this.app.workspace.onLayoutReady === "function"
         ) {
-            const loadVersion: number = this.lifecycleVersion;
             this.app.workspace.onLayoutReady((): void => {
                 if (this.isUnloaded || this.lifecycleVersion !== loadVersion) {
                     return;
@@ -1058,15 +1062,22 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     }
 
     private registerResumeDomEvents(child: Component): void {
-        if (
-            typeof document !== "undefined" &&
-            typeof document.addEventListener === "function"
-        ) {
-            child.registerDomEvent(document, "visibilitychange", (): void => {
-                if (document.visibilityState === "visible") {
-                    this.handleResumeEvent();
+        const targetDocument: Document | null =
+            typeof activeDocument !== "undefined" &&
+            activeDocument !== null &&
+            typeof activeDocument.addEventListener === "function"
+                ? activeDocument
+                : null;
+        if (targetDocument !== null) {
+            child.registerDomEvent(
+                targetDocument,
+                "visibilitychange",
+                (): void => {
+                    if (targetDocument.visibilityState === "visible") {
+                        this.handleResumeEvent();
+                    }
                 }
-            });
+            );
         }
         if (
             typeof window !== "undefined" &&

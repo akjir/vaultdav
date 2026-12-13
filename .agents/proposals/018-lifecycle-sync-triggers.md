@@ -1,6 +1,6 @@
 # Proposal 018: Lifecycle Sync Triggers (Startup, Resume, and Reconnect)
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-12-13
 - **Scope:** `src/types.ts`, `src/settings.ts`, `src/main.ts`, `tests/obsidian_mock.ts`, `tests/settings.test.ts`, `tests/main.test.ts`, `tests/engine.test.ts`, `tests/obsidian_linter.test.ts`
 
@@ -64,8 +64,8 @@ VaultDAV currently triggers automatic synchronization only via a fixed `setInter
   - When `this.isLayoutReady === true`:
     - If `!this.settings.syncOnResume && !this.settings.syncOnReconnect`, tear down `this.lifecycleTriggersComponent` (if present), set `activeSyncOnResume = false` and `activeSyncOnReconnect = false`, and return without creating a child `Component`.
     - If `this.lifecycleTriggersComponent !== null && this.activeSyncOnResume === this.settings.syncOnResume && this.activeSyncOnReconnect === this.settings.syncOnReconnect`, return without churning existing listeners.
-    - Otherwise remove any previous `lifecycleTriggersComponent`, create and load a dedicated child `Component` (`child.load(); this.addChild(child);`), register only the enabled DOM listeners via `child.registerDomEvent(...)` (guarded by `typeof document !== "undefined" && typeof document.addEventListener === "function"` and `typeof window !== "undefined" && typeof window.addEventListener === "function"`), and store `this.lifecycleTriggersComponent = child`, `this.activeSyncOnResume = this.settings.syncOnResume`, and `this.activeSyncOnReconnect = this.settings.syncOnReconnect`:
-      - When `this.settings.syncOnResume`: `document` `"visibilitychange"` (invoking `handleResumeEvent()` only when `document.visibilityState === "visible"`) and `window` `"focus"` (invoking `handleResumeEvent()`).
+    - Otherwise remove any previous `lifecycleTriggersComponent`, create and load a dedicated child `Component` (`child.load(); this.addChild(child);`), register only the enabled DOM listeners via `child.registerDomEvent(...)` (guarded by `typeof activeDocument !== "undefined" && activeDocument !== null && typeof activeDocument.addEventListener === "function"` and `typeof window !== "undefined" && typeof window.addEventListener === "function"`), and store `this.lifecycleTriggersComponent = child`, `this.activeSyncOnResume = this.settings.syncOnResume`, and `this.activeSyncOnReconnect = this.settings.syncOnReconnect`:
+      - When `this.settings.syncOnResume`: `activeDocument` `"visibilitychange"` (invoking `handleResumeEvent()` only when the target `activeDocument.visibilityState === "visible"`, complying with `obsidianmd/prefer-active-doc`) and `window` `"focus"` (invoking `handleResumeEvent()`).
       - When `this.settings.syncOnReconnect`: `window` `"offline"` and `window` `"online"`. When transitioning `activeSyncOnReconnect` from `false` to `true`, also probe initial offline state via `util.checkAutoSyncEligibilitySync({ pauseAutoSyncOnLowBattery: false, syncOnlyOnWifi: false })` and set `this.sawOfflineState = true` if `probe !== null && !probe.allowed` so vaults opened while offline still sync when connectivity returns.
   - `clearLifecycleTriggers()` (called from `onunload()`) cancels `startupSyncTimerId` and `reconnectSyncTimerId` via `window.clearTimeout`, removes `lifecycleTriggersComponent` via `this.removeChild(...)`, and resets all lifecycle trigger flags and timestamps.
 - **App resume cooldown and deduplication (`handleResumeEvent()`):**
@@ -82,9 +82,9 @@ VaultDAV currently triggers automatic synchronization only via a fixed `setInter
 
 ### 2.3. Compatibility and Test Mock Constraints
 - Zero external dependencies and zero Node.js imports (`AGENTS.md`); uses standard DOM events (`visibilitychange`, `focus`, `online`, `offline`) registered via `Component.registerDomEvent` and `window.setTimeout` / `window.clearTimeout` (`prefer-window-timers`).
-- Full Desktop, Android, and iOS compatibility (`isDesktopOnly: false`), guarded safely when `document` or `window` event APIs are unavailable.
+- Full Desktop, Android, and iOS compatibility (`isDesktopOnly: false`), guarded safely when `activeDocument` or `window` event APIs are unavailable.
 - All UI strings follow `ui/sentence-case` and Obsidian `>=1.13.2` declarative settings (`getSettingDefinitions()`).
-- Widen `Component.registerDomEvent` in `tests/obsidian_mock.ts` from `el: HTMLElement` to `el: Document | HTMLElement | Window` (matching `obsidian.d.ts`), and include the five new fields in explicit `VaultDavSettings` test fixtures in `tests/engine.test.ts`.
+- Widen `Component.registerDomEvent` in `tests/obsidian_mock.ts` from `el: HTMLElement` to `el: Document | HTMLElement | Window` (matching `obsidian.d.ts`), expose Obsidian's global `activeDocument` in `tests/obsidian_mock.ts`, and include the five new fields in explicit `VaultDavSettings` test fixtures in `tests/engine.test.ts`.
 
 ## 3. Verification Plan
 - `tests/settings.test.ts`:
@@ -99,7 +99,7 @@ VaultDAV currently triggers automatic synchronization only via a fixed `setInter
 - `tests/engine.test.ts`:
   - Update explicit `VaultDavSettings` literals to include the five new default properties so strict `tsc --noEmit` passes cleanly.
 - `tests/obsidian_linter.test.ts`:
-  - Add the five new setting names and descriptions to `extractedLiterals` assertions and verify `ui/sentence-case` and `prefer-window-timers` static rules pass.
+  - Add the five new setting names and descriptions to `extractedLiterals` assertions and verify `ui/sentence-case`, `prefer-active-doc`, and `prefer-window-timers` static rules pass.
 
 ## 4. Implementation Steps
 1. Extend `VaultDavSettings` in `src/types.ts` with `resumeSyncCooldownSeconds`, `startupSyncDelaySeconds`, `syncOnReconnect`, `syncOnResume`, and `syncOnStartup` (alphabetical order).
