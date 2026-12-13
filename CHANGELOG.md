@@ -8,6 +8,9 @@ All notable changes to this project will be documented in this file.
 - Keep scheduled background auto-sync quiet when already running or when no files or conflicts change, and avoid repeating identical configuration notices until settings or the condition change.
 - Display live vault discovery progress in the desktop status bar while scanning before file transfers begin.
 
+### Fixed
+- Prevent sync history cards from clipping or overflowing on touch devices and allow the sync history list to expand into available vertical space while sharing height and scrolling cleanly alongside run details and active conflicts.
+
 ## [1.5.0] - 2026-12-13
 
 ### Added

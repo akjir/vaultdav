@@ -1935,4 +1935,95 @@ describe("SyncLogView and formatting helpers", () => {
         expect(detailsText).toContain("Saved merged version");
         expect(detailsText).toContain("Kept remote version");
     });
+
+    it('sets explicit type="button" attributes on every rendered sync log button for CSS specificity and form safety', async () => {
+        const conflictFile: TFile = createMockTFile(
+            "notes/guide.conflict-20260301-120000.md",
+            1709294400000,
+            256
+        );
+        const originalFile: TFile = createMockTFile(
+            "notes/guide.md",
+            1709294300000,
+            200
+        );
+        const runs: SyncRunRecord[] = Array.from(
+            { length: RUN_PAGE_SIZE + 1 },
+            (_unused: unknown, index: number): SyncRunRecord =>
+                createSampleRun({
+                    events: [
+                        {
+                            kind: "upload",
+                            path: "notes/guide.md",
+                            size: 200
+                        }
+                    ],
+                    finishedAt: 1_770_000_000_000 - index * 60_000,
+                    id: `run-btn-${index}`,
+                    summary: {
+                        ...createEmptyRunSummary(),
+                        bytesUploaded: 200,
+                        uploaded: 1
+                    }
+                })
+        );
+
+        const plugin: VaultDavPlugin = {
+            app: {
+                vault: {
+                    adapter: {
+                        exists: vi.fn().mockResolvedValue(true)
+                    },
+                    configDir: ".obsidian",
+                    getAbstractFileByPath: vi.fn().mockReturnValue(originalFile),
+                    getFileByPath: vi.fn().mockReturnValue(originalFile),
+                    getFiles: vi.fn().mockReturnValue([conflictFile, originalFile])
+                },
+                workspace: {
+                    getLeaf: vi.fn(),
+                    openLinkText: vi.fn().mockResolvedValue(undefined)
+                }
+            },
+            cancelActiveSync: vi.fn(),
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: vi.fn().mockReturnValue(runs),
+            isCancellingSync: vi.fn().mockReturnValue(false),
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue(runs),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const leaf: WorkspaceLeaf = new MockWorkspaceLeaf(
+            plugin.app
+        ) as unknown as WorkspaceLeaf;
+        const view: SyncLogView = new SyncLogView(leaf, plugin);
+        await view.onOpen();
+
+        const buttons: HTMLElement[] = Array.from(
+            view.contentEl.querySelectorAll("button")
+        );
+        expect(buttons.length).toBeGreaterThanOrEqual(10);
+        for (const button of buttons) {
+            expect(
+                button.getAttribute("type"),
+                `button "${button.textContent ?? ""}" (${button.className}) must expose type="button"`
+            ).toBe("button");
+        }
+        expect(
+            view.contentEl.querySelectorAll('.vaultdav-log-run-item[type="button"]')
+                .length
+        ).toBe(RUN_PAGE_SIZE);
+        expect(
+            view.contentEl.querySelectorAll('.vaultdav-log-chip[type="button"]')
+                .length
+        ).toBeGreaterThanOrEqual(4);
+        expect(
+            view.contentEl.querySelectorAll('.vaultdav-log-mini-btn[type="button"]')
+                .length
+        ).toBeGreaterThanOrEqual(4);
+        expect(
+            view.contentEl.querySelectorAll('.vaultdav-log-path-link[type="button"]')
+                .length
+        ).toBeGreaterThanOrEqual(2);
+    });
 });

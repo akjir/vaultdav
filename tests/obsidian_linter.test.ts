@@ -398,6 +398,107 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         ).toBeGreaterThanOrEqual(minLineNumCh);
     });
 
+    it("protects sync log cards against flex shrink overflow, mobile button specificity overrides, and fixed run-list height caps", () => {
+        const strippedCss: string = stripCssComments(stylesCssContent);
+        const rules: Array<{ body: string; selector: string }> = [];
+        CSS_RULE_BLOCK_REGEX.lastIndex = 0;
+        let match: RegExpExecArray | null = CSS_RULE_BLOCK_REGEX.exec(strippedCss);
+        while (match !== null) {
+            rules.push({
+                body: match[2] ?? "",
+                selector: (match[1] ?? "").trim()
+            });
+            match = CSS_RULE_BLOCK_REGEX.exec(strippedCss);
+        }
+
+        const hasDeclaration = (
+            selectorNeedle: string,
+            declarationRegex: RegExp
+        ): boolean =>
+            rules.some(
+                (rule: { body: string; selector: string }): boolean =>
+                    rule.selector.includes(selectorNeedle) &&
+                    declarationRegex.test(rule.body)
+            );
+
+        expect(
+            hasDeclaration(
+                '.vaultdav-log-run-item[type="button"]',
+                /\bflex-shrink\s*:\s*0\b/
+            ),
+            ".vaultdav-log-run-item[type=\"button\"] must set flex-shrink: 0 so coarse-pointer min-height never squashes cards"
+        ).toBe(true);
+        expect(
+            hasDeclaration(
+                '.vaultdav-log-run-item[type="button"]',
+                /\bheight\s*:\s*auto\b/
+            ),
+            ".vaultdav-log-run-item[type=\"button\"] must set height: auto at >= (0,2,0) specificity to beat Obsidian mobile button rules"
+        ).toBe(true);
+        expect(
+            hasDeclaration(
+                '.vaultdav-log-chip[type="button"]',
+                /\bheight\s*:\s*auto\b/
+            ),
+            ".vaultdav-log-chip[type=\"button\"] must set height: auto at >= (0,2,0) specificity"
+        ).toBe(true);
+        expect(
+            hasDeclaration(
+                '.vaultdav-log-mini-btn[type="button"]',
+                /\bheight\s*:\s*auto\b/
+            ),
+            ".vaultdav-log-mini-btn[type=\"button\"] must set height: auto at >= (0,2,0) specificity"
+        ).toBe(true);
+        expect(
+            hasDeclaration(
+                '.vaultdav-log-path-link[type="button"]',
+                /\bheight\s*:\s*auto\b/
+            ),
+            ".vaultdav-log-path-link[type=\"button\"] must set height: auto at >= (0,2,0) specificity"
+        ).toBe(true);
+        expect(
+            hasDeclaration(".vaultdav-log-date-group", /\bflex-shrink\s*:\s*0\b/),
+            ".vaultdav-log-date-group must set flex-shrink: 0"
+        ).toBe(true);
+        expect(
+            hasDeclaration(".vaultdav-log-event-row", /\bflex-shrink\s*:\s*0\b/),
+            ".vaultdav-log-event-row must set flex-shrink: 0"
+        ).toBe(true);
+        expect(
+            hasDeclaration(".vaultdav-log-conflict-item", /\bflex-shrink\s*:\s*0\b/),
+            ".vaultdav-log-conflict-item must set flex-shrink: 0"
+        ).toBe(true);
+
+        expect(
+            hasDeclaration(".vaultdav-log-workspace", /\bflex\s*:\s*1\s+1\s+0\b/),
+            ".vaultdav-log-workspace must grow to fill remaining pane height"
+        ).toBe(true);
+        expect(
+            hasDeclaration(".vaultdav-log-run-list", /\bflex\s*:\s*1\s+1\s+auto\b/),
+            ".vaultdav-log-run-list must expand flexibly within the history section"
+        ).toBe(true);
+        expect(
+            hasDeclaration(".vaultdav-log-run-list", /\bmax-height\s*:/),
+            ".vaultdav-log-run-list must not cap height with a fixed max-height"
+        ).toBe(false);
+        expect(
+            hasDeclaration(
+                ".vaultdav-log-history-section",
+                /\bflex\s*:\s*0\s+1\s+auto\b/
+            ),
+            ".vaultdav-log-history-section must size to content and shrink smoothly when details or conflicts take space"
+        ).toBe(true);
+
+        const coarseMediaIndex: number = strippedCss.indexOf(
+            "@media (pointer: coarse)"
+        );
+        expect(coarseMediaIndex).toBeGreaterThan(-1);
+        const coarseMediaCss: string = strippedCss.slice(coarseMediaIndex);
+        expect(coarseMediaCss).toContain('.vaultdav-log-run-item[type="button"]');
+        expect(coarseMediaCss).toContain('.vaultdav-log-chip[type="button"]');
+        expect(coarseMediaCss).toContain('.vaultdav-log-mini-btn[type="button"]');
+    });
+
     it("enforces accessible labels on UI inputs and native button click handlers in src/ui/", () => {
         expect(
             findClickableNonButtonTargets(

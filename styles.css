@@ -2,7 +2,9 @@
     display: flex;
     flex-direction: column;
     gap: var(--size-4-2);
-    padding: var(--size-4-3);
+    padding: var(--size-4-3) var(--size-4-3) 0;
+    height: 100%;
+    box-sizing: border-box;
     overflow-y: auto;
 }
 
@@ -11,6 +13,7 @@
     flex-wrap: wrap;
     gap: var(--size-4-1);
     align-items: center;
+    flex-shrink: 0;
 }
 
 .vaultdav-log-toolbar button {
@@ -29,14 +32,26 @@
 
 .vaultdav-log-workspace {
     container-type: inline-size;
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+    min-height: 0;
     min-width: 0;
 }
 
 .vaultdav-log-workspace-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
     gap: var(--size-4-2);
-    align-items: start;
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+}
+
+.vaultdav-log-workspace-grid::after {
+    content: "";
+    display: block;
+    flex: 0 0 var(--size-4-1);
 }
 
 .vaultdav-log-section {
@@ -50,12 +65,60 @@
     background-color: var(--background-secondary);
 }
 
+.vaultdav-log > .vaultdav-log-section {
+    flex-shrink: 0;
+}
+
+.vaultdav-log > .vaultdav-log-section:last-child {
+    margin-bottom: var(--size-4-3);
+}
+
+.vaultdav-log-conflicts-empty,
+.vaultdav-log-conflicts-active {
+    flex-shrink: 0;
+}
+
 .vaultdav-log-conflicts-empty {
     padding: var(--size-4-2) var(--size-4-3);
 }
 
 .vaultdav-log-conflicts-active {
     border-inline-start: 3px solid var(--text-warning);
+}
+
+.vaultdav-log-history-section {
+    flex: 0 1 auto;
+    min-height: 0;
+}
+
+.vaultdav-log-history-section:has(.vaultdav-log-run-item) {
+    min-height: 224px;
+}
+
+.vaultdav-log-history-section:has(.vaultdav-log-run-item:nth-of-type(2)) {
+    min-height: 296px;
+}
+
+.vaultdav-log-history-section:has(.vaultdav-log-run-item):has(.vaultdav-log-pagination) {
+    min-height: 344px;
+}
+
+.vaultdav-log-details-section {
+    flex: 0 0 auto;
+}
+
+.vaultdav-log-section-header,
+.vaultdav-log-detail-meta,
+.vaultdav-log-summary-pills,
+.vaultdav-log-totals-bar,
+.vaultdav-log-filters,
+.vaultdav-log-search-wrap,
+.vaultdav-log-conflict-footer,
+.vaultdav-log-run-footer,
+.vaultdav-log-pagination,
+.vaultdav-log-notice-box,
+.vaultdav-log-empty {
+    flex-shrink: 0;
 }
 
 .vaultdav-log-section-header {
@@ -147,7 +210,8 @@
 }
 
 .vaultdav-log-run-list {
-    max-height: 240px;
+    flex: 1 1 auto;
+    min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
     padding-inline-end: var(--size-2-1);
@@ -167,6 +231,7 @@
 }
 
 .vaultdav-log-date-group {
+    flex-shrink: 0;
     font-size: var(--font-ui-smaller);
     font-weight: var(--font-semibold);
     color: var(--text-muted);
@@ -181,6 +246,7 @@
 .vaultdav-log-event-row {
     display: flex;
     flex-direction: column;
+    flex-shrink: 0;
     gap: var(--size-4-1);
     min-width: 0;
     padding: var(--size-4-2);
@@ -196,18 +262,19 @@
     margin-top: var(--size-4-1);
 }
 
-.vaultdav-log-mini-btn {
+.vaultdav-log-mini-btn[type="button"] {
     font-size: var(--font-ui-smaller);
     padding: var(--size-2-1) var(--size-4-2);
     height: auto;
     min-height: 24px;
 }
 
-.vaultdav-log-run-item {
+.vaultdav-log-run-item[type="button"] {
     display: flex;
     flex-direction: column;
     align-items: stretch;
     justify-content: flex-start;
+    flex-shrink: 0;
     gap: var(--size-4-1);
     width: 100%;
     min-width: 0;
@@ -215,6 +282,7 @@
     padding: var(--size-4-1) var(--size-4-2);
     text-align: start;
     white-space: normal;
+    line-height: 1.35;
     border: var(--border-width) solid var(--background-modifier-border);
     border-radius: var(--radius-s);
     background-color: var(--background-primary);
@@ -223,12 +291,12 @@
     cursor: pointer;
 }
 
-.vaultdav-log-run-item:hover {
+.vaultdav-log-run-item[type="button"]:hover {
     border-color: var(--background-modifier-border-hover);
     background-color: var(--background-modifier-hover);
 }
 
-.vaultdav-log-run-item.is-selected {
+.vaultdav-log-run-item[type="button"].is-selected {
     border-color: var(--interactive-accent);
     border-inline-start: 3px solid var(--interactive-accent);
     padding-inline-start: calc(var(--size-4-2) - 3px + var(--border-width));
@@ -265,7 +333,7 @@
     gap: var(--size-4-1);
 }
 
-.vaultdav-log-chip {
+.vaultdav-log-chip[type="button"] {
     font-size: var(--font-ui-smaller);
     padding: var(--size-2-1) var(--size-4-2);
     height: auto;
@@ -278,19 +346,19 @@
     cursor: pointer;
 }
 
-.vaultdav-log-chip:hover {
+.vaultdav-log-chip[type="button"]:hover {
     border-color: var(--background-modifier-border-hover);
     background-color: var(--background-modifier-hover);
     color: var(--text-normal);
 }
 
-.vaultdav-log-chip.is-active {
+.vaultdav-log-chip[type="button"].is-active {
     border-color: var(--interactive-accent);
     background-color: var(--interactive-accent);
     color: var(--text-on-accent);
 }
 
-.vaultdav-log-chip.is-active:hover {
+.vaultdav-log-chip[type="button"].is-active:hover {
     border-color: var(--interactive-accent-hover);
     background-color: var(--interactive-accent-hover);
     color: var(--text-on-accent);
@@ -325,7 +393,7 @@
     min-width: 0;
 }
 
-.vaultdav-log-path-link {
+.vaultdav-log-path-link[type="button"] {
     background: transparent;
     border: none;
     border-radius: var(--radius-s);
@@ -343,7 +411,7 @@
     cursor: pointer;
 }
 
-.vaultdav-log-path-link:hover {
+.vaultdav-log-path-link[type="button"]:hover {
     color: var(--text-accent-hover);
     text-decoration: underline;
     background: transparent;
@@ -568,6 +636,7 @@
     grid-template-columns: 4.5ch 4.5ch 2ch minmax(0, 1fr);
     gap: var(--size-4-1);
     align-items: start;
+    flex-shrink: 0;
     min-width: 0;
     padding: var(--size-2-1) var(--size-4-2);
     border-inline-start: 3px solid transparent;
@@ -670,33 +739,76 @@
 
 @container (min-width: 680px) {
     .vaultdav-log-workspace-grid {
+        display: grid;
         grid-template-columns: minmax(250px, 320px) minmax(0, 1fr);
+        grid-template-rows: minmax(0, 1fr) var(--size-4-1);
+        align-items: start;
     }
 
-    .vaultdav-log-run-list {
-        max-height: 60vh;
+    .vaultdav-log-workspace-grid:has(.vaultdav-log-run-item:nth-of-type(2)),
+    .vaultdav-log-workspace-grid:has(.vaultdav-log-event-row:nth-of-type(2)) {
+        min-height: 352px;
+    }
+
+    .vaultdav-log-workspace-grid::after {
+        grid-column: 1 / -1;
+        height: var(--size-4-1);
+    }
+
+    .vaultdav-log-history-section,
+    .vaultdav-log-details-section {
+        max-height: 100%;
+        min-height: 0;
+    }
+
+    .vaultdav-log-history-section:has(.vaultdav-log-run-item),
+    .vaultdav-log-history-section:has(.vaultdav-log-run-item:nth-of-type(2)),
+    .vaultdav-log-history-section:has(.vaultdav-log-run-item):has(.vaultdav-log-pagination) {
+        min-height: 0;
+    }
+
+    .vaultdav-log-events {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
+        overscroll-behavior: contain;
+        padding-inline-end: var(--size-2-1);
     }
 }
 
 @media (pointer: coarse) {
     .vaultdav-log-toolbar button,
-    .vaultdav-log-mini-btn,
-    .vaultdav-log-chip {
+    .vaultdav-log-mini-btn[type="button"],
+    .vaultdav-log-chip[type="button"] {
         min-height: 36px;
         padding: var(--size-4-1) var(--size-4-3);
     }
 
-    .vaultdav-log-run-item {
+    .vaultdav-log-run-item[type="button"] {
         min-height: 44px;
         padding: var(--size-4-2);
     }
 
-    .vaultdav-log-run-item.is-selected {
+    .vaultdav-log-run-item[type="button"].is-selected {
         padding-inline-start: calc(var(--size-4-2) - 3px + var(--border-width));
     }
 
     .vaultdav-safety-actions button,
     .vaultdav-conflict-actions button {
         min-height: 36px;
+    }
+
+    @container (max-width: 679.98px) {
+        .vaultdav-log-history-section:has(.vaultdav-log-run-item) {
+            min-height: 260px;
+        }
+
+        .vaultdav-log-history-section:has(.vaultdav-log-run-item:nth-of-type(2)) {
+            min-height: 344px;
+        }
+
+        .vaultdav-log-history-section:has(.vaultdav-log-run-item):has(.vaultdav-log-pagination) {
+            min-height: 396px;
+        }
     }
 }
