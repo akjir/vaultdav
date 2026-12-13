@@ -25,22 +25,22 @@ Load [references/audit-playbooks.md](references/audit-playbooks.md) on demand fo
 2. Run `scripts/verify.sh --show-advisories` to establish a passing baseline (test count, rule advisories, bundle size). Abort if pre-existing failures are unrelated unless the user asks to repair them.
 
 ### Phase 1: Parallel Read-Only Domain Reconnaissance
-1. Partition the target scope into 3–5 non-overlapping domains per `references/audit-playbooks.md` Section 1 (Core/Protocol, Persistence/Watcher, Sync Engine, Lifecycle/Settings, UI/CSS/Governance).
+1. Partition the target scope into 3–6 non-overlapping domains per `references/audit-playbooks.md` Section 1 (splitting any domain over ~4,000 LOC or 8 files so each context stays under ~25k source tokens).
 2. Launch parallel `invoke_subagent(TypeName="research", ...)` auditors using Template A in `references/audit-playbooks.md`. For single-file scopes, inspect directly.
 
 ### Phase 2: Zero-Trust Triage & Wave Planning
-1. Directly verify each high-impact `[file:line]` citation and check relevant tests/proposals to eliminate false positives or spec-contract conflicts.
+1. Directly verify each high-impact `[file:line]` citation against source, proposals, and the Mock & Test-Contract Checklist (`references/audit-playbooks.md` Section 2) to eliminate false positives or spec-contract conflicts.
 2. Rank verified findings across the 5-Tier Priority Matrix (`T1` Bugs -> `T2` Hardening -> `T3` Measurable Efficiency -> `T4` Acyclic Decomposition & Deduplication -> `T5` Prompt/Token Hygiene & Mechanical Ratchet).
 3. If `--report-only` is set (or `0` verified findings exist), output the prioritized report and stop cleanly.
-4. Plan dependency-ordered execution waves (`types` -> leaf core -> protocol -> persistence/watcher -> engine -> lifecycle/settings -> UI/CSS -> linter/docs). Lock any shared `src/types.ts` interface changes BEFORE fanning out disjoint-ownership remediation waves.
+4. Plan dependency-ordered execution waves (`types` -> leaf core -> protocol -> persistence/watcher -> engine -> lifecycle/settings -> UI/CSS -> linter/docs), including proactive splits for cliff files (`820–900` LOC) scheduled for `T1`/`T2` edits. Lock shared `src/types.ts` interface changes BEFORE fanning out disjoint-ownership remediation waves.
 
 ### Phase 3: Dependency-Ordered TDD Remediation (Bugs, Hardening & Efficiency)
-1. For each wave, write failing reproduction/regression tests FIRST (`P-TDD-FIRST`), verify RED, implement minimal modular fixes/hardenings/optimizations, and verify GREEN via `scripts/verify.sh --fast` + targeted `npx vitest run <suite>`.
+1. For each wave, write failing reproduction/regression tests FIRST (`P-TDD-FIRST`), verify RED, implement minimal modular fixes/hardenings/optimizations, and verify GREEN via `node scripts/check-rules.mjs --show-advisories` + targeted `npx vitest run <suite>`.
 2. Combine fixes, efficiency improvements, and domain decomposition per module wave so each file is rewritten once cleanly rather than churned across multiple passes.
-3. Disjoint-ownership parallel `self` subagents are allowed ONLY across strictly non-overlapping file sets after shared interfaces are frozen.
+3. Disjoint-ownership parallel `self` subagents are allowed ONLY across strictly non-overlapping file sets after shared interfaces are frozen. Parallel workers scope typecheck/tests to owned files (ignoring transient sibling-wave edits) and return an exact **Exported API Delta**; the coordinator runs repo-wide `npm run typecheck` at wave boundaries and pastes verified upstream signatures into downstream wave prompts.
 
 ### Phase 4: Acyclic Decomposition & Deduplication (Token + Maintenance Efficiency)
-1. Decompose any production `.ts` file exceeding `900` lines (`ADVISORY_PROD_LINE_LIMIT`) along cohesive domain seams (leaf helpers -> pure logic -> I/O adapters -> thin facade).
+1. Decompose any production `.ts` file exceeding `900` lines (`ADVISORY_PROD_LINE_LIMIT`) — and proactively split cliff files (`820–900` LOC) receiving `T1`/`T2` additions — along cohesive domain seams (leaf helpers -> pure logic -> I/O adapters -> thin facade).
 2. Enforce `0` circular runtime imports (`node scripts/check-rules.mjs`), zero `export * from` barrels, and 100% explicit named re-export preservation for external callers and test spies.
 3. Unify copy-pasted blocks (`>= 15` repeated lines or duplicated parsers/formatters/sanitizers) and delete verified dead code and dead CSS selectors in the same wave.
 

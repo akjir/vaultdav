@@ -16,8 +16,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ADVISORY_LINE_LIMIT = 900;
-const FRONTMATTER_REGEX = /^---\n([\s\S]*?)\n---/;
+const CLIFF_LINE_THRESHOLD = 820;
+const DEFAULT_ROOT = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../../../.."
+);
 const DESCRIPTION_LINE_REGEX = /^description:\s*(.*)$/;
+const FRONTMATTER_REGEX = /^---\n([\s\S]*?)\n---/;
 const SKIP_DIRS = new Set([
     ".git",
     "build",
@@ -25,10 +30,6 @@ const SKIP_DIRS = new Set([
     "dist",
     "node_modules"
 ]);
-const DEFAULT_ROOT = path.resolve(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "../../../.."
-);
 
 function collectFiles(rootDir, relativeSubdir, extFilter) {
     const startDir = path.join(rootDir, relativeSubdir);
@@ -85,6 +86,16 @@ function collectMetrics(rootDir) {
     const sortedByLines = [...srcFiles].sort(
         (left, right) => right.lines - left.lines
     );
+    const cliffFiles = sortedByLines.filter(
+        (item) =>
+            item.lines >= CLIFF_LINE_THRESHOLD &&
+            item.lines <= ADVISORY_LINE_LIMIT
+    );
+    const ascLines = srcFiles
+        .map((item) => item.lines)
+        .sort((left, right) => left - right);
+    const srcMedianLines = computePercentile(ascLines, 50);
+    const srcP90Lines = computePercentile(ascLines, 90);
     const maxSrcFile = sortedByLines[0] ?? {
         bytes: 0,
         lines: 0,
@@ -115,6 +126,11 @@ function collectMetrics(rootDir) {
         agentsBytes: agentsStats.bytes,
         agentsTokens: estimateTokens(agentsStats.bytes),
         bundleBytes: bundleStats.bytes,
+        cliffFileCount: cliffFiles.length,
+        cliffFiles: cliffFiles.map((item) => ({
+            lines: item.lines,
+            path: item.path
+        })),
         fixedPromptBytes,
         fixedPromptTokens: estimateTokens(fixedPromptBytes),
         maxSrcFile,
@@ -127,6 +143,8 @@ function collectMetrics(rootDir) {
         skillFrontmatterDescBytes,
         skillsTotalBytes,
         srcFileCount: srcFiles.length,
+        srcMedianLines,
+        srcP90Lines,
         srcTotalBytes,
         srcTotalLines,
         srcTotalTokens: estimateTokens(srcTotalBytes),
@@ -134,6 +152,15 @@ function collectMetrics(rootDir) {
         stylesLines: stylesStats.lines,
         topSrcFiles: sortedByLines.slice(0, 5)
     };
+}
+
+function computePercentile(sortedAsc, percentile) {
+    if (sortedAsc.length === 0) {
+        return 0;
+    }
+    const rank = Math.ceil((percentile / 100) * sortedAsc.length) - 1;
+    const clampedIndex = Math.max(0, Math.min(sortedAsc.length - 1, rank));
+    return sortedAsc[clampedIndex] ?? 0;
 }
 
 function countLines(text) {
@@ -181,72 +208,49 @@ function extractFrontmatterDescriptionBytes(raw) {
 
 function formatComparison(baseline, current) {
     const rows = [
-        [
-            "src/ files",
-            String(baseline.srcFileCount),
-            String(current.srcFileCount),
-            formatDelta(baseline.srcFileCount, current.srcFileCount)
-        ],
-        [
-            "src/ total LOC",
-            String(baseline.srcTotalLines),
-            String(current.srcTotalLines),
-            formatDelta(baseline.srcTotalLines, current.srcTotalLines)
-        ],
-        [
-            "src/ total bytes",
-            String(baseline.srcTotalBytes),
-            String(current.srcTotalBytes),
-            formatDelta(baseline.srcTotalBytes, current.srcTotalBytes)
-        ],
+        formatNumericRow("src/ files", baseline.srcFileCount, current.srcFileCount),
+        formatNumericRow("src/ total LOC", baseline.srcTotalLines, current.srcTotalLines),
+        formatNumericRow("src/ total bytes", baseline.srcTotalBytes, current.srcTotalBytes),
+        formatNumericRow(
+            "src/ median LOC",
+            baseline.srcMedianLines,
+            current.srcMedianLines
+        ),
+        formatNumericRow("src/ p90 LOC", baseline.srcP90Lines, current.srcP90Lines),
         [
             "Max src/ file LOC",
             `${baseline.maxSrcFile.lines} (${baseline.maxSrcFile.path})`,
             `${current.maxSrcFile.lines} (${current.maxSrcFile.path})`,
             formatDelta(baseline.maxSrcFile.lines, current.maxSrcFile.lines)
         ],
-        [
-            "Monolith advisories (>900 LOC)",
-            String(baseline.monolithAdvisoryCount),
-            String(current.monolithAdvisoryCount),
-            formatDelta(
-                baseline.monolithAdvisoryCount,
-                current.monolithAdvisoryCount
-            )
-        ],
-        [
-            "styles.css bytes",
-            String(baseline.stylesBytes),
-            String(current.stylesBytes),
-            formatDelta(baseline.stylesBytes, current.stylesBytes)
-        ],
-        [
-            "main.js bundle bytes",
-            String(baseline.bundleBytes),
-            String(current.bundleBytes),
-            formatDelta(baseline.bundleBytes, current.bundleBytes)
-        ],
-        [
-            "AGENTS.md bytes",
-            String(baseline.agentsBytes),
-            String(current.agentsBytes),
-            formatDelta(baseline.agentsBytes, current.agentsBytes)
-        ],
-        [
+        formatNumericRow(
+            `Cliff files (${CLIFF_LINE_THRESHOLD}-${ADVISORY_LINE_LIMIT} LOC)`,
+            baseline.cliffFileCount,
+            current.cliffFileCount
+        ),
+        formatNumericRow(
+            `Monolith advisories (>${ADVISORY_LINE_LIMIT} LOC)`,
+            baseline.monolithAdvisoryCount,
+            current.monolithAdvisoryCount
+        ),
+        formatNumericRow("styles.css bytes", baseline.stylesBytes, current.stylesBytes),
+        formatNumericRow("main.js bundle bytes", baseline.bundleBytes, current.bundleBytes),
+        formatNumericRow("AGENTS.md bytes", baseline.agentsBytes, current.agentsBytes),
+        formatNumericRow(
             "Skill frontmatter desc bytes",
-            String(baseline.skillFrontmatterDescBytes),
-            String(current.skillFrontmatterDescBytes),
-            formatDelta(
-                baseline.skillFrontmatterDescBytes,
-                current.skillFrontmatterDescBytes
-            )
-        ],
-        [
+            baseline.skillFrontmatterDescBytes,
+            current.skillFrontmatterDescBytes
+        ),
+        formatNumericRow(
             "Fixed per-turn prompt bytes",
-            String(baseline.fixedPromptBytes),
-            String(current.fixedPromptBytes),
-            formatDelta(baseline.fixedPromptBytes, current.fixedPromptBytes)
-        ]
+            baseline.fixedPromptBytes,
+            current.fixedPromptBytes
+        ),
+        formatNumericRow(
+            "Total .agents/skills/ bytes",
+            baseline.skillsTotalBytes,
+            current.skillsTotalBytes
+        )
     ];
 
     const out = [
@@ -269,6 +273,18 @@ function formatDelta(beforeVal, afterVal) {
     return `${sign}${diff} (${sign}${pct}%)`;
 }
 
+function formatNumericRow(label, beforeVal, afterVal) {
+    if (typeof beforeVal !== "number" || !Number.isFinite(beforeVal)) {
+        return [label, "n/a", String(afterVal), "n/a"];
+    }
+    return [
+        label,
+        String(beforeVal),
+        String(afterVal),
+        formatDelta(beforeVal, afterVal)
+    ];
+}
+
 function formatSummary(metrics) {
     const lines = [
         "| Metric | Value |",
@@ -276,7 +292,9 @@ function formatSummary(metrics) {
         `| src/ files | ${metrics.srcFileCount} |`,
         `| src/ total LOC | ${metrics.srcTotalLines} |`,
         `| src/ total bytes (~tokens) | ${metrics.srcTotalBytes} (~${metrics.srcTotalTokens}) |`,
+        `| src/ median / p90 LOC | ${metrics.srcMedianLines} / ${metrics.srcP90Lines} |`,
         `| Max src/ file | ${metrics.maxSrcFile.path} (${metrics.maxSrcFile.lines} LOC, ~${metrics.maxSrcFile.tokens} tokens) |`,
+        `| Cliff files (${CLIFF_LINE_THRESHOLD}-${ADVISORY_LINE_LIMIT} LOC) | ${metrics.cliffFileCount} |`,
         `| Monolith advisories (> ${ADVISORY_LINE_LIMIT} LOC) | ${metrics.monolithAdvisoryCount} |`,
         `| styles.css | ${metrics.stylesLines} LOC (${metrics.stylesBytes} B) |`,
         `| main.js bundle | ${metrics.bundleBytes} B |`,
@@ -285,6 +303,15 @@ function formatSummary(metrics) {
         `| Fixed per-turn prompt overhead | ${metrics.fixedPromptBytes} B (~${metrics.fixedPromptTokens} tokens) |`,
         `| Total .agents/skills/ | ${metrics.skillsTotalBytes} B |`
     ];
+    if (metrics.cliffFiles.length > 0) {
+        lines.push(
+            "",
+            `Cliff files (${CLIFF_LINE_THRESHOLD}-${ADVISORY_LINE_LIMIT} LOC):`
+        );
+        for (const item of metrics.cliffFiles) {
+            lines.push(`- ${item.path}: ${item.lines} LOC`);
+        }
+    }
     if (metrics.topSrcFiles.length > 0) {
         lines.push("", "Top 5 src/ files by LOC:");
         for (const item of metrics.topSrcFiles) {
