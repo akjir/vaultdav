@@ -403,18 +403,20 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
         plugin.reportProgress("");
         expect(statusBarEl.getAttribute("title")).toBeNull();
-        expect(commandSpy).toHaveBeenCalledTimes(4);
+        expect(commandSpy).toHaveBeenCalledTimes(5);
         expect(registeredCommands.map((cmd: Command) => cmd.id)).toEqual([
             "sync-now",
             "test-connection",
             "open-sync-log",
-            "cancel-sync"
+            "cancel-sync",
+            "toggle-pause-auto-sync"
         ]);
         expect(registeredCommands.map((cmd: Command) => cmd.name)).toEqual([
             "Synchronize now",
             "Test Nextcloud WebDAV connection",
             "Open sync log",
-            "Cancel synchronization"
+            "Cancel synchronization",
+            "Pause or resume automatic sync"
         ]);
         expect(settingTabSpy).toHaveBeenCalledTimes(1);
         expect(settingTabSpy.mock.calls[0]?.[0]).toBeInstanceOf(VaultDavSettingTab);
@@ -449,6 +451,28 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         registeredCommands[3]?.callback?.();
         expect(cancelActiveSyncSpy).toHaveBeenCalledTimes(1);
         plugin.isSyncing = false;
+
+        const refreshViewsSpy = vi.spyOn(plugin, "refreshSyncLogViews");
+        expect(plugin.isAutoSyncPausedState()).toBe(false);
+        registeredCommands[4]?.callback?.();
+        expect(plugin.isAutoSyncPausedState()).toBe(true);
+        expect(refreshViewsSpy).toHaveBeenLastCalledWith(true);
+        expect(notifySpy).toHaveBeenLastCalledWith("Automatic sync paused.");
+        expect(statusBarEl.textContent).toBe("VaultDAV: paused");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            true
+        );
+        expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
+
+        registeredCommands[4]?.callback?.();
+        expect(plugin.isAutoSyncPausedState()).toBe(false);
+        expect(refreshViewsSpy).toHaveBeenLastCalledWith(true);
+        expect(notifySpy).toHaveBeenLastCalledWith("Automatic sync resumed.");
+        expect(statusBarEl.textContent).toBe("");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            false
+        );
+        expect(statusBarEl.getAttribute("title")).toBeNull();
 
         statusBarEl.dispatchEvent(new MouseEvent("click"));
         expect(openSyncLogSpy).toHaveBeenCalledTimes(3);
@@ -5505,5 +5529,644 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(fallbackTriggerSpy).toHaveBeenCalledTimes(1);
         expect(fallbackTriggerSpy).toHaveBeenCalledWith("auto");
         fallbackSetup.plugin.onunload();
+    });
+
+    it("enforces session-scoped pause state idempotency, unload/reload reset, and non-persistence", async () => {
+        const { plugin } = createTestPlugin();
+        const statusBarEl: HTMLElement = document.createElement("div");
+        statusBarEl.setText = (text: string): void => {
+            statusBarEl.textContent = text;
+        };
+        vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+        vi.spyOn(plugin, "loadData").mockResolvedValue(createConfiguredSettings());
+        const saveDataSpy = vi
+            .spyOn(plugin, "saveData")
+            .mockResolvedValue(undefined);
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const refreshSpy = vi.spyOn(plugin, "refreshSyncLogViews");
+
+        await plugin.onload();
+        expect(plugin.isAutoSyncPausedState()).toBe(false);
+
+        // 1. Idempotency and boolean coercion: repeated identical calls emit no duplicate notice or refresh
+        plugin.setAutoSyncPaused(false);
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(refreshSpy).not.toHaveBeenCalled();
+
+        plugin.setAutoSyncPaused(true);
+        expect(plugin.isAutoSyncPausedState()).toBe(true);
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+        expect(notifySpy).toHaveBeenLastCalledWith("Automatic sync paused.");
+        expect(refreshSpy).toHaveBeenCalledTimes(1);
+        expect(refreshSpy).toHaveBeenCalledWith(true);
+        expect(statusBarEl.textContent).toBe("VaultDAV: paused");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            true
+        );
+        expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
+
+        plugin.setAutoSyncPaused(true);
+        expect(notifySpy).toHaveBeenCalledTimes(1);
+        expect(refreshSpy).toHaveBeenCalledTimes(1);
+        expect(saveDataSpy).not.toHaveBeenCalled();
+
+        // 2. Non-boolean truthy value coerces via paused === true to false (resumes cleanly)
+        plugin.setAutoSyncPaused("yes" as unknown as boolean);
+        expect(plugin.isAutoSyncPausedState()).toBe(false);
+        expect(notifySpy).toHaveBeenCalledTimes(2);
+        expect(notifySpy).toHaveBeenLastCalledWith("Automatic sync resumed.");
+        expect(statusBarEl.textContent).toBe("");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            false
+        );
+
+        // 3. Unload clears pause state, paused status bar indicator, and ignores post-unload mutations
+        plugin.setAutoSyncPaused(true);
+        expect(statusBarEl.textContent).toBe("VaultDAV: paused");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            true
+        );
+
+        plugin.onunload();
+        expect(plugin.isAutoSyncPausedState()).toBe(false);
+        expect(statusBarEl.textContent).toBe("");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            false
+        );
+        expect(statusBarEl.getAttribute("title")).toBeNull();
+
+        notifySpy.mockClear();
+        refreshSpy.mockClear();
+        plugin.setAutoSyncPaused(true);
+        expect(plugin.isAutoSyncPausedState()).toBe(false);
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(refreshSpy).not.toHaveBeenCalled();
+
+        // 4. Reload resets any stale pause flag before loadSettings completes
+        (plugin as unknown as { isAutoSyncPaused: boolean }).isAutoSyncPaused =
+            true;
+        await plugin.onload();
+        expect(plugin.isAutoSyncPausedState()).toBe(false);
+        expect(statusBarEl.textContent).toBe("");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            false
+        );
+        plugin.onunload();
+    });
+
+    it("skips scheduled, startup, reconnect, resume, and real-time syncs quietly while paused without consuming resume cooldown or enqueuing watcher events", async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date("2026-12-13T12:00:00.000Z"));
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+
+        const vaultHandlers: Map<
+            string,
+            Array<(...args: unknown[]) => void>
+        > = new Map();
+        (
+            app.vault as unknown as {
+                on: (
+                    name: string,
+                    callback: (...args: unknown[]) => void
+                ) => EventRef;
+                offref: (ref: EventRef) => void;
+            }
+        ).on = (
+            name: string,
+            callback: (...args: unknown[]) => void
+        ): EventRef => {
+            const list: Array<(...args: unknown[]) => void> =
+                vaultHandlers.get(name) ?? [];
+            list.push(callback);
+            vaultHandlers.set(name, list);
+            return { callback, name } as unknown as EventRef;
+        };
+        (
+            app.vault as unknown as {
+                offref: (ref: EventRef) => void;
+            }
+        ).offref = (ref: EventRef): void => {
+            const typed = ref as unknown as {
+                callback: (...args: unknown[]) => void;
+                name: string;
+            };
+            const list: Array<(...args: unknown[]) => void> =
+                vaultHandlers.get(typed.name) ?? [];
+            vaultHandlers.set(
+                typed.name,
+                list.filter((cb) => cb !== typed.callback)
+            );
+        };
+        const layoutCallbacks: Array<() => void> = [];
+        (
+            app as unknown as {
+                workspace: { onLayoutReady: (cb: () => void) => void };
+            }
+        ).workspace = {
+            onLayoutReady: (cb: () => void): void => {
+                layoutCallbacks.push(cb);
+            }
+        };
+
+        const statusBarEl: HTMLElement = document.createElement("div");
+        statusBarEl.setText = (text: string): void => {
+            statusBarEl.textContent = text;
+        };
+        vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+        vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
+        vi.spyOn(plugin, "loadData").mockResolvedValue(
+            createConfiguredSettings({
+                enableRealtimeSync: true,
+                realtimeDebounceSeconds: 2,
+                resumeSyncCooldownSeconds: 60,
+                startupSyncDelaySeconds: 3,
+                syncInterval: 5,
+                syncOnReconnect: true,
+                syncOnResume: true,
+                syncOnStartup: true
+            })
+        );
+
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+        const runTargetedSpy = vi
+            .spyOn(SyncEngine.prototype, "runTargetedSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+        const recordRunSpy = vi
+            .spyOn(SyncHistoryStore.prototype, "recordRun")
+            .mockResolvedValue([]);
+        const eligibilitySyncSpy = vi.spyOn(
+            util,
+            "checkAutoSyncEligibilitySync"
+        );
+        const eligibilityAsyncSpy = vi.spyOn(util, "checkAutoSyncEligibility");
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const debugSpy = vi
+            .spyOn(log, "debug")
+            .mockImplementation((): void => undefined);
+
+        await plugin.onload();
+        layoutCallbacks[0]?.();
+
+        // Pre-pause queued real-time event should be blocked on flush once paused
+        const prePauseFile: MockTFile = new MockTFile();
+        prePauseFile.path = "notes/pre-pause.md";
+        for (const handler of vaultHandlers.get("modify") ?? []) {
+            handler(prePauseFile);
+        }
+
+        // Pause auto-sync before startup, debounce, interval, reconnect, and resume events fire
+        plugin.setAutoSyncPaused(true);
+        notifySpy.mockClear();
+        eligibilitySyncSpy.mockClear();
+        eligibilityAsyncSpy.mockClear();
+        debugSpy.mockClear();
+
+        // 1. Pre-pause queued debounce flush skips quietly
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(runTargetedSpy).not.toHaveBeenCalled();
+        expect(debugSpy).toHaveBeenCalledWith(
+            "Skipping real-time sync: automatic sync is paused."
+        );
+
+        // 2. Startup sync skips quietly
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(runSyncSpy).not.toHaveBeenCalled();
+        expect(debugSpy).toHaveBeenCalledWith(
+            "Skipping auto-sync: automatic sync is paused."
+        );
+
+        // 3. Interval auto-sync skips quietly
+        await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+        expect(runSyncSpy).not.toHaveBeenCalled();
+
+        // 4. Reconnect offline -> online debounce skips quietly
+        window.dispatchEvent(new Event("offline"));
+        window.dispatchEvent(new Event("online"));
+        await vi.advanceTimersByTimeAsync(RECONNECT_SYNC_DEBOUNCE_MS);
+        expect(runSyncSpy).not.toHaveBeenCalled();
+
+        // 5. Direct triggerSync("auto") and triggerTargetedSync() skip quietly even when unconfigured
+        const savedUrl: string = plugin.settings.url;
+        plugin.settings.url = "";
+        expect(await plugin.triggerSync("auto")).toBeNull();
+        expect(
+            await plugin.triggerTargetedSync([
+                {
+                    isDirectory: false,
+                    path: "notes/direct.md",
+                    timestamp: Date.now(),
+                    type: "modify"
+                }
+            ])
+        ).toBeNull();
+        plugin.settings.url = savedUrl;
+
+        // 6. Vault events during pause (create, modify, delete, rename) must not enqueue into VaultWatcher
+        const pausedFile: MockTFile = new MockTFile();
+        pausedFile.path = "notes/while-paused.md";
+        const pausedFolder: MockTFolder = new MockTFolder();
+        pausedFolder.path = "notes/sub";
+        for (const handler of vaultHandlers.get("create") ?? []) {
+            handler(pausedFile);
+        }
+        for (const handler of vaultHandlers.get("modify") ?? []) {
+            handler(pausedFile);
+        }
+        for (const handler of vaultHandlers.get("delete") ?? []) {
+            handler(pausedFolder);
+        }
+        for (const handler of vaultHandlers.get("rename") ?? []) {
+            handler(pausedFile, "notes/old.md");
+        }
+
+        // 7. Resume event (focus) skips quietly while paused without consuming lastResumeTriggerAt cooldown
+        debugSpy.mockClear();
+        window.dispatchEvent(new Event("focus"));
+        expect(debugSpy).toHaveBeenCalledWith(
+            "Skipping auto-sync: automatic sync is paused."
+        );
+
+        expect(runSyncSpy).not.toHaveBeenCalled();
+        expect(runTargetedSpy).not.toHaveBeenCalled();
+        expect(requestSpy).not.toHaveBeenCalled();
+        expect(recordRunSpy).not.toHaveBeenCalled();
+        expect(eligibilitySyncSpy).not.toHaveBeenCalled();
+        expect(eligibilityAsyncSpy).not.toHaveBeenCalled();
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(statusBarEl.textContent).toBe("VaultDAV: paused");
+
+        // 8. Resuming auto-sync does NOT flush stale paused vault events, and immediately honors focus resume sync
+        plugin.setAutoSyncPaused(false);
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(runTargetedSpy).not.toHaveBeenCalled();
+
+        // Immediately dispatching focus within the 60s window succeeds because paused focus did not consume cooldown
+        window.dispatchEvent(new Event("focus"));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(runSyncSpy).toHaveBeenCalledTimes(1);
+
+        plugin.onunload();
+    });
+
+    it("aborts both triggerSync('auto') and triggerTargetedSync() when paused during a pending async battery eligibility probe", async () => {
+        const { plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        plugin.settings = createConfiguredSettings({
+            enableRealtimeSync: true,
+            pauseAutoSyncOnLowBattery: true
+        });
+        vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(
+            document.createElement("div")
+        );
+        vi.spyOn(plugin, "loadData").mockResolvedValue(plugin.settings);
+        await plugin.onload();
+
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+        const runTargetedSpy = vi
+            .spyOn(SyncEngine.prototype, "runTargetedSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        const debugSpy = vi
+            .spyOn(log, "debug")
+            .mockImplementation((): void => undefined);
+
+        // 1. Auto-sync paused while async battery probe is in flight
+        let resolveAutoProbe!: (result: {
+            allowed: boolean;
+            reason: string;
+        }) => void;
+        vi.spyOn(util, "checkAutoSyncEligibilitySync").mockReturnValue(null);
+        vi.spyOn(util, "checkAutoSyncEligibility").mockImplementationOnce(
+            (): Promise<{ allowed: boolean; reason: string }> =>
+                new Promise((resolve): void => {
+                    resolveAutoProbe = resolve;
+                })
+        );
+
+        const autoPromise: Promise<SyncResult | null> =
+            plugin.triggerSync("auto");
+        plugin.setAutoSyncPaused(true);
+        resolveAutoProbe({ allowed: true, reason: "" });
+        expect(await autoPromise).toBeNull();
+        expect(runSyncSpy).not.toHaveBeenCalled();
+        expect(debugSpy).toHaveBeenCalledWith(
+            "Skipping auto-sync: automatic sync is paused."
+        );
+
+        // 2. Targeted real-time sync paused while async battery probe is in flight
+        plugin.setAutoSyncPaused(false);
+        debugSpy.mockClear();
+        let resolveTargetedProbe!: (result: {
+            allowed: boolean;
+            reason: string;
+        }) => void;
+        vi.spyOn(util, "checkAutoSyncEligibility").mockImplementationOnce(
+            (): Promise<{ allowed: boolean; reason: string }> =>
+                new Promise((resolve): void => {
+                    resolveTargetedProbe = resolve;
+                })
+        );
+
+        const targetedPromise: Promise<SyncResult | null> =
+            plugin.triggerTargetedSync([
+                {
+                    isDirectory: false,
+                    path: "notes/race.md",
+                    timestamp: Date.now(),
+                    type: "modify"
+                }
+            ]);
+        plugin.setAutoSyncPaused(true);
+        resolveTargetedProbe({ allowed: true, reason: "" });
+        expect(await targetedPromise).toBeNull();
+        expect(runTargetedSpy).not.toHaveBeenCalled();
+        expect(debugSpy).toHaveBeenCalledWith(
+            "Skipping real-time sync: automatic sync is paused."
+        );
+
+        plugin.onunload();
+    });
+
+    it("keeps manual sync working while paused, enforces status bar error precedence and clearSyncHistory transitions, and remains mobile null-safe", async () => {
+        const { plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        const statusBarEl: HTMLElement = document.createElement("div");
+        statusBarEl.setText = (text: string): void => {
+            statusBarEl.textContent = text;
+        };
+        vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+        vi.spyOn(plugin, "loadData").mockResolvedValue(createConfiguredSettings());
+        vi.spyOn(SyncHistoryStore.prototype, "recordRun").mockResolvedValue([]);
+        vi.spyOn(SyncHistoryStore.prototype, "clear").mockResolvedValue(
+            undefined
+        );
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        vi.spyOn(log, "error").mockImplementation((): void => undefined);
+
+        await plugin.onload();
+        plugin.setAutoSyncPaused(true);
+        expect(statusBarEl.textContent).toBe("VaultDAV: paused");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            true
+        );
+
+        // 1. Manual sync while paused replaces "VaultDAV: paused" with "Scanning vault..." and restores paused on clean finish
+        let resolveCleanSync!: (result: SyncResult) => void;
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockImplementationOnce(
+                (): Promise<SyncResult> =>
+                    new Promise<SyncResult>((resolve): void => {
+                        resolveCleanSync = resolve;
+                    })
+            );
+        const cleanManualPromise: Promise<SyncResult | null> =
+            plugin.triggerSync("manual");
+        expect(statusBarEl.textContent).toBe("Scanning vault...");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            false
+        );
+        expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
+
+        resolveCleanSync({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: Date.now(),
+            uploaded: 1
+        });
+        await cleanManualPromise;
+        expect(statusBarEl.textContent).toBe("VaultDAV: paused");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            true
+        );
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            false
+        );
+        expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
+
+        // 2. Manual sync clean cancellation (returned and thrown) restores "VaultDAV: paused"
+        runSyncSpy.mockResolvedValueOnce({
+            cancelled: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        await plugin.triggerSync("manual");
+        expect(statusBarEl.textContent).toBe("VaultDAV: paused");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            true
+        );
+        expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
+
+        runSyncSpy.mockRejectedValueOnce(new SyncCancelledError());
+        await plugin.triggerSync("manual");
+        expect(statusBarEl.textContent).toBe("VaultDAV: paused");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            true
+        );
+        expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
+
+        // 3. Manual sync partial error keeps vaultdav-status-error without vaultdav-status-paused
+        runSyncSpy.mockResolvedValueOnce({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: ["HTTP 500"],
+            events: [],
+            summary: { ...createEmptyRunSummary(), errors: 1 },
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        await plugin.triggerSync("manual");
+        expect(statusBarEl.textContent).toBe("VaultDAV: 1 sync error");
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            true
+        );
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            false
+        );
+
+        // 4. Toggling pause while error is shown preserves vaultdav-status-error
+        plugin.setAutoSyncPaused(false);
+        expect(statusBarEl.textContent).toBe("VaultDAV: 1 sync error");
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            true
+        );
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            false
+        );
+
+        plugin.setAutoSyncPaused(true);
+        expect(statusBarEl.textContent).toBe("VaultDAV: 1 sync error");
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            true
+        );
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            false
+        );
+
+        // 5. clearSyncHistory() while paused and idle replaces error indicator with "VaultDAV: paused"
+        await plugin.clearSyncHistory();
+        expect(statusBarEl.textContent).toBe("VaultDAV: paused");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            true
+        );
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            false
+        );
+        expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
+
+        // 6. Manual sync thrown failure sets vaultdav-status-error and removes vaultdav-status-paused
+        runSyncSpy.mockRejectedValueOnce(new Error("Network down"));
+        await plugin.triggerSync("manual");
+        expect(statusBarEl.textContent).toBe("VaultDAV: sync failed");
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            true
+        );
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            false
+        );
+
+        // 7. Pausing while isSyncing is true leaves live progress intact, then applies "VaultDAV: paused" on clean finish
+        plugin.setAutoSyncPaused(false);
+        await plugin.clearSyncHistory();
+        expect(statusBarEl.textContent).toBe("");
+
+        let resolveInFlight!: (result: SyncResult) => void;
+        runSyncSpy.mockImplementationOnce(
+            (): Promise<SyncResult> =>
+                new Promise<SyncResult>((resolve): void => {
+                    resolveInFlight = resolve;
+                })
+        );
+        const inFlightPromise: Promise<SyncResult | null> =
+            plugin.triggerSync("manual");
+        plugin.reportProgress("Uploading notes.md (1/2)");
+        expect(statusBarEl.textContent).toBe("Uploading notes.md (1/2)");
+
+        plugin.setAutoSyncPaused(true);
+        expect(statusBarEl.textContent).toBe("Uploading notes.md (1/2)");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            false
+        );
+
+        resolveInFlight({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: Date.now(),
+            uploaded: 1
+        });
+        await inFlightPromise;
+        expect(statusBarEl.textContent).toBe("VaultDAV: paused");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(
+            true
+        );
+        plugin.onunload();
+
+        // 8. Mobile null-safety when addStatusBarItem() returns undefined (statusBarItem === null)
+        const mobileSetup = createTestPlugin();
+        mobileSetup.secretStorage.setSecret(
+            DEFAULT_APP_PASSWORD_SECRET_ID,
+            "app-pw"
+        );
+        vi.spyOn(mobileSetup.plugin, "addStatusBarItem").mockReturnValue(
+            undefined as unknown as HTMLElement
+        );
+        vi.spyOn(mobileSetup.plugin, "loadData").mockResolvedValue(
+            createConfiguredSettings()
+        );
+        await mobileSetup.plugin.onload();
+
+        expect(() => {
+            mobileSetup.plugin.setAutoSyncPaused(true);
+            mobileSetup.plugin.setAutoSyncPaused(false);
+            mobileSetup.plugin.setAutoSyncPaused(true);
+        }).not.toThrow();
+        runSyncSpy.mockResolvedValueOnce({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        await expect(
+            mobileSetup.plugin.triggerSync("manual")
+        ).resolves.not.toBeNull();
+        await expect(
+            mobileSetup.plugin.clearSyncHistory()
+        ).resolves.toBeUndefined();
+        expect(() => mobileSetup.plugin.onunload()).not.toThrow();
     });
 });

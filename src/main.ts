@@ -111,6 +111,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private autoSyncComponent: Component | null = null;
     private hasScheduledStartupSync: boolean = false;
     private historyStore: SyncHistoryStore | null = null;
+    private isAutoSyncPaused: boolean = false;
     private isCheckingAutoSyncEligibility: boolean = false;
     private isLayoutReady: boolean = false;
     public isSyncing: boolean = false;
@@ -148,6 +149,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 this.isSyncing ||
                 this.lifecycleVersion !== probeVersion
             ) {
+                return false;
+            }
+            if (this.isAutoSyncPaused) {
+                log.debug(`${skipLogPrefix}: automatic sync is paused.`);
                 return false;
             }
             if (!eligibility.allowed) {
@@ -188,6 +193,16 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.syncIntervalId = null;
         }
         this.activeSyncInterval = 0;
+    }
+
+    private clearIdleStatusBar(): void {
+        if (this.statusBarItem === null || this.statusBarItem === undefined) {
+            return;
+        }
+        this.statusBarItem.classList.remove("vaultdav-status-error");
+        this.statusBarItem.classList.remove("vaultdav-status-paused");
+        this.statusBarItem.removeAttribute("title");
+        this.writeStatusBarText("");
     }
 
     private clearLifecycleTriggers(): void {
@@ -379,6 +394,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.addChild(child);
         child.registerEvent(
             this.app.vault.on("create", (file: TAbstractFile): void => {
+                if (this.isAutoSyncPaused) {
+                    return;
+                }
                 watcher.enqueueEvent(
                     "create",
                     file.path,
@@ -388,6 +406,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         );
         child.registerEvent(
             this.app.vault.on("modify", (file: TAbstractFile): void => {
+                if (this.isAutoSyncPaused) {
+                    return;
+                }
                 watcher.enqueueEvent(
                     "modify",
                     file.path,
@@ -397,6 +418,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         );
         child.registerEvent(
             this.app.vault.on("delete", (file: TAbstractFile): void => {
+                if (this.isAutoSyncPaused) {
+                    return;
+                }
                 watcher.enqueueEvent(
                     "delete",
                     file.path,
@@ -408,6 +432,9 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.app.vault.on(
                 "rename",
                 (file: TAbstractFile, oldPath: string): void => {
+                    if (this.isAutoSyncPaused) {
+                        return;
+                    }
                     watcher.enqueueEvent(
                         "rename",
                         file.path,
@@ -565,6 +592,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         ) {
             return;
         }
+        if (this.isAutoSyncPaused) {
+            log.debug("Skipping auto-sync: automatic sync is paused.");
+            return;
+        }
         const now: number = Date.now();
         const cooldownMs: number =
             sanitizeResumeSyncCooldownSeconds(
@@ -589,6 +620,18 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
 
     public hasSecretStorage(): boolean {
         return this.getSecretStorage() !== null;
+    }
+
+    private hasStatusBarError(): boolean {
+        return (
+            this.statusBarItem !== null &&
+            this.statusBarItem !== undefined &&
+            this.statusBarItem.classList.contains("vaultdav-status-error")
+        );
+    }
+
+    public isAutoSyncPausedState(): boolean {
+        return this.isAutoSyncPaused;
     }
 
     public isCancellingSync(): boolean {
@@ -823,6 +866,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.lifecycleVersion += 1;
         const loadVersion: number = this.lifecycleVersion;
         this.isUnloaded = false;
+        this.isAutoSyncPaused = false;
         this.isCheckingAutoSyncEligibility = false;
         this.isLayoutReady = false;
         this.lastAutoConfigFailureState = null;
@@ -899,6 +943,14 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             name: "Cancel synchronization"
         });
 
+        this.addCommand({
+            callback: () => {
+                this.setAutoSyncPaused(!this.isAutoSyncPaused);
+            },
+            id: "toggle-pause-auto-sync",
+            name: "Pause or resume automatic sync"
+        });
+
         this.addSettingTab(new VaultDavSettingTab(this.app, this));
         this.configureAutoSync();
         if (
@@ -920,6 +972,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     public onunload(): void {
         this.lifecycleVersion += 1;
         this.isUnloaded = true;
+        this.isAutoSyncPaused = false;
         this.isLayoutReady = false;
         this.lastAutoConfigFailureState = null;
         this.cancelActiveSync();
@@ -1101,19 +1154,20 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         if (this.statusBarItem === null || this.statusBarItem === undefined) {
             return;
         }
-        this.statusBarItem.classList.remove("vaultdav-status-error");
         const safeText: string =
             message === "" ? "" : redactSensitiveText(message);
         if (safeText === "") {
-            this.statusBarItem.removeAttribute("title");
-        } else {
-            this.statusBarItem.setAttribute("title", "Open sync log");
+            if (!this.isUnloaded && this.isAutoSyncPaused) {
+                this.setStatusBarPaused();
+            } else {
+                this.clearIdleStatusBar();
+            }
+            return;
         }
-        if (typeof this.statusBarItem.setText === "function") {
-            this.statusBarItem.setText(safeText);
-        } else {
-            this.statusBarItem.textContent = safeText;
-        }
+        this.statusBarItem.classList.remove("vaultdav-status-error");
+        this.statusBarItem.classList.remove("vaultdav-status-paused");
+        this.statusBarItem.setAttribute("title", "Open sync log");
+        this.writeStatusBarText(safeText);
     }
 
     private resetSyncLogViewsAfterClear(): void {
@@ -1211,18 +1265,46 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         }, delayMs);
     }
 
+    public setAutoSyncPaused(paused: boolean): void {
+        const nextPaused: boolean = paused === true;
+        if (this.isUnloaded || this.isAutoSyncPaused === nextPaused) {
+            return;
+        }
+        this.isAutoSyncPaused = nextPaused;
+        if (!this.isSyncing && !this.hasStatusBarError()) {
+            if (nextPaused) {
+                this.setStatusBarPaused();
+            } else {
+                this.clearIdleStatusBar();
+            }
+        }
+        this.refreshSyncLogViews(true);
+        if (nextPaused) {
+            log.notify("Automatic sync paused.");
+        } else {
+            log.notify("Automatic sync resumed.");
+        }
+    }
+
     private setStatusBarError(message: string): void {
         if (this.statusBarItem === null || this.statusBarItem === undefined) {
             return;
         }
         const safeText: string = redactSensitiveText(message);
-        if (typeof this.statusBarItem.setText === "function") {
-            this.statusBarItem.setText(safeText);
-        } else {
-            this.statusBarItem.textContent = safeText;
-        }
+        this.statusBarItem.classList.remove("vaultdav-status-paused");
         this.statusBarItem.classList.add("vaultdav-status-error");
         this.statusBarItem.setAttribute("title", "Open sync log");
+        this.writeStatusBarText(safeText);
+    }
+
+    private setStatusBarPaused(): void {
+        if (this.statusBarItem === null || this.statusBarItem === undefined) {
+            return;
+        }
+        this.statusBarItem.classList.remove("vaultdav-status-error");
+        this.statusBarItem.classList.add("vaultdav-status-paused");
+        this.statusBarItem.setAttribute("title", "Open sync log");
+        this.writeStatusBarText("VaultDAV: paused");
     }
 
     private shouldNotifyConfigFailure(
@@ -1318,6 +1400,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             return null;
         }
         if (trigger === "auto") {
+            if (this.isAutoSyncPaused) {
+                log.debug("Skipping auto-sync: automatic sync is paused.");
+                return null;
+            }
             const syncEligibility: AutoSyncEligibility | null =
                 util.checkAutoSyncEligibilitySync(this.settings);
             if (syncEligibility !== null && !syncEligibility.allowed) {
@@ -1329,7 +1415,12 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 const allowed: boolean = await this.awaitAutoSyncEligibility(
                     "Skipping auto-sync"
                 );
-                if (!allowed || this.isUnloaded || this.isSyncing) {
+                if (
+                    !allowed ||
+                    this.isUnloaded ||
+                    this.isSyncing ||
+                    this.isAutoSyncPaused
+                ) {
                     return null;
                 }
             }
@@ -1624,6 +1715,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         ) {
             return null;
         }
+        if (this.isAutoSyncPaused) {
+            log.debug("Skipping real-time sync: automatic sync is paused.");
+            return null;
+        }
         const syncEligibility: AutoSyncEligibility | null =
             util.checkAutoSyncEligibilitySync(this.settings);
         if (syncEligibility !== null && !syncEligibility.allowed) {
@@ -1639,6 +1734,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 !allowed ||
                 this.isUnloaded ||
                 this.isSyncing ||
+                this.isAutoSyncPaused ||
                 !this.settings.enableRealtimeSync
             ) {
                 return null;
@@ -1850,6 +1946,17 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             if (!this.isUnloaded) {
                 this.refreshSyncLogViews(false);
             }
+        }
+    }
+
+    private writeStatusBarText(text: string): void {
+        if (this.statusBarItem === null || this.statusBarItem === undefined) {
+            return;
+        }
+        if (typeof this.statusBarItem.setText === "function") {
+            this.statusBarItem.setText(text);
+        } else {
+            this.statusBarItem.textContent = text;
         }
     }
 }

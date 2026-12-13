@@ -312,7 +312,8 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             }
             classMatch = CSS_CLASS_TOKEN_REGEX.exec(strippedCss);
         }
-        expect(cssClasses.size).toBeGreaterThanOrEqual(68);
+        expect(cssClasses.size).toBeGreaterThanOrEqual(69);
+        expect(cssClasses.has("vaultdav-status-paused")).toBe(true);
         expect(cssClasses.has("vaultdav-conflict-modal-shell")).toBe(true);
         expect(cssClasses.has("vaultdav-conflict-modal")).toBe(true);
         expect(cssClasses.has("vaultdav-conflict-meta")).toBe(true);
@@ -760,6 +761,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
     });
 
     it("enforces command ID, command name, and no-default-hotkeys rules (commands/*)", () => {
+        const commandIds: string[] = [];
         for (const file of sourceFiles) {
             ADD_COMMAND_BLOCK_REGEX.lastIndex = 0;
             let match: RegExpExecArray | null = ADD_COMMAND_BLOCK_REGEX.exec(file.content);
@@ -767,6 +769,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 const block: string = match[1] ?? "";
                 const idMatch: RegExpExecArray | null = ADD_COMMAND_ID_REGEX.exec(block);
                 const commandId: string = idMatch?.[1] ?? "";
+                commandIds.push(commandId);
                 expect(
                     commandId.toLowerCase().includes("vaultdav"),
                     `${file.relativePath} command id "${commandId}" must not contain plugin id`
@@ -778,6 +781,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 match = ADD_COMMAND_BLOCK_REGEX.exec(file.content);
             }
         }
+        expect(commandIds).toContain("toggle-pause-auto-sync");
     });
 
     it("prohibits explicit any types and suppression directives in src/", () => {
@@ -973,6 +977,9 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain(
             "Connection failed: remote folder could not be verified."
         );
-        expect(extractedLiterals.length).toBeGreaterThanOrEqual(66);
+        expect(extractedLiterals).toContain("Pause or resume automatic sync");
+        expect(extractedLiterals).toContain("Automatic sync paused.");
+        expect(extractedLiterals).toContain("Automatic sync resumed.");
+        expect(extractedLiterals.length).toBeGreaterThanOrEqual(69);
     });
 });

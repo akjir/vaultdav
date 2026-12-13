@@ -54,8 +54,9 @@ Bidirectional Nextcloud WebDAV sync for Obsidian on Desktop, Android, and iOS. R
 - **Test Nextcloud WebDAV connection**: Verify credentials and remote folder access.
 - **Open sync log**: Open the sync log pane with run history, transfer byte totals, file events, active conflict copies, and Markdown export (also available via the ribbon icon).
 - **Cancel synchronization**: Cancel an active sync gracefully (also available via the **Cancel sync** button in the sync log toolbar).
+- **Pause or resume automatic sync**: Pause or resume scheduled background, lifecycle, and real-time sync for the current session without changing saved settings (also available via the **Pause auto-sync** / **Resume auto-sync** button in the sync log toolbar).
 
-On desktop, the status bar displays live vault discovery and transfer progress and stays clickable when a sync finishes with errors or fails.
+On desktop, the status bar displays live vault discovery and transfer progress, shows a clickable paused indicator while automatic sync is paused, and stays clickable when a sync finishes with errors or fails.
 
 ## Sync Behavior
 
@@ -68,6 +69,7 @@ On desktop, the status bar displays live vault discovery and transfer progress a
 - Resolves identical concurrent edits without creating copies. For differing edits, `Keep both` creates a `.conflict-*` copy, `Newest wins` keeps the newer file, and `Ask me (visual diff)` opens a unified diff and merge modal during manual syncs (with metadata-only selection for binary, >1 MB, or >5000-line files, and non-interruptive `Keep both` fallback during automatic background and real-time syncs).
 - Supports optional real-time sync (disabled by default) that coalesces rapid local edits, renames, and deletions and syncs only changed paths after the configured debounce delay, falling back to a full sync on large bursts.
 - Supports optional lifecycle sync triggers (all disabled by default): a once-per-load startup sync after vault layout finishes loading, an app resume sync on focus or visibility return bounded by a configurable cooldown across full syncs, and a debounced reconnect sync shortly after regaining connectivity from an offline state. All lifecycle triggers follow the same quiet and network/battery eligibility rules as scheduled background auto-sync.
+- Supports temporary session-scoped pausing of scheduled background, lifecycle, and real-time sync via the command palette or sync log toolbar without modifying saved settings; pausing resets on restart or reload, skips automatic and real-time triggers quietly without consuming the resume cooldown or queuing edits, and keeps manual sync available.
 - Skips scheduled background and real-time syncs quietly while offline, and optionally pauses them on cellular, metered, data-saver, or low-battery conditions (failing open on platforms such as iOS/WebKit where network-type or battery APIs are unavailable), while keeping manual sync available at all times.
 - Runs scheduled background auto-syncs quietly when already syncing or when no files or conflicts change (still recording runs in sync history), avoids repeating identical configuration warnings until settings or the condition change, and notifies when files or conflicts change, a sync is cancelled, or errors occur.
 - Protects against accidental bulk deletions via configurable file-count and percentage thresholds (percentage checks require at least 10 tracked files). Automatic background and real-time syncs abort fail-closed without deleting files when a threshold is reached, while manual syncs pause before applying changes and prompt for confirmation.

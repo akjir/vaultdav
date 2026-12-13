@@ -2026,4 +2026,146 @@ describe("SyncLogView and formatting helpers", () => {
                 .length
         ).toBeGreaterThanOrEqual(2);
     });
+
+    it("renders Pause auto-sync / Resume auto-sync toolbar control in order, keeps it enabled while syncing, updates in place, and tolerates partial mocks", async () => {
+        const sampleRun: SyncRunRecord = createSampleRun({
+            id: "run-pause-toolbar"
+        });
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getAbstractFileByPath: (): TFile | null => null,
+                getFiles: (): TFile[] => []
+            },
+            workspace: {
+                openLinkText: vi.fn().mockResolvedValue(undefined)
+            }
+        } as unknown as App;
+
+        let syncing: boolean = false;
+        let paused: boolean = false;
+        const setAutoSyncPausedSpy = vi.fn((nextPaused: boolean): void => {
+            paused = nextPaused;
+        });
+        const mockPlugin: VaultDavPlugin = {
+            cancelActiveSync: vi.fn(),
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [sampleRun],
+            isAutoSyncPausedState: (): boolean => paused,
+            isCancellingSync: (): boolean => false,
+            get isSyncing(): boolean {
+                return syncing;
+            },
+            loadSyncHistory: vi.fn().mockResolvedValue([sampleRun]),
+            setAutoSyncPaused: setAutoSyncPausedSpy,
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(
+                mockApp
+            ) as unknown as WorkspaceLeaf,
+            mockPlugin
+        );
+        await view.onOpen();
+
+        // 1. Idle state: Pause auto-sync sits between Synchronize now and Refresh as a secondary button
+        const idleButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
+        );
+        expect(idleButtons.map((btn: HTMLButtonElement) => btn.textContent)).toEqual([
+            "Synchronize now",
+            "Pause auto-sync",
+            "Refresh",
+            "Clear history"
+        ]);
+        const idlePauseBtn: HTMLButtonElement | undefined = idleButtons[1];
+        expect(idlePauseBtn?.type).toBe("button");
+        expect(idlePauseBtn?.disabled).toBe(false);
+        expect(idlePauseBtn?.classList.contains("mod-cta")).toBe(false);
+        expect(idlePauseBtn?.classList.contains("mod-warning")).toBe(false);
+
+        // 2. Clicking toggles pause state and refreshSyncStatus() updates in place without replacing search DOM
+        const searchBefore: HTMLInputElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-run-search-input"
+        );
+        idlePauseBtn?.click();
+        expect(setAutoSyncPausedSpy).toHaveBeenCalledTimes(1);
+        expect(setAutoSyncPausedSpy).toHaveBeenLastCalledWith(true);
+
+        view.refreshSyncStatus();
+        const searchAfter: HTMLInputElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-run-search-input"
+        );
+        expect(searchAfter).toBe(searchBefore);
+
+        const pausedIdleButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
+        );
+        expect(
+            pausedIdleButtons.map((btn: HTMLButtonElement) => btn.textContent)
+        ).toEqual([
+            "Synchronize now",
+            "Resume auto-sync",
+            "Refresh",
+            "Clear history"
+        ]);
+
+        // 3. Syncing state: Cancel sync remains at index 1; Resume auto-sync sits at index 2 before Refresh and stays enabled
+        syncing = true;
+        view.refreshSyncStatus();
+        const syncingButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
+        );
+        expect(
+            syncingButtons.map((btn: HTMLButtonElement) => btn.textContent)
+        ).toEqual([
+            "Syncing...",
+            "Cancel sync",
+            "Resume auto-sync",
+            "Refresh",
+            "Clear history"
+        ]);
+        const syncingPauseBtn: HTMLButtonElement | undefined = syncingButtons[2];
+        expect(syncingPauseBtn?.type).toBe("button");
+        expect(syncingPauseBtn?.disabled).toBe(false);
+        expect(syncingPauseBtn?.classList.contains("mod-cta")).toBe(false);
+        expect(syncingPauseBtn?.classList.contains("mod-warning")).toBe(false);
+
+        syncingPauseBtn?.click();
+        expect(setAutoSyncPausedSpy).toHaveBeenCalledTimes(2);
+        expect(setAutoSyncPausedSpy).toHaveBeenLastCalledWith(false);
+
+        view.refreshSyncStatus();
+        const resumedSyncingButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
+        );
+        expect(resumedSyncingButtons[1]?.textContent).toBe("Cancel sync");
+        expect(resumedSyncingButtons[2]?.textContent).toBe("Pause auto-sync");
+        expect(resumedSyncingButtons[2]?.disabled).toBe(false);
+
+        // 4. Partial plugin mock omitting isAutoSyncPausedState and setAutoSyncPaused renders safely and ignores clicks
+        const partialPlugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [sampleRun],
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue([sampleRun]),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+        const partialView: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(
+                mockApp
+            ) as unknown as WorkspaceLeaf,
+            partialPlugin
+        );
+        await partialView.onOpen();
+
+        const partialButtons: HTMLButtonElement[] = Array.from(
+            partialView.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
+        );
+        expect(partialButtons[1]?.textContent).toBe("Pause auto-sync");
+        expect(partialButtons[1]?.type).toBe("button");
+        expect(partialButtons[1]?.disabled).toBe(false);
+        expect(() => partialButtons[1]?.click()).not.toThrow();
+    });
 });

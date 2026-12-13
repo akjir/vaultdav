@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Add a session-scoped pause toggle in the command palette and sync log toolbar to temporarily suspend scheduled, lifecycle, and real-time syncs while keeping manual sync available and showing a clickable desktop status bar indicator.
 - Add opt-in automatic sync triggers on vault startup, app resume with configurable cooldown, and network reconnection.
 - Record bounded, sanitized warnings in the sync log when local or remote files or folders are skipped because of invalid cross-platform path names or exceeding the maximum folder depth.
 

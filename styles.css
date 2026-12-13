@@ -463,6 +463,15 @@
     text-decoration: underline;
 }
 
+.vaultdav-status-paused {
+    color: var(--text-muted);
+    cursor: pointer;
+}
+
+.vaultdav-status-paused:hover {
+    text-decoration: underline;
+}
+
 .vaultdav-settings-endpoint-row .setting-item-info {
     width: 100%;
     padding-inline-end: 0;

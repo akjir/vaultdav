@@ -2073,6 +2073,19 @@ export class SyncLogView extends ItemView {
             });
         }
 
+        const isPaused: boolean =
+            typeof this.plugin.isAutoSyncPausedState === "function" &&
+            this.plugin.isAutoSyncPausedState();
+        const pauseToggleBtn: HTMLButtonElement = toolbar.createEl("button", {
+            text: isPaused ? "Resume auto-sync" : "Pause auto-sync"
+        });
+        pauseToggleBtn.type = "button";
+        pauseToggleBtn.addEventListener("click", (): void => {
+            if (typeof this.plugin.setAutoSyncPaused === "function") {
+                this.plugin.setAutoSyncPaused(!isPaused);
+            }
+        });
+
         const refreshBtn: HTMLButtonElement = toolbar.createEl("button", {
             text: "Refresh"
         });
