@@ -227,38 +227,39 @@ export class VaultDavSettingTab extends PluginSettingTab {
             button
                 .setButtonText("Sign in with Nextcloud")
                 .onClick(async (): Promise<void> => {
-                if (isDisposed()) {
-                    return;
-                }
-                if (activeController !== null) {
-                    const controller: AbortController = activeController;
-                    activeController = null;
-                    abortIfActive(controller);
-                    if (!isDisposed()) {
-                        button.setButtonText("Sign in with Nextcloud");
+                    if (isDisposed()) {
+                        return;
                     }
-                    return;
-                }
-                const controller: AbortController = new AbortController();
-                activeController = controller;
-                button.setButtonText("Cancel sign-in");
-                let succeeded: boolean = false;
-                try {
-                    succeeded = await this.pluginInstance.signInWithNextcloud(
-                        controller.signal
-                    );
-                } finally {
-                    if (activeController === controller) {
+                    if (activeController !== null) {
+                        const controller: AbortController = activeController;
                         activeController = null;
+                        abortIfActive(controller);
                         if (!isDisposed()) {
                             button.setButtonText("Sign in with Nextcloud");
                         }
+                        return;
                     }
-                }
-                if (succeeded && !isDisposed()) {
-                    this.syncSignInSuccessFields();
-                }
-            })
+                    const controller: AbortController = new AbortController();
+                    activeController = controller;
+                    button.setButtonText("Cancel sign-in");
+                    let succeeded: boolean = false;
+                    try {
+                        succeeded =
+                            await this.pluginInstance.signInWithNextcloud(
+                                controller.signal
+                            );
+                    } finally {
+                        if (activeController === controller) {
+                            activeController = null;
+                            if (!isDisposed()) {
+                                button.setButtonText("Sign in with Nextcloud");
+                            }
+                        }
+                    }
+                    if (succeeded && !isDisposed()) {
+                        this.syncSignInSuccessFields();
+                    }
+                })
         );
         return cleanup;
     }
@@ -408,15 +409,15 @@ export class VaultDavSettingTab extends PluginSettingTab {
     public getSettingDefinitions(): SettingDefinitionItem[] {
         const signInItems: SettingDefinitionRender[] =
             this.supportsLoginFlowV2()
-            ? [
-                  {
-                      desc: "Authenticate in your browser to create and store a Nextcloud app password automatically.",
-                      name: "Sign in with Nextcloud",
-                      render: (setting: Setting): (() => void) =>
-                          this.attachSignInButton(setting)
-                  }
-              ]
-            : [];
+                ? [
+                      {
+                          desc: "Authenticate in your browser to create and store a Nextcloud app password automatically.",
+                          name: "Sign in with Nextcloud",
+                          render: (setting: Setting): (() => void) =>
+                              this.attachSignInButton(setting)
+                      }
+                  ]
+                : [];
         const definitions: SettingDefinitionItem<keyof VaultDavSettings>[] = [
             {
                 items: [

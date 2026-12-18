@@ -602,7 +602,7 @@ function validateLoginFlowUrl(
         return null;
     }
     const authority: string = sliceAuthority(raw.slice(schemeSepIndex + 3));
-    if (authority.includes("@")) {
+    if (authority === "" || authority.includes("@")) {
         return null;
     }
     let parsed: URL | null = null;

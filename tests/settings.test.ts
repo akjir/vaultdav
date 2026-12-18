@@ -2259,6 +2259,31 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             "https://cloud.example.com/nc/remote.php/dav/files/alice/MyVault/"
         );
         expect(updateSpy).toHaveBeenCalledTimes(1);
+
+        // 8. Individual text-control render cleanup detaches urlInputEl and usernameInputEl
+        MockSetting.instances.length = 0;
+        const detachedRender = renderDeclarativeTab(tab);
+        const detachedUrlInput: HTMLInputElement | undefined =
+            getSettingByName("Server URL").textComponent?.inputEl;
+        const detachedUserInput: HTMLInputElement | undefined =
+            getSettingByName("Username").textComponent?.inputEl;
+        const signIn6: MockSetting = getSettingByName("Sign in with Nextcloud");
+        expect(detachedUrlInput).toBeDefined();
+        expect(detachedUserInput).toBeDefined();
+        // Run Server URL (0) and Username (2) cleanups without disposing Sign in (1)
+        detachedRender.cleanups[0]?.();
+        detachedRender.cleanups[2]?.();
+        const prevUrlVal: string = detachedUrlInput?.value ?? "";
+        const prevUserVal: string = detachedUserInput?.value ?? "";
+        const detachedOkClick: Promise<unknown> = Promise.resolve(
+            signIn6.buttonOnClick?.()
+        );
+        plugin.settings.url = "https://cloud.example.com/updated";
+        plugin.settings.username = "bob";
+        resolvers[7]?.(true);
+        await detachedOkClick;
+        expect(detachedUrlInput?.value).toBe(prevUrlVal);
+        expect(detachedUserInput?.value).toBe(prevUserVal);
         tab.hide();
     });
 });

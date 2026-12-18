@@ -1,6 +1,6 @@
 # Proposal 024: Nextcloud Login Flow v2 Authentication
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-12-13
 - **Scope:** `src/types.ts`, `src/log.ts`, `src/settings_store.ts`, `src/webdav/targets/nextcloud.ts`, `src/webdav/targets/webdav.ts`, `src/webdav/targets/nextcloud_login_flow.ts`, `src/settings.ts`, `src/main.ts`, `AGENTS.md`, `README.md`, `CHANGELOG.md`, `tests/login_flow.test.ts`, `tests/targets.test.ts`, `tests/log.test.ts`, `tests/settings.test.ts`, `tests/main.test.ts`, `tests/obsidian_linter.test.ts`
 

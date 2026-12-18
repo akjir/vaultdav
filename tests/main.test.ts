@@ -9240,7 +9240,9 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         getSpy.mockImplementation((id: string): string | null =>
             id === "mismatch-id" ? "different-value" : null
         );
+        errorSpy.mockClear();
         expect(store.storeAppPassword(leakedSecret, "mismatch-id")).toBeNull();
+        expect(errorSpy).toHaveBeenCalledTimes(1);
         expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(leakedSecret);
 
         // Thrown setSecret error fails closed without leaking secret
@@ -9518,11 +9520,17 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         const { plugin: stalePlugin } = createTestPlugin();
         vi.spyOn(stalePlugin, "loadData").mockResolvedValue({});
         let resolveSave: () => void = (): void => undefined;
-        vi.spyOn(stalePlugin, "saveData").mockImplementationOnce(
-            (): Promise<void> =>
-                new Promise<void>((resolve) => {
+        let markSaveStarted: () => void = (): void => undefined;
+        const saveStarted: Promise<void> = new Promise<void>((resolve) => {
+            markSaveStarted = resolve;
+        });
+        const staleSaveSpy = vi.spyOn(stalePlugin, "saveData").mockImplementationOnce(
+            (): Promise<void> => {
+                markSaveStarted();
+                return new Promise<void>((resolve) => {
                     resolveSave = resolve;
-                })
+                });
+            }
         );
         stalePlugin.settings.url = "https://cloud.example.com";
         notifySpy.mockClear();
@@ -9530,13 +9538,67 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             .mockResolvedValueOnce(makeResp(200, initJson))
             .mockResolvedValueOnce(makeResp(200, credsJson));
         const staleFlow: Promise<boolean> = stalePlugin.signInWithNextcloud();
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
+        await saveStarted;
+        expect(staleSaveSpy).toHaveBeenCalledTimes(1);
         await stalePlugin.onload();
         resolveSave();
         expect(await staleFlow).toBe(false);
         expect(notifySpy).not.toHaveBeenCalledWith("Signed in to Nextcloud.");
+
+        // 12. Stale lifecycleVersion when saveSettings() rejects does not roll back reloaded settings or notify
+        vi.spyOn(stalePlugin, "loadData").mockResolvedValue({
+            appPasswordSecret: "reloaded-secret",
+            url: "https://reloaded.example.com",
+            username: "reloaded"
+        });
+        let rejectSave: (err: Error) => void = (): void => undefined;
+        let markRejectSaveStarted: () => void = (): void => undefined;
+        const rejectSaveStarted: Promise<void> = new Promise<void>((resolve) => {
+            markRejectSaveStarted = resolve;
+        });
+        vi.spyOn(stalePlugin, "saveData").mockImplementationOnce(
+            (): Promise<void> => {
+                markRejectSaveStarted();
+                return new Promise<void>((_resolve, reject) => {
+                    rejectSave = reject;
+                });
+            }
+        );
+        stalePlugin.settings.url = "https://cloud.example.com";
+        stalePlugin.settings.username = "before-reload";
+        stalePlugin.settings.appPasswordSecret = "before-secret";
+        notifySpy.mockClear();
+        errorSpy.mockClear();
+        requestSpy
+            .mockResolvedValueOnce(makeResp(200, initJson))
+            .mockResolvedValueOnce(makeResp(200, credsJson));
+        const staleRejectFlow: Promise<boolean> = stalePlugin.signInWithNextcloud();
+        await rejectSaveStarted;
+        await stalePlugin.onload();
+        rejectSave(new Error("stale disk failure"));
+        expect(await staleRejectFlow).toBe(false);
+        expect(stalePlugin.settings.url).toBe("https://reloaded.example.com");
+        expect(stalePlugin.settings.username).toBe("reloaded");
+        expect(stalePlugin.settings.appPasswordSecret).toBe("reloaded-secret");
+        expect(notifySpy).not.toHaveBeenCalledWith(
+            "Sign-in failed: could not save settings."
+        );
+        expect(errorSpy).not.toHaveBeenCalled();
+
+        // 13. Empty-message unexpected error in signInWithNextcloud notifies fallback
+        notifySpy.mockClear();
+        stalePlugin.settings.url = "https://cloud.example.com";
+        requestSpy.mockResolvedValueOnce(makeResp(200, initJson));
+        vi.spyOn(
+            stalePlugin as unknown as {
+                openLoginFlowPage: (url: string) => boolean;
+            },
+            "openLoginFlowPage"
+        ).mockImplementationOnce((): never => {
+            throw new Error("   ");
+        });
+        expect(await stalePlugin.signInWithNextcloud()).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith("Sign-in failed.");
         stalePlugin.onunload();
     });
 });

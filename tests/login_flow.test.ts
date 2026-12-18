@@ -242,6 +242,17 @@ describe("Nextcloud Login Flow v2 client", () => {
             "Nextcloud sign-in response exceeded the maximum allowed size."
         );
 
+        const baseInitJson: string = createValidInitJson();
+        const padLength: number = MAX_LOGIN_FLOW_RESPONSE_CHARS - baseInitJson.length;
+        const exactBoundaryJson: string = `${" ".repeat(padLength)}${baseInitJson}`;
+        expect(exactBoundaryJson.length).toBe(MAX_LOGIN_FLOW_RESPONSE_CHARS);
+        vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce(
+            createResponse(200, exactBoundaryJson)
+        );
+        await expect(initiateLoginFlow("https://cloud.example.com")).resolves.toMatchObject({
+            pollToken: "tok+slash/eq="
+        });
+
         vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce({
             ...createResponse(200, ""),
             text: 123 as unknown as string
@@ -286,6 +297,9 @@ describe("Nextcloud Login Flow v2 client", () => {
             "//cloud.example.com/login/v2/flow/abc",
             "https://user:pass@cloud.example.com/login",
             "https://@cloud.example.com/login",
+            "https:///@cloud.example.com/login",
+            "https:///cloud.example.com/login",
+            "https:////cloud.example.com/login",
             "https://cloud.example.com\\@evil.example/login",
             "https://cloud.example.com/login with space",
             "https://cloud.example.com/login\u0000",
@@ -428,6 +442,8 @@ describe("Nextcloud Login Flow v2 client", () => {
             { loginUrl: "", pollEndpoint: "https://cloud.example.com/poll?a=1", pollToken: "tok" },
             { loginUrl: "", pollEndpoint: "https://cloud.example.com/poll#h", pollToken: "tok" },
             { loginUrl: "", pollEndpoint: "https://@cloud.example.com/poll", pollToken: "tok" },
+            { loginUrl: "", pollEndpoint: "https:///@cloud.example.com/poll", pollToken: "tok" },
+            { loginUrl: "", pollEndpoint: "https:///cloud.example.com/poll", pollToken: "tok" },
             { loginUrl: "", pollEndpoint: "https://u:p@cloud.example.com/poll", pollToken: "tok" },
             { loginUrl: "", pollEndpoint: "cloud.example.com/poll", pollToken: "tok" },
             { loginUrl: "", pollEndpoint: "https://cloud.example.com/poll", pollToken: "" },
@@ -440,8 +456,13 @@ describe("Nextcloud Login Flow v2 client", () => {
             }
         ];
         for (const badInit of badInits) {
-            await expect(pollLoginFlow(badInit)).rejects.toThrow(Error);
+            await expect(pollLoginFlow(badInit)).rejects.toThrow(
+                "Invalid Nextcloud sign-in poll configuration."
+            );
         }
+        await expect(
+            pollLoginFlow(null as unknown as { loginUrl: string; pollEndpoint: string; pollToken: string })
+        ).rejects.toThrow("Invalid Nextcloud sign-in poll configuration.");
         expect(spy).not.toHaveBeenCalled();
     });
 
@@ -593,6 +614,18 @@ describe("Nextcloud Login Flow v2 client", () => {
         await vi.advanceTimersByTimeAsync(20_000);
         await timeoutAssert;
         expect(spy).toHaveBeenCalledTimes(MAX_LOGIN_FLOW_TRANSIENT_ERRORS + 1);
+
+        // Non-Error rejection never leaks raw thrown value
+        spy.mockReset();
+        for (let i: number = 0; i <= MAX_LOGIN_FLOW_TRANSIENT_ERRORS; i += 1) {
+            spy.mockRejectedValueOnce("raw-non-error-secret-string");
+        }
+        const nonErrPromise = pollLoginFlow(init);
+        const nonErrAssert = expect(nonErrPromise).rejects.toThrow(
+            /^Nextcloud sign-in poll failed\.$/
+        );
+        await vi.advanceTimersByTimeAsync(20_000);
+        await nonErrAssert;
     });
 
     it("fails immediately on non-retryable statuses, mock-guard errors, and malformed or invalid 200 payloads", async () => {
@@ -632,6 +665,14 @@ describe("Nextcloud Login Flow v2 client", () => {
                 "Nextcloud sign-in returned invalid credentials."
             ],
             [
+                '{"constructor":{},"server":"https://cloud.example.com","loginName":"alice","appPassword":"pw"}',
+                "Nextcloud sign-in returned invalid credentials."
+            ],
+            [
+                '{"prototype":{},"server":"https://cloud.example.com","loginName":"alice","appPassword":"pw"}',
+                "Nextcloud sign-in returned invalid credentials."
+            ],
+            [
                 JSON.stringify({ appPassword: secretPw, loginName: "alice", server: "https://evil.example" }),
                 "Nextcloud sign-in returned invalid credentials."
             ],
@@ -653,6 +694,14 @@ describe("Nextcloud Login Flow v2 client", () => {
             ],
             [
                 JSON.stringify({ appPassword: secretPw, loginName: "alice", server: "https://@cloud.example.com" }),
+                "Nextcloud sign-in returned invalid credentials."
+            ],
+            [
+                JSON.stringify({ appPassword: secretPw, loginName: "alice", server: "https:///@cloud.example.com" }),
+                "Nextcloud sign-in returned invalid credentials."
+            ],
+            [
+                JSON.stringify({ appPassword: secretPw, loginName: "alice", server: "https:///cloud.example.com" }),
                 "Nextcloud sign-in returned invalid credentials."
             ],
             [
@@ -777,7 +826,11 @@ describe("Nextcloud Login Flow v2 client", () => {
             });
 
         const promise = pollLoginFlow(init);
-        const assertion = expect(promise).rejects.toThrow("Nextcloud sign-in timed out.");
+        const assertion = expect(promise).rejects.toSatisfy(
+            (err: unknown): boolean =>
+                err instanceof WebDavTimeoutError &&
+                err.message === "Nextcloud sign-in timed out."
+        );
         await vi.advanceTimersByTimeAsync(LOGIN_FLOW_POLL_INTERVAL_MS);
         const recordedBeforeSecondDelay: number[] = setTimeoutSpy.mock.calls.map(
             (call): number => Number(call[1])
@@ -812,5 +865,21 @@ describe("Nextcloud Login Flow v2 client", () => {
         ]);
         await vi.advanceTimersByTimeAsync(1_500);
         await clampAssert;
+
+        // Frozen clock terminates strictly at MAX_LOGIN_FLOW_POLL_ATTEMPTS with WebDavTimeoutError
+        spy.mockReset();
+        spy.mockResolvedValue(createResponse(404, ""));
+        const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(1_000);
+        try {
+            const capPromise = pollLoginFlow(init);
+            const capAssert = expect(capPromise).rejects.toBeInstanceOf(WebDavTimeoutError);
+            await vi.advanceTimersByTimeAsync(
+                MAX_LOGIN_FLOW_POLL_ATTEMPTS * LOGIN_FLOW_POLL_INTERVAL_MS
+            );
+            await capAssert;
+            expect(spy).toHaveBeenCalledTimes(MAX_LOGIN_FLOW_POLL_ATTEMPTS);
+        } finally {
+            dateNowSpy.mockRestore();
+        }
     });
 });

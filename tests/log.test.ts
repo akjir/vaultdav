@@ -469,6 +469,7 @@ describe("log", () => {
 
         log.error("Login flow payload", payload, mapPayload);
 
+        expect(errorSpy).toHaveBeenCalledTimes(1);
         const args: unknown[] = errorSpy.mock.calls[0] ?? [];
         const loggedObj: Record<string, unknown> = args[1] as Record<string, unknown>;
         expect(loggedObj.pollToken).toBe("[REDACTED]");
