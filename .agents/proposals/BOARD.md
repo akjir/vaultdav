@@ -16,7 +16,6 @@ This directory serves as the collaborative feature roadmap and specification hub
 | `026` | Remote Rename Detection via Nextcloud File IDs | `2026-12-13` | `Draft` | [026-remote-rename-detection-oc-fileid.md](026-remote-rename-detection-oc-fileid.md) |
 | `027` | File Explorer Context Menu Actions | `2026-12-13` | `Draft` | [027-file-explorer-context-actions.md](027-file-explorer-context-actions.md) |
 | `028` | Opt-In Safe Obsidian Configuration Sync | `2026-12-13` | `Draft` | [028-opt-in-safe-config-sync.md](028-opt-in-safe-config-sync.md) |
-| `029` | Modular WebDAV Target Architecture | `2026-12-13` | `Approved` | [029-modular-webdav-target-architecture.md](029-modular-webdav-target-architecture.md) |
 
 ### Completed Proposals
 
@@ -42,6 +41,7 @@ This directory serves as the collaborative feature roadmap and specification hub
 | `019` | Temporary Pause for Automatic and Real-Time Sync | `2026-12-13` | `Implemented` | [019-temporary-pause-auto-sync.md](019-temporary-pause-auto-sync.md) |
 | `020` | Per-Device Maximum File Size Filter | `2026-12-13` | `Implemented` | [020-per-device-max-file-size.md](020-per-device-max-file-size.md) |
 | `021` | Resolve Active Conflict Copies from Sync Log | `2026-12-13` | `Implemented` | [021-sync-log-conflict-resolution.md](021-sync-log-conflict-resolution.md) |
+| `029` | Modular WebDAV Target Architecture | `2026-12-13` | `Implemented` | [029-modular-webdav-target-architecture.md](029-modular-webdav-target-architecture.md) |
 
 ## Status Lifecycle
 

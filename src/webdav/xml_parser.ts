@@ -60,6 +60,12 @@ export function buildPropfindBody(
     extraNamespaces?: Readonly<Record<string, string>>,
     extraProps?: ReadonlyArray<string>
 ): string {
+    if (
+        extraNamespaces === undefined &&
+        (extraProps === undefined || extraProps.length === 0)
+    ) {
+        return PROPFIND_XML_BODY;
+    }
     const namespaceEntries: Array<[string, string]> =
         extraNamespaces !== undefined ? Object.entries(extraNamespaces) : [];
     const propEntries: ReadonlyArray<string> = extraProps ?? [];

@@ -17033,6 +17033,9 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             const run1: SyncResult = await davEngine.runSync();
             expect(run1.errors).toEqual([]);
             expect(davStore.getRemoteTargetId()).toBe("webdav");
+            expect(
+                JSON.parse(stateFiles.get(TEST_STATE_PATH) ?? "{}") as Record<string, unknown>
+            ).toMatchObject({ remoteTargetId: "webdav" });
             expect(davStore.getSyncsSinceFullWalk()).toBe(0);
             expect(observedWalkOptions[0]?.canPruneDirectory).toBeUndefined();
             // reconcileDirectoryEtags skipped -> directory record ETag remains empty
@@ -17044,6 +17047,16 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             expect(observedWalkOptions[1]?.canPruneDirectory).toBeUndefined();
 
             // 4. Switching "webdav" -> "nextcloud" on identical URL disables ETag pruning and resets state
+            davStore.upsertRecord({
+                etag: "stale-etag",
+                isDirectory: false,
+                lastSyncTime: 500,
+                localMtime: 500,
+                path: "stale.md",
+                remoteMtime: 500,
+                size: 1
+            });
+            await davStore.save();
             const ncWalkOptions: RemoteWalkOptions[] = [];
             const ncClient: Partial<WebDavClient> = {
                 createDirectory: async (): Promise<void> => undefined,
@@ -17079,6 +17092,13 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
                 true
             );
             expect(davStore.getRemoteTargetId()).toBe("nextcloud");
+            expect(davStore.getRecord("stale.md")).toBeUndefined();
+            expect(
+                Object.hasOwn(
+                    JSON.parse(stateFiles.get(TEST_STATE_PATH) ?? "{}") as Record<string, unknown>,
+                    "remoteTargetId"
+                )
+            ).toBe(false);
             expect(davStore.getRecord("Docs")?.etag).toBe("dir-etag-1");
 
             // Next run on "nextcloud" with matching target enables pruning
@@ -17181,11 +17201,16 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             // Verify large direct PUT on "webdav" still serializes against another upload via transferGate
             localBinaries.set("small.bin", new Uint8Array([9]).buffer);
             const gateEvents: string[] = [];
+            let markLargeStarted: () => void = (): void => undefined;
+            const largeStarted: Promise<void> = new Promise<void>((resolve) => {
+                markLargeStarted = resolve;
+            });
             let releaseLarge: () => void = (): void => undefined;
             const gatedUploadSpy = vi.fn(
                 async (p: string, content: ArrayBuffer): Promise<RemoteItem> => {
                     gateEvents.push(`start:${p}`);
                     if (p === "big.bin") {
+                        markLargeStarted();
                         await new Promise<void>((resolve) => {
                             releaseLarge = resolve;
                         });
@@ -17217,8 +17242,7 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
                 ["small.bin", { ctime: 1000, isDirectory: false, mtime: 2000, path: "small.bin", size: 1 }]
             ]);
             const pLarge: Promise<number> = gatedEngine.executeUpload("big.bin", bothMap, 2000);
-            await Promise.resolve();
-            await Promise.resolve();
+            await largeStarted;
             const pSmall: Promise<number> = gatedEngine.executeUpload("small.bin", bothMap, 2000);
             await Promise.resolve();
             await Promise.resolve();

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
     CompiledIgnoreRule,
     MultiStatusResult,
@@ -1635,8 +1635,28 @@ describe("webdav xml_parser", () => {
 
     it("extends buildPropfindBody with validated extra namespaces and properties and rejects invalid inputs", () => {
         const baseline: string = buildPropfindBody();
+        const inheritedOnly: Record<string, string> = Object.create({
+            oc: "http://owncloud.org/ns"
+        }) as Record<string, string>;
+        const entriesSpy = vi.spyOn(Object, "entries");
+        let omittedResult: string = "";
+        let undefinedResult: string = "";
+        let emptyPropsResult: string = "";
+        let entriesCallsOnOmitted: number = -1;
+        try {
+            omittedResult = buildPropfindBody();
+            undefinedResult = buildPropfindBody(undefined, undefined);
+            emptyPropsResult = buildPropfindBody(undefined, []);
+            entriesCallsOnOmitted = entriesSpy.mock.calls.length;
+        } finally {
+            entriesSpy.mockRestore();
+        }
+        expect(omittedResult).toBe(baseline);
+        expect(undefinedResult).toBe(baseline);
+        expect(emptyPropsResult).toBe(baseline);
+        expect(entriesCallsOnOmitted).toBe(0);
         expect(buildPropfindBody({}, [])).toBe(baseline);
-        expect(buildPropfindBody(undefined, undefined)).toBe(baseline);
+        expect(buildPropfindBody(inheritedOnly, [])).toBe(baseline);
 
         const extended: string = buildPropfindBody(
             { oc: "http://owncloud.org/ns" },

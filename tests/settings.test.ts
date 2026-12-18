@@ -1978,6 +1978,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                 }
             }
         }
+        expect(controlKeys.length).toBeGreaterThan(0);
         expect(controlKeys).not.toContain("serverTarget");
 
         // getControlValue / setControlValue sanitize, persist, and refresh resolved URL preview

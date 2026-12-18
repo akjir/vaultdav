@@ -30,6 +30,9 @@ export const DEFAULT_RETRY_BASE_MS: number = 500;
 export const MAX_RETRY_AFTER_MS: number = 60000;
 
 const DEFAULT_REQUEST_TIMEOUT_MS: number = 30000;
+const EMPTY_FALLBACK_HEADERS: ReadonlyArray<string> = Object.freeze<string[]>(
+    []
+);
 const MAX_RETRY_AFTER_HEADER_LENGTH: number = 128;
 const MAX_TIMER_TIMEOUT_MS: number = 2_147_483_647;
 const RETRYABLE_STATUS_CODES: ReadonlySet<number> = new Set<number>([
@@ -208,46 +211,48 @@ async function executeRequest(
 
 export function extractHeaderEtag(
     headers: Record<string, string> | null | undefined,
-    fallbackHeaderNames: ReadonlyArray<string> = []
+    fallbackHeaderNames: ReadonlyArray<string> = EMPTY_FALLBACK_HEADERS
 ): string {
     return extractHeaderEtagInfo(headers, fallbackHeaderNames).etag;
 }
 
 export function extractHeaderEtagInfo(
     headers: Record<string, string> | null | undefined,
-    fallbackHeaderNames: ReadonlyArray<string> = []
+    fallbackHeaderNames: ReadonlyArray<string> = EMPTY_FALLBACK_HEADERS
 ): ExtractedHeaderEtag {
     if (headers === null || headers === undefined) {
         return { etag: "", isWeak: false };
     }
-    const fallbackMatches: Array<ExtractedHeaderEtag | null> =
-        fallbackHeaderNames.length > 0
-            ? new Array<ExtractedHeaderEtag | null>(
-                  fallbackHeaderNames.length
-              ).fill(null)
-            : [];
+    let bestFallbackIndex: number = fallbackHeaderNames.length;
+    let bestFallback: ExtractedHeaderEtag | null = null;
     for (const [key, value] of Object.entries(headers)) {
-        const parsed: ExtractedHeaderEtag | null = parseEtagHeaderValue(value);
-        if (parsed === null) {
-            continue;
-        }
         const lower: string = key.toLowerCase();
         if (lower === "etag") {
-            return parsed;
+            const parsed: ExtractedHeaderEtag | null =
+                parseEtagHeaderValue(value);
+            if (parsed !== null) {
+                return parsed;
+            }
+            continue;
         }
-        recordFallbackEtagMatch(
+        if (bestFallbackIndex === 0) {
+            continue;
+        }
+        const fallbackIndex: number = findFallbackHeaderIndex(
             lower,
-            parsed,
             fallbackHeaderNames,
-            fallbackMatches
+            bestFallbackIndex
         );
-    }
-    for (const match of fallbackMatches) {
-        if (match !== null) {
-            return match;
+        if (fallbackIndex === -1) {
+            continue;
+        }
+        const parsed: ExtractedHeaderEtag | null = parseEtagHeaderValue(value);
+        if (parsed !== null) {
+            bestFallbackIndex = fallbackIndex;
+            bestFallback = parsed;
         }
     }
-    return { etag: "", isWeak: false };
+    return bestFallback ?? { etag: "", isWeak: false };
 }
 
 export function extractHeaderValue(
@@ -263,6 +268,19 @@ export function extractHeaderValue(
         }
     }
     return "";
+}
+
+function findFallbackHeaderIndex(
+    lowerHeaderName: string,
+    fallbackHeaderNames: ReadonlyArray<string>,
+    limit: number
+): number {
+    for (let i: number = 0; i < limit; i += 1) {
+        if (fallbackHeaderNames[i]?.toLowerCase() === lowerHeaderName) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 export function formatStatusError(
@@ -329,23 +347,6 @@ export function parseRetryAfterMs(
         return null;
     }
     return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(deltaMs)));
-}
-
-function recordFallbackEtagMatch(
-    lowerHeaderName: string,
-    parsed: ExtractedHeaderEtag,
-    fallbackHeaderNames: ReadonlyArray<string>,
-    fallbackMatches: Array<ExtractedHeaderEtag | null>
-): void {
-    for (let i: number = 0; i < fallbackHeaderNames.length; i += 1) {
-        if (
-            fallbackMatches[i] === null &&
-            fallbackHeaderNames[i]?.toLowerCase() === lowerHeaderName
-        ) {
-            fallbackMatches[i] = parsed;
-            return;
-        }
-    }
 }
 
 export async function requestWithRetry(
