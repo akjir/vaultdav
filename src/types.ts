@@ -21,6 +21,8 @@ export interface BatteryManagerLike {
     readonly level: number;
 }
 
+export type ChunkedUploadProtocol = "none" | "oc_chunking_v1";
+
 export interface CompiledIgnoreRule {
     readonly anchored: boolean;
     readonly hasWildcard?: ReadonlyArray<boolean>;
@@ -286,6 +288,7 @@ export interface SyncStateData {
     maxFileSizeMB?: number;
     records: Record<string, SyncStateRecord>;
     remoteTarget?: string;
+    remoteTargetId?: WebDavTargetId;
     syncsSinceFullWalk?: number;
     version: number;
 }
@@ -314,6 +317,7 @@ export interface VaultDavSettings {
     realtimeDebounceSeconds: number;
     remoteBaseDir: string;
     resumeSyncCooldownSeconds: number;
+    serverTarget: WebDavTargetId;
     startupSyncDelaySeconds: number;
     syncInterval: number;
     syncLogRetentionDays: number;
@@ -332,6 +336,7 @@ export interface WebDavClientConfig {
     chunkingThresholdMB: number;
     chunkSizeMB: number;
     remoteBaseDir: string;
+    target?: WebDavTargetId;
     url: string;
     username: string;
 }
@@ -358,6 +363,19 @@ export interface WebDavRequestOptions {
     signal?: AbortSignal;
     timeoutMs?: number;
 }
+
+export interface WebDavTargetCapabilities {
+    readonly chunkedUpload: ChunkedUploadProtocol;
+    readonly etagFallbackHeaders: ReadonlyArray<string>;
+    readonly fallbackOnMoveNotAllowed: boolean;
+    readonly fallbackProbeBaseDirOnRootForbidden: boolean;
+    readonly requiresUsernameInUrl: boolean;
+    readonly supportsMtimeHeader: boolean;
+    readonly supportsRangeDownload: boolean;
+    readonly supportsRecursiveCollectionEtag: boolean;
+}
+
+export type WebDavTargetId = "nextcloud" | "webdav";
 
 export class SyncCancelledError extends Error {
     public constructor(message: string = "Synchronization cancelled.") {

@@ -691,6 +691,20 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                     file.relativePath === "src/ui/safety_modal.ts"
             )
         ).toBe(true);
+        for (const targetFile of [
+            "src/webdav/targets/nextcloud.ts",
+            "src/webdav/targets/registry.ts",
+            "src/webdav/targets/types.ts",
+            "src/webdav/targets/webdav.ts"
+        ]) {
+            expect(
+                sourceFiles.some(
+                    (file: SourceFileEntry): boolean =>
+                        file.relativePath === targetFile
+                ),
+                `expected ${targetFile} to be loaded`
+            ).toBe(true);
+        }
     });
 
     it("validates manifest.json against Obsidian Community Directory rules (validate-manifest)", () => {

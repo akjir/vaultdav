@@ -1,0 +1,290 @@
+import type { RequestUrlResponse } from "obsidian";
+import { log } from "../../log";
+import {
+    isSyncCancelledError,
+    isWebDavTimeoutError,
+    type RemoteItem,
+    type WebDavTargetCapabilities
+} from "../../types";
+import { type NextcloudWebDavScope, util } from "../../utilities";
+import { formatStatusError } from "../http";
+import {
+    getChunkSizeBytes,
+    MAX_CHUNKED_FILE_SIZE_BYTES,
+    OCTET_STREAM_CONTENT_TYPE,
+    reconcileUploadedRemoteItem,
+    resolveUploadMtime,
+    type WebDavTransferContext
+} from "../transfers";
+import { buildPropfindBody } from "../xml_parser";
+import type {
+    ResolvedWebDavEndpoint,
+    WebDavTarget,
+    WebDavTargetEndpointInput
+} from "./types";
+
+const CHUNK_ASSEMBLY_TIMEOUT_MS: number = 300000;
+const CHUNK_CLEANUP_TIMEOUT_MS: number = 10000;
+const CHUNK_INDEX_PAD_LENGTH: number = 16;
+const CHUNK_UPLOAD_TIMEOUT_MS: number = 60000;
+const FILES_DAV_MARKER: string = "/remote.php/dav/files/";
+const NEXTCLOUD_CAPABILITIES: Readonly<WebDavTargetCapabilities> =
+    Object.freeze<WebDavTargetCapabilities>({
+        chunkedUpload: "oc_chunking_v1",
+        etagFallbackHeaders: Object.freeze<string[]>(["oc-etag"]),
+        fallbackOnMoveNotAllowed: false,
+        fallbackProbeBaseDirOnRootForbidden: false,
+        requiresUsernameInUrl: true,
+        supportsMtimeHeader: true,
+        supportsRangeDownload: true,
+        supportsRecursiveCollectionEtag: true
+    });
+const UPLOADS_DAV_MARKER: string = "/remote.php/dav/uploads/";
+
+function buildNextcloudPropfindBody(): string {
+    return buildPropfindBody();
+}
+
+function buildNextcloudSingleUploadHeaders(
+    mtimeSeconds: number
+): Record<string, string> {
+    return { "X-OC-Mtime": String(mtimeSeconds) };
+}
+
+async function cleanupTransferDir(
+    ctx: WebDavTransferContext,
+    transferDirUrl: string,
+    normalizedPath: string
+): Promise<void> {
+    try {
+        await ctx.requestWithRetry(
+            {
+                maxRetries: 0,
+                method: "DELETE",
+                path: normalizedPath,
+                timeoutMs: CHUNK_CLEANUP_TIMEOUT_MS
+            },
+            true,
+            transferDirUrl
+        );
+    } catch (cleanupErr: unknown) {
+        log.warn(
+            `Failed to clean up aborted chunked upload directory for ${normalizedPath}`,
+            cleanupErr
+        );
+    }
+}
+
+function generateTransferId(): string {
+    if (
+        typeof crypto !== "undefined" &&
+        typeof crypto.randomUUID === "function"
+    ) {
+        return crypto.randomUUID();
+    }
+    const randomSuffix: string = Math.floor(Math.random() * 1e9).toString(36);
+    return `${Date.now()}-${randomSuffix}`;
+}
+
+function resolveNextcloudEndpoint(
+    input: WebDavTargetEndpointInput
+): ResolvedWebDavEndpoint {
+    const rootUrl: string = util.buildNextcloudWebDavBaseUrl(
+        input.url,
+        input.username,
+        ""
+    );
+    const baseUrl: string = util.buildNextcloudWebDavBaseUrl(
+        input.url,
+        input.username,
+        input.remoteBaseDir
+    );
+    const markerIndex: number = rootUrl.lastIndexOf(FILES_DAV_MARKER);
+    const uploadsRootUrl: string =
+        markerIndex !== -1
+            ? `${rootUrl.slice(0, markerIndex)}${UPLOADS_DAV_MARKER}${rootUrl.slice(markerIndex + FILES_DAV_MARKER.length)}`
+            : `${rootUrl}/uploads`;
+    const expectedOrigin: string = new URL(rootUrl).origin;
+    const rootScope: NextcloudWebDavScope | null = util.createWebDavScope(
+        input.username,
+        ""
+    );
+    const baseScope: NextcloudWebDavScope | null = util.createWebDavScope(
+        input.username,
+        input.remoteBaseDir
+    );
+    if (rootScope === null || baseScope === null) {
+        throw new Error("Invalid Nextcloud server URL");
+    }
+    return Object.freeze<ResolvedWebDavEndpoint>({
+        baseScope,
+        baseUrl,
+        expectedOrigin,
+        rootScope,
+        rootUrl,
+        uploadsRootUrl
+    });
+}
+
+async function uploadNextcloudFileChunked(
+    ctx: WebDavTransferContext,
+    path: string,
+    content: ArrayBuffer,
+    localMtime: number,
+    onProgress?: (completedChunks: number, totalChunks: number) => void,
+    signal?: AbortSignal
+): Promise<RemoteItem> {
+    const uploadsRootUrl: string = ctx.uploadsRootUrl ?? "";
+    if (uploadsRootUrl === "") {
+        throw new Error("Nextcloud chunked upload requires uploadsRootUrl");
+    }
+    const normalizedPath: string = ctx.resolveScopedPath(path, false, "PUT");
+    const totalBytes: number = content.byteLength;
+    if (totalBytes > MAX_CHUNKED_FILE_SIZE_BYTES) {
+        throw new Error(
+            `WebDAV PUT refused on oversized chunked file (${totalBytes} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
+        );
+    }
+
+    const safeMtime: number = resolveUploadMtime(localMtime);
+    const mtimeSeconds: number = Math.floor(safeMtime / 1000);
+    const totalLengthHeader: string = String(totalBytes);
+    const totalLengthHeaders: Record<string, string> = {
+        "OC-Total-Length": totalLengthHeader
+    };
+
+    util.throwIfAborted(signal);
+    const transferId: string = generateTransferId();
+    const transferDirUrl: string = `${uploadsRootUrl}/${transferId}`;
+
+    const mkcolResp: RequestUrlResponse = await ctx.requestWithRetry(
+        {
+            headers: totalLengthHeaders,
+            method: "MKCOL",
+            path: normalizedPath,
+            signal,
+            timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS
+        },
+        true,
+        transferDirUrl
+    );
+    if (mkcolResp.status !== 201 && mkcolResp.status !== 405) {
+        throw formatStatusError("MKCOL", normalizedPath, mkcolResp.status);
+    }
+
+    const chunkSizeBytes: number = getChunkSizeBytes(ctx.chunkSizeMB);
+    const totalChunks: number =
+        totalBytes === 0 ? 1 : Math.ceil(totalBytes / chunkSizeBytes);
+    const destinationUrl: string = ctx.buildResourceUrl(normalizedPath, false);
+    let inMovePhase: boolean = false;
+    let moveResp: RequestUrlResponse | null = null;
+
+    try {
+        for (
+            let chunkIndex: number = 0;
+            chunkIndex < totalChunks;
+            chunkIndex += 1
+        ) {
+            util.throwIfAborted(signal);
+            const start: number = chunkIndex * chunkSizeBytes;
+            const end: number = Math.min(start + chunkSizeBytes, totalBytes);
+            const chunkBuffer: ArrayBuffer = content.slice(start, end);
+            const paddedIndex: string = String(chunkIndex + 1).padStart(
+                CHUNK_INDEX_PAD_LENGTH,
+                "0"
+            );
+            const chunkUrl: string = `${transferDirUrl}/${paddedIndex}`;
+            const putResp: RequestUrlResponse = await ctx.requestWithRetry(
+                {
+                    body: chunkBuffer,
+                    contentType: OCTET_STREAM_CONTENT_TYPE,
+                    headers: totalLengthHeaders,
+                    method: "PUT",
+                    path: normalizedPath,
+                    signal,
+                    timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS
+                },
+                false,
+                chunkUrl
+            );
+            if (
+                putResp.status !== 200 &&
+                putResp.status !== 201 &&
+                putResp.status !== 204
+            ) {
+                throw formatStatusError("PUT", normalizedPath, putResp.status);
+            }
+            if (!signal?.aborted) {
+                onProgress?.(chunkIndex + 1, totalChunks);
+            }
+        }
+
+        util.throwIfAborted(signal);
+        const assembleUrl: string = `${transferDirUrl}/.file`;
+        inMovePhase = true;
+        moveResp = await ctx.requestWithRetry(
+            {
+                headers: {
+                    Destination: destinationUrl,
+                    "OC-Total-Length": totalLengthHeader,
+                    Overwrite: "T",
+                    "X-OC-Mtime": String(mtimeSeconds)
+                },
+                method: "MOVE",
+                path: normalizedPath,
+                retryOnNetworkError: false,
+                retryOnTimeout: false,
+                signal,
+                timeoutMs: CHUNK_ASSEMBLY_TIMEOUT_MS
+            },
+            false,
+            assembleUrl
+        );
+        if (
+            moveResp.status !== 200 &&
+            moveResp.status !== 201 &&
+            moveResp.status !== 204
+        ) {
+            throw formatStatusError("MOVE", normalizedPath, moveResp.status);
+        }
+    } catch (err: unknown) {
+        const isMoveTransportOrTimeout: boolean =
+            (inMovePhase &&
+                moveResp === null &&
+                (isWebDavTimeoutError(err) || err instanceof Error)) ||
+            moveResp?.status === 502 ||
+            moveResp?.status === 504;
+        const skipCleanup: boolean =
+            isMoveTransportOrTimeout ||
+            (inMovePhase && isSyncCancelledError(err));
+        if (!skipCleanup) {
+            await cleanupTransferDir(ctx, transferDirUrl, normalizedPath);
+        }
+        throw err;
+    }
+
+    return await reconcileUploadedRemoteItem(
+        ctx,
+        normalizedPath,
+        destinationUrl,
+        moveResp.headers,
+        safeMtime,
+        totalBytes,
+        signal
+    );
+}
+
+export const NEXTCLOUD_TARGET: Readonly<WebDavTarget> =
+    Object.freeze<WebDavTarget>({
+        buildPropfindBody: buildNextcloudPropfindBody,
+        buildSingleUploadHeaders: buildNextcloudSingleUploadHeaders,
+        capabilities: NEXTCLOUD_CAPABILITIES,
+        displayName: "Nextcloud",
+        emptyPasswordError:
+            "Nextcloud app password must not be empty or invalid",
+        id: "nextcloud",
+        resolveEndpoint: resolveNextcloudEndpoint,
+        rootVerificationErrorReason:
+            "Nextcloud user files root could not be verified.",
+        uploadFileChunked: uploadNextcloudFileChunked
+    });

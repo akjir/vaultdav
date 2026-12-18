@@ -42,6 +42,8 @@ import {
 } from "./util/paths";
 import {
     buildNextcloudWebDavBaseUrl,
+    buildStandardWebDavBaseUrl,
+    createPrefixWebDavScope,
     createWebDavScope,
     decodeWebDavHref,
     decodeWebDavHrefWithScope,
@@ -49,19 +51,23 @@ import {
     encodeWebDavPath,
     inspectInvalidWebDavHref,
     inspectInvalidWebDavHrefWithScope,
+    type NextcloudWebDavScope,
     normalizeEtag,
     normalizeServerUrl,
     normalizeUsername,
-    type ParsedWebDavScope
+    type ParsedWebDavScope,
+    type PrefixWebDavScope
 } from "./util/webdav_url";
 
 export {
     buildNextcloudWebDavBaseUrl,
+    buildStandardWebDavBaseUrl,
     checkAutoSyncEligibility,
     checkAutoSyncEligibilitySync,
     compileIgnorePatterns,
     computeIgnoreRulesSignature,
     countNormalizedPathDepth,
+    createPrefixWebDavScope,
     createSkippedPathWarningTracker,
     createWebDavScope,
     decodeWebDavHref,
@@ -94,12 +100,14 @@ export {
     MAX_SKIPPED_PATH_WARNINGS,
     MAX_WALK_DEPTH,
     MAX_WALK_ITEMS,
+    type NextcloudWebDavScope,
     normalizeEtag,
     normalizeServerUrl,
     normalizeUsername,
     normalizeVaultPath,
     type ParsedWebDavScope,
     PLUGIN_DATA_RELATIVE_PATH,
+    type PrefixWebDavScope,
     SYNC_HISTORY_RELATIVE_PATH,
     SYNC_STATE_RELATIVE_PATH,
     VAULTDAV_IGNORE_FILE_PATH
@@ -446,11 +454,13 @@ export const util = {
     VAULTDAV_IGNORE_FILE_PATH,
     areArrayBuffersEqual,
     buildNextcloudWebDavBaseUrl,
+    buildStandardWebDavBaseUrl,
     checkAutoSyncEligibility,
     checkAutoSyncEligibilitySync,
     compileIgnorePatterns,
     computeIgnoreRulesSignature,
     countNormalizedPathDepth,
+    createPrefixWebDavScope,
     createSkippedPathWarningTracker,
     createWebDavScope,
     decodeWebDavHref,

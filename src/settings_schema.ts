@@ -1,5 +1,18 @@
-import type { ConflictStrategy, VaultDavSettings } from "./types";
+import type {
+    ConflictStrategy,
+    VaultDavSettings,
+    WebDavTargetId
+} from "./types";
 import { util } from "./utilities";
+import {
+    DEFAULT_WEBDAV_TARGET_ID,
+    getWebDavTarget,
+    sanitizeWebDavTargetId
+} from "./webdav/targets/registry";
+import type { WebDavTarget } from "./webdav/targets/types";
+import { MAX_CHUNKING_THRESHOLD_MB, MAX_CHUNK_SIZE_MB } from "./webdav/transfers";
+
+export { MAX_CHUNKING_THRESHOLD_MB, MAX_CHUNK_SIZE_MB };
 
 export interface WebDavUrlPreview {
     isError: boolean;
@@ -23,6 +36,7 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
         realtimeDebounceSeconds: 5,
         remoteBaseDir: "",
         resumeSyncCooldownSeconds: 60,
+        serverTarget: DEFAULT_WEBDAV_TARGET_ID,
         startupSyncDelaySeconds: 5,
         syncInterval: 0,
         syncLogRetentionDays: 30,
@@ -33,8 +47,6 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
         url: "",
         username: ""
     });
-export const MAX_CHUNKING_THRESHOLD_MB: number = 512;
-export const MAX_CHUNK_SIZE_MB: number = 512;
 export const MAX_MASS_DELETE_FILE_THRESHOLD: number = 10000;
 export const MAX_MASS_DELETE_PERCENT_THRESHOLD: number = 100;
 export const MAX_REALTIME_DEBOUNCE_SECONDS: number = 300;
@@ -122,14 +134,19 @@ export function resolveWebDavUrlPreview(
     rawUsername: string,
     rawRemoteBaseDir: string,
     vaultName: string,
-    configDir: string
+    configDir: string,
+    targetId: WebDavTargetId = DEFAULT_WEBDAV_TARGET_ID
 ): WebDavUrlPreview {
+    const target: WebDavTarget = getWebDavTarget(targetId);
+    const requiresUsername: boolean = target.capabilities.requiresUsernameInUrl;
     const trimmedUrl: string = rawUrl.trim();
     if (trimmedUrl === "") {
         return {
             isError: false,
             isReady: false,
-            text: "Enter server URL and username to preview the WebDAV URL."
+            text: requiresUsername
+                ? "Enter server URL and username to preview the WebDAV URL."
+                : "Enter server URL to preview the WebDAV URL."
         };
     }
     if (util.hasControlChars(rawUrl)) {
@@ -145,7 +162,10 @@ export function resolveWebDavUrlPreview(
     );
     let normalizedUrl: string = "";
     try {
-        normalizedUrl = util.normalizeServerUrl(strippedUrl);
+        normalizedUrl = util.normalizeServerUrl(
+            strippedUrl,
+            `${target.displayName} server`
+        );
     } catch (err: unknown) {
         const message: string = err instanceof Error ? err.message : "";
         if (message.includes("HTTP or HTTPS")) {
@@ -169,21 +189,24 @@ export function resolveWebDavUrlPreview(
         };
     }
 
-    const trimmedUsername: string = rawUsername.trim();
-    if (trimmedUsername === "") {
-        return {
-            isError: false,
-            isReady: false,
-            text: "Enter username to preview the WebDAV URL."
-        };
-    }
-    const safeUsername: string = sanitizeUsername(rawUsername);
-    if (safeUsername === "") {
-        return {
-            isError: true,
-            isReady: false,
-            text: "Username must not contain colons, slashes, or control characters."
-        };
+    let safeUsername: string = "";
+    if (requiresUsername) {
+        const trimmedUsername: string = rawUsername.trim();
+        if (trimmedUsername === "") {
+            return {
+                isError: false,
+                isReady: false,
+                text: "Enter username to preview the WebDAV URL."
+            };
+        }
+        safeUsername = sanitizeUsername(rawUsername);
+        if (safeUsername === "") {
+            return {
+                isError: true,
+                isReady: false,
+                text: "Username must not contain colons, slashes, or control characters."
+            };
+        }
     }
 
     const trimmedRemoteBaseDir: string = rawRemoteBaseDir.trim();
@@ -209,11 +232,11 @@ export function resolveWebDavUrlPreview(
         configDir
     );
     try {
-        const baseUrl: string = util.buildNextcloudWebDavBaseUrl(
-            normalizedUrl,
-            safeUsername,
-            effectiveBaseDir
-        );
+        const baseUrl: string = target.resolveEndpoint({
+            remoteBaseDir: effectiveBaseDir,
+            url: normalizedUrl,
+            username: safeUsername
+        }).baseUrl;
         return {
             isError: false,
             isReady: true,
@@ -407,6 +430,10 @@ export function sanitizeSecretId(value: unknown): string {
     return trimmed;
 }
 
+export function sanitizeServerTarget(value: unknown): WebDavTargetId {
+    return sanitizeWebDavTargetId(value);
+}
+
 export function sanitizeServerUrl(value: string): string {
     if (util.hasControlChars(value)) {
         return "";
@@ -472,6 +499,9 @@ export function sanitizeSettings(
                 : DEFAULT_SETTINGS.remoteBaseDir,
         resumeSyncCooldownSeconds: sanitizeResumeSyncCooldownSeconds(
             readOwnProperty(record, "resumeSyncCooldownSeconds")
+        ),
+        serverTarget: sanitizeServerTarget(
+            readOwnProperty(record, "serverTarget")
         ),
         startupSyncDelaySeconds: sanitizeStartupSyncDelaySeconds(
             readOwnProperty(record, "startupSyncDelaySeconds")

@@ -11,6 +11,7 @@ import type {
     SyncStateRecord
 } from "../types";
 import { util } from "../utilities";
+import { resolveClientCapabilities } from "../webdav/targets/registry";
 import { bindPlanReservedConflictPaths } from "./conflicts";
 import {
     addProtectedAncestors,
@@ -208,16 +209,21 @@ export async function executePlan(
         return result;
     }
 
-    await reconcileDirectoryEtags(
-        runtime.stateStore,
-        runtime.configDirLower,
-        remoteItems,
-        indexes.localLowerMap,
-        deletedRemotePathsLower,
-        taintedDirsLower,
-        now,
-        customMatchers
-    );
+    if (
+        resolveClientCapabilities(runtime.client)
+            .supportsRecursiveCollectionEtag
+    ) {
+        await reconcileDirectoryEtags(
+            runtime.stateStore,
+            runtime.configDirLower,
+            remoteItems,
+            indexes.localLowerMap,
+            deletedRemotePathsLower,
+            taintedDirsLower,
+            now,
+            customMatchers
+        );
+    }
 
     return result;
 }

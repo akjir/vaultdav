@@ -41,6 +41,7 @@ import {
     sanitizeRemoteBaseDir,
     sanitizeResumeSyncCooldownSeconds,
     sanitizeSecretId,
+    sanitizeServerTarget,
     sanitizeServerUrl,
     sanitizeSettings,
     sanitizeStartupSyncDelaySeconds,
@@ -86,6 +87,7 @@ export {
     sanitizeRealtimeDebounceSeconds,
     sanitizeResumeSyncCooldownSeconds,
     sanitizeSecretId,
+    sanitizeServerTarget,
     sanitizeServerUrl,
     sanitizeSettings,
     sanitizeStartupSyncDelaySeconds,
@@ -640,7 +642,8 @@ export class VaultDavSettingTab extends PluginSettingTab {
             this.draftRemoteBaseDir ??
                 this.pluginInstance.settings.remoteBaseDir,
             this.app.vault.getName(),
-            this.app.vault.configDir
+            this.app.vault.configDir,
+            this.pluginInstance.settings.serverTarget
         );
         this.resolvedUrlEl.textContent = preview.text;
         this.resolvedUrlEl.classList.toggle("is-error", preview.isError);
@@ -717,6 +720,11 @@ export class VaultDavSettingTab extends PluginSettingTab {
             case "resumeSyncCooldownSeconds":
                 this.pluginInstance.settings.resumeSyncCooldownSeconds =
                     sanitizeResumeSyncCooldownSeconds(parseNumericInput(value));
+                break;
+            case "serverTarget":
+                this.pluginInstance.settings.serverTarget =
+                    sanitizeServerTarget(value);
+                shouldRefreshPreview = true;
                 break;
             case "startupSyncDelaySeconds":
                 this.pluginInstance.settings.startupSyncDelaySeconds =

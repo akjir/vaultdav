@@ -10,7 +10,7 @@ import {
 } from "obsidian";
 import { log, redactSensitiveText } from "./log";
 import { VaultDavSettingTab } from "./settings";
-import { DEFAULT_SETTINGS } from "./settings_schema";
+import { DEFAULT_SETTINGS, sanitizeServerTarget } from "./settings_schema";
 import { SettingsStore } from "./settings_store";
 import { ActiveConflictResolver } from "./sync/active_conflicts";
 import { SyncCoordinator } from "./sync/coordinator";
@@ -26,7 +26,8 @@ import type {
     SyncRunRecord,
     SyncRunTrigger,
     VaultDavSettings,
-    WebDavClientConfig
+    WebDavClientConfig,
+    WebDavTargetId
 } from "./types";
 import { SYNC_LOG_VIEW_TYPE, SyncLogView } from "./ui/sync_log_view";
 
@@ -190,6 +191,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 visitor(leaf.view);
             }
         }
+    }
+
+    public getActiveTargetId(): WebDavTargetId {
+        return sanitizeServerTarget(this.settings.serverTarget);
     }
 
     public getAppPassword(): string {

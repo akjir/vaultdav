@@ -51,9 +51,69 @@ const PROPFIND_XML_BODY: string = [
     "</d:propfind>"
 ].join("\n");
 const STATUS_OK_REGEX: RegExp = /^HTTP\/\d+(?:\.\d+)?\s+200(?:\s|$)/i;
+const XML_FORBIDDEN_URI_CHARS_REGEX: RegExp = /["'<>&]/;
+const XML_PREFIX_REGEX: RegExp = /^[a-zA-Z_][a-zA-Z0-9._-]*$/;
+const XML_QNAME_REGEX: RegExp =
+    /^[a-zA-Z_][a-zA-Z0-9._-]*:[a-zA-Z_][a-zA-Z0-9._-]*$/;
 
-export function buildPropfindBody(): string {
-    return PROPFIND_XML_BODY;
+export function buildPropfindBody(
+    extraNamespaces?: Readonly<Record<string, string>>,
+    extraProps?: ReadonlyArray<string>
+): string {
+    const namespaceEntries: Array<[string, string]> =
+        extraNamespaces !== undefined ? Object.entries(extraNamespaces) : [];
+    const propEntries: ReadonlyArray<string> = extraProps ?? [];
+    if (namespaceEntries.length === 0 && propEntries.length === 0) {
+        return PROPFIND_XML_BODY;
+    }
+    const declaredPrefixes: Set<string> = new Set<string>(["d"]);
+    const namespaceAttrs: string[] = ['xmlns:d="DAV:"'];
+    for (const [prefix, uri] of namespaceEntries) {
+        if (
+            !XML_PREFIX_REGEX.test(prefix) ||
+            prefix === "d" ||
+            prefix === "xmlns"
+        ) {
+            throw new Error(`Invalid PROPFIND XML namespace prefix: ${prefix}`);
+        }
+        if (
+            typeof uri !== "string" ||
+            uri === "" ||
+            util.hasControlChars(uri) ||
+            XML_FORBIDDEN_URI_CHARS_REGEX.test(uri)
+        ) {
+            throw new Error(
+                `Invalid PROPFIND XML namespace URI for prefix: ${prefix}`
+            );
+        }
+        declaredPrefixes.add(prefix);
+        namespaceAttrs.push(`xmlns:${prefix}="${uri}"`);
+    }
+    const extraPropLines: string[] = [];
+    for (const prop of propEntries) {
+        if (typeof prop !== "string" || !XML_QNAME_REGEX.test(prop)) {
+            throw new Error(`Invalid PROPFIND XML property name: ${prop}`);
+        }
+        const prefix: string = prop.slice(0, prop.indexOf(":"));
+        if (!declaredPrefixes.has(prefix)) {
+            throw new Error(
+                `Undeclared PROPFIND XML namespace prefix: ${prefix}`
+            );
+        }
+        extraPropLines.push(`        <${prop}/>`);
+    }
+    return [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        `<d:propfind ${namespaceAttrs.join(" ")}>`,
+        "    <d:prop>",
+        "        <d:getlastmodified/>",
+        "        <d:getcontentlength/>",
+        "        <d:getetag/>",
+        "        <d:resourcetype/>",
+        ...extraPropLines,
+        "    </d:prop>",
+        "</d:propfind>"
+    ].join("\n");
 }
 
 function collectOkPropElements(responseEl: Element): Element[] {
@@ -134,6 +194,23 @@ function extractPropValues(
         }
     }
     return { etag, isDirectory, isWeakEtag, rawLastModified, rawSize };
+}
+
+function finalizeDirectoryMultiStatus(
+    doc: Document,
+    scope: ParsedWebDavScope | null,
+    queriedDirPath: string
+): PreparedDirectoryMultiStatus {
+    const normalizedQueriedDir: string = util.normalizeVaultPath(queriedDirPath);
+    if (normalizedQueriedDir === "" && !util.isExplicitRootPath(queriedDirPath)) {
+        throw new Error("Invalid WebDAV queried directory path");
+    }
+    return {
+        lowerQueriedDir: normalizedQueriedDir.toLowerCase(),
+        normalizedQueriedDir,
+        responses: findChildrenByLocalName(doc, "response"),
+        scope
+    };
 }
 
 function findChildByLocalName(
@@ -252,6 +329,13 @@ export function inspectRemoteDirectoryEmpty(
         remoteBaseDir,
         queriedDirPath
     );
+    return inspectRemoteDirectoryEmptyPrepared(prepared, expectedOrigin);
+}
+
+function inspectRemoteDirectoryEmptyPrepared(
+    prepared: PreparedDirectoryMultiStatus,
+    expectedOrigin?: string
+): RemoteDirectoryEmptyCheck {
     let selfCount: number = 0;
     let selfEtag: string = "";
     let isWeakEtag: boolean = false;
@@ -296,6 +380,17 @@ export function inspectRemoteDirectoryEmpty(
     return { isEmpty: true, isWeakEtag, selfEtag };
 }
 
+export function inspectRemoteDirectoryEmptyWithScope(
+    xmlText: string,
+    scope: ParsedWebDavScope | null,
+    queriedDirPath: string,
+    expectedOrigin?: string
+): RemoteDirectoryEmptyCheck {
+    const prepared: PreparedDirectoryMultiStatus =
+        prepareDirectoryMultiStatusWithScope(xmlText, scope, queriedDirPath);
+    return inspectRemoteDirectoryEmptyPrepared(prepared, expectedOrigin);
+}
+
 export function isRemoteDirectoryEmpty(
     xmlText: string,
     username: string,
@@ -307,6 +402,20 @@ export function isRemoteDirectoryEmpty(
         xmlText,
         username,
         remoteBaseDir,
+        queriedDirPath,
+        expectedOrigin
+    ).isEmpty;
+}
+
+export function isRemoteDirectoryEmptyWithScope(
+    xmlText: string,
+    scope: ParsedWebDavScope | null,
+    queriedDirPath: string,
+    expectedOrigin?: string
+): boolean {
+    return inspectRemoteDirectoryEmptyWithScope(
+        xmlText,
+        scope,
         queriedDirPath,
         expectedOrigin
     ).isEmpty;
@@ -328,6 +437,20 @@ export function parseMultiStatus(
     ).items;
 }
 
+export function parseMultiStatusWithScope(
+    xmlText: string,
+    scope: ParsedWebDavScope | null,
+    queriedDirPath: string = "",
+    options?: MultiStatusParseOptions
+): RemoteItem[] {
+    return parseMultiStatusWithSelfWithScope(
+        xmlText,
+        scope,
+        queriedDirPath,
+        options
+    ).items;
+}
+
 export function parseMultiStatusWithSelf(
     xmlText: string,
     username: string,
@@ -341,6 +464,13 @@ export function parseMultiStatusWithSelf(
         remoteBaseDir,
         queriedDirPath
     );
+    return parseMultiStatusWithSelfPrepared(prepared, options);
+}
+
+function parseMultiStatusWithSelfPrepared(
+    prepared: PreparedDirectoryMultiStatus,
+    options?: MultiStatusParseOptions
+): MultiStatusResult {
     const { lowerQueriedDir, normalizedQueriedDir, responses, scope } =
         prepared;
     const seenPaths: Set<string> = new Set<string>();
@@ -446,6 +576,17 @@ export function parseMultiStatusWithSelf(
     return { items, self };
 }
 
+export function parseMultiStatusWithSelfWithScope(
+    xmlText: string,
+    scope: ParsedWebDavScope | null,
+    queriedDirPath: string = "",
+    options?: MultiStatusParseOptions
+): MultiStatusResult {
+    const prepared: PreparedDirectoryMultiStatus =
+        prepareDirectoryMultiStatusWithScope(xmlText, scope, queriedDirPath);
+    return parseMultiStatusWithSelfPrepared(prepared, options);
+}
+
 function parseResponseElementDetailed(
     responseEl: Element,
     scope: ParsedWebDavScope,
@@ -539,11 +680,21 @@ export function parseSingleStatDetailed(
     targetPath: string,
     expectedOrigin?: string
 ): ParsedSingleStatResult {
-    const doc: Document = parseXmlDocument(xmlText);
-    const scope: ParsedWebDavScope | null = util.createWebDavScope(
-        username,
-        remoteBaseDir
+    return parseSingleStatDetailedWithScope(
+        xmlText,
+        util.createWebDavScope(username, remoteBaseDir),
+        targetPath,
+        expectedOrigin
     );
+}
+
+export function parseSingleStatDetailedWithScope(
+    xmlText: string,
+    scope: ParsedWebDavScope | null,
+    targetPath: string,
+    expectedOrigin?: string
+): ParsedSingleStatResult {
+    const doc: Document = parseXmlDocument(xmlText);
     if (scope === null) {
         return { isWeakEtag: false, item: null };
     }
@@ -567,6 +718,20 @@ export function parseSingleStatDetailed(
         }
     }
     return { isWeakEtag: false, item: null };
+}
+
+export function parseSingleStatWithScope(
+    xmlText: string,
+    scope: ParsedWebDavScope | null,
+    targetPath: string,
+    expectedOrigin?: string
+): RemoteItem | null {
+    return parseSingleStatDetailedWithScope(
+        xmlText,
+        scope,
+        targetPath,
+        expectedOrigin
+    ).item;
 }
 
 function parseXmlDocument(xmlText: string): Document {
@@ -621,24 +786,19 @@ function prepareDirectoryMultiStatus(
     if (normalizedBase === "" && !util.isExplicitRootPath(remoteBaseDir)) {
         throw new Error("Invalid WebDAV remote base directory path");
     }
-    const normalizedQueriedDir: string =
-        util.normalizeVaultPath(queriedDirPath);
-    if (
-        normalizedQueriedDir === "" &&
-        !util.isExplicitRootPath(queriedDirPath)
-    ) {
-        throw new Error("Invalid WebDAV queried directory path");
-    }
     const scope: ParsedWebDavScope | null = util.createWebDavScope(
         username,
         remoteBaseDir
     );
-    return {
-        lowerQueriedDir: normalizedQueriedDir.toLowerCase(),
-        normalizedQueriedDir,
-        responses: findChildrenByLocalName(doc, "response"),
-        scope
-    };
+    return finalizeDirectoryMultiStatus(doc, scope, queriedDirPath);
+}
+
+function prepareDirectoryMultiStatusWithScope(
+    xmlText: string,
+    scope: ParsedWebDavScope | null,
+    queriedDirPath: string
+): PreparedDirectoryMultiStatus {
+    return finalizeDirectoryMultiStatus(parseXmlDocument(xmlText), scope, queriedDirPath);
 }
 
 function recordInvalidResponseWarning(

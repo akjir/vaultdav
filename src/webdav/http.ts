@@ -207,30 +207,44 @@ async function executeRequest(
 }
 
 export function extractHeaderEtag(
-    headers: Record<string, string> | null | undefined
+    headers: Record<string, string> | null | undefined,
+    fallbackHeaderNames: ReadonlyArray<string> = []
 ): string {
-    return extractHeaderEtagInfo(headers).etag;
+    return extractHeaderEtagInfo(headers, fallbackHeaderNames).etag;
 }
 
 export function extractHeaderEtagInfo(
-    headers: Record<string, string> | null | undefined
+    headers: Record<string, string> | null | undefined,
+    fallbackHeaderNames: ReadonlyArray<string> = []
 ): ExtractedHeaderEtag {
     if (headers === null || headers === undefined) {
         return { etag: "", isWeak: false };
     }
+    const fallbackMatches: Array<ExtractedHeaderEtag | null> =
+        fallbackHeaderNames.length > 0
+            ? new Array<ExtractedHeaderEtag | null>(
+                  fallbackHeaderNames.length
+              ).fill(null)
+            : [];
     for (const [key, value] of Object.entries(headers)) {
+        const parsed: ExtractedHeaderEtag | null = parseEtagHeaderValue(value);
+        if (parsed === null) {
+            continue;
+        }
         const lower: string = key.toLowerCase();
-        if (lower === "etag" || lower === "oc-etag") {
-            const trimmed: string =
-                typeof value === "string" ? value.trim() : "";
-            const normalized: string = util.normalizeEtag(trimmed);
-            if (normalized !== "") {
-                return {
-                    etag: normalized,
-                    isWeak:
-                        trimmed.startsWith("W/") || trimmed.startsWith("w/")
-                };
-            }
+        if (lower === "etag") {
+            return parsed;
+        }
+        recordFallbackEtagMatch(
+            lower,
+            parsed,
+            fallbackHeaderNames,
+            fallbackMatches
+        );
+    }
+    for (const match of fallbackMatches) {
+        if (match !== null) {
+            return match;
         }
     }
     return { etag: "", isWeak: false };
@@ -260,6 +274,21 @@ export function formatStatusError(
     const statusLabel: string =
         STATUS_ERROR_LABELS.get(status) ?? `HTTP ${status}`;
     return new Error(`WebDAV ${method} ${displayPath} failed (${statusLabel})`);
+}
+
+function parseEtagHeaderValue(value: unknown): ExtractedHeaderEtag | null {
+    if (typeof value !== "string") {
+        return null;
+    }
+    const trimmed: string = value.trim();
+    const normalized: string = util.normalizeEtag(trimmed);
+    if (normalized === "") {
+        return null;
+    }
+    return {
+        etag: normalized,
+        isWeak: trimmed.startsWith("W/") || trimmed.startsWith("w/")
+    };
 }
 
 export function parseRetryAfterMs(
@@ -300,6 +329,23 @@ export function parseRetryAfterMs(
         return null;
     }
     return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, Math.round(deltaMs)));
+}
+
+function recordFallbackEtagMatch(
+    lowerHeaderName: string,
+    parsed: ExtractedHeaderEtag,
+    fallbackHeaderNames: ReadonlyArray<string>,
+    fallbackMatches: Array<ExtractedHeaderEtag | null>
+): void {
+    for (let i: number = 0; i < fallbackHeaderNames.length; i += 1) {
+        if (
+            fallbackMatches[i] === null &&
+            fallbackHeaderNames[i]?.toLowerCase() === lowerHeaderName
+        ) {
+            fallbackMatches[i] = parsed;
+            return;
+        }
+    }
 }
 
 export async function requestWithRetry(

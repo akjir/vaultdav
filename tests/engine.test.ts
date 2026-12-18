@@ -24,6 +24,7 @@ import {
     isRemoteModified
 } from "../src/sync/engine";
 import {
+    handleRemoteTargetDrift,
     resolveLocalFsPath,
     resolveLocalWritePath,
     resolveRemotePathCasing,
@@ -53,10 +54,14 @@ import {
     type SyncPlan,
     type SyncResult,
     type SyncStateRecord,
-    type VaultDavSettings
+    type VaultDavSettings,
+    type WebDavTargetCapabilities,
+    type WebDavTargetId
 } from "../src/types";
 import { util } from "../src/utilities";
 import { WebDavClient } from "../src/webdav/client";
+import { NEXTCLOUD_TARGET } from "../src/webdav/targets/nextcloud";
+import { STANDARD_WEBDAV_TARGET } from "../src/webdav/targets/webdav";
 import { TFile as MockTFile, TFolder as MockTFolder } from "./obsidian_mock";
 
 const TEST_CONFIG_DIR: string = ".obsidian";
@@ -365,6 +370,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -532,6 +538,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -627,6 +634,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -721,6 +729,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -814,6 +823,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -882,6 +892,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -942,6 +953,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -990,6 +1002,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1054,6 +1067,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1195,6 +1209,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1354,6 +1369,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1445,6 +1461,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1651,6 +1668,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     resumeSyncCooldownSeconds: 60,
+                    serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -1740,6 +1758,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1904,6 +1923,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2017,6 +2037,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2191,6 +2212,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2345,6 +2367,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2557,6 +2580,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2709,6 +2733,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2851,6 +2876,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2976,6 +3002,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -3185,6 +3212,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -3337,6 +3365,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "VaultB",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -3434,6 +3463,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -3671,6 +3701,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "vault",
                     resumeSyncCooldownSeconds: 60,
+                    serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -3723,6 +3754,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     resumeSyncCooldownSeconds: 60,
+                    serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -3829,6 +3861,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -4242,6 +4275,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -4525,6 +4559,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     resumeSyncCooldownSeconds: 60,
+                    serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -4633,6 +4668,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "VaultA",
                     resumeSyncCooldownSeconds: 60,
+                    serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -4857,6 +4893,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -4929,6 +4966,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -5155,6 +5193,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     realtimeDebounceSeconds: 5,
                     remoteBaseDir: "Vault",
                     resumeSyncCooldownSeconds: 60,
+                    serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -5256,6 +5295,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -5334,6 +5374,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -5420,6 +5461,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -5664,6 +5706,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "Vault",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -6203,6 +6246,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -6844,6 +6888,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -7086,6 +7131,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -7249,6 +7295,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -7443,6 +7490,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -7738,6 +7786,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -7955,6 +8004,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -8150,6 +8200,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -8330,6 +8381,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -8493,6 +8545,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -8755,6 +8808,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -8997,6 +9051,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -9222,6 +9277,7 @@ describe("SyncEngine delta calculation and execution", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -9301,6 +9357,7 @@ describe("Mass deletion safety guard (evaluateMassDeletionRisk, executePlan, run
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -10437,6 +10494,7 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
                 realtimeDebounceSeconds: 5,
                 remoteBaseDir: "V",
                 resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -10952,6 +11010,7 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -11366,6 +11425,7 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -11847,6 +11907,7 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -12164,6 +12225,7 @@ describe("Per-device maximum file size filter (maxFileSizeMB)", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -14178,6 +14240,7 @@ describe("Wave 4 engine bug fixes, hardenings, and efficiency regressions", () =
         realtimeDebounceSeconds: 5,
         remoteBaseDir: "Vault",
         resumeSyncCooldownSeconds: 60,
+        serverTarget: "nextcloud",
         startupSyncDelaySeconds: 5,
         syncInterval: 0,
         syncLogRetentionDays: 30,
@@ -15382,6 +15445,7 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "Vault",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -16782,5 +16846,461 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             "Keep/ok.md",
             "root.md"
         ]);
+    });
+
+    it("tracks remoteTargetId drift and gates ETag pruning, chunked uploads, and range downloads by target capabilities", async () => {
+        const stateFiles: Map<string, string> = new Map<string, string>();
+        const localBinaries: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>();
+        const localDirs: Set<string> = new Set<string>();
+        const adapter: Partial<DataAdapter> = {
+            exists: async (p: string): Promise<boolean> =>
+                stateFiles.has(p) || localBinaries.has(p) || localDirs.has(p),
+            list: async (dir: string): Promise<ListedFiles> => {
+                if (dir === "" || dir === "/") {
+                    return {
+                        files: [...localBinaries.keys()].filter((k) => !k.includes("/")),
+                        folders: [...localDirs]
+                    };
+                }
+                return { files: [], folders: [] };
+            },
+            mkdir: async (p: string): Promise<void> => {
+                if (p !== "" && !p.startsWith(TEST_CONFIG_DIR)) {
+                    localDirs.add(p);
+                }
+            },
+            read: async (p: string): Promise<string> => stateFiles.get(p) ?? "",
+            readBinary: async (p: string): Promise<ArrayBuffer> =>
+                localBinaries.get(p) ?? new ArrayBuffer(0),
+            stat: async (p: string): Promise<Stat | null> => {
+                const bin: ArrayBuffer | undefined = localBinaries.get(p);
+                if (bin !== undefined) {
+                    return { ctime: 1000, mtime: 2000, size: bin.byteLength, type: "file" };
+                }
+                const txt: string | undefined = stateFiles.get(p);
+                if (txt !== undefined) {
+                    return { ctime: 1000, mtime: 2000, size: txt.length, type: "file" };
+                }
+                return null;
+            },
+            write: async (p: string, data: string): Promise<void> => {
+                stateFiles.set(p, data);
+            },
+            writeBinary: async (p: string, data: ArrayBuffer): Promise<void> => {
+                localBinaries.set(p, data);
+            }
+        };
+        const vault: Vault = { adapter: adapter as DataAdapter, configDir: TEST_CONFIG_DIR } as Vault;
+        const sharedUrl: string = "https://shared.example.com/dav/Vault";
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation((): void => undefined);
+
+        try {
+            // 1. handleRemoteTargetDrift triggers on targetId change even when URL matches
+            const driftStore: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            driftStore.setRemoteTarget(sharedUrl);
+            driftStore.setRemoteTargetId("webdav");
+            driftStore.upsertRecord({
+                etag: "e1",
+                isDirectory: false,
+                lastSyncTime: 1000,
+                localMtime: 1000,
+                path: "keep.md",
+                remoteMtime: 1000,
+                size: 4
+            });
+            const warnings: SyncLogEvent[] = [];
+            expect(
+                handleRemoteTargetDrift(driftStore, "", sharedUrl, warnings, "webdav", "nextcloud")
+            ).toBe(false);
+            expect(
+                handleRemoteTargetDrift(
+                    driftStore,
+                    sharedUrl,
+                    sharedUrl,
+                    warnings,
+                    "webdav",
+                    "webdav"
+                )
+            ).toBe(false);
+            expect(
+                handleRemoteTargetDrift(
+                    driftStore,
+                    sharedUrl,
+                    sharedUrl,
+                    warnings,
+                    "webdav",
+                    "nextcloud"
+                )
+            ).toBe(true);
+            expect(driftStore.getRecord("keep.md")).toBeUndefined();
+            expect(driftStore.getRemoteTargetId()).toBe("nextcloud");
+
+            // 2. Aborted initial runSync on "webdav" restores remoteTargetId to "nextcloud"
+            stateFiles.clear();
+            const abortStore: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const abortDavClient: Partial<WebDavClient> = {
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                    STANDARD_WEBDAV_TARGET.capabilities,
+                getRemoteTarget: (): string => sharedUrl,
+                getTargetId: (): WebDavTargetId => "webdav",
+                walkRemote: async (): Promise<RemoteItem[]> => []
+            };
+            const abortEngine: SyncEngine = new SyncEngine(
+                vault,
+                abortDavClient as WebDavClient,
+                abortStore,
+                createWave2Settings({ serverTarget: "webdav" })
+            );
+            vi.spyOn(abortEngine, "executePlan").mockResolvedValueOnce({
+                aborted: true,
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: {
+                    bytesDownloaded: 0,
+                    bytesUploaded: 0,
+                    conflictsIdentical: 0,
+                    conflictsInteractive: 0,
+                    conflictsKeepBoth: 0,
+                    conflictsNewestWins: 0,
+                    conflictsResolved: 0,
+                    deletedLocal: 0,
+                    deletedLocalDirs: 0,
+                    deletedRemote: 0,
+                    deletedRemoteDirs: 0,
+                    dirsCreatedLocal: 0,
+                    dirsCreatedRemote: 0,
+                    downloaded: 0,
+                    errors: 0,
+                    uploaded: 0,
+                    warnings: 0
+                },
+                timestamp: 1000,
+                uploaded: 0
+            });
+            const abortedResult: SyncResult = await abortEngine.runSync();
+            expect(abortedResult.aborted).toBe(true);
+            expect(abortStore.getRemoteTarget()).toBe("");
+            expect(abortStore.getRemoteTargetId()).toBe("nextcloud");
+
+            // 3. Initial runSync on "webdav" persists remoteTargetId: "webdav" and skips ETag pruning & reconcileDirectoryEtags
+            stateFiles.clear();
+            const davStore: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const observedWalkOptions: RemoteWalkOptions[] = [];
+            const davClient: Partial<WebDavClient> = {
+                createDirectory: async (): Promise<void> => undefined,
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                    STANDARD_WEBDAV_TARGET.capabilities,
+                getRemoteTarget: (): string => sharedUrl,
+                getTargetId: (): WebDavTargetId => "webdav",
+                walkRemote: async (options?: RemoteWalkOptions): Promise<RemoteItem[]> => {
+                    observedWalkOptions.push(options ?? {});
+                    return [
+                        {
+                            etag: "dir-etag-1",
+                            href: "/dav/Vault/Docs/",
+                            isDirectory: true,
+                            mtime: 1000,
+                            path: "Docs",
+                            size: 0
+                        }
+                    ];
+                }
+            };
+            const davEngine: SyncEngine = new SyncEngine(
+                vault,
+                davClient as WebDavClient,
+                davStore,
+                createWave2Settings({ serverTarget: "webdav" })
+            );
+            const run1: SyncResult = await davEngine.runSync();
+            expect(run1.errors).toEqual([]);
+            expect(davStore.getRemoteTargetId()).toBe("webdav");
+            expect(davStore.getSyncsSinceFullWalk()).toBe(0);
+            expect(observedWalkOptions[0]?.canPruneDirectory).toBeUndefined();
+            // reconcileDirectoryEtags skipped -> directory record ETag remains empty
+            expect(davStore.getRecord("Docs")?.etag ?? "").toBe("");
+
+            // Second run on "webdav" still disables pruning even when syncsSinceFullWalk === 0
+            const run2: SyncResult = await davEngine.runSync();
+            expect(run2.errors).toEqual([]);
+            expect(observedWalkOptions[1]?.canPruneDirectory).toBeUndefined();
+
+            // 4. Switching "webdav" -> "nextcloud" on identical URL disables ETag pruning and resets state
+            const ncWalkOptions: RemoteWalkOptions[] = [];
+            const ncClient: Partial<WebDavClient> = {
+                createDirectory: async (): Promise<void> => undefined,
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                    NEXTCLOUD_TARGET.capabilities,
+                getRemoteTarget: (): string => sharedUrl,
+                getTargetId: (): WebDavTargetId => "nextcloud",
+                walkRemote: async (options?: RemoteWalkOptions): Promise<RemoteItem[]> => {
+                    ncWalkOptions.push(options ?? {});
+                    return [
+                        {
+                            etag: "dir-etag-1",
+                            href: "/remote.php/dav/files/alice/Vault/Docs/",
+                            isDirectory: true,
+                            mtime: 1000,
+                            path: "Docs",
+                            size: 0
+                        }
+                    ];
+                }
+            };
+            const ncEngine: SyncEngine = new SyncEngine(
+                vault,
+                ncClient as WebDavClient,
+                davStore,
+                createWave2Settings({ serverTarget: "nextcloud" })
+            );
+            const switchRes: SyncResult = await ncEngine.runSync();
+            expect(switchRes.errors).toEqual([]);
+            expect(ncWalkOptions[0]?.canPruneDirectory).toBeUndefined();
+            expect(switchRes.events.some((ev) => ev.message?.includes("target changed"))).toBe(
+                true
+            );
+            expect(davStore.getRemoteTargetId()).toBe("nextcloud");
+            expect(davStore.getRecord("Docs")?.etag).toBe("dir-etag-1");
+
+            // Next run on "nextcloud" with matching target enables pruning
+            await ncEngine.runSync();
+            expect(typeof ncWalkOptions[1]?.canPruneDirectory).toBe("function");
+
+            // 5. runTargetedSync persists initial remoteTargetId and triggers drift reset on targetId switch
+            stateFiles.clear();
+            const targetedStore: SyncStateStore = new SyncStateStore(
+                adapter as DataAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            localBinaries.set("hello.md", new Uint8Array([1, 2]).buffer);
+            const targetedDavClient: Partial<WebDavClient> = {
+                ensureRemoteBaseDir: async (): Promise<void> => undefined,
+                getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                    STANDARD_WEBDAV_TARGET.capabilities,
+                getRemoteTarget: (): string => sharedUrl,
+                getTargetId: (): WebDavTargetId => "webdav",
+                statRemote: async (): Promise<RemoteItem | null> => null,
+                uploadFile: async (p: string): Promise<RemoteItem> => ({
+                    etag: "u1",
+                    href: `/dav/Vault/${p}`,
+                    isDirectory: false,
+                    mtime: 2000,
+                    path: p,
+                    size: 2
+                })
+            };
+            const targetedDavEngine: SyncEngine = new SyncEngine(
+                vault,
+                targetedDavClient as WebDavClient,
+                targetedStore,
+                createWave2Settings({ serverTarget: "webdav" })
+            );
+            await targetedDavEngine.runTargetedSync([
+                { isDirectory: false, path: "hello.md", timestamp: 2000, type: "create" }
+            ]);
+            expect(targetedStore.getRemoteTargetId()).toBe("webdav");
+            expect(targetedStore.getRecord("hello.md")).toBeDefined();
+
+            const targetedNcClient: Partial<WebDavClient> = {
+                ...targetedDavClient,
+                getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                    NEXTCLOUD_TARGET.capabilities,
+                getTargetId: (): WebDavTargetId => "nextcloud"
+            };
+            const targetedNcEngine: SyncEngine = new SyncEngine(
+                vault,
+                targetedNcClient as WebDavClient,
+                targetedStore,
+                createWave2Settings({ serverTarget: "nextcloud" })
+            );
+            localBinaries.set("second.md", new Uint8Array([3]).buffer);
+            const targetedSwitch: SyncResult = await targetedNcEngine.runTargetedSync([
+                { isDirectory: false, path: "second.md", timestamp: 3000, type: "create" }
+            ]);
+            expect(
+                targetedSwitch.events.some((ev) => ev.message?.includes("target changed"))
+            ).toBe(true);
+            expect(targetedStore.getRemoteTargetId()).toBe("nextcloud");
+            expect(targetedStore.getRecord("hello.md")).toBeUndefined();
+
+            // 6. Transfer routing: "webdav" uses uploadFile above chunkingThresholdMB; "nextcloud" uses uploadFileChunked;
+            // supportsRangeDownload: false skips downloadFileChunked; large-upload transfer gate still serializes on "webdav"
+            const largeBuf: ArrayBuffer = new Uint8Array(1024 * 1024 + 32).buffer;
+            localBinaries.set("big.bin", largeBuf);
+            const localMap: Map<string, LocalItem> = new Map<string, LocalItem>([
+                ["big.bin", { ctime: 1000, isDirectory: false, mtime: 2000, path: "big.bin", size: largeBuf.byteLength }]
+            ]);
+
+            const davUploadSpy = vi.fn(
+                async (p: string): Promise<RemoteItem> => ({
+                    etag: "big-dav",
+                    href: `/dav/Vault/${p}`,
+                    isDirectory: false,
+                    mtime: 2000,
+                    path: p,
+                    size: largeBuf.byteLength
+                })
+            );
+            const davChunkedSpy = vi.fn();
+            const transferDavEngine: SyncEngine = new SyncEngine(
+                vault,
+                {
+                    getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                        STANDARD_WEBDAV_TARGET.capabilities,
+                    getTargetId: (): WebDavTargetId => "webdav",
+                    uploadFile: davUploadSpy,
+                    uploadFileChunked: davChunkedSpy
+                } as unknown as WebDavClient,
+                targetedStore,
+                createWave2Settings({ chunkingThresholdMB: 1, serverTarget: "webdav" })
+            );
+            await transferDavEngine.executeUpload("big.bin", localMap, 2000);
+            expect(davUploadSpy).toHaveBeenCalledTimes(1);
+            expect(davChunkedSpy).not.toHaveBeenCalled();
+
+            // Verify large direct PUT on "webdav" still serializes against another upload via transferGate
+            localBinaries.set("small.bin", new Uint8Array([9]).buffer);
+            const gateEvents: string[] = [];
+            let releaseLarge: () => void = (): void => undefined;
+            const gatedUploadSpy = vi.fn(
+                async (p: string, content: ArrayBuffer): Promise<RemoteItem> => {
+                    gateEvents.push(`start:${p}`);
+                    if (p === "big.bin") {
+                        await new Promise<void>((resolve) => {
+                            releaseLarge = resolve;
+                        });
+                    }
+                    gateEvents.push(`end:${p}`);
+                    return {
+                        etag: `e-${p}`,
+                        href: `/dav/Vault/${p}`,
+                        isDirectory: false,
+                        mtime: 2000,
+                        path: p,
+                        size: content.byteLength
+                    };
+                }
+            );
+            const gatedEngine: SyncEngine = new SyncEngine(
+                vault,
+                {
+                    getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                        STANDARD_WEBDAV_TARGET.capabilities,
+                    getTargetId: (): WebDavTargetId => "webdav",
+                    uploadFile: gatedUploadSpy
+                } as unknown as WebDavClient,
+                targetedStore,
+                createWave2Settings({ chunkingThresholdMB: 1, serverTarget: "webdav" })
+            );
+            const bothMap: Map<string, LocalItem> = new Map<string, LocalItem>([
+                ["big.bin", { ctime: 1000, isDirectory: false, mtime: 2000, path: "big.bin", size: largeBuf.byteLength }],
+                ["small.bin", { ctime: 1000, isDirectory: false, mtime: 2000, path: "small.bin", size: 1 }]
+            ]);
+            const pLarge: Promise<number> = gatedEngine.executeUpload("big.bin", bothMap, 2000);
+            await Promise.resolve();
+            await Promise.resolve();
+            const pSmall: Promise<number> = gatedEngine.executeUpload("small.bin", bothMap, 2000);
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(gateEvents).toEqual(["start:big.bin"]);
+            releaseLarge();
+            await Promise.all([pLarge, pSmall]);
+            expect(gateEvents).toEqual([
+                "start:big.bin",
+                "end:big.bin",
+                "start:small.bin",
+                "end:small.bin"
+            ]);
+
+            // Nextcloud still routes large uploads through uploadFileChunked
+            const ncUploadSpy = vi.fn();
+            const ncChunkedSpy = vi.fn(
+                async (p: string): Promise<RemoteItem> => ({
+                    etag: "big-nc",
+                    href: `/remote.php/dav/files/alice/Vault/${p}`,
+                    isDirectory: false,
+                    mtime: 2000,
+                    path: p,
+                    size: largeBuf.byteLength
+                })
+            );
+            const transferNcEngine: SyncEngine = new SyncEngine(
+                vault,
+                {
+                    getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                        NEXTCLOUD_TARGET.capabilities,
+                    getTargetId: (): WebDavTargetId => "nextcloud",
+                    uploadFile: ncUploadSpy,
+                    uploadFileChunked: ncChunkedSpy
+                } as unknown as WebDavClient,
+                targetedStore,
+                createWave2Settings({ chunkingThresholdMB: 1, serverTarget: "nextcloud" })
+            );
+            await transferNcEngine.executeUpload("big.bin", localMap, 2000);
+            expect(ncChunkedSpy).toHaveBeenCalledTimes(1);
+            expect(ncUploadSpy).not.toHaveBeenCalled();
+
+            // supportsRangeDownload: false skips downloadFileChunked
+            const noRangeDlSpy = vi.fn(
+                async (): Promise<DownloadedFile> => ({
+                    content: new Uint8Array([1, 2, 3]).buffer,
+                    etag: "nr-1",
+                    mtime: 2000
+                })
+            );
+            const noRangeChunkedDlSpy = vi.fn();
+            const noRangeEngine: SyncEngine = new SyncEngine(
+                vault,
+                {
+                    downloadFileChunked: noRangeChunkedDlSpy,
+                    downloadFileWithMetadata: noRangeDlSpy,
+                    getCapabilities: (): Readonly<WebDavTargetCapabilities> => ({
+                        ...STANDARD_WEBDAV_TARGET.capabilities,
+                        supportsRangeDownload: false
+                    }),
+                    getTargetId: (): WebDavTargetId => "webdav"
+                } as unknown as WebDavClient,
+                targetedStore,
+                createWave2Settings({ serverTarget: "webdav" })
+            );
+            const bigRemoteMap: Map<string, RemoteItem> = new Map<string, RemoteItem>([
+                [
+                    "huge.bin",
+                    {
+                        etag: "nr-1",
+                        href: "/dav/Vault/huge.bin",
+                        isDirectory: false,
+                        mtime: 2000,
+                        path: "huge.bin",
+                        size: 6 * 1024 * 1024
+                    }
+                ]
+            ]);
+            await noRangeEngine.executeDownload("huge.bin", bigRemoteMap, 2000);
+            expect(noRangeDlSpy).toHaveBeenCalledTimes(1);
+            expect(noRangeChunkedDlSpy).not.toHaveBeenCalled();
+        } finally {
+            warnSpy.mockRestore();
+        }
     });
 });

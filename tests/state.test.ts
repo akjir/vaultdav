@@ -1581,4 +1581,90 @@ describe("SyncStateStore", () => {
         expect(metaStore.hasDescendants("Assets")).toBe(false);
         expect(metaStore.hasDescendants("Assets/Img")).toBe(false);
     });
+
+    it("tracks remoteTargetId while omitting default nextcloud in JSON and resetting cleanly", async () => {
+        const { adapter, files } = createMockAdapter();
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+
+        expect(store.getRemoteTargetId()).toBe("nextcloud");
+        store.setRemoteTarget("https://cloud.example.com/remote.php/dav/files/alice/Vault");
+        store.setRemoteTargetId("nextcloud");
+        await store.save();
+
+        const rawDefault: string = files.get(SYNC_STATE_FILE_PATH) ?? "{}";
+        const parsedDefault: Record<string, unknown> = JSON.parse(rawDefault) as Record<
+            string,
+            unknown
+        >;
+        expect(Object.hasOwn(parsedDefault, "remoteTargetId")).toBe(false);
+
+        // Persist "webdav" and reload
+        store.setRemoteTargetId("webdav");
+        await store.save();
+        const parsedWebDav: Record<string, unknown> = JSON.parse(
+            files.get(SYNC_STATE_FILE_PATH) ?? "{}"
+        ) as Record<string, unknown>;
+        expect(parsedWebDav.remoteTargetId).toBe("webdav");
+
+        const reloaded: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const loadedData: SyncStateData = await reloaded.load();
+        expect(loadedData.remoteTargetId).toBe("webdav");
+        expect(reloaded.getRemoteTargetId()).toBe("webdav");
+        const metadata: SyncStateMetadata = await reloaded.loadMetadata();
+        expect(metadata.remoteTargetId).toBe("webdav");
+
+        // Invalid persisted remoteTargetId sanitizes to "nextcloud"
+        files.set(
+            SYNC_STATE_FILE_PATH,
+            JSON.stringify({
+                records: {},
+                remoteTarget: "https://dav.example.com/Vault",
+                remoteTargetId: "unknown-target",
+                version: 1
+            })
+        );
+        const sanitizedLoad: SyncStateData = await reloaded.load();
+        expect(reloaded.getRemoteTargetId()).toBe("nextcloud");
+        expect("remoteTargetId" in sanitizedLoad).toBe(false);
+
+        // resetForRemoteTarget sets targetId when target is valid and resets to default when empty/invalid
+        reloaded.resetForRemoteTarget("https://dav.example.com/Vault", "webdav");
+        expect(reloaded.getRemoteTarget()).toBe("https://dav.example.com/Vault");
+        expect(reloaded.getRemoteTargetId()).toBe("webdav");
+
+        reloaded.resetForRemoteTarget("", "webdav");
+        expect(reloaded.getRemoteTarget()).toBe("");
+        expect(reloaded.getRemoteTargetId()).toBe("nextcloud");
+
+        reloaded.resetForRemoteTarget("https://dav.example.com/Vault", "webdav");
+        reloaded.resetForRemoteTarget("ftp://invalid.example.com", "webdav");
+        expect(reloaded.getRemoteTarget()).toBe("");
+        expect(reloaded.getRemoteTargetId()).toBe("nextcloud");
+
+        // clear() resets remoteTargetId
+        reloaded.setRemoteTarget("https://dav.example.com/Vault");
+        reloaded.setRemoteTargetId("webdav");
+        await reloaded.clear();
+        expect(reloaded.getRemoteTargetId()).toBe("nextcloud");
+
+        // Failed load() resets remoteTargetId
+        reloaded.setRemoteTarget("https://dav.example.com/Vault");
+        reloaded.setRemoteTargetId("webdav");
+        files.set(SYNC_STATE_FILE_PATH, "{invalid-json");
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation((): void => undefined);
+        try {
+            await reloaded.load();
+        } finally {
+            warnSpy.mockRestore();
+        }
+        expect(reloaded.getRemoteTargetId()).toBe("nextcloud");
+    });
 });

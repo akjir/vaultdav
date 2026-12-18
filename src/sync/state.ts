@@ -4,9 +4,14 @@ import { MAX_USER_FILE_SIZE_MB } from "../settings_schema";
 import type {
     CompiledIgnoreRule,
     SyncStateData,
-    SyncStateRecord
+    SyncStateRecord,
+    WebDavTargetId
 } from "../types";
 import { MAX_FILE_SIZE_BYTES, util } from "../utilities";
+import {
+    DEFAULT_WEBDAV_TARGET_ID,
+    sanitizeWebDavTargetId
+} from "../webdav/targets/registry";
 import {
     AsyncOperationQueue,
     defineOwnProperty,
@@ -248,6 +253,7 @@ export class SyncStateStore {
         SyncStateRecord
     >();
     private remoteTarget: string = "";
+    private remoteTargetId: WebDavTargetId = DEFAULT_WEBDAV_TARGET_ID;
     private readonly stateFilePath: string;
     private syncsSinceFullWalk: number | undefined = undefined;
 
@@ -285,6 +291,9 @@ export class SyncStateStore {
         }
         if (this.remoteTarget !== "") {
             metadata.remoteTarget = this.remoteTarget;
+        }
+        if (this.remoteTargetId !== DEFAULT_WEBDAV_TARGET_ID) {
+            metadata.remoteTargetId = this.remoteTargetId;
         }
         if (this.syncsSinceFullWalk !== undefined) {
             metadata.syncsSinceFullWalk = this.syncsSinceFullWalk;
@@ -387,6 +396,10 @@ export class SyncStateStore {
         return this.remoteTarget;
     }
 
+    public getRemoteTargetId(): WebDavTargetId {
+        return this.remoteTargetId;
+    }
+
     public getSyncsSinceFullWalk(): number | undefined {
         return this.syncsSinceFullWalk;
     }
@@ -466,6 +479,9 @@ export class SyncStateStore {
             readOwn(parsed, "maxFileSizeMB")
         );
         this.remoteTarget = sanitizeRemoteTarget(readOwn(parsed, "remoteTarget"));
+        this.remoteTargetId = sanitizeWebDavTargetId(
+            readOwn(parsed, "remoteTargetId")
+        );
         this.syncsSinceFullWalk = sanitizeSyncsSinceFullWalk(
             readOwn(parsed, "syncsSinceFullWalk")
         );
@@ -517,18 +533,28 @@ export class SyncStateStore {
         }
     }
 
-    private resetFields(target: string): void {
+    private resetFields(
+        target: string,
+        targetId: WebDavTargetId = DEFAULT_WEBDAV_TARGET_ID
+    ): void {
         this.records.clear();
         this.lowerKeyMap.clear();
         this.descendantCounts.clear();
         this.ignoreRulesSignature = "";
         this.maxFileSizeMB = 0;
         this.remoteTarget = target;
+        this.remoteTargetId =
+            target === ""
+                ? DEFAULT_WEBDAV_TARGET_ID
+                : sanitizeWebDavTargetId(targetId);
         this.syncsSinceFullWalk = undefined;
     }
 
-    public resetForRemoteTarget(target: string): void {
-        this.resetFields(sanitizeRemoteTarget(target));
+    public resetForRemoteTarget(
+        target: string,
+        targetId: WebDavTargetId = DEFAULT_WEBDAV_TARGET_ID
+    ): void {
+        this.resetFields(sanitizeRemoteTarget(target), targetId);
     }
 
     public save(): Promise<void> {
@@ -547,6 +573,10 @@ export class SyncStateStore {
 
     public setRemoteTarget(target: string): void {
         this.remoteTarget = sanitizeRemoteTarget(target);
+    }
+
+    public setRemoteTargetId(targetId: WebDavTargetId): void {
+        this.remoteTargetId = sanitizeWebDavTargetId(targetId);
     }
 
     public setSyncsSinceFullWalk(count: number | undefined): void {

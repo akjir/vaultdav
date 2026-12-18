@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Modularize WebDAV server target handling internally while preserving existing Nextcloud synchronization behavior and settings compatibility.
+
 ## [1.6.1] - 2026-12-13
 
 ### Fixed

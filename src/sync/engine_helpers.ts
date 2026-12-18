@@ -17,10 +17,15 @@ import type {
     SyncLogEvent,
     SyncResult,
     SyncStateRecord,
-    VaultDavSettings
+    VaultDavSettings,
+    WebDavTargetId
 } from "../types";
 import { util } from "../utilities";
 import type { WebDavClient } from "../webdav/client";
+import {
+    DEFAULT_WEBDAV_TARGET_ID,
+    sanitizeWebDavTargetId
+} from "../webdav/targets/registry";
 import type { SyncStateStore } from "./state";
 import { addSafeNonNegativeInt } from "./storage";
 
@@ -465,22 +470,22 @@ export function handleRemoteTargetDrift(
     stateStore: SyncStateStore,
     previousTarget: string,
     currentTarget: string,
-    warnings: SyncLogEvent[]
+    warnings: SyncLogEvent[],
+    previousTargetId: WebDavTargetId = DEFAULT_WEBDAV_TARGET_ID,
+    currentTargetId: WebDavTargetId = DEFAULT_WEBDAV_TARGET_ID
 ): boolean {
-    if (
-        currentTarget === "" ||
-        previousTarget === "" ||
+    const sameUrl: boolean =
         normalizeRemoteTargetKey(previousTarget) ===
-            normalizeRemoteTargetKey(currentTarget)
-    ) {
+        normalizeRemoteTargetKey(currentTarget);
+    const sameId: boolean =
+        sanitizeWebDavTargetId(previousTargetId) ===
+        sanitizeWebDavTargetId(currentTargetId);
+    if (currentTarget === "" || previousTarget === "" || (sameUrl && sameId)) {
         return false;
     }
     log.warn(TARGET_DRIFT_WARNING_MESSAGE);
-    warnings.push({
-        kind: "warning",
-        message: TARGET_DRIFT_WARNING_MESSAGE
-    });
-    stateStore.resetForRemoteTarget(currentTarget);
+    warnings.push({ kind: "warning", message: TARGET_DRIFT_WARNING_MESSAGE });
+    stateStore.resetForRemoteTarget(currentTarget, currentTargetId);
     return true;
 }
 

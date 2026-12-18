@@ -15,6 +15,7 @@ import {
 } from "../types";
 import { util } from "../utilities";
 import type { WebDavClient } from "../webdav/client";
+import { resolveClientCapabilities } from "../webdav/targets/registry";
 import { MAX_CHUNKED_FILE_SIZE_BYTES } from "../webdav/transfers";
 import {
     assertWithinMaxFileSize,
@@ -190,6 +191,7 @@ export async function downloadContent(
         );
     }
     const isChunked: boolean =
+        resolveClientCapabilities(ctx.client).supportsRangeDownload &&
         Number.isFinite(remoteSize) &&
         remoteSize > PARALLEL_DOWNLOAD_THRESHOLD_BYTES;
     const downloaded: DownloadedFile = await runWithTransferGate(
@@ -660,7 +662,9 @@ async function uploadContentUnlocked(
         );
     }
     const thresholdBytes: number = getChunkingThresholdBytes(ctx.settings);
-    if (content.byteLength > thresholdBytes) {
+    const canUseChunkedUpload: boolean =
+        resolveClientCapabilities(ctx.client).chunkedUpload !== "none";
+    if (canUseChunkedUpload && content.byteLength > thresholdBytes) {
         return await ctx.client.uploadFileChunked(
             normalizedPath,
             content,

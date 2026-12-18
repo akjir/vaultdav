@@ -9,12 +9,23 @@ import {
     TRAILING_SLASHES_REGEX
 } from "./paths";
 
-export interface ParsedWebDavScope {
+export interface NextcloudWebDavScope {
     readonly baseSegments: ReadonlyArray<string>;
     readonly baseSegmentsLower: ReadonlyArray<string>;
+    readonly kind: "nextcloud";
     readonly normalizedBase: string;
     readonly normalizedUser: string;
     readonly normalizedUserLower: string;
+}
+
+export type ParsedWebDavScope = NextcloudWebDavScope | PrefixWebDavScope;
+
+export interface PrefixWebDavScope {
+    readonly baseSegments: ReadonlyArray<string>;
+    readonly baseSegmentsLower: ReadonlyArray<string>;
+    readonly kind: "prefix";
+    readonly normalizedBase: string;
+    readonly rootSegments: ReadonlyArray<string>;
 }
 
 const BASE64_CHARS: string =
@@ -53,6 +64,25 @@ const URI_SCHEME_REGEX: RegExp = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const UTF8_ENCODER: TextEncoder = new TextEncoder();
 const WHITESPACE_CHAR_REGEX: RegExp = /\s/;
 
+function assertValidParsedServerUrl(
+    parsedUrl: URL,
+    serverLabel: string
+): void {
+    if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+        throw new Error(`${serverLabel} URL must use HTTP or HTTPS`);
+    }
+    if (parsedUrl.username !== "" || parsedUrl.password !== "") {
+        throw new Error(
+            `${serverLabel} URL must not contain embedded credentials`
+        );
+    }
+    if (parsedUrl.search !== "" || parsedUrl.hash !== "") {
+        throw new Error(
+            `${serverLabel} URL must not contain query or hash parameters`
+        );
+    }
+}
+
 export function buildNextcloudWebDavBaseUrl(
     url: string,
     username: string,
@@ -60,17 +90,7 @@ export function buildNextcloudWebDavBaseUrl(
 ): string {
     const normalizedUrl: string = normalizeServerUrl(url);
     const parsedUrl: URL = parseServerUrl(normalizedUrl);
-    if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
-        throw new Error("Nextcloud server URL must use HTTP or HTTPS");
-    }
-    if (parsedUrl.username !== "" || parsedUrl.password !== "") {
-        throw new Error("Nextcloud server URL must not contain embedded credentials");
-    }
-    if (parsedUrl.search !== "" || parsedUrl.hash !== "") {
-        throw new Error(
-            "Nextcloud server URL must not contain query or hash parameters"
-        );
-    }
+    assertValidParsedServerUrl(parsedUrl, "Nextcloud server");
     const normalizedUser: string | null = normalizeUsername(username);
     if (normalizedUser === null) {
         throw new Error("Nextcloud username must not be empty or invalid");
@@ -117,27 +137,67 @@ export function buildNextcloudWebDavBaseUrl(
         : `${userRootUrl}/${encodedBaseDir}`;
 }
 
+export function buildStandardWebDavBaseUrl(
+    url: string,
+    remoteBaseDir: string
+): string {
+    const serverLabel: string = "WebDAV server";
+    const normalizedUrl: string = normalizeServerUrl(url, serverLabel);
+    if (parsePrefixRootSegments(extractRawUrlPathname(normalizedUrl)) === null) {
+        throw new Error(`Invalid ${serverLabel} URL`);
+    }
+    const parsedUrl: URL = parseServerUrl(normalizedUrl, serverLabel);
+    assertValidParsedServerUrl(parsedUrl, serverLabel);
+    const normalizedBaseDir: string = normalizeVaultPath(remoteBaseDir);
+    if (normalizedBaseDir === "" && !isExplicitRootPath(remoteBaseDir)) {
+        throw new Error("Invalid WebDAV remoteBaseDir");
+    }
+    const trimmedPathname: string = parsedUrl.pathname.replace(TRAILING_SLASHES_REGEX, "");
+    const rootUrl: string = `${parsedUrl.origin}${trimmedPathname}`;
+    const encodedBaseDir: string = encodeWebDavPath(normalizedBaseDir);
+    return encodedBaseDir === "" ? rootUrl : `${rootUrl}/${encodedBaseDir}`;
+}
+
+export function createPrefixWebDavScope(
+    rootUrl: string,
+    remoteBaseDir: string
+): PrefixWebDavScope | null {
+    const trimmedRoot: string = hasControlChars(rootUrl) ? "" : rootUrl.trim();
+    if (
+        trimmedRoot === "" ||
+        trimmedRoot.includes("\\") ||
+        !HTTP_OR_HTTPS_PROTOCOL_REGEX.test(trimmedRoot)
+    ) {
+        return null;
+    }
+    let normalizedRoot: string = "";
+    try {
+        normalizedRoot = normalizeServerUrl(trimmedRoot, "WebDAV server");
+    } catch {
+        return null;
+    }
+    const rootSegments: string[] | null = parsePrefixRootSegments(
+        extractRawUrlPathname(normalizedRoot)
+    );
+    const parsedBase = rootSegments !== null ? parseScopeBase(remoteBaseDir) : null;
+    if (rootSegments === null || parsedBase === null) {
+        return null;
+    }
+    return { ...parsedBase, kind: "prefix", rootSegments };
+}
+
 export function createWebDavScope(
     username: string,
     remoteBaseDir: string
-): ParsedWebDavScope | null {
+): NextcloudWebDavScope | null {
     const normalizedUser: string | null = normalizeUsername(username);
-    if (normalizedUser === null) {
+    const parsedBase = normalizedUser !== null ? parseScopeBase(remoteBaseDir) : null;
+    if (normalizedUser === null || parsedBase === null) {
         return null;
     }
-    const normalizedBase: string = normalizeVaultPath(remoteBaseDir);
-    if (normalizedBase === "" && !isExplicitRootPath(remoteBaseDir)) {
-        return null;
-    }
-    const baseSegments: string[] =
-        normalizedBase === "" ? [] : normalizedBase.split("/");
-    const baseSegmentsLower: string[] = baseSegments.map((seg: string) =>
-        seg.toLowerCase()
-    );
     return {
-        baseSegments,
-        baseSegmentsLower,
-        normalizedBase,
+        ...parsedBase,
+        kind: "nextcloud",
         normalizedUser,
         normalizedUserLower: normalizedUser.toLowerCase()
     };
@@ -265,6 +325,16 @@ export function encodeWebDavPath(path: string): string {
         .split("/")
         .map((segment: string) => encodeURIComponent(segment))
         .join("/");
+}
+
+function extractRawUrlPathname(normalizedUrl: string): string {
+    const schemeSeparatorIndex: number = normalizedUrl.indexOf("://");
+    const afterScheme: string =
+        schemeSeparatorIndex !== -1
+            ? normalizedUrl.slice(schemeSeparatorIndex + 3)
+            : normalizedUrl;
+    const slashIndex: number = afterScheme.indexOf("/");
+    return slashIndex === -1 ? "" : afterScheme.slice(slashIndex);
 }
 
 function extractWebDavHrefPathname(
@@ -467,6 +537,24 @@ function locateScopeBaseStart(
     scope: ParsedWebDavScope,
     resolvePart: (part: string) => string | null
 ): number {
+    if (scope.kind === "prefix") {
+        if (
+            parts.length <
+            scope.rootSegments.length + scope.baseSegments.length
+        ) {
+            return -1;
+        }
+        for (let i: number = 0; i < scope.rootSegments.length; i += 1) {
+            const decodedRoot: string | null = resolvePart(parts[i] ?? "");
+            if (decodedRoot === null || decodedRoot !== scope.rootSegments[i]) {
+                return -1;
+            }
+        }
+        const baseStart: number = scope.rootSegments.length;
+        return matchesScopeBaseSegments(parts, baseStart, scope, resolvePart)
+            ? baseStart
+            : -1;
+    }
     let davIndex: number = -1;
     for (let i: number = 0; i < parts.length; i += 1) {
         const decoded: string | null = resolvePart(parts[i] ?? "");
@@ -502,6 +590,17 @@ function locateScopeBaseStart(
     if (parts.length < baseStart + scope.baseSegments.length) {
         return -1;
     }
+    return matchesScopeBaseSegments(parts, baseStart, scope, resolvePart)
+        ? baseStart
+        : -1;
+}
+
+function matchesScopeBaseSegments(
+    parts: ReadonlyArray<string>,
+    baseStart: number,
+    scope: ParsedWebDavScope,
+    resolvePart: (part: string) => string | null
+): boolean {
     for (let i: number = 0; i < scope.baseSegments.length; i += 1) {
         const decodedBase: string | null = resolvePart(
             parts[baseStart + i] ?? ""
@@ -513,10 +612,10 @@ function locateScopeBaseStart(
             (decodedBase !== expectedBase &&
                 decodedBase.toLowerCase() !== expectedBaseLower)
         ) {
-            return -1;
+            return false;
         }
     }
-    return baseStart;
+    return true;
 }
 
 export function normalizeEtag(rawEtag: string | null | undefined): string {
@@ -533,9 +632,12 @@ export function normalizeEtag(rawEtag: string | null | undefined): string {
     return cleaned;
 }
 
-export function normalizeServerUrl(rawUrl: string): string {
+export function normalizeServerUrl(
+    rawUrl: string,
+    serverLabel: string = "Nextcloud server"
+): string {
     if (hasControlChars(rawUrl)) {
-        throw new Error("Invalid Nextcloud server URL");
+        throw new Error(`Invalid ${serverLabel} URL`);
     }
     const trimmed: string = rawUrl.trim();
     if (
@@ -545,7 +647,7 @@ export function normalizeServerUrl(rawUrl: string): string {
         trimmed.startsWith(":") ||
         WHITESPACE_CHAR_REGEX.test(trimmed)
     ) {
-        throw new Error("Invalid Nextcloud server URL");
+        throw new Error(`Invalid ${serverLabel} URL`);
     }
 
     const schemeMatch: RegExpExecArray | null =
@@ -558,7 +660,7 @@ export function normalizeServerUrl(rawUrl: string): string {
     if (schemeMatch !== null) {
         const scheme: string = (schemeMatch[1] ?? "").toLowerCase();
         if (scheme !== "http" && scheme !== "https") {
-            throw new Error("Nextcloud server URL must use HTTP or HTTPS");
+            throw new Error(`${serverLabel} URL must use HTTP or HTTPS`);
         }
         const afterScheme: string = trimmed.slice(schemeMatch[0].length);
         if (
@@ -567,7 +669,7 @@ export function normalizeServerUrl(rawUrl: string): string {
             afterScheme.startsWith("?") ||
             afterScheme.startsWith("#")
         ) {
-            throw new Error("Invalid Nextcloud server URL");
+            throw new Error(`Invalid ${serverLabel} URL`);
         }
         candidateUrl = `${scheme}://${afterScheme}`;
         hadExplicitScheme = true;
@@ -576,15 +678,15 @@ export function normalizeServerUrl(rawUrl: string): string {
             candidateUrl: string;
             hasExplicitPort: boolean;
             rawBareHost: string;
-        } = resolveBareServerUrl(trimmed);
+        } = resolveBareServerUrl(trimmed, serverLabel);
         candidateUrl = bareResult.candidateUrl;
         hasExplicitPort = bareResult.hasExplicitPort;
         rawBareHost = bareResult.rawBareHost;
     }
 
-    const parsedUrl: URL = parseServerUrl(candidateUrl);
+    const parsedUrl: URL = parseServerUrl(candidateUrl, serverLabel);
     if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
-        throw new Error("Nextcloud server URL must use HTTP or HTTPS");
+        throw new Error(`${serverLabel} URL must use HTTP or HTTPS`);
     }
     const schemeSeparatorIndex: number = candidateUrl.indexOf("://");
     const afterCandidateScheme: string =
@@ -601,7 +703,7 @@ export function normalizeServerUrl(rawUrl: string): string {
         candidateAuthority.includes("@")
     ) {
         throw new Error(
-            "Nextcloud server URL must not contain embedded credentials"
+            `${serverLabel} URL must not contain embedded credentials`
         );
     }
     if (
@@ -610,11 +712,11 @@ export function normalizeServerUrl(rawUrl: string): string {
         QUERY_OR_HASH_REGEX.test(candidateUrl)
     ) {
         throw new Error(
-            "Nextcloud server URL must not contain query or hash parameters"
+            `${serverLabel} URL must not contain query or hash parameters`
         );
     }
     if (parsedUrl.port === "0" || candidateAuthority.endsWith(":")) {
-        throw new Error("Invalid Nextcloud server URL");
+        throw new Error(`Invalid ${serverLabel} URL`);
     }
     const hostname: string = parsedUrl.hostname.toLowerCase();
     if (
@@ -623,7 +725,7 @@ export function normalizeServerUrl(rawUrl: string): string {
         hostname.endsWith(".") ||
         hostname.includes("..")
     ) {
-        throw new Error("Invalid Nextcloud server URL");
+        throw new Error(`Invalid ${serverLabel} URL`);
     }
     if (!hadExplicitScheme && !rawBareHost.startsWith("[")) {
         const lowerBareHost: string = rawBareHost.toLowerCase();
@@ -633,14 +735,14 @@ export function normalizeServerUrl(rawUrl: string): string {
             lowerBareHost.endsWith(".") ||
             lowerBareHost.includes("..")
         ) {
-            throw new Error("Invalid Nextcloud server URL");
+            throw new Error(`Invalid ${serverLabel} URL`);
         }
         if (
             !hasExplicitPort &&
             lowerBareHost !== "localhost" &&
             !lowerBareHost.includes(".")
         ) {
-            throw new Error("Invalid Nextcloud server URL");
+            throw new Error(`Invalid ${serverLabel} URL`);
         }
     }
     return candidateUrl;
@@ -665,15 +767,60 @@ export function normalizeUsername(username: string): string | null {
     return trimmed;
 }
 
-function parseServerUrl(rawUrl: string): URL {
+function parsePrefixRootSegments(rawPathname: string): string[] | null {
+    if (hasControlChars(rawPathname) || rawPathname.includes("\\")) {
+        return null;
+    }
+    const segments: string[] = [];
+    for (const part of rawPathname.split("/")) {
+        if (part === "") {
+            continue;
+        }
+        if (DOTS_ONLY_REGEX.test(part.trim())) {
+            return null;
+        }
+        const normalizedSegment: string | null =
+            decodeWebDavPrefixSegment(part);
+        if (normalizedSegment === null) {
+            return null;
+        }
+        segments.push(normalizedSegment);
+    }
+    return segments;
+}
+
+function parseScopeBase(remoteBaseDir: string): {
+    baseSegments: string[];
+    baseSegmentsLower: string[];
+    normalizedBase: string;
+} | null {
+    const normalizedBase: string = normalizeVaultPath(remoteBaseDir);
+    if (normalizedBase === "" && !isExplicitRootPath(remoteBaseDir)) {
+        return null;
+    }
+    const baseSegments: string[] =
+        normalizedBase === "" ? [] : normalizedBase.split("/");
+    const baseSegmentsLower: string[] = baseSegments.map((seg: string) =>
+        seg.toLowerCase()
+    );
+    return { baseSegments, baseSegmentsLower, normalizedBase };
+}
+
+function parseServerUrl(
+    rawUrl: string,
+    serverLabel: string = "Nextcloud server"
+): URL {
     try {
         return new URL(rawUrl);
     } catch {
-        throw new Error("Invalid Nextcloud server URL");
+        throw new Error(`Invalid ${serverLabel} URL`);
     }
 }
 
-function resolveBareServerUrl(trimmed: string): {
+function resolveBareServerUrl(
+    trimmed: string,
+    serverLabel: string = "Nextcloud server"
+): {
     candidateUrl: string;
     hasExplicitPort: boolean;
     rawBareHost: string;
@@ -681,7 +828,7 @@ function resolveBareServerUrl(trimmed: string): {
     const authorityEnd: number = findAuthorityEnd(trimmed);
     const authority: string = trimmed.slice(0, authorityEnd);
     if (authority === "") {
-        throw new Error("Invalid Nextcloud server URL");
+        throw new Error(`Invalid ${serverLabel} URL`);
     }
     if (authority.startsWith("[")) {
         return {
@@ -706,15 +853,15 @@ function resolveBareServerUrl(trimmed: string): {
         beforeColonLower === "http" ||
         beforeColonLower === "https"
     ) {
-        throw new Error("Invalid Nextcloud server URL");
+        throw new Error(`Invalid ${serverLabel} URL`);
     }
     if (FORBIDDEN_BARE_SCHEMES_LOWER.has(beforeColonLower)) {
-        throw new Error("Nextcloud server URL must use HTTP or HTTPS");
+        throw new Error(`${serverLabel} URL must use HTTP or HTTPS`);
     }
     if (PORT_DIGITS_REGEX.test(afterColon)) {
         const portNumber: number = Number.parseInt(afterColon, 10);
         if (portNumber < 1 || portNumber > 65535) {
-            throw new Error("Invalid Nextcloud server URL");
+            throw new Error(`Invalid ${serverLabel} URL`);
         }
         return {
             candidateUrl: `https://${trimmed}`,
@@ -724,11 +871,11 @@ function resolveBareServerUrl(trimmed: string): {
     }
     if (afterColon.includes("@")) {
         throw new Error(
-            "Nextcloud server URL must not contain embedded credentials"
+            `${serverLabel} URL must not contain embedded credentials`
         );
     }
     if (SCHEME_NAME_REGEX.test(beforeColon) && !beforeColon.includes(".")) {
-        throw new Error("Nextcloud server URL must use HTTP or HTTPS");
+        throw new Error(`${serverLabel} URL must use HTTP or HTTPS`);
     }
-    throw new Error("Invalid Nextcloud server URL");
+    throw new Error(`Invalid ${serverLabel} URL`);
 }

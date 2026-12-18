@@ -2,19 +2,20 @@
 
 - **Status:** Draft
 - **Date:** 2026-12-13
-- **Scope:** `src/types.ts`, `src/webdav/xml_parser.ts`, `src/sync/state.ts`, `src/sync/engine.ts`, `tests/xml_parser.test.ts`, `tests/state.test.ts`, `tests/engine.test.ts`
+- **Scope:** `src/types.ts`, `src/webdav/targets/nextcloud.ts`, `src/webdav/targets/webdav.ts`, `src/webdav/xml_parser.ts`, `src/sync/state.ts`, `src/sync/engine.ts`, `tests/xml_parser.test.ts`, `tests/state.test.ts`, `tests/engine.test.ts`
 
 ## 1. Objective
 While real-time sync preserves local renames remotely via WebDAV `MOVE`, renaming or moving files on another device or in the Nextcloud web UI currently causes full sync to delete the old local file and re-download the entire file at the new path. For large attachments this wastes mobile bandwidth, and for Markdown notes it breaks Obsidian's automatic internal wikilink updates. This proposal tracks Nextcloud's immutable `oc:fileid` WebDAV property so full sync detects unambiguous remote file renames and applies them locally via Obsidian's rename API.
 
 ## 2. Technical Design
 
-### 2.1. Parsing and Persisting `oc:fileid` (`src/types.ts`, `src/webdav/xml_parser.ts`, `src/sync/state.ts`)
+### 2.1. Parsing and Persisting `oc:fileid` (`src/types.ts`, `src/webdav/targets/`, `src/webdav/xml_parser.ts`, `src/sync/state.ts`)
 - Extend `RemoteItem` and `SyncStateRecord` in `src/types.ts` with optional `remoteFileId?: string` (alphabetical property order; omitted when empty for full backward compatibility with existing `sync-state.json` files).
 - Extend `SyncActionType` with `"rename_local"` and add optional `oldPath?: string` to `SyncAction`.
 - Extend `SyncEventKind` with `"rename_local"` (or reuse structured `SyncLogEvent` metadata with `oldPath`) and update `SyncRunSummary` / `SyncLogView` display badges if a dedicated event kind is added.
-- Update `PROPFIND_XML_BODY` in `src/webdav/xml_parser.ts` to declare `xmlns:oc="http://owncloud.org/ns"` and request `<oc:fileid/>` alongside existing `DAV:` properties.
-- Parse `fileid` in `parseResponseElement()` strictly (trimmed non-empty ASCII alphanumeric/numeric token matching a module-level `SAFE_FILE_ID_REGEX`, max 64 chars, zero control chars; treat missing or malformed values as `undefined`).
+- Extend `WebDavTargetCapabilities` in `src/types.ts` with `readonly supportsRemoteFileId: boolean` (`true` in `src/webdav/targets/nextcloud.ts`, `false` in `src/webdav/targets/webdav.ts`); any plugin-level UI or diagnostic hooks check `getWebDavTarget(this.getActiveTargetId()).capabilities.supportsRemoteFileId` via `VaultDavPlugin.getActiveTargetId()`.
+- Pass `{ oc: "http://owncloud.org/ns" }` and `["oc:fileid"]` to `buildPropfindBody()` strictly inside `src/webdav/targets/nextcloud.ts` (never mutating the standard `DAV:` baseline in `src/webdav/xml_parser.ts` or emitting `oc:` namespaces to standard WebDAV targets).
+- Add an optional target property extraction hook in `src/webdav/xml_parser.ts` used by `src/webdav/targets/nextcloud.ts` to parse `fileid` strictly (trimmed non-empty ASCII alphanumeric/numeric token matching a module-level `SAFE_FILE_ID_REGEX`, max 64 chars, zero control chars; treat missing or malformed values as `undefined`).
 - Persist and sanitize `remoteFileId` in `SyncStateStore` (`src/sync/state.ts`).
 
 ### 2.2. Conservative 1-to-1 Rename Matching (`src/sync/engine.ts`)
@@ -37,7 +38,7 @@ While real-time sync preserves local renames remotely via WebDAV `MOVE`, renamin
 
 ## 3. Verification Plan
 - `tests/xml_parser.test.ts`:
-  - Verify `PROPFIND` body includes `xmlns:oc="http://owncloud.org/ns"` and `<oc:fileid/>`.
+  - Verify `NEXTCLOUD_TARGET.buildPropfindBody()` includes `xmlns:oc="http://owncloud.org/ns"` and `<oc:fileid/>`, while `STANDARD_WEBDAV_TARGET.buildPropfindBody()` omits `oc:` declarations and properties.
   - Verify valid `oc:fileid` values parse into `RemoteItem.remoteFileId`, while missing, empty, or invalid values are omitted cleanly.
 - `tests/state.test.ts`:
   - Verify `remoteFileId` persists and reloads safely in `SyncStateStore` and legacy state files without `remoteFileId` load unchanged.
@@ -47,8 +48,8 @@ While real-time sync preserves local renames remotely via WebDAV `MOVE`, renamin
   - Verify `rename_local` works with `fileManager.renameFile()` and falls back safely to `adapter.rename()`.
 
 ## 4. Implementation Steps
-1. Extend `RemoteItem`, `SyncStateRecord`, `SyncAction`, and `SyncActionType` in `src/types.ts`.
-2. Add `oc:fileid` to `PROPFIND_XML_BODY` and `parseResponseElement()` in `src/webdav/xml_parser.ts`.
+1. Extend `RemoteItem`, `SyncStateRecord`, `SyncAction`, `SyncActionType`, and `WebDavTargetCapabilities.supportsRemoteFileId` in `src/types.ts` (set `true` in `src/webdav/targets/nextcloud.ts`, `false` in `src/webdav/targets/webdav.ts`).
+2. Request `oc:fileid` strictly in `src/webdav/targets/nextcloud.ts` via `buildPropfindBody()` and extract it through an optional target property hook in `src/webdav/xml_parser.ts`.
 3. Persist and sanitize `remoteFileId` in `SyncStateStore` (`src/sync/state.ts`).
 4. Implement the conservative 1-to-1 rename matcher and `executeRenameLocal()` in `src/sync/engine.ts` (wiring `app.fileManager` from `src/main.ts`).
 5. Add unit tests across `tests/xml_parser.test.ts`, `tests/state.test.ts`, and `tests/engine.test.ts`, then run `scripts/verify.sh`.

@@ -18,6 +18,7 @@ import {
     DEFAULT_SETTINGS,
     VaultDavSettingTab
 } from "../src/settings";
+import { SettingsStore } from "../src/settings_store";
 import { MAX_DIFF_TEXT_BYTES } from "../src/sync/diff";
 import { SyncEngine } from "../src/sync/engine";
 import { createEmptyRunSummary, SyncHistoryStore } from "../src/sync/history";
@@ -33,7 +34,9 @@ import {
     SyncCancelledError,
     type SyncResult,
     type SyncRunRecord,
-    type VaultDavSettings
+    type VaultDavSettings,
+    type WebDavClientConfig,
+    type WebDavTargetId
 } from "../src/types";
 import { SYNC_LOG_VIEW_TYPE, SyncLogView } from "../src/ui/sync_log_view";
 import { util } from "../src/utilities";
@@ -175,6 +178,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -9060,5 +9064,88 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(recordRunSpy).not.toHaveBeenCalled();
 
         plugin.onunload();
+    });
+
+    it("exposes sanitized getActiveTargetId() and propagates serverTarget through SettingsStore.getResolvedClientConfig()", async () => {
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        expect(plugin.getActiveTargetId()).toBe("nextcloud");
+
+        plugin.settings = createConfiguredSettings({
+            remoteBaseDir: "Vault",
+            serverTarget: "webdav",
+            url: "https://dav.example.com/dav",
+            username: "alice"
+        });
+        expect(plugin.getActiveTargetId()).toBe("webdav");
+
+        const mutableSettings: { serverTarget: unknown } = plugin.settings as unknown as {
+            serverTarget: unknown;
+        };
+        mutableSettings.serverTarget = "unexpected";
+        expect(plugin.getActiveTargetId()).toBe("nextcloud");
+
+        const store: SettingsStore = new SettingsStore({
+            getConfigDir: (): string => app.vault.configDir,
+            getLifecycleVersion: (): number => 1,
+            getSecretStorage: () => app.secretStorage,
+            getVaultName: (): string => app.vault.getName(),
+            isUnloaded: (): boolean => false,
+            loadData: async (): Promise<unknown> => ({}),
+            saveData: async (): Promise<void> => undefined
+        });
+        const davConfig: WebDavClientConfig = store.getResolvedClientConfig(
+            createConfiguredSettings({
+                serverTarget: "webdav",
+                url: "https://dav.example.com/dav"
+            }),
+            "secret"
+        );
+        expect(davConfig.target).toBe("webdav");
+
+        const invalidConfig: WebDavClientConfig = store.getResolvedClientConfig(
+            {
+                ...createConfiguredSettings(),
+                serverTarget: "bad-target" as WebDavTargetId
+            },
+            "secret"
+        );
+        expect(invalidConfig.target).toBe("nextcloud");
+
+        // End-to-end check: testConnection uses standard WebDAV endpoint when serverTarget === "webdav"
+        plugin.settings = createConfiguredSettings({
+            remoteBaseDir: "Vault",
+            serverTarget: "webdav",
+            url: "https://dav.example.com/dav",
+            username: "alice"
+        });
+        const notifySpy = vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        const requestSpy = vi
+            .spyOn(obsidian, "requestUrl")
+            .mockResolvedValueOnce({
+                arrayBuffer: new ArrayBuffer(0),
+                headers: {},
+                json: {},
+                status: 207,
+                text: `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+            })
+            .mockResolvedValueOnce({
+                arrayBuffer: new ArrayBuffer(0),
+                headers: {},
+                json: {},
+                status: 207,
+                text: `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/Vault/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+            });
+        try {
+            expect(await plugin.testConnection()).toBe(true);
+            const firstUrl: string = (
+                requestSpy.mock.calls[0]?.[0] as RequestUrlParam | undefined
+            )?.url ?? "";
+            expect(firstUrl).toBe("https://dav.example.com/dav/");
+            expect(firstUrl).not.toContain("/remote.php/dav/");
+        } finally {
+            notifySpy.mockRestore();
+            requestSpy.mockRestore();
+        }
     });
 });

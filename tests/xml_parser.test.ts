@@ -6,14 +6,24 @@ import type {
     SkippedPathWarningTracker,
     SyncLogEvent
 } from "../src/types";
-import { util } from "../src/utilities";
+import {
+    type NextcloudWebDavScope,
+    type PrefixWebDavScope,
+    util
+} from "../src/utilities";
 import {
     buildPropfindBody,
     inspectRemoteDirectoryEmpty,
+    inspectRemoteDirectoryEmptyWithScope,
     isRemoteDirectoryEmpty,
+    isRemoteDirectoryEmptyWithScope,
     parseMultiStatus,
+    parseMultiStatusWithScope,
     parseMultiStatusWithSelf,
-    parseSingleStat
+    parseMultiStatusWithSelfWithScope,
+    parseSingleStat,
+    parseSingleStatDetailedWithScope,
+    parseSingleStatWithScope
 } from "../src/webdav/xml_parser";
 
 describe("webdav xml_parser", () => {
@@ -1452,5 +1462,222 @@ describe("webdav xml_parser", () => {
             isWeakEtag: false,
             selfEtag: ""
         });
+    });
+
+    it("supports all six *WithScope XML parser helpers for Nextcloud and prefix scopes plus null-scope and error ordering", () => {
+        const ncScope: NextcloudWebDavScope | null = util.createWebDavScope(
+            "alice",
+            "Vault"
+        );
+        const prefixScope: PrefixWebDavScope | null =
+            util.createPrefixWebDavScope("https://dav.example.com/dav", "Vault");
+        expect(ncScope).not.toBeNull();
+        expect(prefixScope).not.toBeNull();
+        if (ncScope === null || prefixScope === null) {
+            return;
+        }
+
+        const ncXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Folder/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"nc-dir"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Folder/Note.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>42</d:getcontentlength>
+                <d:getetag>W/"nc-file"</d:getetag>
+                <d:getlastmodified>Wed, 14 Oct 2026 18:00:00 GMT</d:getlastmodified>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        const prefixXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/dav/Vault/Folder/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"px-dir"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/dav/Vault/Folder/Note.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>99</d:getcontentlength>
+                <d:getetag>"px-file"</d:getetag>
+                <d:getlastmodified>Wed, 14 Oct 2026 18:00:00 GMT</d:getlastmodified>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/DAV/Vault/Folder/WrongCase.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        const emptyPrefixXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/dav/Vault/Empty/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>W/"empty-px"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        expect(
+            parseMultiStatusWithScope(ncXml, ncScope, "Folder").map((i) => i.path)
+        ).toEqual(["Folder/Note.md"]);
+        expect(
+            parseMultiStatusWithSelfWithScope(ncXml, ncScope, "Folder").self?.etag
+        ).toBe("nc-dir");
+        expect(
+            parseSingleStatDetailedWithScope(ncXml, ncScope, "Folder/Note.md")
+        ).toMatchObject({
+            isWeakEtag: true,
+            item: { etag: "nc-file", isWeakEtag: true, path: "Folder/Note.md", size: 42 }
+        });
+        expect(
+            parseSingleStatWithScope(ncXml, ncScope, "Folder/Note.md")?.etag
+        ).toBe("nc-file");
+        expect(isRemoteDirectoryEmptyWithScope(ncXml, ncScope, "Folder")).toBe(false);
+
+        const prefixWithSelf: MultiStatusResult =
+            parseMultiStatusWithSelfWithScope(prefixXml, prefixScope, "Folder", {
+                expectedOrigin: "https://dav.example.com"
+            });
+        expect(prefixWithSelf.self?.etag).toBe("px-dir");
+        expect(prefixWithSelf.items.map((i) => i.path)).toEqual(["Folder/Note.md"]);
+        expect(
+            parseMultiStatusWithScope(prefixXml, prefixScope, "Folder").map(
+                (i) => i.path
+            )
+        ).toEqual(["Folder/Note.md"]);
+        expect(
+            parseSingleStatWithScope(
+                prefixXml,
+                prefixScope,
+                "Folder/Note.md",
+                "https://dav.example.com"
+            )?.size
+        ).toBe(99);
+        expect(
+            parseSingleStatDetailedWithScope(
+                prefixXml,
+                prefixScope,
+                "Folder/WrongCase.md"
+            )
+        ).toEqual({ isWeakEtag: false, item: null });
+        expect(
+            inspectRemoteDirectoryEmptyWithScope(
+                emptyPrefixXml,
+                prefixScope,
+                "Empty",
+                "https://dav.example.com"
+            )
+        ).toEqual({ isEmpty: true, isWeakEtag: true, selfEtag: "empty-px" });
+        expect(
+            isRemoteDirectoryEmptyWithScope(emptyPrefixXml, prefixScope, "Empty")
+        ).toBe(true);
+        expect(isRemoteDirectoryEmptyWithScope(prefixXml, prefixScope, "Folder")).toBe(
+            false
+        );
+
+        // null scope handling matches legacy wrappers
+        expect(
+            parseSingleStatDetailedWithScope(prefixXml, null, "Folder/Note.md")
+        ).toEqual({ isWeakEtag: false, item: null });
+        expect(
+            inspectRemoteDirectoryEmptyWithScope(emptyPrefixXml, null, "Empty")
+        ).toEqual({ isEmpty: false, isWeakEtag: false, selfEtag: "" });
+        expect(() => parseMultiStatusWithScope(prefixXml, null, "Folder")).toThrow(
+            "no in-scope responses"
+        );
+        // Legacy wrapper error ordering preserved (XML parse before remoteBaseDir before queriedDirPath)
+        expect(() => parseMultiStatus("", "alice", "../bad", "../q")).toThrow(
+            "empty body"
+        );
+        expect(() => parseMultiStatus(ncXml, "alice", "../bad", "../q")).toThrow(
+            "Invalid WebDAV remote base directory path"
+        );
+        expect(() =>
+            inspectRemoteDirectoryEmpty(ncXml, "alice", "../bad", "../q")
+        ).toThrow("Invalid WebDAV remote base directory path");
+        expect(() => parseMultiStatus(ncXml, "alice", "Vault", "../q")).toThrow(
+            "Invalid WebDAV queried directory path"
+        );
+    });
+
+    it("extends buildPropfindBody with validated extra namespaces and properties and rejects invalid inputs", () => {
+        const baseline: string = buildPropfindBody();
+        expect(buildPropfindBody({}, [])).toBe(baseline);
+        expect(buildPropfindBody(undefined, undefined)).toBe(baseline);
+
+        const extended: string = buildPropfindBody(
+            { oc: "http://owncloud.org/ns" },
+            ["oc:fileid", "d:quota-available-bytes"]
+        );
+        expect(extended).toContain(
+            '<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">'
+        );
+        expect(extended).toContain("<oc:fileid/>");
+        expect(extended).toContain("<d:quota-available-bytes/>");
+        expect(extended).toContain("<d:resourcetype/>");
+
+        const dOnly: string = buildPropfindBody(undefined, ["d:displayname"]);
+        expect(dOnly).toContain('<d:propfind xmlns:d="DAV:">');
+        expect(dOnly).toContain("<d:displayname/>");
+
+        const invalidNamespaces: ReadonlyArray<Record<string, string>> = [
+            { d: "http://example.com" },
+            { xmlns: "http://example.com" },
+            { "1bad": "http://example.com" },
+            { "bad:prefix": "http://example.com" },
+            { oc: "" },
+            { oc: 'http://example.com/"' },
+            { oc: "http://example.com/'" },
+            { oc: "http://example.com/<x>" },
+            { oc: "http://example.com/&a" },
+            { oc: "http://example.com/\n" }
+        ];
+        for (const badNs of invalidNamespaces) {
+            expect(() => buildPropfindBody(badNs, [])).toThrow();
+        }
+
+        for (const badProp of [
+            "unprefixed",
+            "oc:fileid",
+            "d:bad name",
+            "d:1bad",
+            "d:a:b",
+            ""
+        ]) {
+            expect(() => buildPropfindBody(undefined, [badProp])).toThrow();
+        }
     });
 });

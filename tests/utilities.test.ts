@@ -11,11 +11,14 @@ import {
     SyncCancelledError
 } from "../src/types";
 import {
+    buildStandardWebDavBaseUrl,
     checkAutoSyncEligibility,
     checkAutoSyncEligibilitySync,
     compileIgnorePatterns,
     computeIgnoreRulesSignature,
+    createPrefixWebDavScope,
     createSkippedPathWarningTracker,
+    createWebDavScope,
     formatSkippedPathForLog,
     inspectInvalidWebDavHref,
     isRawPathExcluded,
@@ -29,7 +32,9 @@ import {
     MAX_SKIPPED_PATH_DISPLAY_LENGTH,
     MAX_SKIPPED_PATH_WARNINGS,
     MAX_WALK_DEPTH,
+    type NextcloudWebDavScope,
     PLUGIN_DATA_RELATIVE_PATH,
+    type PrefixWebDavScope,
     SYNC_STATE_RELATIVE_PATH,
     util,
     VAULTDAV_IGNORE_FILE_PATH
@@ -2675,5 +2680,231 @@ describe("skipped-path diagnostic helpers", () => {
                 "https://cloud.example.com"
             )
         ).toBeNull();
+    });
+
+    it("builds standard WebDAV URLs, validates prefix scopes with exact NFC rootSegments, and propagates serverLabel", () => {
+        expect(util.buildStandardWebDavBaseUrl).toBe(buildStandardWebDavBaseUrl);
+        expect(util.createPrefixWebDavScope).toBe(createPrefixWebDavScope);
+
+        // Nextcloud scope retains discriminated kind: "nextcloud"
+        const ncScope: NextcloudWebDavScope | null = createWebDavScope(
+            "alice",
+            "Notes/Sub"
+        );
+        expect(ncScope).toEqual({
+            baseSegments: ["Notes", "Sub"],
+            baseSegmentsLower: ["notes", "sub"],
+            kind: "nextcloud",
+            normalizedBase: "Notes/Sub",
+            normalizedUser: "alice",
+            normalizedUserLower: "alice"
+        });
+
+        // Bare origin, root-mounted, subpath, and preserved Nextcloud-like paths
+        expect(buildStandardWebDavBaseUrl("dav.example.com", "")).toBe(
+            "https://dav.example.com"
+        );
+        expect(buildStandardWebDavBaseUrl("https://dav.example.com/", "")).toBe(
+            "https://dav.example.com"
+        );
+        expect(buildStandardWebDavBaseUrl("https://dav.example.com/", "Vault")).toBe(
+            "https://dav.example.com/Vault"
+        );
+        expect(
+            buildStandardWebDavBaseUrl(
+                "http://dav.example.com:8080/webdav/team///",
+                "My Vault/Notes"
+            )
+        ).toBe("http://dav.example.com:8080/webdav/team/My%20Vault/Notes");
+        expect(
+            buildStandardWebDavBaseUrl(
+                "https://dav.example.com/remote.php/dav/files/raw/",
+                "Vault"
+            )
+        ).toBe("https://dav.example.com/remote.php/dav/files/raw/Vault");
+        expect(
+            buildStandardWebDavBaseUrl("https://dav.example.com/my%20dav", "caf\u00e9")
+        ).toBe("https://dav.example.com/my%20dav/caf%C3%A9");
+
+        // Pre-URL raw pathname traversal and invalid segment rejections
+        for (const badUrl of [
+            "https://dav.example.com/.",
+            "https://dav.example.com/..",
+            "https://dav.example.com/dav/../secret",
+            "https://dav.example.com/dav/./secret",
+            "https://dav.example.com/dav/%2e%2e/secret",
+            "https://dav.example.com/dav/%2f/secret",
+            "https://dav.example.com/dav/%5c/secret",
+            "https://dav.example.com/dav/%ZZ/secret",
+            "https://dav.example.com/dav/%00/secret",
+            "https://dav.example.com/dav/bad:seg",
+            "https://dav.example.com/dav/trailing.",
+            "https://dav.example.com/dav\\secret"
+        ]) {
+            expect(
+                () => buildStandardWebDavBaseUrl(badUrl, "Vault"),
+                `badUrl ${badUrl}`
+            ).toThrow("Invalid WebDAV server URL");
+        }
+        expect(() => buildStandardWebDavBaseUrl("https://dav.example.com", "..")).toThrow(
+            "Invalid WebDAV remoteBaseDir"
+        );
+        expect(() =>
+            buildStandardWebDavBaseUrl("https://dav.example.com", "a/../b")
+        ).toThrow("Invalid WebDAV remoteBaseDir");
+
+        // serverLabel propagates through normalizeServerUrl, parseServerUrl, and resolveBareServerUrl
+        expect(() => util.normalizeServerUrl("", "WebDAV server")).toThrow(
+            "Invalid WebDAV server URL"
+        );
+        expect(() =>
+            util.normalizeServerUrl("ftp://dav.example.com", "WebDAV server")
+        ).toThrow("WebDAV server URL must use HTTP or HTTPS");
+        expect(() => util.normalizeServerUrl("ftp:dav.example.com", "WebDAV server")).toThrow(
+            "WebDAV server URL must use HTTP or HTTPS"
+        );
+        expect(() =>
+            util.normalizeServerUrl("https://user:pw@dav.example.com", "WebDAV server")
+        ).toThrow("WebDAV server URL must not contain embedded credentials");
+        expect(() =>
+            util.normalizeServerUrl("user:pw@dav.example.com", "WebDAV server")
+        ).toThrow("WebDAV server URL must not contain embedded credentials");
+        expect(() =>
+            util.normalizeServerUrl("https://dav.example.com?a=1", "WebDAV server")
+        ).toThrow("WebDAV server URL must not contain query or hash parameters");
+        expect(() => util.normalizeServerUrl("dav.example.com:99999", "WebDAV server")).toThrow(
+            "Invalid WebDAV server URL"
+        );
+        expect(() => util.normalizeServerUrl("dav.example.com:0", "WebDAV server")).toThrow(
+            "Invalid WebDAV server URL"
+        );
+        expect(() => util.normalizeServerUrl("singlehost", "WebDAV server")).toThrow(
+            "Invalid WebDAV server URL"
+        );
+        expect(() => util.normalizeServerUrl("https://[invalid", "WebDAV server")).toThrow(
+            "Invalid WebDAV server URL"
+        );
+        expect(() => util.normalizeServerUrl("https://[invalid")).toThrow(
+            "Invalid Nextcloud server URL"
+        );
+
+        // Prefix scopes: bare origin, root-mounted, subpath, NFC rootSegments
+        const bareScope: PrefixWebDavScope | null = createPrefixWebDavScope(
+            "https://dav.example.com",
+            "Vault"
+        );
+        expect(bareScope).toEqual({
+            baseSegments: ["Vault"],
+            baseSegmentsLower: ["vault"],
+            kind: "prefix",
+            normalizedBase: "Vault",
+            rootSegments: []
+        });
+        const rootOnlyScope: PrefixWebDavScope | null = createPrefixWebDavScope(
+            "https://dav.example.com/",
+            ""
+        );
+        expect(rootOnlyScope?.rootSegments).toEqual([]);
+        expect(rootOnlyScope?.baseSegments).toEqual([]);
+
+        const nfdRootUrl: string = "https://dav.example.com/Cafe%CC%81/Team";
+        const subpathScope: PrefixWebDavScope | null = createPrefixWebDavScope(
+            nfdRootUrl,
+            "MyVault/Notes"
+        );
+        expect(subpathScope).toEqual({
+            baseSegments: ["MyVault", "Notes"],
+            baseSegmentsLower: ["myvault", "notes"],
+            kind: "prefix",
+            normalizedBase: "MyVault/Notes",
+            rootSegments: ["Caf\u00e9", "Team"]
+        });
+
+        expect(createPrefixWebDavScope("dav.example.com", "Vault")).toBeNull();
+        expect(createPrefixWebDavScope("ftp://dav.example.com/dav", "Vault")).toBeNull();
+        expect(createPrefixWebDavScope("https://u:p@dav.example.com/dav", "Vault")).toBeNull();
+        expect(createPrefixWebDavScope("https://dav.example.com/dav?x=1", "Vault")).toBeNull();
+        expect(createPrefixWebDavScope("https://dav.example.com/dav#h", "Vault")).toBeNull();
+        expect(createPrefixWebDavScope("https://dav.example.com/dav\x00", "Vault")).toBeNull();
+        expect(createPrefixWebDavScope("https://dav.example.com/dav\\a", "Vault")).toBeNull();
+        expect(createPrefixWebDavScope("https://dav.example.com/dav/../x", "Vault")).toBeNull();
+        expect(createPrefixWebDavScope("https://dav.example.com/dav", "..")).toBeNull();
+
+        if (bareScope !== null && rootOnlyScope !== null && subpathScope !== null) {
+            expect(util.decodeWebDavHrefWithScope("/", rootOnlyScope)).toBe("");
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "https://dav.example.com/",
+                    rootOnlyScope,
+                    "https://dav.example.com"
+                )
+            ).toBe("");
+            expect(util.decodeWebDavHrefWithScope("/Vault/", bareScope)).toBe("");
+            expect(util.decodeWebDavHrefWithScope("/vault/doc.md", bareScope)).toBe("doc.md");
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/Caf%C3%A9/Team/myvault/notes/Page.md",
+                    subpathScope
+                )
+            ).toBe("Page.md");
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/Caf%C3%A9/Team/MyVault/Notes/",
+                    subpathScope
+                )
+            ).toBe("");
+            // Exact case-sensitive rootSegments enforcement
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/Caf%C3%A9/team/MyVault/Notes/Page.md",
+                    subpathScope
+                )
+            ).toBeNull();
+            // Index-0 anchoring (cannot appear after an extra leading prefix)
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/extra/Caf%C3%A9/Team/MyVault/Notes/Page.md",
+                    subpathScope
+                )
+            ).toBeNull();
+            // Out-of-scope prefix, origin mismatch, raw and percent-encoded traversal
+            expect(
+                util.decodeWebDavHrefWithScope("/Other/MyVault/Notes/Page.md", subpathScope)
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "https://evil.example.com/Caf%C3%A9/Team/MyVault/Notes/Page.md",
+                    subpathScope,
+                    "https://dav.example.com"
+                )
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/Caf%C3%A9/Team/MyVault/Notes/../secret.md",
+                    subpathScope
+                )
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/Caf%C3%A9/Team/MyVault/Notes/%2e%2e/secret.md",
+                    subpathScope
+                )
+            ).toBeNull();
+            // Invalid child inspection with prefix scope
+            expect(
+                util.inspectInvalidWebDavHrefWithScope(
+                    "/Caf%C3%A9/Team/MyVault/Notes/bad:name.md",
+                    subpathScope,
+                    ""
+                )
+            ).toBe("bad:name.md");
+            expect(
+                util.inspectInvalidWebDavHrefWithScope(
+                    "/Caf%C3%A9/team/MyVault/Notes/bad:name.md",
+                    subpathScope,
+                    ""
+                )
+            ).toBeNull();
+        }
     });
 });

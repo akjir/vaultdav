@@ -10,9 +10,14 @@ import {
     type SyncPlan,
     type SyncResult,
     type SyncRunSummary,
-    type SyncStateRecord
+    type SyncStateRecord,
+    type WebDavTargetId
 } from "../types";
 import { util } from "../utilities";
+import {
+    resolveClientTargetId,
+    sanitizeWebDavTargetId
+} from "../webdav/targets/registry";
 import {
     addTaintedDirectoryChain,
     appendOversizedSummaryWarning,
@@ -154,12 +159,20 @@ export async function runTargetedSync(
         typeof stateMetadata.remoteTarget === "string"
             ? stateMetadata.remoteTarget
             : "";
+    const currentTargetId: WebDavTargetId = resolveClientTargetId(
+        runtime.client
+    );
+    const previousTargetId: WebDavTargetId = sanitizeWebDavTargetId(
+        stateMetadata.remoteTargetId
+    );
     if (
         handleRemoteTargetDrift(
             runtime.stateStore,
             previousTarget,
             currentTarget,
-            result.events
+            result.events,
+            previousTargetId,
+            currentTargetId
         )
     ) {
         summary.warnings += 1;
@@ -238,6 +251,7 @@ export async function runTargetedSync(
 
     if (currentTarget !== "" && previousTarget === "") {
         runtime.stateStore.setRemoteTarget(currentTarget);
+        runtime.stateStore.setRemoteTargetId(currentTargetId);
     }
 
     const remoteDirCasingByLower: Map<string, string> = new Map<

@@ -7,7 +7,9 @@ import type {
     RemoteItem,
     RemoteWalkOptions,
     WebDavClientConfig,
-    WebDavRequestOptions
+    WebDavRequestOptions,
+    WebDavTargetCapabilities,
+    WebDavTargetId
 } from "../types";
 import { util } from "../utilities";
 import {
@@ -20,22 +22,22 @@ import {
     requestWithRetry as executeRequestWithRetry,
     sanitizeIfMatchEtag
 } from "./http";
+import { getWebDavTarget } from "./targets/registry";
+import type { ResolvedWebDavEndpoint, WebDavTarget } from "./targets/types";
 import {
     downloadFileChunked as runDownloadFileChunked,
     downloadFileWithMetadata as runDownloadFileWithMetadata,
     MAX_CHUNKED_FILE_SIZE_BYTES,
     uploadFile as runUploadFile,
-    uploadFileChunked as runUploadFileChunked,
     type WebDavTransferContext
 } from "./transfers";
 import { walkRemote as runWalkRemote, type WebDavWalkContext } from "./walk";
 import {
-    buildPropfindBody,
-    inspectRemoteDirectoryEmpty,
+    inspectRemoteDirectoryEmptyWithScope,
     type ParsedSingleStatResult,
-    parseMultiStatusWithSelf,
-    parseSingleStat,
-    parseSingleStatDetailed,
+    parseMultiStatusWithSelfWithScope,
+    parseSingleStatDetailedWithScope,
+    parseSingleStatWithScope,
     type RemoteDirectoryEmptyCheck
 } from "./xml_parser";
 
@@ -48,22 +50,18 @@ interface SanitizedClientSettings {
     username: string;
 }
 
-const FILES_DAV_MARKER: string = "/remote.php/dav/files/";
-const UPLOADS_DAV_MARKER: string = "/remote.php/dav/uploads/";
 const XML_CONTENT_TYPE: string = "application/xml; charset=utf-8";
 
 export class WebDavClient {
     private readonly authHeader: string;
-    private readonly baseUrl: string;
     private readonly configDir: string;
     private readonly configDirLower: string;
-    private readonly expectedOrigin: string;
+    private readonly endpoint: ResolvedWebDavEndpoint;
     private readonly httpContext: HttpRetryContext;
     private readonly retryBaseMs: number;
     private readonly settings: Readonly<SanitizedClientSettings>;
+    private readonly target: WebDavTarget;
     private readonly transferContext: WebDavTransferContext;
-    private readonly uploadsRootUrl: string;
-    private readonly userRootUrl: string;
     private readonly walkContext: WebDavWalkContext;
 
     public constructor(
@@ -71,14 +69,13 @@ export class WebDavClient {
         retryBaseMs: number = DEFAULT_RETRY_BASE_MS,
         configDir: string = ""
     ) {
+        this.target = getWebDavTarget(config.target);
         if (
             typeof config.appPassword !== "string" ||
             util.hasControlChars(config.appPassword) ||
             config.appPassword.trim() === ""
         ) {
-            throw new Error(
-                "Nextcloud app password must not be empty or invalid"
-            );
+            throw new Error(this.target.emptyPasswordError);
         }
         const safeAppPassword: string = config.appPassword.trim();
         const safeUsername: string =
@@ -110,69 +107,54 @@ export class WebDavClient {
             Number.isFinite(retryBaseMs) && retryBaseMs >= 0
                 ? retryBaseMs
                 : DEFAULT_RETRY_BASE_MS;
-        this.userRootUrl = util.buildNextcloudWebDavBaseUrl(
-            config.url,
-            frozenSettings.username,
-            ""
-        );
-        this.expectedOrigin = new URL(this.userRootUrl).origin;
-        const markerIndex: number =
-            this.userRootUrl.lastIndexOf(FILES_DAV_MARKER);
-        this.uploadsRootUrl =
-            markerIndex !== -1
-                ? `${this.userRootUrl.slice(0, markerIndex)}${UPLOADS_DAV_MARKER}${this.userRootUrl.slice(markerIndex + FILES_DAV_MARKER.length)}`
-                : `${this.userRootUrl}/uploads`;
-        this.baseUrl = util.buildNextcloudWebDavBaseUrl(
-            config.url,
-            frozenSettings.username,
-            util.normalizeVaultPath(frozenSettings.remoteBaseDir)
-        );
+        this.endpoint = this.target.resolveEndpoint({
+            remoteBaseDir: util.normalizeVaultPath(frozenSettings.remoteBaseDir),
+            url: config.url,
+            username: frozenSettings.username
+        });
+        if (util.normalizeUsername(frozenSettings.username) === null) {
+            throw new Error(
+                `${this.target.displayName} username must not be empty or invalid`
+            );
+        }
         this.authHeader = util.encodeBasicAuth(
             frozenSettings.username,
             safeAppPassword
         );
+        const buildResourceUrl = (path: string, isDirectory: boolean): string =>
+            this.buildResourceUrl(path, isDirectory);
         this.httpContext = {
             authHeader: this.authHeader,
-            buildResourceUrl: (path: string, isDirectory: boolean): string =>
-                this.buildResourceUrl(path, isDirectory),
-            expectedOrigin: this.expectedOrigin,
+            buildResourceUrl,
+            expectedOrigin: this.endpoint.expectedOrigin,
             retryBaseMs: this.retryBaseMs
         };
+        const { capabilities } = this.target;
         this.transferContext = {
-            buildResourceUrl: (path: string, isDirectory: boolean): string =>
-                this.buildResourceUrl(path, isDirectory),
+            buildResourceUrl,
+            buildSingleUploadHeaders: this.target.buildSingleUploadHeaders,
             chunkSizeMB: this.settings.chunkSizeMB,
             chunkingThresholdMB: this.settings.chunkingThresholdMB,
-            requestWithRetry: (
-                options: WebDavRequestOptions,
-                isDirectory: boolean,
-                urlOverride?: string
-            ): Promise<RequestUrlResponse> =>
+            enforceChunkingThresholdOnSinglePut:
+                capabilities.chunkedUpload !== "none",
+            etagFallbackHeaders: capabilities.etagFallbackHeaders,
+            requestWithRetry: (options, isDirectory, urlOverride) =>
                 this.requestWithRetry(options, isDirectory, urlOverride),
-            resolveScopedPath: (
-                path: string,
-                allowRoot: boolean,
-                method: string
-            ): string => this.resolveScopedPath(path, allowRoot, method),
-            statRemote: (
-                path: string,
-                isDirectory: boolean,
-                signal?: AbortSignal
-            ): Promise<RemoteItem | null> =>
+            resolveScopedPath: (path, allowRoot, method) =>
+                this.resolveScopedPath(path, allowRoot, method),
+            statRemote: (path, isDirectory, signal) =>
                 this.statRemote(path, isDirectory, signal),
-            uploadsRootUrl: this.uploadsRootUrl
+            supportsMtimeHeader: capabilities.supportsMtimeHeader,
+            ...(this.endpoint.uploadsRootUrl !== undefined
+                ? { uploadsRootUrl: this.endpoint.uploadsRootUrl }
+                : {})
         };
         this.walkContext = {
-            buildResourceUrl: (path: string, isDirectory: boolean): string =>
-                this.buildResourceUrl(path, isDirectory),
+            buildResourceUrl,
             configDir: this.configDir,
             configDirLower: this.configDirLower,
-            expectedOrigin: this.expectedOrigin,
-            listDirectoryWithSelf: (
-                dirPath: string,
-                signal?: AbortSignal,
-                parseOptions?: MultiStatusParseOptions
-            ): Promise<MultiStatusResult> =>
+            expectedOrigin: this.endpoint.expectedOrigin,
+            listDirectoryWithSelf: (dirPath, signal, parseOptions) =>
                 this.listDirectoryWithSelf(dirPath, signal, parseOptions)
         };
     }
@@ -201,11 +183,10 @@ export class WebDavClient {
             throw new Error(`Invalid WebDAV resource path: ${path}`);
         }
         const rawUrl: string =
-            encodedRel === "" ? this.baseUrl : `${this.baseUrl}/${encodedRel}`;
-        if (isDirectory && !rawUrl.endsWith("/")) {
-            return `${rawUrl}/`;
-        }
-        return rawUrl;
+            encodedRel === ""
+                ? this.endpoint.baseUrl
+                : `${this.endpoint.baseUrl}/${encodedRel}`;
+        return isDirectory && !rawUrl.endsWith("/") ? `${rawUrl}/` : rawUrl;
     }
 
     public async checkConnection(signal?: AbortSignal): Promise<boolean> {
@@ -220,32 +201,17 @@ export class WebDavClient {
         return computeRetryDelayMs(this.retryBaseMs, attempt, headers, nowMs);
     }
 
-    public async createDirectory(
-        path: string,
-        signal?: AbortSignal
-    ): Promise<void> {
-        const normalizedPath: string = this.resolveScopedPath(
-            path,
-            false,
-            "MKCOL"
-        );
+    public async createDirectory(path: string, signal?: AbortSignal): Promise<void> {
+        const normalizedPath: string = this.resolveScopedPath(path, false, "MKCOL");
         const response: RequestUrlResponse = await this.requestWithRetry(
-            {
-                method: "MKCOL",
-                path: normalizedPath,
-                signal
-            },
+            { method: "MKCOL", path: normalizedPath, signal },
             true
         );
         if (response.status === 201) {
             return;
         }
         if (response.status === 405) {
-            const existing: RemoteItem | null = await this.statRemote(
-                normalizedPath,
-                true,
-                signal
-            );
+            const existing: RemoteItem | null = await this.statRemote(normalizedPath, true, signal);
             if (existing !== null && !existing.isDirectory) {
                 throw new Error(
                     `WebDAV MKCOL ${normalizedPath} failed (remote path is not a directory)`
@@ -312,15 +278,8 @@ export class WebDavClient {
         throw formatStatusError("DELETE", normalizedPath, response.status);
     }
 
-    public async downloadFile(
-        path: string,
-        signal?: AbortSignal
-    ): Promise<ArrayBuffer> {
-        const downloaded: DownloadedFile = await this.downloadFileWithMetadata(
-            path,
-            signal
-        );
-        return downloaded.content;
+    public async downloadFile(path: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+        return (await this.downloadFileWithMetadata(path, signal)).content;
     }
 
     public downloadFileChunked(
@@ -331,12 +290,7 @@ export class WebDavClient {
         signal?: AbortSignal
     ): Promise<ArrayBuffer> {
         return runDownloadFileChunked(
-            this.transferContext,
-            path,
-            totalSize,
-            onProgress,
-            expectedEtag,
-            signal
+            this.transferContext, path, totalSize, onProgress, expectedEtag, signal
         );
     }
 
@@ -358,7 +312,7 @@ export class WebDavClient {
         for (const levelPath of levels) {
             util.throwIfAborted(signal);
             const encodedLevel: string = util.encodeWebDavPath(levelPath);
-            const targetUrl: string = `${this.userRootUrl}/${encodedLevel}/`;
+            const targetUrl: string = `${this.endpoint.rootUrl}/${encodedLevel}/`;
 
             const propfindResp: RequestUrlResponse = await this.sendPropfind(
                 levelPath,
@@ -375,13 +329,7 @@ export class WebDavClient {
                         `WebDAV PROPFIND ${levelPath} failed (empty ${propfindResp.status} response)`
                     );
                 }
-                const item: RemoteItem | null = parseSingleStat(
-                    propfindResp.text,
-                    this.settings.username,
-                    "",
-                    levelPath,
-                    this.expectedOrigin
-                );
+                const item: RemoteItem | null = this.parseRootStat(propfindResp.text, levelPath);
                 if (item !== null && !item.isDirectory) {
                     throw new Error(
                         `WebDAV PROPFIND ${levelPath} failed (remote path is not a directory)`
@@ -390,60 +338,54 @@ export class WebDavClient {
                 continue;
             }
             if (propfindResp.status === 404) {
-                const mkcolResp: RequestUrlResponse =
-                    await this.requestWithRetry(
-                        {
-                            method: "MKCOL",
-                            path: levelPath,
-                            signal
-                        },
-                        true,
-                        targetUrl
-                    );
+                const mkcolResp: RequestUrlResponse = await this.requestWithRetry(
+                    { method: "MKCOL", path: levelPath, signal },
+                    true,
+                    targetUrl
+                );
                 if (mkcolResp.status === 201) {
                     continue;
                 }
                 if (mkcolResp.status === 405) {
-                    await this.verifyRemoteBaseDirLevel(
-                        levelPath,
-                        targetUrl,
-                        signal
-                    );
+                    await this.verifyRemoteBaseDirLevel(levelPath, targetUrl, signal);
                     continue;
                 }
                 throw formatStatusError("MKCOL", levelPath, mkcolResp.status);
+            }
+            if (
+                propfindResp.status === 403 &&
+                this.target.capabilities.fallbackProbeBaseDirOnRootForbidden &&
+                levelPath !== normalizedBaseDir &&
+                (await this.tryVerifyExistingBaseDir(normalizedBaseDir, signal))
+            ) {
+                return;
             }
             throw formatStatusError("PROPFIND", levelPath, propfindResp.status);
         }
     }
 
-    public extractHeaderEtag(
-        headers: Record<string, string> | null | undefined
-    ): string {
-        return extractHeaderEtag(headers);
+    public extractHeaderEtag(headers: Record<string, string> | null | undefined): string {
+        return extractHeaderEtag(headers, this.target.capabilities.etagFallbackHeaders);
     }
 
-    public formatStatusError(
-        method: string,
-        path: string,
-        status: number
-    ): Error {
+    public formatStatusError(method: string, path: string, status: number): Error {
         return formatStatusError(method, path, status);
     }
 
-    public getRemoteTarget(): string {
-        return this.baseUrl;
+    public getCapabilities(): Readonly<WebDavTargetCapabilities> {
+        return this.target.capabilities;
     }
 
-    public async listDirectory(
-        dirPath: string,
-        signal?: AbortSignal
-    ): Promise<RemoteItem[]> {
-        const result: MultiStatusResult = await this.listDirectoryWithSelf(
-            dirPath,
-            signal
-        );
-        return result.items;
+    public getRemoteTarget(): string {
+        return this.endpoint.baseUrl;
+    }
+
+    public getTargetId(): WebDavTargetId {
+        return this.target.id;
+    }
+
+    public async listDirectory(dirPath: string, signal?: AbortSignal): Promise<RemoteItem[]> {
+        return (await this.listDirectoryWithSelf(dirPath, signal)).items;
     }
 
     private async listDirectoryWithSelf(
@@ -470,16 +412,12 @@ export class WebDavClient {
 
         const mergedOptions: MultiStatusParseOptions =
             parseOptions !== undefined
-                ? {
-                      expectedOrigin: this.expectedOrigin,
-                      ...parseOptions
-                  }
-                : { expectedOrigin: this.expectedOrigin };
+                ? { expectedOrigin: this.endpoint.expectedOrigin, ...parseOptions }
+                : { expectedOrigin: this.endpoint.expectedOrigin };
 
-        return parseMultiStatusWithSelf(
+        return parseMultiStatusWithSelfWithScope(
             response.text,
-            this.settings.username,
-            this.settings.remoteBaseDir,
+            this.endpoint.baseScope,
             normalizedDir,
             mergedOptions
         );
@@ -545,7 +483,9 @@ export class WebDavClient {
         if (
             response.status === 404 ||
             response.status === 409 ||
-            response.status === 412
+            response.status === 412 ||
+            (this.target.capabilities.fallbackOnMoveNotAllowed &&
+                (response.status === 405 || response.status === 501))
         ) {
             return false;
         }
@@ -559,64 +499,45 @@ export class WebDavClient {
         return parseRetryAfterMs(headers, nowMs);
     }
 
-    public async probeConnection(
-        signal?: AbortSignal
-    ): Promise<ConnectionCheckResult> {
+    private parseRootStat(xmlText: string, targetPath: string): RemoteItem | null {
+        return parseSingleStatWithScope(
+            xmlText, this.endpoint.rootScope, targetPath, this.endpoint.expectedOrigin
+        );
+    }
+
+    public async probeConnection(signal?: AbortSignal): Promise<ConnectionCheckResult> {
         util.throwIfAborted(signal);
         const normalizedBaseDir: string = this.assertValidRemoteBaseDir();
-
         const rootResp: RequestUrlResponse = await this.sendPropfind(
-            "/",
-            "0",
-            true,
-            signal,
-            `${this.userRootUrl}/`
+            "/", "0", true, signal, `${this.endpoint.rootUrl}/`
         );
         util.throwIfAborted(signal);
-        if (rootResp.status !== 207 && rootResp.status !== 200) {
-            throw formatStatusError("PROPFIND", "/", rootResp.status);
-        }
-        const rootStat: RemoteItem | null = parseSingleStat(
-            rootResp.text,
-            this.settings.username,
-            "",
-            "",
-            this.expectedOrigin
-        );
-        if (rootStat === null || !rootStat.isDirectory) {
-            return {
-                baseDirExists: false,
-                ok: false,
-                reason: "Nextcloud user files root could not be verified."
-            };
+        const rootForbiddenFallback: boolean =
+            rootResp.status === 403 &&
+            this.target.capabilities.fallbackProbeBaseDirOnRootForbidden;
+        if (!rootForbiddenFallback) {
+            if (rootResp.status !== 207 && rootResp.status !== 200) {
+                throw formatStatusError("PROPFIND", "/", rootResp.status);
+            }
+            const rootStat: RemoteItem | null = this.parseRootStat(rootResp.text, "");
+            if (rootStat === null || !rootStat.isDirectory) {
+                return { baseDirExists: false, ok: false, reason: this.target.rootVerificationErrorReason };
+            }
         }
 
-        const targetUrl: string = this.buildResourceUrl("", true);
         const baseResp: RequestUrlResponse = await this.sendPropfind(
-            normalizedBaseDir,
-            "0",
-            true,
-            signal,
-            targetUrl
+            normalizedBaseDir, "0", true, signal, this.buildResourceUrl("", true)
         );
         util.throwIfAborted(signal);
         if (baseResp.status === 404) {
-            return { baseDirExists: false, ok: true };
+            return rootForbiddenFallback
+                ? { baseDirExists: false, ok: false, reason: this.target.rootVerificationErrorReason }
+                : { baseDirExists: false, ok: true };
         }
         if (baseResp.status !== 207 && baseResp.status !== 200) {
-            throw formatStatusError(
-                "PROPFIND",
-                normalizedBaseDir,
-                baseResp.status
-            );
+            throw formatStatusError("PROPFIND", normalizedBaseDir, baseResp.status);
         }
-        const baseStat: RemoteItem | null = parseSingleStat(
-            baseResp.text,
-            this.settings.username,
-            "",
-            normalizedBaseDir,
-            this.expectedOrigin
-        );
+        const baseStat: RemoteItem | null = this.parseRootStat(baseResp.text, normalizedBaseDir);
         if (baseStat === null) {
             return {
                 baseDirExists: false,
@@ -637,12 +558,7 @@ export class WebDavClient {
         isDirectory: boolean,
         urlOverride?: string
     ): Promise<RequestUrlResponse> {
-        return executeRequestWithRetry(
-            this.httpContext,
-            options,
-            isDirectory,
-            urlOverride
-        );
+        return executeRequestWithRetry(this.httpContext, options, isDirectory, urlOverride);
     }
 
     private async resolveDirectoryDeleteIfMatch(
@@ -663,12 +579,11 @@ export class WebDavClient {
             throw formatStatusError("PROPFIND", normalizedPath, listResp.status);
         }
         const emptyCheck: RemoteDirectoryEmptyCheck =
-            inspectRemoteDirectoryEmpty(
+            inspectRemoteDirectoryEmptyWithScope(
                 listResp.text,
-                this.settings.username,
-                this.settings.remoteBaseDir,
+                this.endpoint.baseScope,
                 normalizedPath,
-                this.expectedOrigin
+                this.endpoint.expectedOrigin
             );
         if (!emptyCheck.isEmpty) {
             throw new Error(
@@ -758,7 +673,7 @@ export class WebDavClient {
     ): Promise<RequestUrlResponse> {
         return this.requestWithRetry(
             {
-                body: buildPropfindBody(),
+                body: this.target.buildPropfindBody(),
                 contentType: XML_CONTENT_TYPE,
                 depth,
                 method: "PROPFIND",
@@ -803,13 +718,35 @@ export class WebDavClient {
             throw formatStatusError("PROPFIND", normalizedPath, response.status);
         }
 
-        return parseSingleStatDetailed(
+        return parseSingleStatDetailedWithScope(
             response.text,
-            this.settings.username,
-            this.settings.remoteBaseDir,
+            this.endpoint.baseScope,
             normalizedPath,
-            this.expectedOrigin
+            this.endpoint.expectedOrigin
         );
+    }
+
+    private async tryVerifyExistingBaseDir(
+        normalizedBaseDir: string,
+        signal?: AbortSignal
+    ): Promise<boolean> {
+        const baseResp: RequestUrlResponse = await this.sendPropfind(
+            normalizedBaseDir, "0", true, signal, this.buildResourceUrl("", true)
+        );
+        util.throwIfAborted(signal);
+        if ((baseResp.status !== 207 && baseResp.status !== 200) || baseResp.text.trim() === "") {
+            return false;
+        }
+        const item: RemoteItem | null = this.parseRootStat(baseResp.text, normalizedBaseDir);
+        if (item === null) {
+            return false;
+        }
+        if (!item.isDirectory) {
+            throw new Error(
+                `WebDAV PROPFIND ${normalizedBaseDir} failed (remote path is not a directory)`
+            );
+        }
+        return true;
     }
 
     public uploadFile(
@@ -818,29 +755,24 @@ export class WebDavClient {
         localMtime: number,
         signal?: AbortSignal
     ): Promise<RemoteItem> {
-        return runUploadFile(
-            this.transferContext,
-            path,
-            content,
-            localMtime,
-            signal
-        );
+        return runUploadFile(this.transferContext, path, content, localMtime, signal);
     }
 
-    public uploadFileChunked(
+    public async uploadFileChunked(
         path: string,
         content: ArrayBuffer,
         localMtime: number,
         onProgress?: (completedChunks: number, totalChunks: number) => void,
         signal?: AbortSignal
     ): Promise<RemoteItem> {
-        return runUploadFileChunked(
-            this.transferContext,
-            path,
-            content,
-            localMtime,
-            onProgress,
-            signal
+        if (
+            this.target.capabilities.chunkedUpload === "none" ||
+            this.target.uploadFileChunked === undefined
+        ) {
+            throw new Error(`Chunked upload is not supported for target "${this.target.id}"`);
+        }
+        return await this.target.uploadFileChunked(
+            this.transferContext, path, content, localMtime, onProgress, signal
         );
     }
 
@@ -850,11 +782,7 @@ export class WebDavClient {
         signal?: AbortSignal
     ): Promise<void> {
         const verifyResp: RequestUrlResponse = await this.sendPropfind(
-            levelPath,
-            "0",
-            true,
-            signal,
-            targetUrl
+            levelPath, "0", true, signal, targetUrl
         );
         util.throwIfAborted(signal);
         if (verifyResp.status === 404) {
@@ -863,13 +791,7 @@ export class WebDavClient {
         if (verifyResp.status !== 207 && verifyResp.status !== 200) {
             throw formatStatusError("PROPFIND", levelPath, verifyResp.status);
         }
-        const item: RemoteItem | null = parseSingleStat(
-            verifyResp.text,
-            this.settings.username,
-            "",
-            levelPath,
-            this.expectedOrigin
-        );
+        const item: RemoteItem | null = this.parseRootStat(verifyResp.text, levelPath);
         if (item === null) {
             throw formatStatusError("MKCOL", levelPath, 405);
         }

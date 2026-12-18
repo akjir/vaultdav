@@ -40,6 +40,7 @@ import {
     sanitizeRealtimeDebounceSeconds,
     sanitizeResumeSyncCooldownSeconds,
     sanitizeSecretId,
+    sanitizeServerTarget,
     sanitizeServerUrl,
     sanitizeSettings,
     sanitizeStartupSyncDelaySeconds,
@@ -50,6 +51,10 @@ import {
     sanitizeUsername,
     VaultDavSettingTab
 } from "../src/settings";
+import {
+    MAX_CHUNK_SIZE_MB as SCHEMA_MAX_CHUNK_SIZE_MB,
+    MAX_CHUNKING_THRESHOLD_MB as SCHEMA_MAX_CHUNKING_THRESHOLD_MB
+} from "../src/settings_schema";
 import { MAX_IGNORE_FILE_BYTES } from "../src/utilities";
 import {
     PluginSettingTab as MockPluginSettingTab,
@@ -160,6 +165,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             "realtimeDebounceSeconds",
             "remoteBaseDir",
             "resumeSyncCooldownSeconds",
+            "serverTarget",
             "startupSyncDelaySeconds",
             "syncInterval",
             "syncLogRetentionDays",
@@ -184,6 +190,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
             resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -1706,6 +1713,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             remoteBaseDir: "",
             resumeSyncCooldownSeconds:
                 DEFAULT_SETTINGS.resumeSyncCooldownSeconds,
+            serverTarget: "nextcloud",
             startupSyncDelaySeconds: MAX_STARTUP_SYNC_DELAY_SECONDS,
             syncInterval: MAX_SYNC_INTERVAL_MINUTES,
             syncLogRetentionDays: MAX_SYNC_LOG_RETENTION_DAYS,
@@ -1912,5 +1920,145 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         resolvers[2]?.(false);
         await click3;
         tab.hide();
+    });
+
+    it("hydrates, sanitizes, persists, and previews serverTarget without changing visible settings UI", async () => {
+        expect(SCHEMA_MAX_CHUNKING_THRESHOLD_MB).toBe(512);
+        expect(SCHEMA_MAX_CHUNK_SIZE_MB).toBe(512);
+        expect(DEFAULT_SETTINGS.serverTarget).toBe("nextcloud");
+        expect(sanitizeServerTarget("webdav")).toBe("webdav");
+        expect(sanitizeServerTarget("nextcloud")).toBe("nextcloud");
+        expect(sanitizeServerTarget("invalid")).toBe("nextcloud");
+        expect(sanitizeServerTarget(null)).toBe("nextcloud");
+
+        // Legacy data.json omitting serverTarget hydrates to "nextcloud" with zero startup writes
+        const { app, plugin } = createTestPlugin();
+        const saveDataSpy = vi
+            .spyOn(plugin, "saveData")
+            .mockResolvedValue(undefined);
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            remoteBaseDir: "Vault",
+            url: "https://cloud.example.com",
+            username: "alice"
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.serverTarget).toBe("nextcloud");
+        expect(saveDataSpy).not.toHaveBeenCalled();
+
+        // Saving persists serverTarget: "nextcloud"
+        await plugin.saveSettings();
+        expect(saveDataSpy).toHaveBeenCalledTimes(1);
+        expect(saveDataSpy.mock.calls[0]?.[0]).toMatchObject({
+            serverTarget: "nextcloud"
+        });
+
+        // Invalid persisted serverTarget falls back to "nextcloud"
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            serverTarget: "bogus"
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.serverTarget).toBe("nextcloud");
+
+        // Valid persisted serverTarget: "webdav" loads and persists
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            serverTarget: "webdav",
+            url: "https://dav.example.com/dav"
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.serverTarget).toBe("webdav");
+
+        // Visible settings definitions contain no serverTarget selector
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+        const { cleanups, groups } = renderDeclarativeTab(tab);
+        const controlKeys: string[] = [];
+        for (const group of groups) {
+            for (const item of group.items ?? []) {
+                if ("control" in item && typeof item.control?.key === "string") {
+                    controlKeys.push(item.control.key);
+                }
+            }
+        }
+        expect(controlKeys).not.toContain("serverTarget");
+
+        // getControlValue / setControlValue sanitize, persist, and refresh resolved URL preview
+        const previewSetting: MockSetting = getSettingByName("Resolved WebDAV URL");
+        const previewEl: Element | null = previewSetting.descEl.querySelector(
+            ".vaultdav-settings-endpoint-preview"
+        );
+        expect(previewEl).not.toBeNull();
+        expect(tab.getControlValue("serverTarget")).toBe("webdav");
+        expect(previewEl?.textContent).toBe(
+            "https://dav.example.com/dav/MyVault/"
+        );
+
+        await tab.setControlValue("serverTarget", "nextcloud");
+        expect(plugin.settings.serverTarget).toBe("nextcloud");
+        expect(tab.getControlValue("serverTarget")).toBe("nextcloud");
+        expect(previewEl?.textContent).toBe(
+            "Enter username to preview the WebDAV URL."
+        );
+
+        await tab.setControlValue("serverTarget", "webdav");
+        expect(plugin.settings.serverTarget).toBe("webdav");
+        expect(previewEl?.textContent).toBe(
+            "https://dav.example.com/dav/MyVault/"
+        );
+        expect(saveDataSpy.mock.calls.at(-1)?.[0]).toMatchObject({
+            serverTarget: "webdav"
+        });
+
+        await tab.setControlValue("serverTarget", "invalid-value");
+        expect(plugin.settings.serverTarget).toBe("nextcloud");
+        expect(previewEl?.textContent).toBe(
+            "Enter username to preview the WebDAV URL."
+        );
+
+        for (const cleanup of cleanups) {
+            cleanup();
+        }
+
+        // resolveWebDavUrlPreview for "webdav" vs "nextcloud"
+        expect(
+            resolveWebDavUrlPreview("", "", "", "MyVault", ".obsidian", "webdav")
+        ).toEqual({
+            isError: false,
+            isReady: false,
+            text: "Enter server URL to preview the WebDAV URL."
+        });
+        expect(
+            resolveWebDavUrlPreview("", "", "", "MyVault", ".obsidian", "nextcloud")
+        ).toEqual({
+            isError: false,
+            isReady: false,
+            text: "Enter server URL and username to preview the WebDAV URL."
+        });
+        expect(
+            resolveWebDavUrlPreview(
+                "dav.example.com/webdav/",
+                "",
+                "Team/Notes",
+                "MyVault",
+                ".obsidian",
+                "webdav"
+            )
+        ).toEqual({
+            isError: false,
+            isReady: true,
+            text: "https://dav.example.com/webdav/Team/Notes/"
+        });
+        expect(
+            resolveWebDavUrlPreview(
+                "https://dav.example.com/a/../b",
+                "",
+                "Notes",
+                "MyVault",
+                ".obsidian",
+                "webdav"
+            )
+        ).toEqual({
+            isError: true,
+            isReady: false,
+            text: "Enter a valid server URL (http:// or https://)."
+        });
     });
 });

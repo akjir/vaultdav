@@ -7,6 +7,7 @@ import {
     resolveRemoteBaseDir,
     sanitizeAppPassword,
     sanitizeSecretId,
+    sanitizeServerTarget,
     sanitizeServerUrl,
     sanitizeSettings,
     sanitizeUsername
@@ -66,6 +67,7 @@ export class SettingsStore {
             chunkSizeMB: resolvedSettings.chunkSizeMB,
             chunkingThresholdMB: resolvedSettings.chunkingThresholdMB,
             remoteBaseDir: resolvedSettings.remoteBaseDir,
+            target: sanitizeServerTarget(resolvedSettings.serverTarget),
             url: resolvedSettings.url,
             username: resolvedSettings.username
         };

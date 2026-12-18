@@ -17,10 +17,17 @@ import {
     type SyncResult,
     type SyncStateData,
     type SyncStateRecord,
-    type VaultDavSettings
+    type VaultDavSettings,
+    type WebDavTargetId
 } from "../types";
 import { util } from "../utilities";
 import type { WebDavClient } from "../webdav/client";
+import {
+    DEFAULT_WEBDAV_TARGET_ID,
+    resolveClientCapabilities,
+    resolveClientTargetId,
+    sanitizeWebDavTargetId
+} from "../webdav/targets/registry";
 import {
     type ConflictContext,
     ConflictPromptQueue,
@@ -385,9 +392,16 @@ export class SyncEngine {
             typeof stateData.remoteTarget === "string"
                 ? stateData.remoteTarget
                 : "";
+        const currentTargetId: WebDavTargetId = resolveClientTargetId(
+            this.client
+        );
+        const previousTargetId: WebDavTargetId = sanitizeWebDavTargetId(
+            stateData.remoteTargetId
+        );
         const hasMatchingTarget: boolean =
             currentTarget !== "" &&
             previousTarget !== "" &&
+            previousTargetId === currentTargetId &&
             normalizeRemoteTargetKey(previousTarget) ===
                 normalizeRemoteTargetKey(currentTarget);
         const currentIgnoreSig: string =
@@ -408,6 +422,8 @@ export class SyncEngine {
         const hasMatchingMaxFileSize: boolean =
             previousMaxFileSizeMB === currentMaxFileSizeMB;
         const shouldAttemptPruning: boolean =
+            resolveClientCapabilities(this.client)
+                .supportsRecursiveCollectionEtag &&
             hasMatchingTarget &&
             hasMatchingIgnoreRules &&
             hasMatchingMaxFileSize &&
@@ -522,13 +538,16 @@ export class SyncEngine {
                     this.stateStore,
                     previousTarget,
                     currentTarget,
-                    walkWarnings
+                    walkWarnings,
+                    previousTargetId,
+                    currentTargetId
                 )
             ) {
                 effectiveRecords = {};
                 shouldPersistTarget = true;
             } else if (previousTarget === "") {
                 this.stateStore.setRemoteTarget(currentTarget);
+                this.stateStore.setRemoteTargetId(currentTargetId);
                 shouldPersistTarget = true;
             }
         }
@@ -553,6 +572,7 @@ export class SyncEngine {
         if (result.aborted === true) {
             if (currentTarget !== "" && previousTarget === "") {
                 this.stateStore.setRemoteTarget("");
+                this.stateStore.setRemoteTargetId(DEFAULT_WEBDAV_TARGET_ID);
             }
             return result;
         }

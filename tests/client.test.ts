@@ -16,7 +16,11 @@ import {
 } from "../src/types";
 import { util } from "../src/utilities";
 import { WebDavClient } from "../src/webdav/client";
-import { extractHeaderEtagInfo } from "../src/webdav/http";
+import {
+    extractHeaderEtag,
+    extractHeaderEtagInfo
+} from "../src/webdav/http";
+import { STANDARD_WEBDAV_TARGET } from "../src/webdav/targets/webdav";
 
 function createMockResponse(
     status: number,
@@ -5563,7 +5567,7 @@ ${childrenXml}
             etag: "wk-1",
             isWeak: true
         });
-        expect(extractHeaderEtagInfo({ "OC-ETag": 'w/"wk-2"' })).toEqual({
+        expect(extractHeaderEtagInfo({ "OC-ETag": 'w/"wk-2"' }, ["oc-etag"])).toEqual({
             etag: "wk-2",
             isWeak: true
         });
@@ -5927,5 +5931,357 @@ ${childrenXml}
             client.downloadFileChunked("Notes/SiblingAbort.bin", 12)
         ).rejects.toThrow(/HTTP 500/);
         releaseChunk2Hang();
+    });
+
+    it("prefers ETag over fallback headers regardless of insertion order and defaults to ignoring OC-ETag", () => {
+        expect(extractHeaderEtagInfo({ "OC-ETag": '"oc-only"' })).toEqual({
+            etag: "",
+            isWeak: false
+        });
+        expect(extractHeaderEtag({ "OC-ETag": '"oc-only"' })).toBe("");
+        expect(
+            extractHeaderEtagInfo(
+                { ETag: 'W/"std-1"', "OC-ETag": '"oc-1"' },
+                ["oc-etag"]
+            )
+        ).toEqual({ etag: "std-1", isWeak: true });
+        expect(
+            extractHeaderEtagInfo(
+                { "OC-ETag": '"oc-1"', etag: '"std-2"' },
+                ["oc-etag"]
+            )
+        ).toEqual({ etag: "std-2", isWeak: false });
+        expect(
+            extractHeaderEtagInfo(
+                { ETag: '""', "OC-ETag": 'w/"oc-fallback"' },
+                ["oc-etag"]
+            )
+        ).toEqual({ etag: "oc-fallback", isWeak: true });
+        expect(
+            extractHeaderEtag(
+                { "X-Second": '"b"', "X-First": '"a"' },
+                ["x-first", "x-second"]
+            )
+        ).toBe("a");
+    });
+
+    it("supports target: \"webdav\" end-to-end while keeping target: \"nextcloud\" defaults intact", async () => {
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+
+        // Nextcloud default target & URL-before-username error order
+        const ncClient: WebDavClient = new WebDavClient(
+            {
+                appPassword: "pw",
+                chunkSizeMB: 10,
+                chunkingThresholdMB: 90,
+                remoteBaseDir: "Vault",
+                url: "https://cloud.example.com",
+                username: "alice"
+            },
+            0
+        );
+        expect(ncClient.getTargetId()).toBe("nextcloud");
+        expect(ncClient.getCapabilities().chunkedUpload).toBe("oc_chunking_v1");
+        expect(ncClient.extractHeaderEtag({ "OC-ETag": '"nc-oc"' })).toBe("nc-oc");
+        expect(
+            () =>
+                new WebDavClient({
+                    appPassword: "pw",
+                    chunkSizeMB: 10,
+                    chunkingThresholdMB: 90,
+                    remoteBaseDir: "Vault",
+                    url: "ftp://bad.example.com",
+                    username: ""
+                })
+        ).toThrow("Nextcloud server URL must use HTTP or HTTPS");
+
+        // Standard WebDAV constructor validation and deferred remoteBaseDir rejection
+        expect(
+            () =>
+                new WebDavClient({
+                    appPassword: "   ",
+                    chunkSizeMB: 10,
+                    chunkingThresholdMB: 90,
+                    remoteBaseDir: "Vault",
+                    target: "webdav",
+                    url: "https://dav.example.com/dav",
+                    username: "alice"
+                })
+        ).toThrow("WebDAV password must not be empty or invalid");
+        expect(
+            () =>
+                new WebDavClient({
+                    appPassword: "pw",
+                    chunkSizeMB: 10,
+                    chunkingThresholdMB: 90,
+                    remoteBaseDir: "Vault",
+                    target: "webdav",
+                    url: "https://dav.example.com/dav",
+                    username: "bad:user"
+                })
+        ).toThrow("WebDAV username must not be empty or invalid");
+        expect(
+            () =>
+                new WebDavClient({
+                    appPassword: "pw",
+                    chunkSizeMB: 10,
+                    chunkingThresholdMB: 90,
+                    remoteBaseDir: "Vault",
+                    target: "webdav",
+                    url: "ftp://bad.example.com",
+                    username: ""
+                })
+        ).toThrow("WebDAV server URL must use HTTP or HTTPS");
+
+        for (const badBaseDir of ["", "   ", "..", "Vault/../Other"]) {
+            const deferredClient: WebDavClient = new WebDavClient(
+                {
+                    appPassword: "pw",
+                    chunkSizeMB: 10,
+                    chunkingThresholdMB: 90,
+                    remoteBaseDir: badBaseDir,
+                    target: "webdav",
+                    url: "https://dav.example.com/dav",
+                    username: "alice"
+                },
+                0
+            );
+            await expect(deferredClient.probeConnection()).rejects.toThrow(
+                "WebDAV remoteBaseDir must not be empty"
+            );
+        }
+
+        const davClient: WebDavClient = new WebDavClient(
+            {
+                appPassword: "pw",
+                chunkSizeMB: 4 / (1024 * 1024),
+                chunkingThresholdMB: 1,
+                remoteBaseDir: "Team/Vault",
+                target: "webdav",
+                url: "https://dav.example.com/dav/",
+                username: "alice"
+            },
+            0
+        );
+        expect(davClient.getTargetId()).toBe("webdav");
+        expect(davClient.getCapabilities()).toBe(STANDARD_WEBDAV_TARGET.capabilities);
+        expect(davClient.getRemoteTarget()).toBe("https://dav.example.com/dav/Team/Vault");
+        expect(davClient.extractHeaderEtag({ "OC-ETag": '"ignored"' })).toBe("");
+        expect(davClient.extractHeaderEtag({ ETag: '"std"' })).toBe("std");
+
+        // Direct uploadFileChunked rejects with a Promise
+        const chunkedPromise: Promise<RemoteItem> = davClient.uploadFileChunked(
+            "big.bin",
+            new Uint8Array(8).buffer,
+            1000
+        );
+        expect(chunkedPromise).toBeInstanceOf(Promise);
+        await expect(chunkedPromise).rejects.toThrow(
+            'Chunked upload is not supported for target "webdav"'
+        );
+
+        // Single PUT allows payloads above chunkingThresholdMB, sends no Nextcloud headers,
+        // ignores OC-ETag, preserves isWeakEtag, and reconciles mtime from Last-Modified / safeMtime / statRemote
+        const expectedLastModMs: number = Date.parse("Wed, 14 Oct 2026 12:00:00 GMT");
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(201, "", {
+                ETag: 'W/"weak-put"',
+                "Last-Modified": "Wed, 14 Oct 2026 12:00:00 GMT",
+                "OC-ETag": '"ignored-oc"'
+            })
+        );
+        const putWithLastMod: RemoteItem = await davClient.uploadFile(
+            "large.bin",
+            new Uint8Array(1024 * 1024 + 16).buffer,
+            1700000000000
+        );
+        const putParam: RequestUrlParam | undefined = requestSpy.mock.calls.at(-1)?.[0] as
+            | RequestUrlParam
+            | undefined;
+        expect(putParam?.url).toBe("https://dav.example.com/dav/Team/Vault/large.bin");
+        expect(putParam?.headers?.["X-OC-Mtime"]).toBeUndefined();
+        expect(putParam?.headers?.["OC-Total-Length"]).toBeUndefined();
+        expect(putWithLastMod).toMatchObject({
+            etag: "weak-put",
+            isWeakEtag: true,
+            mtime: expectedLastModMs
+        });
+
+        // ETag without Last-Modified falls back to safeMtime
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(201, "", { ETag: '"strong-put"' })
+        );
+        const putNoLastMod: RemoteItem = await davClient.uploadFile(
+            "note.md",
+            new Uint8Array([1, 2]).buffer,
+            1700000005999
+        );
+        expect(putNoLastMod).toMatchObject({
+            etag: "strong-put",
+            mtime: 1700000005000
+        });
+        expect(putNoLastMod.isWeakEtag).toBeUndefined();
+
+        // OC-ETag-only PUT response triggers fallback statRemote()
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(201, "", { "OC-ETag": '"ignored-only"' })
+        );
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(
+                207,
+                `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/Team/Vault/fallback.md</d:href><d:propstat><d:prop><d:getetag>"from-stat"</d:getetag><d:getlastmodified>Thu, 15 Oct 2026 00:00:00 GMT</d:getlastmodified><d:getcontentlength>2</d:getcontentlength><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+            )
+        );
+        const putFallbackStat: RemoteItem = await davClient.uploadFile(
+            "fallback.md",
+            new Uint8Array([1, 2]).buffer,
+            1700000000000
+        );
+        expect(putFallbackStat.etag).toBe("from-stat");
+        expect(putFallbackStat.mtime).toBe(Date.parse("Thu, 15 Oct 2026 00:00:00 GMT"));
+
+        // downloadFileWithMetadata ignores OC-ETag and preserves weak ETag
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(
+                200,
+                "",
+                { ETag: 'W/"dl-w"', "OC-ETag": '"dl-oc"' },
+                new Uint8Array([7, 8]).buffer
+            )
+        );
+        const dlWeak = await davClient.downloadFileWithMetadata("note.md");
+        expect(dlWeak.etag).toBe("dl-w");
+        expect(dlWeak.isWeakEtag).toBe(true);
+
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(
+                200,
+                "",
+                { "OC-ETag": '"dl-oc-only"' },
+                new Uint8Array([7, 8]).buffer
+            )
+        );
+        const dlOcOnly = await davClient.downloadFileWithMetadata("note.md");
+        expect(dlOcOnly.etag).toBe("");
+
+        // downloadFileChunked ignores OC-ETag mismatch and supports Range + 200 OK fallback
+        const fullBytes: Uint8Array<ArrayBuffer> = new Uint8Array([1, 2, 3, 4, 5, 6]);
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(
+                206,
+                "",
+                {
+                    "Content-Range": "bytes 0-3/6",
+                    ETag: '"range-e1"',
+                    "OC-ETag": '"oc-different-1"'
+                },
+                fullBytes.slice(0, 4).buffer
+            )
+        );
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(
+                206,
+                "",
+                {
+                    "Content-Range": "bytes 4-5/6",
+                    ETag: '"range-e1"',
+                    "OC-ETag": '"oc-different-2"'
+                },
+                fullBytes.slice(4, 6).buffer
+            )
+        );
+        const rangeResult: ArrayBuffer = await davClient.downloadFileChunked(
+            "range.bin",
+            6,
+            undefined,
+            '"range-e1"'
+        );
+        expect(new Uint8Array(rangeResult)).toEqual(fullBytes);
+
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(200, "", { ETag: '"range-e1"' }, fullBytes.buffer)
+        );
+        const fullFallback: ArrayBuffer = await davClient.downloadFileChunked(
+            "range.bin",
+            6
+        );
+        expect(new Uint8Array(fullFallback)).toEqual(fullBytes);
+
+        // probeConnection: normal root, 403-root + existing baseUrl, 403-root + 404-baseUrl, 403-root + 403-baseUrl
+        const rootDirXml: string = `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
+        const baseDirXml: string = `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/Team/Vault/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
+        const baseFileXml: string = `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/Team/Vault</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
+
+        requestSpy.mockReturnValueOnce(createMockResponse(207, rootDirXml));
+        requestSpy.mockReturnValueOnce(createMockResponse(404));
+        expect(await davClient.probeConnection()).toEqual({
+            baseDirExists: false,
+            ok: true
+        });
+
+        requestSpy.mockReturnValueOnce(createMockResponse(403));
+        requestSpy.mockReturnValueOnce(createMockResponse(207, baseDirXml));
+        expect(await davClient.probeConnection()).toEqual({
+            baseDirExists: true,
+            ok: true
+        });
+
+        requestSpy.mockReturnValueOnce(createMockResponse(403));
+        requestSpy.mockReturnValueOnce(createMockResponse(404));
+        expect(await davClient.probeConnection()).toEqual({
+            baseDirExists: false,
+            ok: false,
+            reason: STANDARD_WEBDAV_TARGET.rootVerificationErrorReason
+        });
+
+        requestSpy.mockReturnValueOnce(createMockResponse(403));
+        requestSpy.mockReturnValueOnce(createMockResponse(403));
+        await expect(davClient.probeConnection()).rejects.toThrow(
+            "WebDAV PROPFIND Team/Vault failed (403 Forbidden)"
+        );
+
+        // Nextcloud keeps strict 403 root failure
+        requestSpy.mockReturnValueOnce(createMockResponse(403));
+        await expect(ncClient.probeConnection()).rejects.toThrow(
+            "WebDAV PROPFIND / failed (403 Forbidden)"
+        );
+
+        // ensureRemoteBaseDir: 403-ancestor fallback when baseUrl exists, non-dir throws, 404/403 throws 403, final level 403 does not re-probe
+        requestSpy.mockReturnValueOnce(createMockResponse(403));
+        requestSpy.mockReturnValueOnce(createMockResponse(207, baseDirXml));
+        await expect(davClient.ensureRemoteBaseDir()).resolves.toBeUndefined();
+
+        requestSpy.mockReturnValueOnce(createMockResponse(403));
+        requestSpy.mockReturnValueOnce(createMockResponse(207, baseFileXml));
+        await expect(davClient.ensureRemoteBaseDir()).rejects.toThrow(
+            "WebDAV PROPFIND Team/Vault failed (remote path is not a directory)"
+        );
+
+        for (const fallbackStatus of [404, 403]) {
+            requestSpy.mockReturnValueOnce(createMockResponse(403));
+            requestSpy.mockReturnValueOnce(createMockResponse(fallbackStatus));
+            await expect(davClient.ensureRemoteBaseDir()).rejects.toThrow(
+                "WebDAV PROPFIND Team failed (403 Forbidden)"
+            );
+        }
+
+        const teamDirXml: string = `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/Team/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
+        const callsBeforeFinal403: number = requestSpy.mock.calls.length;
+        requestSpy.mockReturnValueOnce(createMockResponse(207, teamDirXml));
+        requestSpy.mockReturnValueOnce(createMockResponse(403));
+        await expect(davClient.ensureRemoteBaseDir()).rejects.toThrow(
+            "WebDAV PROPFIND Team/Vault failed (403 Forbidden)"
+        );
+        expect(requestSpy.mock.calls.length - callsBeforeFinal403).toBe(2);
+
+        // MOVE 405 and 501 return false on webdav, throw on nextcloud
+        for (const status of [405, 501]) {
+            requestSpy.mockReturnValueOnce(createMockResponse(status));
+            expect(await davClient.moveItem("a.md", "b.md", false)).toBe(false);
+            requestSpy.mockReturnValueOnce(createMockResponse(status));
+            await expect(ncClient.moveItem("a.md", "b.md", false)).rejects.toThrow(
+                `HTTP ${status}`
+            );
+        }
     });
 });

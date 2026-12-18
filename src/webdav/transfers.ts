@@ -1,10 +1,8 @@
 import type { RequestUrlResponse } from "obsidian";
 import { log } from "../log";
-import { MAX_CHUNK_SIZE_MB, MAX_CHUNKING_THRESHOLD_MB } from "../settings_schema";
 import {
     type DownloadedFile,
     isSyncCancelledError,
-    isWebDavTimeoutError,
     type RemoteItem,
     SyncCancelledError,
     type WebDavRequestOptions
@@ -20,8 +18,13 @@ import {
 
 export interface WebDavTransferContext {
     readonly buildResourceUrl: (path: string, isDirectory: boolean) => string;
+    readonly buildSingleUploadHeaders: (
+        mtimeSeconds: number
+    ) => Record<string, string>;
     readonly chunkingThresholdMB: number;
     readonly chunkSizeMB: number;
+    readonly enforceChunkingThresholdOnSinglePut: boolean;
+    readonly etagFallbackHeaders: ReadonlyArray<string>;
     readonly requestWithRetry: (
         options: WebDavRequestOptions,
         isDirectory: boolean,
@@ -37,46 +40,21 @@ export interface WebDavTransferContext {
         isDirectory: boolean,
         signal?: AbortSignal
     ) => Promise<RemoteItem | null>;
-    readonly uploadsRootUrl: string;
+    readonly supportsMtimeHeader: boolean;
+    readonly uploadsRootUrl?: string;
 }
 
 export const MAX_CHUNKED_FILE_SIZE_BYTES: number = 1024 * 1024 * 1024;
+export const MAX_CHUNKING_THRESHOLD_MB: number = 512;
+export const MAX_CHUNK_SIZE_MB: number = 512;
+export const OCTET_STREAM_CONTENT_TYPE: string = "application/octet-stream";
 
 const BYTES_PER_MB: number = 1024 * 1024;
-const CHUNK_ASSEMBLY_TIMEOUT_MS: number = 300000;
-const CHUNK_CLEANUP_TIMEOUT_MS: number = 10000;
 const CHUNK_DOWNLOAD_CONCURRENCY: number = 4;
-const CHUNK_INDEX_PAD_LENGTH: number = 16;
-const CHUNK_UPLOAD_TIMEOUT_MS: number = 60000;
 const CONTENT_RANGE_REGEX: RegExp = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
 const DEFAULT_CHUNKING_THRESHOLD_MB: number = 90;
 const DEFAULT_CHUNK_SIZE_MB: number = 10;
-const OCTET_STREAM_CONTENT_TYPE: string = "application/octet-stream";
 const TRANSFER_TIMEOUT_MS: number = 60000;
-
-async function cleanupTransferDir(
-    ctx: WebDavTransferContext,
-    transferDirUrl: string,
-    normalizedPath: string
-): Promise<void> {
-    try {
-        await ctx.requestWithRetry(
-            {
-                maxRetries: 0,
-                method: "DELETE",
-                path: normalizedPath,
-                timeoutMs: CHUNK_CLEANUP_TIMEOUT_MS
-            },
-            true,
-            transferDirUrl
-        );
-    } catch (cleanupErr: unknown) {
-        log.warn(
-            `Failed to clean up aborted chunked upload directory for ${normalizedPath}`,
-            cleanupErr
-        );
-    }
-}
 
 export async function downloadFileChunked(
     ctx: WebDavTransferContext,
@@ -162,7 +140,10 @@ export async function downloadFileChunked(
             if (response.status !== 206 && response.status !== 200) {
                 throw formatStatusError("GET", normalizedPath, response.status);
             }
-            const responseEtag: string = extractHeaderEtag(response.headers);
+            const responseEtag: string = extractHeaderEtag(
+                response.headers,
+                ctx.etagFallbackHeaders
+            );
             if (responseEtag !== "") {
                 if (
                     state.observedEtag !== "" &&
@@ -304,18 +285,10 @@ export async function downloadFileWithMetadata(
             );
         }
         const headerEtagInfo: ExtractedHeaderEtag = extractHeaderEtagInfo(
-            response.headers
-        );
-        const rawLastModified: string = extractHeaderValue(
             response.headers,
-            "last-modified"
+            ctx.etagFallbackHeaders
         );
-        const parsedMtime: number =
-            rawLastModified !== "" ? Date.parse(rawLastModified) : 0;
-        const mtime: number =
-            Number.isFinite(parsedMtime) && parsedMtime > 0
-                ? util.toSecondPrecision(parsedMtime)
-                : 0;
+        const mtime: number = parseLastModifiedHeader(response.headers);
         return {
             content: response.arrayBuffer,
             etag: headerEtagInfo.etag,
@@ -326,18 +299,7 @@ export async function downloadFileWithMetadata(
     throw formatStatusError("GET", normalizedPath, response.status);
 }
 
-function generateTransferId(): string {
-    if (
-        typeof crypto !== "undefined" &&
-        typeof crypto.randomUUID === "function"
-    ) {
-        return crypto.randomUUID();
-    }
-    const randomSuffix: string = Math.floor(Math.random() * 1e9).toString(36);
-    return `${Date.now()}-${randomSuffix}`;
-}
-
-function getChunkingThresholdBytes(chunkingThresholdMB: number): number {
+export function getChunkingThresholdBytes(chunkingThresholdMB: number): number {
     if (Number.isFinite(chunkingThresholdMB) && chunkingThresholdMB >= 1) {
         const clampedMb: number = Math.min(
             MAX_CHUNKING_THRESHOLD_MB,
@@ -348,7 +310,7 @@ function getChunkingThresholdBytes(chunkingThresholdMB: number): number {
     return DEFAULT_CHUNKING_THRESHOLD_MB * BYTES_PER_MB;
 }
 
-function getChunkSizeBytes(chunkSizeMB: number): number {
+export function getChunkSizeBytes(chunkSizeMB: number): number {
     if (Number.isFinite(chunkSizeMB) && chunkSizeMB > 0) {
         const clampedMb: number = Math.min(chunkSizeMB, MAX_CHUNK_SIZE_MB);
         return Math.max(1, Math.floor(clampedMb * BYTES_PER_MB));
@@ -356,7 +318,21 @@ function getChunkSizeBytes(chunkSizeMB: number): number {
     return DEFAULT_CHUNK_SIZE_MB * BYTES_PER_MB;
 }
 
-async function reconcileUploadedRemoteItem(
+function parseLastModifiedHeader(
+    headers: Record<string, string> | null | undefined
+): number {
+    const rawLastModified: string = extractHeaderValue(
+        headers,
+        "last-modified"
+    );
+    const parsedMtime: number =
+        rawLastModified !== "" ? Date.parse(rawLastModified) : 0;
+    return Number.isFinite(parsedMtime) && parsedMtime > 0
+        ? util.toSecondPrecision(parsedMtime)
+        : 0;
+}
+
+export async function reconcileUploadedRemoteItem(
     ctx: WebDavTransferContext,
     normalizedPath: string,
     destinationUrl: string,
@@ -365,15 +341,20 @@ async function reconcileUploadedRemoteItem(
     totalBytes: number,
     signal?: AbortSignal
 ): Promise<RemoteItem> {
-    const headerEtagInfo: ExtractedHeaderEtag =
-        extractHeaderEtagInfo(responseHeaders);
+    const headerEtagInfo: ExtractedHeaderEtag = extractHeaderEtagInfo(
+        responseHeaders,
+        ctx.etagFallbackHeaders
+    );
     if (headerEtagInfo.etag !== "") {
+        const headerMtime: number = !ctx.supportsMtimeHeader
+            ? parseLastModifiedHeader(responseHeaders)
+            : 0;
         return {
             etag: headerEtagInfo.etag,
             href: destinationUrl,
             isDirectory: false,
             ...(headerEtagInfo.isWeak ? { isWeakEtag: true } : {}),
-            mtime: safeMtime,
+            mtime: headerMtime > 0 ? headerMtime : safeMtime,
             path: normalizedPath,
             size: totalBytes
         };
@@ -410,7 +391,7 @@ async function reconcileUploadedRemoteItem(
     };
 }
 
-function resolveUploadMtime(localMtime: number): number {
+export function resolveUploadMtime(localMtime: number): number {
     const normalized: number = util.toSecondPrecision(localMtime);
     return normalized > 0 ? normalized : util.toSecondPrecision(Date.now());
 }
@@ -423,9 +404,9 @@ export async function uploadFile(
     signal?: AbortSignal
 ): Promise<RemoteItem> {
     const normalizedPath: string = ctx.resolveScopedPath(path, false, "PUT");
-    const maxSingleUploadBytes: number = getChunkingThresholdBytes(
-        ctx.chunkingThresholdMB
-    );
+    const maxSingleUploadBytes: number = ctx.enforceChunkingThresholdOnSinglePut
+        ? getChunkingThresholdBytes(ctx.chunkingThresholdMB)
+        : MAX_CHUNKED_FILE_SIZE_BYTES;
     if (content.byteLength > maxSingleUploadBytes) {
         log.warn(
             `Skipping upload for oversized file (${content.byteLength} bytes exceeds ${maxSingleUploadBytes} bytes): ${normalizedPath}`
@@ -436,13 +417,14 @@ export async function uploadFile(
     }
     const safeMtime: number = resolveUploadMtime(localMtime);
     const mtimeSeconds: number = Math.floor(safeMtime / 1000);
+    const uploadHeaders: Record<string, string> =
+        ctx.buildSingleUploadHeaders(mtimeSeconds);
+    const hasUploadHeaders: boolean = Object.keys(uploadHeaders).length > 0;
     const response: RequestUrlResponse = await ctx.requestWithRetry(
         {
             body: content,
             contentType: OCTET_STREAM_CONTENT_TYPE,
-            headers: {
-                "X-OC-Mtime": String(mtimeSeconds)
-            },
+            ...(hasUploadHeaders ? { headers: uploadHeaders } : {}),
             method: "PUT",
             path: normalizedPath,
             signal,
@@ -466,150 +448,6 @@ export async function uploadFile(
         response.headers,
         safeMtime,
         content.byteLength,
-        signal
-    );
-}
-
-export async function uploadFileChunked(
-    ctx: WebDavTransferContext,
-    path: string,
-    content: ArrayBuffer,
-    localMtime: number,
-    onProgress?: (completedChunks: number, totalChunks: number) => void,
-    signal?: AbortSignal
-): Promise<RemoteItem> {
-    const normalizedPath: string = ctx.resolveScopedPath(path, false, "PUT");
-    const totalBytes: number = content.byteLength;
-    if (totalBytes > MAX_CHUNKED_FILE_SIZE_BYTES) {
-        throw new Error(
-            `WebDAV PUT refused on oversized chunked file (${totalBytes} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
-        );
-    }
-
-    const safeMtime: number = resolveUploadMtime(localMtime);
-    const mtimeSeconds: number = Math.floor(safeMtime / 1000);
-    const totalLengthHeader: string = String(totalBytes);
-    const totalLengthHeaders: Record<string, string> = {
-        "OC-Total-Length": totalLengthHeader
-    };
-
-    util.throwIfAborted(signal);
-    const transferId: string = generateTransferId();
-    const transferDirUrl: string = `${ctx.uploadsRootUrl}/${transferId}`;
-
-    const mkcolResp: RequestUrlResponse = await ctx.requestWithRetry(
-        {
-            headers: totalLengthHeaders,
-            method: "MKCOL",
-            path: normalizedPath,
-            signal,
-            timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS
-        },
-        true,
-        transferDirUrl
-    );
-    if (mkcolResp.status !== 201 && mkcolResp.status !== 405) {
-        throw formatStatusError("MKCOL", normalizedPath, mkcolResp.status);
-    }
-
-    const chunkSizeBytes: number = getChunkSizeBytes(ctx.chunkSizeMB);
-    const totalChunks: number =
-        totalBytes === 0 ? 1 : Math.ceil(totalBytes / chunkSizeBytes);
-    const destinationUrl: string = ctx.buildResourceUrl(normalizedPath, false);
-    let inMovePhase: boolean = false;
-    let moveResp: RequestUrlResponse | null = null;
-
-    try {
-        for (
-            let chunkIndex: number = 0;
-            chunkIndex < totalChunks;
-            chunkIndex += 1
-        ) {
-            util.throwIfAborted(signal);
-            const start: number = chunkIndex * chunkSizeBytes;
-            const end: number = Math.min(start + chunkSizeBytes, totalBytes);
-            const chunkBuffer: ArrayBuffer = content.slice(start, end);
-            const paddedIndex: string = String(chunkIndex + 1).padStart(
-                CHUNK_INDEX_PAD_LENGTH,
-                "0"
-            );
-            const chunkUrl: string = `${transferDirUrl}/${paddedIndex}`;
-            const putResp: RequestUrlResponse = await ctx.requestWithRetry(
-                {
-                    body: chunkBuffer,
-                    contentType: OCTET_STREAM_CONTENT_TYPE,
-                    headers: totalLengthHeaders,
-                    method: "PUT",
-                    path: normalizedPath,
-                    signal,
-                    timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS
-                },
-                false,
-                chunkUrl
-            );
-            if (
-                putResp.status !== 200 &&
-                putResp.status !== 201 &&
-                putResp.status !== 204
-            ) {
-                throw formatStatusError("PUT", normalizedPath, putResp.status);
-            }
-            if (!signal?.aborted) {
-                onProgress?.(chunkIndex + 1, totalChunks);
-            }
-        }
-
-        util.throwIfAborted(signal);
-        const assembleUrl: string = `${transferDirUrl}/.file`;
-        inMovePhase = true;
-        moveResp = await ctx.requestWithRetry(
-            {
-                headers: {
-                    Destination: destinationUrl,
-                    "OC-Total-Length": totalLengthHeader,
-                    Overwrite: "T",
-                    "X-OC-Mtime": String(mtimeSeconds)
-                },
-                method: "MOVE",
-                path: normalizedPath,
-                retryOnNetworkError: false,
-                retryOnTimeout: false,
-                signal,
-                timeoutMs: CHUNK_ASSEMBLY_TIMEOUT_MS
-            },
-            false,
-            assembleUrl
-        );
-        if (
-            moveResp.status !== 200 &&
-            moveResp.status !== 201 &&
-            moveResp.status !== 204
-        ) {
-            throw formatStatusError("MOVE", normalizedPath, moveResp.status);
-        }
-    } catch (err: unknown) {
-        const isMoveTransportOrTimeout: boolean =
-            (inMovePhase &&
-                moveResp === null &&
-                (isWebDavTimeoutError(err) || err instanceof Error)) ||
-            moveResp?.status === 502 ||
-            moveResp?.status === 504;
-        const skipCleanup: boolean =
-            isMoveTransportOrTimeout ||
-            (inMovePhase && isSyncCancelledError(err));
-        if (!skipCleanup) {
-            await cleanupTransferDir(ctx, transferDirUrl, normalizedPath);
-        }
-        throw err;
-    }
-
-    return await reconcileUploadedRemoteItem(
-        ctx,
-        normalizedPath,
-        destinationUrl,
-        moveResp.headers,
-        safeMtime,
-        totalBytes,
         signal
     );
 }
