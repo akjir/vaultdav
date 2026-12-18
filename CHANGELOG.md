@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Add browser-based Nextcloud Login Flow v2 sign-in from plugin settings to authenticate and store an app password directly in Obsidian SecretStorage.
+
 ### Changed
 - Modularize WebDAV server target handling internally while preserving existing Nextcloud synchronization behavior and settings compatibility.
 

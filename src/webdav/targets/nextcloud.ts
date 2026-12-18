@@ -35,6 +35,7 @@ const NEXTCLOUD_CAPABILITIES: Readonly<WebDavTargetCapabilities> =
         fallbackOnMoveNotAllowed: false,
         fallbackProbeBaseDirOnRootForbidden: false,
         requiresUsernameInUrl: true,
+        supportsLoginFlowV2: true,
         supportsMtimeHeader: true,
         supportsRangeDownload: true,
         supportsRecursiveCollectionEtag: true

@@ -1810,6 +1810,27 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain("Pause or resume automatic sync");
         expect(extractedLiterals).toContain("Automatic sync paused.");
         expect(extractedLiterals).toContain("Automatic sync resumed.");
-        expect(extractedLiterals.length).toBeGreaterThanOrEqual(69);
+        expect(extractedLiterals).toContain("Sign in with Nextcloud");
+        expect(extractedLiterals).toContain(
+            "Authenticate in your browser to create and store a Nextcloud app password automatically."
+        );
+        expect(extractedLiterals).toContain("Cancel sign-in");
+        expect(extractedLiterals).toContain("Enter a valid server URL first.");
+        expect(extractedLiterals).toContain(
+            "Complete Nextcloud sign-in in your browser."
+        );
+        expect(extractedLiterals).toContain(
+            "Could not open the sign-in page in your browser."
+        );
+        expect(extractedLiterals).toContain(
+            "Could not store the app password in secret storage."
+        );
+        expect(extractedLiterals).toContain(
+            "Sign-in failed: could not save settings."
+        );
+        expect(extractedLiterals).toContain("Signed in to Nextcloud.");
+        expect(extractedLiterals).toContain("Nextcloud sign-in timed out.");
+        expect(extractedLiterals).toContain("Sign-in failed.");
+        expect(extractedLiterals.length).toBeGreaterThanOrEqual(80);
     });
 });

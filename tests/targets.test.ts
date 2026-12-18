@@ -112,6 +112,7 @@ describe("WebDAV target registry and descriptors", () => {
             fallbackOnMoveNotAllowed: false,
             fallbackProbeBaseDirOnRootForbidden: false,
             requiresUsernameInUrl: true,
+            supportsLoginFlowV2: true,
             supportsMtimeHeader: true,
             supportsRangeDownload: true,
             supportsRecursiveCollectionEtag: true
@@ -136,6 +137,7 @@ describe("WebDAV target registry and descriptors", () => {
             fallbackOnMoveNotAllowed: true,
             fallbackProbeBaseDirOnRootForbidden: true,
             requiresUsernameInUrl: false,
+            supportsLoginFlowV2: false,
             supportsMtimeHeader: false,
             supportsRangeDownload: true,
             supportsRecursiveCollectionEtag: false

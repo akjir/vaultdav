@@ -9148,4 +9148,395 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             requestSpy.mockRestore();
         }
     });
+
+    it("supports SettingsStore.hasSecretStorage() and storeAppPassword() reuse, allocation, verification, and error guards", () => {
+        const { app, secretStorage } = createTestPlugin();
+        const createStore = (
+            getSecretStorage: () => App["secretStorage"] | null | undefined
+        ): SettingsStore =>
+            new SettingsStore({
+                getConfigDir: (): string => app.vault.configDir,
+                getLifecycleVersion: (): number => 1,
+                getSecretStorage,
+                getVaultName: (): string => app.vault.getName(),
+                isUnloaded: (): boolean => false,
+                loadData: async (): Promise<unknown> => ({}),
+                saveData: async (): Promise<void> => undefined
+            });
+
+        const store: SettingsStore = createStore(() => app.secretStorage);
+        expect(store.hasSecretStorage()).toBe(true);
+        expect(createStore(() => undefined).hasSecretStorage()).toBe(false);
+        expect(createStore(() => null).hasSecretStorage()).toBe(false);
+        expect(
+            createStore(
+                () =>
+                    ({ getSecret: (): null => null }) as unknown as App["secretStorage"]
+            ).hasSecretStorage()
+        ).toBe(false);
+        expect(createStore(() => null).storeAppPassword("pw", "")).toBeNull();
+
+        const setSpy = vi.spyOn(secretStorage, "setSecret");
+        const errorSpy = vi.spyOn(log, "error").mockImplementation((): void => undefined);
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation((): void => undefined);
+
+        // Empty / whitespace / control-char passwords rejected
+        expect(store.storeAppPassword("", "")).toBeNull();
+        expect(store.storeAppPassword("   ", "")).toBeNull();
+        expect(store.storeAppPassword("bad\u0000pw", "")).toBeNull();
+        expect(setSpy).not.toHaveBeenCalled();
+
+        // Reuse and overwrite valid existing secret ID
+        secretStorage.setSecret("custom-nc-id", "old-pw");
+        setSpy.mockClear();
+        expect(store.storeAppPassword("  new-pw  ", " custom-nc-id ")).toBe("custom-nc-id");
+        expect(setSpy).toHaveBeenCalledTimes(1);
+        expect(secretStorage.getSecret("custom-nc-id")).toBe("new-pw");
+
+        // Allocate default ID when existingSecretId is empty or invalid
+        expect(store.storeAppPassword("vault-a-pw", "INVALID_ID!")).toBe(
+            DEFAULT_APP_PASSWORD_SECRET_ID
+        );
+        expect(secretStorage.getSecret(DEFAULT_APP_PASSWORD_SECRET_ID)).toBe("vault-a-pw");
+
+        // Reuse existing slot holding the exact same password without rewriting
+        setSpy.mockClear();
+        expect(store.storeAppPassword("vault-a-pw", "")).toBe(
+            DEFAULT_APP_PASSWORD_SECRET_ID
+        );
+        expect(setSpy).not.toHaveBeenCalled();
+
+        // Allocate -2 when default slot is occupied by another vault
+        expect(store.storeAppPassword("vault-b-pw", "")).toBe(
+            `${DEFAULT_APP_PASSWORD_SECRET_ID}-2`
+        );
+        expect(secretStorage.getSecret(`${DEFAULT_APP_PASSWORD_SECRET_ID}-2`)).toBe(
+            "vault-b-pw"
+        );
+
+        // Skip slot present in listSecrets() even when getSecret() returns null
+        const ghostValues: Map<string, string> = new Map<string, string>();
+        const listedGhostStore: SettingsStore = createStore(
+            () =>
+                ({
+                    getSecret: (id: string): string | null =>
+                        ghostValues.get(id) ?? null,
+                    listSecrets: (): string[] => [DEFAULT_APP_PASSWORD_SECRET_ID],
+                    setSecret: (id: string, val: string): void => {
+                        ghostValues.set(id, val);
+                    }
+                }) as unknown as App["secretStorage"]
+        );
+        expect(listedGhostStore.storeAppPassword("ghost-pw", "")).toBe(
+            `${DEFAULT_APP_PASSWORD_SECRET_ID}-2`
+        );
+        expect(ghostValues.get(`${DEFAULT_APP_PASSWORD_SECRET_ID}-2`)).toBe(
+            "ghost-pw"
+        );
+
+        // Read-back mismatch fails closed without leaking secret
+        const leakedSecret: string = "SUPER-SECRET-PW-999";
+        const getSpy = vi.spyOn(secretStorage, "getSecret");
+        getSpy.mockImplementation((id: string): string | null =>
+            id === "mismatch-id" ? "different-value" : null
+        );
+        expect(store.storeAppPassword(leakedSecret, "mismatch-id")).toBeNull();
+        expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(leakedSecret);
+
+        // Thrown setSecret error fails closed without leaking secret
+        getSpy.mockRestore();
+        errorSpy.mockClear();
+        setSpy.mockImplementationOnce((): never => {
+            throw new Error(`disk full while writing ${leakedSecret}`);
+        });
+        expect(store.storeAppPassword(leakedSecret, "throw-id")).toBeNull();
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(leakedSecret);
+
+        // Exhausted 1000 slots returns null and warns without leaking secret
+        const fullStore: SettingsStore = createStore(
+            () =>
+                ({
+                    getSecret: (): string => "other-vault-secret",
+                    listSecrets: (): string[] => [DEFAULT_APP_PASSWORD_SECRET_ID],
+                    setSecret: vi.fn()
+                }) as unknown as App["secretStorage"]
+        );
+        expect(fullStore.storeAppPassword(leakedSecret, "")).toBeNull();
+        expect(warnSpy).toHaveBeenCalled();
+        expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(leakedSecret);
+    });
+
+    it("orchestrates Nextcloud Login Flow v2 signInWithNextcloud() and cancelSignIn() safely across lifecycle and errors", async () => {
+        const makeResp = (status: number, text: string): RequestUrlResponse => ({
+            arrayBuffer: new ArrayBuffer(0),
+            headers: {},
+            json: {},
+            status,
+            text
+        });
+        const makePendingPromise = (): RequestUrlResponsePromise => {
+            const p: Promise<RequestUrlResponse> = new Promise<RequestUrlResponse>(
+                () => undefined
+            );
+            return Object.assign(p, {
+                arrayBuffer: new Promise<ArrayBuffer>(() => undefined),
+                json: new Promise<unknown>(() => undefined),
+                text: new Promise<string>(() => undefined)
+            });
+        };
+        const initJson: string = JSON.stringify({
+            login: "https://cloud.example.com/login/v2/flow/flow-tok",
+            poll: {
+                endpoint: "https://cloud.example.com/login/v2/poll",
+                token: "poll-tok-secret"
+            }
+        });
+        const credsJson: string = JSON.stringify({
+            appPassword: "generated-app-password",
+            loginName: "alice",
+            server: "https://cloud.example.com/nextcloud"
+        });
+
+        // 1. Pre-flight guards: webdav target, missing SecretStorage, invalid URL, pre-aborted
+        const { plugin: noStoragePlugin } = createTestPlugin("MyVault", ".obsidian", false);
+        const notifySpy = vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        const errorSpy = vi.spyOn(log, "error").mockImplementation((): void => undefined);
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        noStoragePlugin.settings.url = "https://cloud.example.com";
+        expect(await noStoragePlugin.signInWithNextcloud()).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Obsidian 1.13.2 or newer is required for secure password storage."
+        );
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        const { plugin, secretStorage } = createTestPlugin();
+        const saveDataSpy = vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
+        const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+
+        notifySpy.mockClear();
+        plugin.settings.serverTarget = "webdav";
+        plugin.settings.url = "https://dav.example.com";
+        expect(await plugin.signInWithNextcloud()).toBe(false);
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        plugin.settings.serverTarget = "nextcloud";
+        plugin.settings.url = "ftp://bad.example.com";
+        expect(await plugin.signInWithNextcloud()).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith("Enter a valid server URL first.");
+
+        notifySpy.mockClear();
+        plugin.settings.url = "https://cloud.example.com";
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        expect(await plugin.signInWithNextcloud(preAborted.signal)).toBe(false);
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        // 2. Happy path: window.open returning null is tolerated, secret stored outside data.json, remoteBaseDir preserved
+        plugin.settings.remoteBaseDir = "KeepMe";
+        plugin.settings.syncInterval = 15;
+        requestSpy
+            .mockResolvedValueOnce(makeResp(200, initJson))
+            .mockResolvedValueOnce(makeResp(200, credsJson));
+        expect(await plugin.signInWithNextcloud()).toBe(true);
+        expect(openSpy).toHaveBeenCalledWith(
+            "https://cloud.example.com/login/v2/flow/flow-tok",
+            "_blank",
+            "noopener,noreferrer"
+        );
+        expect(secretStorage.getSecret(DEFAULT_APP_PASSWORD_SECRET_ID)).toBe(
+            "generated-app-password"
+        );
+        expect(plugin.settings.url).toBe("https://cloud.example.com/nextcloud");
+        expect(plugin.settings.username).toBe("alice");
+        expect(plugin.settings.appPasswordSecret).toBe(DEFAULT_APP_PASSWORD_SECRET_ID);
+        expect(plugin.settings.remoteBaseDir).toBe("KeepMe");
+        expect(plugin.settings.syncInterval).toBe(15);
+        expect(saveDataSpy).toHaveBeenCalledTimes(1);
+        const savedPayload: Record<string, unknown> = saveDataSpy.mock.calls[0]?.[0] as Record<
+            string,
+            unknown
+        >;
+        expect(Object.hasOwn(savedPayload, "appPassword")).toBe(false);
+        expect(JSON.stringify(savedPayload)).not.toContain("generated-app-password");
+        expect(notifySpy).toHaveBeenCalledWith("Complete Nextcloud sign-in in your browser.");
+        expect(notifySpy).toHaveBeenCalledWith("Signed in to Nextcloud.");
+
+        // 3. window.open throwing logs fixed message without raw err or loginUrl/pollToken
+        errorSpy.mockClear();
+        notifySpy.mockClear();
+        requestSpy.mockResolvedValueOnce(makeResp(200, initJson));
+        openSpy.mockImplementationOnce((): never => {
+            throw new Error("raw-open-error-secret");
+        });
+        expect(await plugin.signInWithNextcloud()).toBe(false);
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy).toHaveBeenCalledWith("Failed to open Nextcloud sign-in page.");
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Could not open the sign-in page in your browser."
+        );
+
+        // Also when window.open is unavailable
+        errorSpy.mockClear();
+        notifySpy.mockClear();
+        const savedOpen = window.open;
+        Object.defineProperty(window, "open", {
+            configurable: true,
+            value: undefined,
+            writable: true
+        });
+        try {
+            requestSpy.mockResolvedValueOnce(makeResp(200, initJson));
+            expect(await plugin.signInWithNextcloud()).toBe(false);
+            expect(errorSpy).toHaveBeenCalledWith("Failed to open Nextcloud sign-in page.");
+            expect(notifySpy).toHaveBeenLastCalledWith(
+                "Could not open the sign-in page in your browser."
+            );
+        } finally {
+            Object.defineProperty(window, "open", {
+                configurable: true,
+                value: savedOpen,
+                writable: true
+            });
+        }
+
+        // 4. storeAppPassword failure does not mutate settings
+        notifySpy.mockClear();
+        plugin.settings.url = "https://cloud.example.com";
+        plugin.settings.username = "orig";
+        plugin.settings.appPasswordSecret = "orig-secret";
+        vi.spyOn(secretStorage, "setSecret").mockImplementationOnce((): never => {
+            throw new Error("write blocked");
+        });
+        requestSpy
+            .mockResolvedValueOnce(makeResp(200, initJson))
+            .mockResolvedValueOnce(makeResp(200, credsJson));
+        expect(await plugin.signInWithNextcloud()).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Could not store the app password in secret storage."
+        );
+        expect(plugin.settings.url).toBe("https://cloud.example.com");
+        expect(plugin.settings.username).toBe("orig");
+        expect(plugin.settings.appPasswordSecret).toBe("orig-secret");
+
+        // 5. saveSettings() rejection rolls back in-memory url, username, and appPasswordSecret
+        notifySpy.mockClear();
+        errorSpy.mockClear();
+        saveDataSpy.mockRejectedValueOnce(new Error("disk error"));
+        requestSpy
+            .mockResolvedValueOnce(makeResp(200, initJson))
+            .mockResolvedValueOnce(makeResp(200, credsJson));
+        expect(await plugin.signInWithNextcloud()).toBe(false);
+        expect(plugin.settings.url).toBe("https://cloud.example.com");
+        expect(plugin.settings.username).toBe("orig");
+        expect(plugin.settings.appPasswordSecret).toBe("orig-secret");
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Sign-in failed: could not save settings."
+        );
+        expect(errorSpy).toHaveBeenCalled();
+
+        // 6. Overlapping call cancels prior flow silently; cancelSignIn() cancels active flow silently
+        notifySpy.mockClear();
+        requestSpy
+            .mockImplementationOnce(makePendingPromise)
+            .mockImplementationOnce(makePendingPromise);
+        const firstFlow: Promise<boolean> = plugin.signInWithNextcloud();
+        const secondFlow: Promise<boolean> = plugin.signInWithNextcloud();
+        expect(await firstFlow).toBe(false);
+        plugin.cancelSignIn();
+        expect(await secondFlow).toBe(false);
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        // 7. Synchronous externalSignal abort triggered inside cancelSignIn() aborts cleanly before initiating
+        const extAbort: AbortController = new AbortController();
+        requestSpy.mockClear();
+        const origCancel = plugin.cancelSignIn.bind(plugin);
+        vi.spyOn(plugin, "cancelSignIn").mockImplementationOnce((): void => {
+            origCancel();
+            extAbort.abort();
+        });
+        expect(await plugin.signInWithNextcloud(extAbort.signal)).toBe(false);
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        // 8. Target switched to "webdav" mid-poll returns false silently without storing secret
+        notifySpy.mockClear();
+        const setSecretCheck = vi.spyOn(secretStorage, "setSecret");
+        setSecretCheck.mockClear();
+        requestSpy
+            .mockResolvedValueOnce(makeResp(200, initJson))
+            .mockImplementationOnce((): RequestUrlResponsePromise => {
+                plugin.settings.serverTarget = "webdav";
+                const p: Promise<RequestUrlResponse> = Promise.resolve(makeResp(200, credsJson));
+                return Object.assign(p, {
+                    arrayBuffer: Promise.resolve(new ArrayBuffer(0)),
+                    json: Promise.resolve({}),
+                    text: Promise.resolve(credsJson)
+                });
+            });
+        expect(await plugin.signInWithNextcloud()).toBe(false);
+        expect(setSecretCheck).not.toHaveBeenCalled();
+        expect(notifySpy).not.toHaveBeenCalledWith("Signed in to Nextcloud.");
+        plugin.settings.serverTarget = "nextcloud";
+
+        // 9. Timeout and initiation failure notify appropriately
+        notifySpy.mockClear();
+        errorSpy.mockClear();
+        requestSpy.mockResolvedValueOnce(makeResp(500, "err"));
+        expect(await plugin.signInWithNextcloud()).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Sign-in failed: Nextcloud sign-in initiation failed (HTTP 500)"
+        );
+
+        notifySpy.mockClear();
+        vi.useFakeTimers();
+        requestSpy.mockImplementationOnce(makePendingPromise);
+        const timedOutFlow: Promise<boolean> = plugin.signInWithNextcloud();
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(await timedOutFlow).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith("Nextcloud sign-in timed out.");
+        vi.useRealTimers();
+
+        // 10. onload() and onunload() cancel active sign-in silently, and unloaded plugin rejects silently
+        notifySpy.mockClear();
+        vi.spyOn(plugin, "loadData").mockResolvedValue({});
+        requestSpy.mockImplementationOnce(makePendingPromise);
+        const reloadFlow: Promise<boolean> = plugin.signInWithNextcloud();
+        await plugin.onload();
+        expect(await reloadFlow).toBe(false);
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        plugin.settings.url = "https://cloud.example.com";
+        requestSpy.mockImplementationOnce(makePendingPromise);
+        const unloadFlow: Promise<boolean> = plugin.signInWithNextcloud();
+        plugin.onunload();
+        expect(await unloadFlow).toBe(false);
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(await plugin.signInWithNextcloud()).toBe(false);
+
+        // 11. Stale lifecycleVersion when saveSettings() resolves suppresses success notice
+        const { plugin: stalePlugin } = createTestPlugin();
+        vi.spyOn(stalePlugin, "loadData").mockResolvedValue({});
+        let resolveSave: () => void = (): void => undefined;
+        vi.spyOn(stalePlugin, "saveData").mockImplementationOnce(
+            (): Promise<void> =>
+                new Promise<void>((resolve) => {
+                    resolveSave = resolve;
+                })
+        );
+        stalePlugin.settings.url = "https://cloud.example.com";
+        notifySpy.mockClear();
+        requestSpy
+            .mockResolvedValueOnce(makeResp(200, initJson))
+            .mockResolvedValueOnce(makeResp(200, credsJson));
+        const staleFlow: Promise<boolean> = stalePlugin.signInWithNextcloud();
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        await stalePlugin.onload();
+        resolveSave();
+        expect(await staleFlow).toBe(false);
+        expect(notifySpy).not.toHaveBeenCalledWith("Signed in to Nextcloud.");
+        stalePlugin.onunload();
+    });
 });

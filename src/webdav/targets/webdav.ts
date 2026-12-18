@@ -14,6 +14,7 @@ const STANDARD_WEBDAV_CAPABILITIES: Readonly<WebDavTargetCapabilities> =
         fallbackOnMoveNotAllowed: true,
         fallbackProbeBaseDirOnRootForbidden: true,
         requiresUsernameInUrl: false,
+        supportsLoginFlowV2: false,
         supportsMtimeHeader: false,
         supportsRangeDownload: true,
         supportsRecursiveCollectionEtag: false

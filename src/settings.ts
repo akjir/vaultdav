@@ -3,6 +3,7 @@ import {
     PluginSettingTab,
     type Setting,
     type SettingDefinitionItem,
+    type SettingDefinitionRender,
     type TextComponent
 } from "obsidian";
 import { log } from "./log";
@@ -55,6 +56,7 @@ import {
     type WebDavUrlPreview
 } from "./settings_schema";
 import type { VaultDavSettings } from "./types";
+import { getWebDavTarget } from "./webdav/targets/registry";
 
 export {
     DEFAULT_APP_PASSWORD_SECRET_ID,
@@ -106,6 +108,12 @@ interface TextSettingControlOptions {
     onBlur?: (inputEl: HTMLInputElement) => void;
 }
 
+function abortIfActive(controller: AbortController | null): void {
+    if (controller !== null && !controller.signal.aborted) {
+        controller.abort();
+    }
+}
+
 function applyMobileLowercaseInputAttributes(
     inputEl: HTMLInputElement,
     isUrl: boolean = false
@@ -143,7 +151,10 @@ export class VaultDavSettingTab extends PluginSettingTab {
     private draftUsername: string | null = null;
     private readonly pluginInstance: VaultDavPlugin;
     private resolvedUrlEl: HTMLElement | null = null;
+    private signInCleanup: (() => void) | null = null;
     private testConnectionCleanup: (() => void) | null = null;
+    private urlInputEl: HTMLInputElement | null = null;
+    private usernameInputEl: HTMLInputElement | null = null;
 
     public constructor(app: App, plugin: VaultDavPlugin) {
         super(app, plugin);
@@ -195,6 +206,61 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 }
             }
         });
+    }
+
+    private attachSignInButton(setting: Setting): () => void {
+        this.signInCleanup?.();
+        let activeController: AbortController | null = null;
+        let disposed: boolean = false;
+        const isDisposed = (): boolean => disposed;
+        const cleanup = (): void => {
+            disposed = true;
+            if (this.signInCleanup === cleanup) {
+                this.signInCleanup = null;
+            }
+            const controller: AbortController | null = activeController;
+            activeController = null;
+            abortIfActive(controller);
+        };
+        this.signInCleanup = cleanup;
+        setting.addButton((button) =>
+            button
+                .setButtonText("Sign in with Nextcloud")
+                .onClick(async (): Promise<void> => {
+                if (isDisposed()) {
+                    return;
+                }
+                if (activeController !== null) {
+                    const controller: AbortController = activeController;
+                    activeController = null;
+                    abortIfActive(controller);
+                    if (!isDisposed()) {
+                        button.setButtonText("Sign in with Nextcloud");
+                    }
+                    return;
+                }
+                const controller: AbortController = new AbortController();
+                activeController = controller;
+                button.setButtonText("Cancel sign-in");
+                let succeeded: boolean = false;
+                try {
+                    succeeded = await this.pluginInstance.signInWithNextcloud(
+                        controller.signal
+                    );
+                } finally {
+                    if (activeController === controller) {
+                        activeController = null;
+                        if (!isDisposed()) {
+                            button.setButtonText("Sign in with Nextcloud");
+                        }
+                    }
+                }
+                if (succeeded && !isDisposed()) {
+                    this.syncSignInSuccessFields();
+                }
+            })
+        );
+        return cleanup;
     }
 
     private attachTestConnectionButton(setting: Setting): () => void {
@@ -269,6 +335,11 @@ export class VaultDavSettingTab extends PluginSettingTab {
 
         setting.addText((text) => {
             inputEl = text.inputEl;
+            if (key === "url") {
+                this.urlInputEl = text.inputEl;
+            } else if (key === "username") {
+                this.usernameInputEl = text.inputEl;
+            }
             applyMobileLowercaseInputAttributes(
                 text.inputEl,
                 options.isUrl === true
@@ -302,8 +373,18 @@ export class VaultDavSettingTab extends PluginSettingTab {
         });
 
         return (): void => {
-            if (inputEl !== null && blurListener !== null) {
-                inputEl.removeEventListener("blur", blurListener);
+            if (inputEl !== null) {
+                if (blurListener !== null) {
+                    inputEl.removeEventListener("blur", blurListener);
+                }
+                if (key === "url" && this.urlInputEl === inputEl) {
+                    this.urlInputEl = null;
+                } else if (
+                    key === "username" &&
+                    this.usernameInputEl === inputEl
+                ) {
+                    this.usernameInputEl = null;
+                }
             }
             this.setDraftValue(key, null);
         };
@@ -325,6 +406,17 @@ export class VaultDavSettingTab extends PluginSettingTab {
     }
 
     public getSettingDefinitions(): SettingDefinitionItem[] {
+        const signInItems: SettingDefinitionRender[] =
+            this.supportsLoginFlowV2()
+            ? [
+                  {
+                      desc: "Authenticate in your browser to create and store a Nextcloud app password automatically.",
+                      name: "Sign in with Nextcloud",
+                      render: (setting: Setting): (() => void) =>
+                          this.attachSignInButton(setting)
+                  }
+              ]
+            : [];
         const definitions: SettingDefinitionItem<keyof VaultDavSettings>[] = [
             {
                 items: [
@@ -334,6 +426,7 @@ export class VaultDavSettingTab extends PluginSettingTab {
                         render: (setting: Setting): (() => void) =>
                             this.attachServerUrlControl(setting)
                     },
+                    ...signInItems,
                     {
                         desc: "Nextcloud account username.",
                         name: "Username",
@@ -620,6 +713,11 @@ export class VaultDavSettingTab extends PluginSettingTab {
 
     public hide(): void {
         super.hide();
+        if (this.signInCleanup !== null) {
+            const cleanup: () => void = this.signInCleanup;
+            this.signInCleanup = null;
+            cleanup();
+        }
         if (this.testConnectionCleanup !== null) {
             const cleanup: () => void = this.testConnectionCleanup;
             this.testConnectionCleanup = null;
@@ -630,6 +728,8 @@ export class VaultDavSettingTab extends PluginSettingTab {
         this.draftUrl = null;
         this.draftUsername = null;
         this.resolvedUrlEl = null;
+        this.urlInputEl = null;
+        this.usernameInputEl = null;
     }
 
     private refreshResolvedUrlPreview(): void {
@@ -655,6 +755,7 @@ export class VaultDavSettingTab extends PluginSettingTab {
 
     public async setControlValue(key: string, value: unknown): Promise<void> {
         let shouldRefreshPreview: boolean = false;
+        let shouldUpdateDefinitions: boolean = false;
         switch (key) {
             case "appPasswordSecret":
                 this.pluginInstance.settings.appPasswordSecret =
@@ -724,7 +825,12 @@ export class VaultDavSettingTab extends PluginSettingTab {
             case "serverTarget":
                 this.pluginInstance.settings.serverTarget =
                     sanitizeServerTarget(value);
+                if (!this.supportsLoginFlowV2()) {
+                    this.signInCleanup?.();
+                    this.pluginInstance.cancelSignIn();
+                }
                 shouldRefreshPreview = true;
+                shouldUpdateDefinitions = true;
                 break;
             case "startupSyncDelaySeconds":
                 this.pluginInstance.settings.startupSyncDelaySeconds =
@@ -784,6 +890,9 @@ export class VaultDavSettingTab extends PluginSettingTab {
         if (shouldRefreshPreview) {
             this.refreshResolvedUrlPreview();
         }
+        if (shouldUpdateDefinitions && typeof this.update === "function") {
+            this.update();
+        }
         await this.pluginInstance.saveSettings();
     }
 
@@ -802,6 +911,26 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 const exhaustive: never = key;
                 return exhaustive;
             }
+        }
+    }
+
+    private supportsLoginFlowV2(): boolean {
+        return getWebDavTarget(this.pluginInstance.getActiveTargetId())
+            .capabilities.supportsLoginFlowV2;
+    }
+
+    private syncSignInSuccessFields(): void {
+        this.draftUrl = null;
+        this.draftUsername = null;
+        if (this.urlInputEl !== null) {
+            this.urlInputEl.value = this.pluginInstance.settings.url;
+        }
+        if (this.usernameInputEl !== null) {
+            this.usernameInputEl.value = this.pluginInstance.settings.username;
+        }
+        this.refreshResolvedUrlPreview();
+        if (typeof this.update === "function") {
+            this.update();
         }
     }
 }

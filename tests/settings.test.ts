@@ -225,6 +225,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                 heading: "",
                 names: [
                     "Server URL",
+                    "Sign in with Nextcloud",
                     "Username",
                     "App password",
                     "Remote base directory",
@@ -278,12 +279,14 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         const connectionItems = groups[0]?.items ?? [];
         const urlItem: SettingDefinitionRender | undefined =
             connectionItems[0] as SettingDefinitionRender | undefined;
-        const usernameItem: SettingDefinitionRender | undefined =
+        const signInItem: SettingDefinitionRender | undefined =
             connectionItems[1] as SettingDefinitionRender | undefined;
+        const usernameItem: SettingDefinitionRender | undefined =
+            connectionItems[2] as SettingDefinitionRender | undefined;
         const remoteDirItem: SettingDefinitionRender | undefined =
-            connectionItems[3] as SettingDefinitionRender | undefined;
-        const previewItem: SettingDefinitionRender | undefined =
             connectionItems[4] as SettingDefinitionRender | undefined;
+        const previewItem: SettingDefinitionRender | undefined =
+            connectionItems[5] as SettingDefinitionRender | undefined;
 
         expect(urlItem?.name).toBe("Server URL");
         expect(urlItem?.desc).toBe(
@@ -291,11 +294,25 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         );
         expect(typeof urlItem?.render).toBe("function");
 
+        expect(signInItem?.name).toBe("Sign in with Nextcloud");
+        expect(signInItem?.desc).toBe(
+            "Authenticate in your browser to create and store a Nextcloud app password automatically."
+        );
+        expect(typeof signInItem?.render).toBe("function");
+        const signInSetting: MockSetting = getSettingByName(
+            "Sign in with Nextcloud"
+        );
+        expect(signInSetting.buttonComponent?.buttonEl.textContent).toBe(
+            "Sign in with Nextcloud"
+        );
+        expect(signInSetting.buttonComponent?.cta).toBe(false);
+        expect(signInSetting.buttonComponent?.disabled).toBe(false);
+
         expect(usernameItem?.name).toBe("Username");
         expect(usernameItem?.desc).toBe("Nextcloud account username.");
         expect(typeof usernameItem?.render).toBe("function");
 
-        expect(connectionItems[2]).toEqual({
+        expect(connectionItems[3]).toEqual({
             control: {
                 defaultValue: "",
                 key: "appPasswordSecret",
@@ -650,7 +667,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             }
         ]);
 
-        expect(cleanups.length).toBe(5);
+        expect(cleanups.length).toBe(6);
         for (const cleanup of cleanups) {
             cleanup();
         }
@@ -2061,5 +2078,187 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             isReady: false,
             text: "Enter a valid server URL (http:// or https://)."
         });
+    });
+
+    it("gates Sign in with Nextcloud by capability, toggles cancellation cleanly, and syncs fields on success", async () => {
+        const { app, plugin } = createTestPlugin();
+        vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+        const updateSpy = vi.spyOn(tab, "update");
+
+        // 1. Omitted when serverTarget is "webdav"
+        plugin.settings.serverTarget = "webdav";
+        const webdavDefs = tab.getSettingDefinitions() as SettingDefinitionGroup[];
+        expect(webdavDefs).toHaveLength(5);
+        expect((webdavDefs[0]?.items ?? []).map((item) => item.name)).toEqual([
+            "Server URL",
+            "Username",
+            "App password",
+            "Remote base directory",
+            "Resolved WebDAV URL"
+        ]);
+
+        // 2. Render for "nextcloud" and verify toggle <-> Cancel sign-in (stays enabled) and second-click abort
+        plugin.settings.serverTarget = "nextcloud";
+        plugin.settings.url = "https://cloud.example.com";
+        const signals: Array<AbortSignal | undefined> = [];
+        const resolvers: Array<(ok: boolean) => void> = [];
+        const signInSpy = vi
+            .spyOn(plugin, "signInWithNextcloud")
+            .mockImplementation(
+                (signal?: AbortSignal): Promise<boolean> => {
+                    signals.push(signal);
+                    return new Promise<boolean>((resolve) => {
+                        resolvers.push(resolve);
+                    });
+                }
+            );
+        const cancelSpy = vi.spyOn(plugin, "cancelSignIn");
+
+        let rendered = renderDeclarativeTab(tab);
+        const signInSetting: MockSetting = getSettingByName(
+            "Sign in with Nextcloud"
+        );
+        const buttonComp = signInSetting.buttonComponent;
+        expect(buttonComp?.cta).toBe(false);
+        expect(buttonComp?.disabled).toBe(false);
+        expect(buttonComp?.buttonEl.textContent).toBe("Sign in with Nextcloud");
+
+        const firstClick: Promise<unknown> = Promise.resolve(
+            signInSetting.buttonOnClick?.()
+        );
+        expect(signals).toHaveLength(1);
+        expect(signals[0]?.aborted).toBe(false);
+        expect(buttonComp?.disabled).toBe(false);
+        expect(buttonComp?.buttonEl.textContent).toBe("Cancel sign-in");
+
+        // Second click cancels without starting a second call
+        await signInSetting.buttonOnClick?.();
+        expect(signInSpy).toHaveBeenCalledTimes(1);
+        expect(signals[0]?.aborted).toBe(true);
+        expect(buttonComp?.buttonEl.textContent).toBe("Sign in with Nextcloud");
+        resolvers[0]?.(false);
+        await firstClick;
+        expect(buttonComp?.buttonEl.textContent).toBe("Sign in with Nextcloud");
+
+        // 3. Switching serverTarget to "webdav" cancels active sign-in and calls update()
+        const targetClick: Promise<unknown> = Promise.resolve(
+            signInSetting.buttonOnClick?.()
+        );
+        expect(signals[1]?.aborted).toBe(false);
+        updateSpy.mockClear();
+        cancelSpy.mockClear();
+        await tab.setControlValue("serverTarget", "webdav");
+        expect(signals[1]?.aborted).toBe(true);
+        expect(cancelSpy).toHaveBeenCalledTimes(1);
+        expect(updateSpy).toHaveBeenCalledTimes(1);
+        resolvers[1]?.(false);
+        await targetClick;
+
+        updateSpy.mockClear();
+        await tab.setControlValue("serverTarget", "nextcloud");
+        expect(updateSpy).toHaveBeenCalledTimes(1);
+
+        // 4. Re-render without prior cleanup aborts active sign-in; cleanup prevents mutating detached button
+        MockSetting.instances.length = 0;
+        rendered = renderDeclarativeTab(tab);
+        const signIn2: MockSetting = getSettingByName("Sign in with Nextcloud");
+        const rerenderClick: Promise<unknown> = Promise.resolve(
+            signIn2.buttonOnClick?.()
+        );
+        expect(signals[2]?.aborted).toBe(false);
+        MockSetting.instances.length = 0;
+        rendered = renderDeclarativeTab(tab);
+        expect(signals[2]?.aborted).toBe(true);
+        resolvers[2]?.(false);
+        await rerenderClick;
+        expect(signIn2.buttonComponent?.buttonEl.textContent).toBe(
+            "Cancel sign-in"
+        );
+
+        const signIn3: MockSetting = getSettingByName("Sign in with Nextcloud");
+        const cleanupClick: Promise<unknown> = Promise.resolve(
+            signIn3.buttonOnClick?.()
+        );
+        expect(signals[3]?.aborted).toBe(false);
+        for (const cleanup of rendered.cleanups) {
+            cleanup();
+        }
+        expect(signals[3]?.aborted).toBe(true);
+        // Clicking after disposal is a no-op
+        await signIn3.buttonOnClick?.();
+        expect(signals).toHaveLength(4);
+        resolvers[3]?.(false);
+        await cleanupClick;
+        expect(signIn3.buttonComponent?.buttonEl.textContent).toBe(
+            "Cancel sign-in"
+        );
+
+        // 5. hide() aborts active sign-in and suppresses detached DOM mutation
+        MockSetting.instances.length = 0;
+        renderDeclarativeTab(tab);
+        const signIn4: MockSetting = getSettingByName("Sign in with Nextcloud");
+        const hideClick: Promise<unknown> = Promise.resolve(
+            signIn4.buttonOnClick?.()
+        );
+        expect(signals[4]?.aborted).toBe(false);
+        updateSpy.mockClear();
+        tab.hide();
+        expect(signals[4]?.aborted).toBe(true);
+        resolvers[4]?.(true);
+        await hideClick;
+        expect(signIn4.buttonComponent?.buttonEl.textContent).toBe(
+            "Cancel sign-in"
+        );
+        expect(updateSpy).not.toHaveBeenCalled();
+
+        // 6. Failure (returns false) resets button text in finally without calling update()
+        MockSetting.instances.length = 0;
+        renderDeclarativeTab(tab);
+        const signIn5: MockSetting = getSettingByName("Sign in with Nextcloud");
+        const urlInput: HTMLInputElement | undefined =
+            getSettingByName("Server URL").textComponent?.inputEl;
+        const userInput: HTMLInputElement | undefined =
+            getSettingByName("Username").textComponent?.inputEl;
+        const previewEl: Element | null = getSettingByName(
+            "Resolved WebDAV URL"
+        ).descEl.querySelector(".vaultdav-settings-endpoint-preview");
+
+        updateSpy.mockClear();
+        const failClick: Promise<unknown> = Promise.resolve(
+            signIn5.buttonOnClick?.()
+        );
+        resolvers[5]?.(false);
+        await failClick;
+        expect(signIn5.buttonComponent?.buttonEl.textContent).toBe(
+            "Sign in with Nextcloud"
+        );
+        expect(updateSpy).not.toHaveBeenCalled();
+
+        // 7. Success clears drafts, syncs urlInputEl and usernameInputEl, refreshes preview, and calls update()
+        await getSettingByName("Server URL").textOnChange?.("ftp://draft-bad");
+        await getSettingByName("Username").textOnChange?.("bad:draft");
+        expect(previewEl?.textContent).toBe(
+            "Server URL must use http:// or https://."
+        );
+        updateSpy.mockClear();
+        const okClick: Promise<unknown> = Promise.resolve(
+            signIn5.buttonOnClick?.()
+        );
+        plugin.settings.url = "https://cloud.example.com/nc";
+        plugin.settings.username = "alice";
+        plugin.settings.appPasswordSecret = "vaultdav-app-password";
+        resolvers[6]?.(true);
+        await okClick;
+        expect(signIn5.buttonComponent?.buttonEl.textContent).toBe(
+            "Sign in with Nextcloud"
+        );
+        expect(urlInput?.value).toBe("https://cloud.example.com/nc");
+        expect(userInput?.value).toBe("alice");
+        expect(previewEl?.textContent).toBe(
+            "https://cloud.example.com/nc/remote.php/dav/files/alice/MyVault/"
+        );
+        expect(updateSpy).toHaveBeenCalledTimes(1);
+        tab.hide();
     });
 });

@@ -449,4 +449,36 @@ describe("log", () => {
         expect(loggedParams.toString()).not.toContain("param_key_tok");
         expect(loggedParams.toString()).not.toContain("param-secret");
     });
+
+    it("redacts pollToken keys in logged objects and maps", () => {
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+        const payload: Record<string, unknown> = {
+            nested: {
+                POLLTOKEN: "upper-poll-secret",
+                pollToken: "nested-poll-secret"
+            },
+            pollToken: "top-poll-secret",
+            safe: "visible"
+        };
+        const mapPayload: Map<string, string> = new Map<string, string>([
+            ["pollToken", "map-poll-secret"],
+            ["polltoken", "map-lower-poll-secret"],
+            ["safe", "ok"]
+        ]);
+
+        log.error("Login flow payload", payload, mapPayload);
+
+        const args: unknown[] = errorSpy.mock.calls[0] ?? [];
+        const loggedObj: Record<string, unknown> = args[1] as Record<string, unknown>;
+        expect(loggedObj.pollToken).toBe("[REDACTED]");
+        expect((loggedObj.nested as Record<string, unknown>).pollToken).toBe("[REDACTED]");
+        expect((loggedObj.nested as Record<string, unknown>).POLLTOKEN).toBe("[REDACTED]");
+        expect(loggedObj.safe).toBe("visible");
+
+        const loggedMap: Map<unknown, unknown> = args[2] as Map<unknown, unknown>;
+        expect(loggedMap.get("pollToken")).toBe("[REDACTED]");
+        expect(loggedMap.get("polltoken")).toBe("[REDACTED]");
+        expect(loggedMap.get("safe")).toBe("ok");
+    });
 });

@@ -10,7 +10,11 @@ import {
 } from "obsidian";
 import { log, redactSensitiveText } from "./log";
 import { VaultDavSettingTab } from "./settings";
-import { DEFAULT_SETTINGS, sanitizeServerTarget } from "./settings_schema";
+import {
+    DEFAULT_SETTINGS,
+    sanitizeServerTarget,
+    sanitizeServerUrl
+} from "./settings_schema";
 import { SettingsStore } from "./settings_store";
 import { ActiveConflictResolver } from "./sync/active_conflicts";
 import { SyncCoordinator } from "./sync/coordinator";
@@ -18,18 +22,27 @@ import {
     RECONNECT_SYNC_DEBOUNCE_MS,
     SyncScheduler
 } from "./sync/scheduler";
-import type {
-    ActiveConflictItem,
-    ProgressReporter,
-    QueuedVaultEvent,
-    SyncResult,
-    SyncRunRecord,
-    SyncRunTrigger,
-    VaultDavSettings,
-    WebDavClientConfig,
-    WebDavTargetId
+import {
+    type ActiveConflictItem,
+    isSyncCancelledError,
+    isWebDavTimeoutError,
+    type NextcloudLoginFlowCredentials,
+    type NextcloudLoginFlowInit,
+    type ProgressReporter,
+    type QueuedVaultEvent,
+    type SyncResult,
+    type SyncRunRecord,
+    type SyncRunTrigger,
+    type VaultDavSettings,
+    type WebDavClientConfig,
+    type WebDavTargetId
 } from "./types";
 import { SYNC_LOG_VIEW_TYPE, SyncLogView } from "./ui/sync_log_view";
+import {
+    initiateLoginFlow,
+    pollLoginFlow
+} from "./webdav/targets/nextcloud_login_flow";
+import { getWebDavTarget } from "./webdav/targets/registry";
 
 export { RECONNECT_SYNC_DEBOUNCE_MS };
 
@@ -42,6 +55,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     public isSyncing: boolean = false;
     private isUnloaded: boolean = false;
     private lifecycleVersion: number = 0;
+    private loginFlowController: AbortController | null = null;
     private readonly scheduler: SyncScheduler;
     public settings: VaultDavSettings = { ...DEFAULT_SETTINGS };
     private readonly settingsStore: SettingsStore;
@@ -144,8 +158,45 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         });
     }
 
+    private async applySignedInCredentials(
+        credentials: NextcloudLoginFlowCredentials,
+        secretId: string,
+        flowVersion: number
+    ): Promise<boolean> {
+        const prevUrl: string = this.settings.url;
+        const prevUsername: string = this.settings.username;
+        const prevSecretId: string = this.settings.appPasswordSecret;
+        this.settings.url = credentials.server;
+        this.settings.username = credentials.loginName;
+        this.settings.appPasswordSecret = secretId;
+        try {
+            await this.saveSettings();
+            return true;
+        } catch (saveErr: unknown) {
+            if (!this.isUnloaded && this.lifecycleVersion === flowVersion) {
+                this.settings.url = prevUrl;
+                this.settings.username = prevUsername;
+                this.settings.appPasswordSecret = prevSecretId;
+                log.error("Failed to save Nextcloud sign-in settings:", saveErr);
+                log.notify("Sign-in failed: could not save settings.");
+            }
+            return false;
+        }
+    }
+
     public cancelActiveSync(): void {
         this.coordinator.cancelActiveSync();
+    }
+
+    public cancelSignIn(): void {
+        if (this.loginFlowController === null) {
+            return;
+        }
+        const controller: AbortController = this.loginFlowController;
+        this.loginFlowController = null;
+        if (!controller.signal.aborted) {
+            controller.abort();
+        }
     }
 
     private clearIdleStatusBar(): void {
@@ -226,6 +277,17 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         return this.settingsStore.isConfigured(this.settings);
     }
 
+    private isLoginFlowStale(
+        flowVersion: number,
+        signal?: AbortSignal
+    ): boolean {
+        return (
+            this.isUnloaded ||
+            this.lifecycleVersion !== flowVersion ||
+            signal?.aborted === true
+        );
+    }
+
     public isResolvingConflictState(): boolean {
         return this.activeConflicts.isResolvingConflictState();
     }
@@ -250,6 +312,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.isSyncing = false;
         this.statusBarMode = "idle";
         this.coordinator.abortActiveOperations();
+        this.cancelSignIn();
         this.coordinator.resetConfigFailureState();
         this.activeConflicts.resetOnLoad();
         this.scheduler.resetOnLoad();
@@ -293,11 +356,28 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.isAutoSyncPaused = false;
         this.isSyncing = false;
         this.coordinator.abortActiveOperations();
+        this.cancelSignIn();
         this.activeConflicts.abortActiveResolution();
         this.scheduler.resetOnUnload();
         this.reportProgress("");
         this.statusBarItem = null;
         this.statusBarMode = "idle";
+    }
+
+    private openLoginFlowPage(loginUrl: string): boolean {
+        if (typeof window.open !== "function") {
+            log.error("Failed to open Nextcloud sign-in page.");
+            log.notify("Could not open the sign-in page in your browser.");
+            return false;
+        }
+        try {
+            window.open(loginUrl, "_blank", "noopener,noreferrer");
+            return true;
+        } catch {
+            log.error("Failed to open Nextcloud sign-in page.");
+            log.notify("Could not open the sign-in page in your browser.");
+            return false;
+        }
     }
 
     public async openSyncLogView(): Promise<void> {
@@ -519,6 +599,119 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.statusBarMode = "paused";
         }
         this.writeStatusBarText("VaultDAV: paused");
+    }
+
+    public async signInWithNextcloud(
+        externalSignal?: AbortSignal
+    ): Promise<boolean> {
+        if (this.isUnloaded || externalSignal?.aborted === true) {
+            return false;
+        }
+        if (
+            !getWebDavTarget(this.getActiveTargetId()).capabilities
+                .supportsLoginFlowV2
+        ) {
+            return false;
+        }
+        if (!this.settingsStore.hasSecretStorage()) {
+            log.notify(
+                "Obsidian 1.13.2 or newer is required for secure password storage."
+            );
+            return false;
+        }
+        const serverUrl: string = sanitizeServerUrl(this.settings.url);
+        if (serverUrl === "") {
+            log.notify("Enter a valid server URL first.");
+            return false;
+        }
+        const flowVersion: number = this.lifecycleVersion;
+        this.cancelSignIn();
+        if (this.isLoginFlowStale(flowVersion, externalSignal)) {
+            return false;
+        }
+        const controller: AbortController = new AbortController();
+        this.loginFlowController = controller;
+        let onExternalAbort: (() => void) | null = null;
+        if (externalSignal !== undefined) {
+            onExternalAbort = (): void => {
+                if (!controller.signal.aborted) {
+                    controller.abort();
+                }
+            };
+            externalSignal.addEventListener("abort", onExternalAbort, {
+                once: true
+            });
+        }
+        try {
+            const init: NextcloudLoginFlowInit = await initiateLoginFlow(
+                serverUrl,
+                controller.signal
+            );
+            if (this.isLoginFlowStale(flowVersion, controller.signal)) {
+                return false;
+            }
+            if (!this.openLoginFlowPage(init.loginUrl)) {
+                return false;
+            }
+            if (this.isLoginFlowStale(flowVersion, controller.signal)) {
+                return false;
+            }
+            log.notify("Complete Nextcloud sign-in in your browser.");
+            const credentials: NextcloudLoginFlowCredentials =
+                await pollLoginFlow(init, controller.signal);
+            if (
+                this.isLoginFlowStale(flowVersion, controller.signal) ||
+                !getWebDavTarget(this.getActiveTargetId()).capabilities
+                    .supportsLoginFlowV2
+            ) {
+                return false;
+            }
+            const secretId: string | null = this.settingsStore.storeAppPassword(
+                credentials.appPassword,
+                this.settings.appPasswordSecret
+            );
+            if (secretId === null) {
+                log.notify("Could not store the app password in secret storage.");
+                return false;
+            }
+            const saved: boolean = await this.applySignedInCredentials(
+                credentials,
+                secretId,
+                flowVersion
+            );
+            if (!saved || this.isUnloaded || this.lifecycleVersion !== flowVersion) {
+                return false;
+            }
+            log.notify("Signed in to Nextcloud.");
+            return true;
+        } catch (err: unknown) {
+            if (
+                this.isLoginFlowStale(flowVersion, controller.signal) ||
+                isSyncCancelledError(err)
+            ) {
+                return false;
+            }
+            if (isWebDavTimeoutError(err)) {
+                log.notify("Nextcloud sign-in timed out.");
+                return false;
+            }
+            log.error("Nextcloud sign-in failed:", err);
+            const message: string =
+                err instanceof Error ? err.message.trim() : "";
+            if (message !== "") {
+                log.notify(`Sign-in failed: ${message}`);
+            } else {
+                log.notify("Sign-in failed.");
+            }
+            return false;
+        } finally {
+            if (this.loginFlowController === controller) {
+                this.loginFlowController = null;
+            }
+            if (externalSignal !== undefined && onExternalAbort !== null) {
+                externalSignal.removeEventListener("abort", onExternalAbort);
+            }
+        }
     }
 
     public async testConnection(signal?: AbortSignal): Promise<boolean> {

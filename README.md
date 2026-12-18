@@ -18,6 +18,16 @@ Bidirectional Nextcloud WebDAV sync for Obsidian on Desktop, Android, and iOS. R
 
 ## Setup
 
+### Sign in with Nextcloud (recommended)
+
+1. In Obsidian, open **Settings > VaultDAV** and enter your **Server URL** (for example, `https://cloud.example.com`).
+2. Click **Sign in with Nextcloud** to open your Nextcloud instance in your browser and approve access (click **Cancel sign-in** to stop waiting). VaultDAV fills in **Server URL** and **Username** and stores the generated app password in Obsidian SecretStorage automatically.
+3. Optionally set **Remote base directory** (defaults to the vault name), check **Resolved WebDAV URL** (`https://<domain>/remote.php/dav/files/<user>/<remote-base-dir>/`), and click **Test connection**.
+
+### Manual app password
+
+Use manual setup for reverse proxies or custom authentication setups:
+
 1. In Nextcloud, go to **Settings > Security > Devices & sessions**, enter a device name, and click **Create new app password**.
 2. In Obsidian, open **Settings > VaultDAV** and set **Server URL**, **Username**, **App password** (via Obsidian SecretStorage), and optionally **Remote base directory** (defaults to the vault name).
 3. Check **Resolved WebDAV URL** (`https://<domain>/remote.php/dav/files/<user>/<remote-base-dir>/`) and click **Test connection**.
@@ -27,6 +37,7 @@ Bidirectional Nextcloud WebDAV sync for Obsidian on Desktop, Android, and iOS. R
 | Setting | Description |
 | :--- | :--- |
 | Server URL | Nextcloud host or WebDAV URL. Uses `https://` if omitted; only `http://` and `https://` are allowed. |
+| Sign in with Nextcloud | Authenticate in your browser to create and store a Nextcloud app password automatically. |
 | Username | Nextcloud account username. |
 | App password | Obsidian SecretStorage entry for your Nextcloud app password. |
 | Remote base directory | Target folder inside your Nextcloud files root. Defaults to the vault name. |
@@ -96,6 +107,7 @@ VaultDAV uses the following Obsidian capabilities:
 | **Vault Read** | Uses `vault.adapter.readBinary` to read non-excluded local files as binary data for Nextcloud uploads and conflict resolution (byte comparison and conflict copy creation). Uses `vault.adapter.read` and Obsidian `loadData` to read VaultDAV's own files in `<config-dir>/plugins/vaultdav/` (`data.json`, `sync-state.json`, and `sync-history.json`) and the optional device-local vault-root `.vaultdavignore` file. |
 | **Vault Write** | Uses `vault.adapter.writeBinary` to save downloaded files, merged conflict files, and `.conflict-*` copies, `vault.adapter.mkdir` to create synced folders and parent directories, and `app.fileManager.trashFile` (honoring Obsidian's configured deletion preference for indexed items, falling back to `vault.adapter.trashLocal`, `remove`, or empty-only `rmdir`) to remove non-excluded items deleted on Nextcloud and resolved `.conflict-*` copies. Uses `vault.adapter.write` and Obsidian `saveData` to store VaultDAV settings, `sync-state.json`, and `sync-history.json` in `<config-dir>/plugins/vaultdav/`. |
 | **Clipboard Access** | Write-only (`navigator.clipboard.writeText`). Runs only when the user clicks **Copy summary** in the sync log pane to copy a Markdown summary of the selected sync run (with credentials redacted and excluded paths filtered). VaultDAV never reads existing clipboard contents. |
+| **External Browser** | Uses `window.open` (`noopener,noreferrer`) only when the user clicks **Sign in with Nextcloud** to open the validated same-origin Nextcloud Login Flow v2 sign-in page in the system browser. |
 
 All sync operations enforce `isExcludedPath` to exclude the entire Obsidian configuration directory (`Vault#configDir`, `.obsidian` by default), all hidden dot-files and dot-folders, `node_modules/`, `Thumbs.db`, and `desktop.ini`. During synchronization, VaultDAV never uploads, downloads, or deletes sensitive paths such as `.obsidian/plugins/vaultdav/data.json`, `.obsidian/plugins/vaultdav/sync-state.json`, `.obsidian/plugins/vaultdav/sync-history.json`, other plugins' `data.json`, workspace files, `.git/`, and `.trash/`.
 

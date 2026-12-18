@@ -141,6 +141,18 @@ export interface NetworkInformationLike {
     readonly type?: string;
 }
 
+export interface NextcloudLoginFlowCredentials {
+    appPassword: string;
+    loginName: string;
+    server: string;
+}
+
+export interface NextcloudLoginFlowInit {
+    loginUrl: string;
+    pollEndpoint: string;
+    pollToken: string;
+}
+
 export interface ProgressReporter {
     reportProgress: (message: string) => void;
 }
@@ -370,6 +382,7 @@ export interface WebDavTargetCapabilities {
     readonly fallbackOnMoveNotAllowed: boolean;
     readonly fallbackProbeBaseDirOnRootForbidden: boolean;
     readonly requiresUsernameInUrl: boolean;
+    readonly supportsLoginFlowV2: boolean;
     readonly supportsMtimeHeader: boolean;
     readonly supportsRangeDownload: boolean;
     readonly supportsRecursiveCollectionEtag: boolean;

@@ -22,6 +22,7 @@ const SENSITIVE_LOG_KEYS_LOWER: ReadonlySet<string> = new Set<string>([
     "cookie",
     "passwd",
     "password",
+    "polltoken",
     "proxy-authorization",
     "secret",
     "set-cookie",

@@ -46,6 +46,51 @@ export class SettingsStore {
         this.host = host;
     }
 
+    private findAvailableSecretId(
+        storage: SecretStorage,
+        appPassword: string
+    ): { secretId: string; shouldWrite: boolean } | null {
+        const rawList: unknown =
+            typeof storage.listSecrets === "function"
+                ? storage.listSecrets()
+                : [];
+        const listedIds: ReadonlySet<string> = new Set<string>(
+            Array.isArray(rawList)
+                ? rawList.filter(
+                      (entry: unknown): entry is string =>
+                          typeof entry === "string"
+                  )
+                : []
+        );
+        for (
+            let attempt: number = 1;
+            attempt <= MAX_MIGRATION_SECRET_ATTEMPTS;
+            attempt += 1
+        ) {
+            const candidate: string =
+                attempt === 1
+                    ? DEFAULT_APP_PASSWORD_SECRET_ID
+                    : `${DEFAULT_APP_PASSWORD_SECRET_ID}-${attempt}`;
+            const existingValue: string | null | undefined =
+                storage.getSecret(candidate);
+            if (
+                typeof existingValue === "string" &&
+                sanitizeAppPassword(existingValue) === appPassword
+            ) {
+                return { secretId: candidate, shouldWrite: false };
+            }
+            const isAvailableSlot: boolean =
+                existingValue === null ||
+                existingValue === undefined ||
+                (typeof existingValue === "string" &&
+                    sanitizeAppPassword(existingValue) === "");
+            if (!listedIds.has(candidate) && isAvailableSlot) {
+                return { secretId: candidate, shouldWrite: true };
+            }
+        }
+        return null;
+    }
+
     public getAppPassword(settings: VaultDavSettings): string {
         const secretId: string = sanitizeSecretId(settings.appPasswordSecret);
         if (secretId === "") {
@@ -102,6 +147,10 @@ export class SettingsStore {
             return null;
         }
         return storage;
+    }
+
+    public hasSecretStorage(): boolean {
+        return this.getSecretStorage() !== null;
     }
 
     public isConfigured(settings: VaultDavSettings): boolean {
@@ -331,45 +380,59 @@ export class SettingsStore {
             }
             return { secretId: existingSecretId, shouldWrite: true };
         }
+        return this.findAvailableSecretId(storage, legacyAppPassword);
+    }
 
-        const rawList: unknown =
-            typeof storage.listSecrets === "function"
-                ? storage.listSecrets()
-                : [];
-        const listedIds: ReadonlySet<string> = new Set<string>(
-            Array.isArray(rawList)
-                ? rawList.filter(
-                      (entry: unknown): entry is string =>
-                          typeof entry === "string"
-                  )
-                : []
-        );
-        for (
-            let attempt: number = 1;
-            attempt <= MAX_MIGRATION_SECRET_ATTEMPTS;
-            attempt += 1
-        ) {
-            const candidate: string =
-                attempt === 1
-                    ? DEFAULT_APP_PASSWORD_SECRET_ID
-                    : `${DEFAULT_APP_PASSWORD_SECRET_ID}-${attempt}`;
-            const existingValue: string | null | undefined =
-                storage.getSecret(candidate);
-            if (
-                typeof existingValue === "string" &&
-                sanitizeAppPassword(existingValue) === legacyAppPassword
-            ) {
-                return { secretId: candidate, shouldWrite: false };
-            }
-            const isAvailableSlot: boolean =
-                existingValue === null ||
-                existingValue === undefined ||
-                (typeof existingValue === "string" &&
-                    sanitizeAppPassword(existingValue) === "");
-            if (!listedIds.has(candidate) && isAvailableSlot) {
-                return { secretId: candidate, shouldWrite: true };
-            }
+    public storeAppPassword(
+        appPassword: string,
+        existingSecretId: string
+    ): string | null {
+        const storage: SecretStorage | null = this.getSecretStorage();
+        if (storage === null) {
+            return null;
         }
-        return null;
+        const sanitizedPassword: string = sanitizeAppPassword(appPassword);
+        if (sanitizedPassword === "") {
+            return null;
+        }
+        const sanitizedExistingId: string = sanitizeSecretId(existingSecretId);
+        try {
+            let secretId: string = sanitizedExistingId;
+            let shouldWrite: boolean = true;
+            if (secretId === "") {
+                const resolved: {
+                    secretId: string;
+                    shouldWrite: boolean;
+                } | null = this.findAvailableSecretId(
+                    storage,
+                    sanitizedPassword
+                );
+                if (resolved === null) {
+                    log.warn(
+                        "Unable to allocate an unused secret ID for the app password."
+                    );
+                    return null;
+                }
+                secretId = resolved.secretId;
+                shouldWrite = resolved.shouldWrite;
+            }
+            if (shouldWrite) {
+                storage.setSecret(secretId, sanitizedPassword);
+                const verified: string | null = storage.getSecret(secretId);
+                if (
+                    typeof verified !== "string" ||
+                    sanitizeAppPassword(verified) !== sanitizedPassword
+                ) {
+                    log.error(
+                        "Failed to verify stored app password in secret storage."
+                    );
+                    return null;
+                }
+            }
+            return secretId;
+        } catch {
+            log.error("Failed to store app password in secret storage.");
+            return null;
+        }
     }
 }
