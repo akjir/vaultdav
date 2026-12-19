@@ -1,61 +1,132 @@
 # Proposal 028: Opt-In Safe Obsidian Configuration Sync
 
-- **Status:** Draft
+- **Status:** Approved
 - **Date:** 2026-12-13
-- **Scope:** `AGENTS.md`, `README.md`, `src/types.ts`, `src/settings.ts`, `src/utilities.ts`, `src/sync/state.ts`, `src/sync/engine.ts`, `src/sync/watcher.ts`, `src/main.ts`, `tests/utilities.test.ts`, `tests/settings.test.ts`, `tests/engine.test.ts`, `tests/watcher.test.ts`, `tests/obsidian_linter.test.ts`
+- **Scope:** `AGENTS.md`, `README.md`, `CHANGELOG.md`, `src/types.ts`, `src/settings_schema.ts`, `src/settings.ts`, `src/util/paths.ts`, `src/util/ignore.ts`, `src/utilities.ts`, `src/webdav/xml_parser.ts`, `src/webdav/walk.ts`, `src/webdav/client.ts`, `src/sync/state.ts`, `src/sync/coordinator.ts`, `src/sync/scheduler.ts`, `src/sync/watcher.ts`, `src/sync/engine_helpers.ts`, `src/sync/local_fs.ts`, `src/sync/etag_pruner.ts`, `src/sync/planner.ts`, `src/sync/plan_phases.ts`, `src/sync/plan_executor.ts`, `src/sync/transfers.ts`, `src/sync/conflicts.ts`, `src/sync/targeted_order.ts`, `src/sync/targeted_events.ts`, `src/sync/targeted_rename.ts`, `src/sync/targeted.ts`, `src/sync/engine.ts`, `src/ui/sync_log_markdown.ts`, `src/ui/sync_log_view.ts`, `tests/utilities.test.ts`, `tests/settings.test.ts`, `tests/xml_parser.test.ts`, `tests/client.test.ts`, `tests/state.test.ts`, `tests/watcher.test.ts`, `tests/engine.test.ts`, `tests/sync_log_view.test.ts`, `tests/main.test.ts`, `tests/obsidian_linter.test.ts`
 
 ## 1. Objective
-VaultDAV currently excludes the entire Obsidian configuration directory (`Vault#configDir`) to prevent leaking plugin credentials and syncing conflicting workspace layouts. Many multi-device users still want to synchronize safe visual and behavioral customizations—such as CSS snippets, themes, appearance settings, and hotkeys—without copying sensitive plugin data. This proposal defines a strictly opt-in, disabled-by-default allowlist for safe `<config-dir>` categories paired with an immutable hard-denylist.
+VaultDAV currently excludes the entire Obsidian configuration directory (`Vault#configDir`) to prevent leaking plugin credentials and syncing conflicting workspace layouts. Many multi-device users still want to synchronize safe visual and behavioral customizations—such as style snippets, themes, appearance settings, and hotkeys—without copying sensitive plugin data. This proposal defines a strictly opt-in, disabled-by-default allowlist for safe `<config-dir>` categories paired with an immutable hard-denylist and config-root deletion protection.
 
-*(Policy prerequisite: Approving this proposal requires explicitly updating the vault-content-only exclusion rule in `AGENTS.md` and the Permissions and Privacy section of `README.md`.)*
+*(Policy prerequisite: Implementing this approved proposal explicitly updates the exclusion rule in `AGENTS.md` and the `Settings`, `Sync Behavior`, and `Permissions and Privacy` sections of `README.md`, while preserving zero-dependency, mobile compatibility, and fail-closed security invariants.)*
 
 ## 2. Technical Design
 
-### 2.1. Opt-In Category Settings (`src/types.ts`, `src/settings.ts`)
-- Extend `VaultDavSettings` with strictly opt-in boolean toggles (all `false` by default):
-  - `syncConfigAppearance: boolean`: allowlists `<configDir>/appearance.json`, `<configDir>/themes/**`, and `<configDir>/snippets/**`.
-  - `syncConfigCoreSettings: boolean`: allowlists `<configDir>/app.json`, `<configDir>/core-plugins.json`, and `<configDir>/hotkeys.json`.
-  - `syncConfigPluginList: boolean`: allowlists `<configDir>/community-plugins.json` (enabled plugin IDs only; never syncs plugin binaries or plugin `data.json`).
-- Define `export type ConfigSyncOptions = Pick<VaultDavSettings, "syncConfigAppearance" | "syncConfigCoreSettings" | "syncConfigPluginList">;`.
-- Add strict boolean sanitizers and a declarative settings group (`heading: "Configuration sync"`) in `VaultDavSettingTab.getSettingDefinitions()` using strict Sentence case, clearly stating that credentials, workspaces, and plugin data remain permanently excluded.
+### 2.1. Opt-In Category Settings (`src/types.ts`, `src/settings_schema.ts`, `src/settings.ts`)
+- **Types (`src/types.ts`, strict alphabetical order):**
+  - Extend `VaultDavSettings` with three strictly opt-in boolean toggles (all `false` by default, placed alphabetically between `startupSyncDelaySeconds` and `syncDirection`):
+    - `syncConfigAppearance: boolean`: allowlists `<configDir>/appearance.json`, `<configDir>/themes/**`, and `<configDir>/snippets/**`.
+    - `syncConfigCoreSettings: boolean`: allowlists `<configDir>/app.json`, `<configDir>/core-plugins.json`, and `<configDir>/hotkeys.json`.
+    - `syncConfigPluginList: boolean`: allowlists `<configDir>/community-plugins.json` (enabled plugin list only; never syncs plugin code or plugin `data.json`).
+  - Define `export type ConfigSyncOptions = Pick<VaultDavSettings, "syncConfigAppearance" | "syncConfigCoreSettings" | "syncConfigPluginList">;`.
+  - Add optional `configSyncOptions?: ConfigSyncOptions` (in alphabetical property order) to `MultiStatusParseOptions` and `RemoteWalkOptions`.
+- **Schema and sanitizers (`src/settings_schema.ts`):**
+  - Add `syncConfigAppearance: false`, `syncConfigCoreSettings: false`, and `syncConfigPluginList: false` to `DEFAULT_SETTINGS`.
+  - Export strict boolean sanitizers (`value === true`): `sanitizeSyncConfigAppearance(value: unknown): boolean`, `sanitizeSyncConfigCoreSettings(value: unknown): boolean`, and `sanitizeSyncConfigPluginList(value: unknown): boolean`.
+  - Wire all three fields into `sanitizeSettings()` using `readOwnProperty()`.
+  - Keep `sanitizeRemoteBaseDir(value, configDir)` strictly WITHOUT `configSyncOptions` so `<configDir>` or any path under `<configDir>` is never accepted as `remoteBaseDir`.
+- **Declarative UI (`src/settings.ts`):**
+  - Re-export `sanitizeSyncConfigAppearance`, `sanitizeSyncConfigCoreSettings`, and `sanitizeSyncConfigPluginList` from `src/settings_schema.ts`.
+  - Add `"syncConfigAppearance"`, `"syncConfigCoreSettings"`, and `"syncConfigPluginList"` cases (in alphabetical order) to `VaultDavSettingTab.setControlValue()`.
+  - Add a declarative settings group in `VaultDavSettingTab.getSettingDefinitions()` with `heading: "Configuration sync"` and strict single-sentence Sentence case (using only approved proper nouns/acronyms `HTTP`, `MB`, `Nextcloud`, `URL`, `WebDAV` and zero `.obsidian` literals):
+    - `key: "syncConfigAppearance"`, `type: "toggle"`, `name: "Sync appearance and snippets"`, `desc: "Sync appearance.json, themes, and snippets across devices (disabled by default; credentials, workspaces, and plugin data remain permanently excluded)."`
+    - `key: "syncConfigCoreSettings"`, `type: "toggle"`, `name: "Sync core settings and hotkeys"`, `desc: "Sync app.json, core-plugins.json, and hotkeys.json across devices (disabled by default; credentials, workspaces, and plugin data remain permanently excluded)."`
+    - `key: "syncConfigPluginList"`, `type: "toggle"`, `name: "Sync community plugin list"`, `desc: "Sync community-plugins.json (enabled plugin list only; disabled by default; plugin files, plugin data, credentials, and workspaces remain permanently excluded)."`
+- Note: `src/main.ts` and `src/settings_store.ts` require no edits because `SettingsStore` delegates to `sanitizeSettings()`, `VaultDavPlugin.saveSettings()` already calls `configureRealtimeSync()`, and `SyncCoordinator` / `SyncScheduler` / `SyncLogView` read live settings from the plugin host.
 
-### 2.2. Immutable Hard-Denylist and Dynamic `Vault#configDir` Allowlist (`src/utilities.ts`)
-- Never hardcode `.obsidian`; compute every check relative to `Vault#configDir` (normalized via `normalizeVaultPath(configDir)`).
-- Define an **immutable hard-denylist** evaluated BEFORE any allowlist rule:
-  - `<configDir>/plugins/**` (permanently protects `<configDir>/plugins/vaultdav/data.json`, `sync-state.json`, `sync-history.json`, and all third-party `plugins/*/data.json` secrets).
-  - `<configDir>/workspace.json`, `<configDir>/workspace-mobile.json`, `<configDir>/workspaces.json`.
-  - Any dot-file or hidden segment inside `<configDir>` (for example `<configDir>/.DS_Store`), traversal segments, `node_modules/`, `Thumbs.db`, and `desktop.ini`.
-- Update `isExcludedPath(path, configDir, customMatchers?, configSyncOptions?)`:
-  - When `configSyncOptions` is omitted or all flags are `false`, preserve exact existing behavior (exclude entire `<configDir>`).
-  - When a path starts with `<configDir>/` (case-insensitive boundary match):
-    1. Immediately return `true` if it matches the immutable hard-denylist.
-    2. Return `false` ONLY if the path (or an ancestor folder required to reach it, such as `<configDir>`, `<configDir>/snippets`, `<configDir>/themes`) matches an enabled allowlist category and is not excluded by user `customMatchers`.
-    3. Return `true` for everything else inside `<configDir>` (fail-closed default).
+### 2.2. Immutable Hard-Denylist, Dynamic `Vault#configDir` Allowlist, and Conflict-Copy Closure (`src/util/paths.ts`, `src/util/ignore.ts`, `src/utilities.ts`)
+- **Acyclic conflict-path parser (`src/util/paths.ts`, `src/utilities.ts`):**
+  - Move `CONFLICT_COPY_FILENAME_REGEX`, `isValidConflictStamp()`, and `parseConflictCopyPath()` from `src/utilities.ts` to `src/util/paths.ts` and re-export `parseConflictCopyPath` from `src/utilities.ts` (preserving the public API and the acyclic import DAG so `src/util/ignore.ts` imports from `./paths` without cycles).
+- **Canonical option helpers (`src/util/ignore.ts`, re-exported by `src/utilities.ts` and `util`):**
+  - Export `DEFAULT_CONFIG_SYNC_OPTIONS: Readonly<ConfigSyncOptions> = Object.freeze({ syncConfigAppearance: false, syncConfigCoreSettings: false, syncConfigPluginList: false })`.
+  - Export `sanitizeConfigSyncOptions(value: unknown): Readonly<ConfigSyncOptions>`: accepts any object and reads only own properties (`Object.hasOwn`) with strict `=== true` checks, returning `DEFAULT_CONFIG_SYNC_OPTIONS` when all three flags are `false` (protects against prototype pollution and truthy non-booleans).
+  - Export `hasEnabledConfigSync(options?: ConfigSyncOptions): boolean`: returns `true` iff at least one sanitized flag is `true`.
+  - Export `isConfigDirProtectedRootPath(normalizedPath: string, normalizedConfigDirLower: string, configSyncOptions?: ConfigSyncOptions): boolean`: returns `true` when `hasEnabledConfigSync(configSyncOptions)` is `true`, `normalizedPath !== ""`, `normalizedConfigDirLower !== ""`, and `normalizedPath.toLowerCase()` equals `normalizedConfigDirLower` or is a `/` prefix ancestor of a nested `normalizedConfigDirLower` (for example `"configs"` when `configDir` is `"configs/obsidian"`).
+- **Safe `configDir` validation:**
+  - Never hardcode `.obsidian`; compute every check relative to normalized `Vault#configDir`.
+  - Define top-level `FORBIDDEN_CONFIG_DIR_SEGMENTS_LOWER: ReadonlySet<string>` matching `storage.ts` (`".ds_store"`, `".git"`, `".svn"`, `".trash"`, `"desktop.ini"`, `"node_modules"`, `"thumbs.db"`).
+  - Define `isSafeConfigDirForSync(normalizedConfigDirLower: string): boolean`: returns `false` if `normalizedConfigDirLower === ""`, if any `/` segment is empty or in `FORBIDDEN_CONFIG_DIR_SEGMENTS_LOWER`, or if any *ancestor* segment before the final segment begins with `"."` (prevents exposing hidden parent folders such as `.hidden/obsidian` while permitting standard single-segment dot config dirs such as `.obsidian` and nested non-dot dirs such as `configs/obsidian`).
+- **Immutable hard-denylist and 3-stage evaluation across ALL exclusion entry points (`isExcludedNormalizedPath`, `isExcludedPath`, `isRawPathExcluded`):**
+  - Add optional trailing parameter `configSyncOptions?: ConfigSyncOptions` to `isExcludedNormalizedPath(normalizedPath, normalizedConfigDirLower = "", customMatchers?, configSyncOptions?)`, `isExcludedPath(path, configDir = "", customMatchers?, configSyncOptions?)`, and `isRawPathExcluded(rawPath, configDir = "", customMatchers?, configSyncOptions?)`.
+  - When `configSyncOptions` is omitted or `hasEnabledConfigSync(configSyncOptions)` is `false`, preserve exact existing behavior (exclude entire `<configDir>`).
+  - When `normalizedConfigDirLower !== ""` and `matchesConfigDirPrefix(lower, normalizedConfigDirLower)` is `true` (strict equality or `/` boundary):
+    1. If `!hasEnabledConfigSync(safeOptions)` or `!isSafeConfigDirForSync(normalizedConfigDirLower)`: return `true` (fail-closed).
+    2. If `lower === normalizedConfigDirLower` (the `<configDir>` folder itself, required by walkers and `mkdir`/`MKCOL` to reach allowlisted children): skip dot-prefix rejection on `<configDir>` itself and evaluate only user `customMatchers` against `lower.split("/")` (return `true` if matched, else `false`).
+    3. Otherwise compute `relativeLower = lower.slice(normalizedConfigDirLower.length + 1)` and evaluate the **immutable hard-denylist BEFORE any allowlist rule**:
+       - Return `true` if `relativeLower === ""`.
+       - Return `true` if `hasExcludedBuiltInSegment(relativeLower)` is `true` (blocks any dot-file or hidden segment inside `<configDir>` such as `.DS_Store`, `.git`, `.trash`, `.`, `..`, plus `node_modules`, `thumbs.db`, and `desktop.ini` at any depth inside `<configDir>`, without falsely rejecting `<configDir>`'s own leading dot).
+       - Return `true` if `relativeLower === "plugins"` or `relativeLower.startsWith("plugins/")` (permanently protects `<configDir>/plugins/vaultdav/data.json`, `sync-state.json`, `sync-history.json`, and all third-party `plugins/**` code and `data.json` secrets).
+       - Return `true` if `HARD_DENIED_CONFIG_FILES_LOWER.has(relativeLower)` (`"workspace.json"`, `"workspace-mobile.json"`, `"workspaces.json"`).
+    4. Evaluate the **enabled category allowlist** (fail-closed default):
+       - `syncConfigAppearance`: exact `"appearance.json"`, `"themes"`, prefix `"themes/"`, `"snippets"`, or prefix `"snippets/"`.
+       - `syncConfigCoreSettings`: exact `"app.json"`, `"core-plugins.json"`, or `"hotkeys.json"`.
+       - `syncConfigPluginList`: exact `"community-plugins.json"`.
+       - **Single-level conflict-copy closure for root config files:** If `relativeLower` does not contain `"/"` and does not match the exact root filenames above, call `parseConflictCopyPath(relativeLower)`. Allow it ONLY if parsing succeeds (valid UTC stamp) AND `parsed.originalPath` is an exact enabled root allowlist file (`"appearance.json"`, `"app.json"`, `"core-plugins.json"`, `"hotkeys.json"`, or `"community-plugins.json"`). This ensures default `keep_both`, `download_only`, and auto-sync fallback from `interactive` never fail with `Conflict copy refused on excluded path` on concurrent edits, while hard-denied conflict copies (for example `workspace.conflict-*.json`) and double-nested or malformed conflict names remain excluded. Note that `themes/**` and `snippets/**` already permit conflict copies inside those directories.
+       - Return `true` if no enabled allowlist rule matched (fail-closed default).
+    5. Evaluate user `customMatchers` against `lower.split("/")` so users can selectively exclude individual snippets, themes, or config files (for example `<configDir>/snippets/local-only.css`) even when a category is enabled. Return `true` if matched, else `false`.
+- **Ignore rules signature (`computeIgnoreRulesSignature` in `src/util/ignore.ts`):**
+  - Extend signature to `computeIgnoreRulesSignature(matchers: ReadonlyArray<CompiledIgnoreRule>, configSyncOptions?: ConfigSyncOptions): string`.
+  - Compute `configMask = (safe.syncConfigAppearance ? 1 : 0) | (safe.syncConfigCoreSettings ? 2 : 0) | (safe.syncConfigPluginList ? 4 : 0)`.
+  - When `configMask === 0`, preserve exact existing behavior (`""` when `matchers.length === 0`, otherwise `v1:${matchers.length}:${hexA}${hexB}`).
+  - When `configMask > 0`, build canonical input starting with `C:${configMask}` (followed by `\n` + matcher tuples when `matchers.length > 0`), hash with existing `fnv1a32HashForward` and `fnv1a32HashReverse`, and return `v2:c${configMask}:${matchers.length}:${hexA}${hexB}` (strictly matches `IGNORE_RULES_SIGNATURE_REGEX = /^[a-z0-9:_-]{1,64}$/` in `src/sync/state.ts`, guarantees a distinct non-empty signature for every flag combination even when `matchers` is empty, and forces a full remote walk whenever any category is toggled on or off).
 
-### 2.3. Sync Engine, State, and Watcher Integration (`src/sync/state.ts`, `src/sync/engine.ts`, `src/sync/watcher.ts`, `src/main.ts`)
-- Fold enabled `ConfigSyncOptions` flags into `ignoreRulesSignature` so turning a category on automatically forces a full remote scan to download existing remote config files, and turning a category off stops syncing it non-destructively without deleting local or remote copies.
-- Propagate `configSyncOptions` to `SyncStateStore`, `WebDavClient.walkRemote()`, `SyncEngine`, and `VaultWatcher` so allowlisted config paths are handled consistently without exposing any hard-denied paths.
-- Keep `SyncLogView` path opening guarded so non-note JSON/CSS config files under `<configDir>` never open unexpectedly or expose excluded paths.
+### 2.3. State Store, WebDAV Client, Coordinator, Scheduler, and Watcher Integration
+- **`SyncStateStore` (`src/sync/state.ts`):**
+  - Add optional 4th constructor parameter `configSyncOptions?: ConfigSyncOptions` storing `private configSyncOptions: Readonly<ConfigSyncOptions> = util.sanitizeConfigSyncOptions(configSyncOptions)`.
+  - Add `public setConfigSyncOptions(configSyncOptions?: ConfigSyncOptions): void` updating `this.configSyncOptions = util.sanitizeConfigSyncOptions(configSyncOptions)`.
+  - Thread `this.configSyncOptions` into `parseStateRecords()`, `getRecord()`, and `upsertRecord()`.
+  - Extend `pruneExcludedRecords(customMatchers?: ReadonlyArray<CompiledIgnoreRule>, configSyncOptions?: ConfigSyncOptions): number` to evaluate `util.isExcludedNormalizedPath(path, this.configDirLower, customMatchers, configSyncOptions ?? this.configSyncOptions)`.
+  - When a user disables a previously enabled category, updating `configSyncOptions` before `load()` drops disabled-category state records cleanly without deleting any local or remote files, and the changed `ignoreRulesSignature` forces a full walk that persists the pruned state.
+- **`WebDavClient`, Remote Walker, and XML Parser (`src/webdav/client.ts`, `src/webdav/walk.ts`, `src/webdav/xml_parser.ts`):**
+  - Add optional 4th constructor parameter `configSyncOptions?: ConfigSyncOptions` to `WebDavClient`, storing `private readonly configSyncOptions: Readonly<ConfigSyncOptions> = util.sanitizeConfigSyncOptions(configSyncOptions)`.
+  - Keep `assertValidRemoteBaseDir()` and `listDirectories()` (used by `FolderBrowserModal`) strictly WITHOUT `configSyncOptions` so `<configDir>` is never browsable or accepted as `remoteBaseDir`.
+  - Update `resolveScopedPath(path, allowRoot, method, configSyncOptionsOverride?)` to check `util.isExcludedNormalizedPath(normalizedPath, this.configDirLower, undefined, configSyncOptionsOverride ?? this.configSyncOptions)`.
+  - Enforce config-root protection in `deleteItem()` and `moveItem()`: refuse `DELETE` on directories when `util.isConfigDirProtectedRootPath(normalizedPath, this.configDirLower, this.configSyncOptions)` is `true`, and refuse directory `MOVE` when either `normalizedSource` or `normalizedDest` satisfies `util.isConfigDirProtectedRootPath(...)`.
+  - In `listDirectoryWithSelf()`, forward `parseOptions?.configSyncOptions ?? this.configSyncOptions` into `resolveScopedPath()`, and forward `configSyncOptions` in `mergedOptions` to `parseMultiStatusWithSelfWithScope()`.
+  - In `src/webdav/walk.ts`, carry `readonly configSyncOptions?: Readonly<ConfigSyncOptions>` on `WebDavWalkContext`, resolve `const effectiveConfigSyncOptions = util.sanitizeConfigSyncOptions(options?.configSyncOptions ?? ctx.configSyncOptions)` inside `walkRemote()`, and pass it to `fetchWalkDirectory()`, `ingestPrunedDescendants()`, and `processWalkDirectoryChildren()`.
+  - In `src/webdav/xml_parser.ts`, pass `options?.configSyncOptions` to `util.isRawPathExcluded()` inside `recordInvalidResponseWarning()` so invalid paths under hard-denied `<configDir>/plugins/**` stay silent while invalid paths under allowlisted `<configDir>/snippets/**` or `<configDir>/themes/**` emit bounded sanitized warnings.
+- **`SyncCoordinator`, `SyncScheduler`, and `VaultWatcher` (`src/sync/coordinator.ts`, `src/sync/scheduler.ts`, `src/sync/watcher.ts`):**
+  - In `SyncCoordinator`: pass `util.sanitizeConfigSyncOptions(this.host.getSettings())` when constructing `SyncStateStore` in `initializeStores()` and `getStateStore()`; in `createSyncEngine()`, compute `configSyncOptions = util.sanitizeConfigSyncOptions(resolvedSettings)`, call `store.setConfigSyncOptions(configSyncOptions)`, and pass `configSyncOptions` to `createWebDavClient(resolvedSettings, appPassword, configSyncOptions)` (keep `browseRemoteFolders()` and `testConnection()` omitting `configSyncOptions`).
+  - In `VaultWatcher`: add optional `configSyncOptions?: ConfigSyncOptions` to `VaultWatcherOptions`, store sanitized `private configSyncOptions`, pass `this.configSyncOptions` inside `isExcluded()`, and add `public setConfigSyncOptions(options?: ConfigSyncOptions): void` that updates `this.configSyncOptions` and rebuilds the coalescer via `this.coalescer.rebuildForExcludedPredicate(...)` followed by `this.updateTimerAfterMutation()` (immediately dropping queued events when a category is toggled off).
+  - In `SyncScheduler`: pass `configSyncOptions` when creating `VaultWatcher`, track the active serialized config-sync mask alongside `activeRealtimeIgnorePatterns`, and call `this.realtimeWatcher.setConfigSyncOptions(...)` in `configureRealtimeSync()` whenever any config sync toggle changes. (Note: Obsidian does not always emit `vault` events for files inside `<configDir>`, so configuration changes sync reliably during manual, scheduled, and lifecycle syncs and via real-time sync whenever Obsidian emits vault events for them.)
 
-### 2.4. Compatibility Constraints
+### 2.4. Sync Engine, Config-Root Deletion Guard, and Sync Log Isolation
+- **`SyncEngine` and all engine submodules (`src/sync/engine.ts`, `engine_helpers.ts`, `local_fs.ts`, `etag_pruner.ts`, `planner.ts`, `plan_phases.ts`, `plan_executor.ts`, `transfers.ts`, `conflicts.ts`, `targeted*.ts`):**
+  - Extract `private readonly configSyncOptions: Readonly<ConfigSyncOptions> = util.sanitizeConfigSyncOptions(settings)` in `SyncEngine` and include it on `localFsContext`, `transferContext`, `conflictContext`, `planExecutorRuntime`, and `targetedRuntime`.
+  - Call `this.stateStore.setConfigSyncOptions(this.configSyncOptions)` (guarded with `typeof this.stateStore.setConfigSyncOptions === "function"` for mock test compatibility) in `SyncEngine` constructor and before `stateStore.load()` / `loadMetadata()` in `runSync()` and `runTargetedSync()`.
+  - Pass `this.configSyncOptions` into `util.computeIgnoreRulesSignature(customMatchers, this.configSyncOptions)`, `createDirectoryPruner()`, `walkOptions.configSyncOptions`, `buildSyncPlan()`, `evaluateMassDeletionRisk()`, `countTrackedFilesInStore()`, `reconcileDirectoryEtags()`, `stateStore.pruneExcludedRecords()`, `filterTargetedEvents()`, and every `isExcludedNormalizedPath()` / `isRawPathExcluded()` check across `local_fs.ts`, `etag_pruner.ts`, `planner.ts`, `plan_phases.ts`, `plan_executor.ts`, `transfers.ts`, `conflicts.ts`, `engine_helpers.ts`, `targeted.ts`, `targeted_order.ts`, `targeted_events.ts`, and `targeted_rename.ts` (including `resolveAvailableConflictCopyPath()` in `conflicts.ts`).
+  - **Config-root deletion and move guard:**
+    - In `src/sync/planner.ts`: add `configDirLower: string` and `configSyncOptions?: ConfigSyncOptions` to `PlanBuildContext`; inside `planLocalOnlyDirectoryAction()` and `planRemoteOnlyDirectoryAction()`, when `util.isConfigDirProtectedRootPath(path, ctx.configDirLower, ctx.configSyncOptions)` is `true`, never emit `delete_local` or `delete_remote`; emit `create_remote_dir` / `create_local_dir` when `isKept` (allowlisted descendants exist), otherwise emit `prune_state` (if `stateRec !== undefined`) or `noop`.
+    - Enforce defense-in-depth refusals when `util.isConfigDirProtectedRootPath(...)` is `true` in `deleteLocalItem()` (`src/sync/local_fs.ts`, when `isDirectory`), `executeDirDeletionPhase()` (`src/sync/plan_phases.ts`), `executeTargetedDelete()` (`src/sync/targeted_events.ts`, when `isDirectory`), `executeTargetedCaseOnlyDirDelete()` (`src/sync/targeted_events.ts`), and `dispatchRemappedTargetedRename()` (`src/sync/targeted_rename.ts`, when `isDirectory`).
+- **`SyncLogView` and Markdown summary export (`src/ui/sync_log_view.ts`, `src/ui/sync_log_markdown.ts`):**
+  - Keep `normalizeVisibleVaultPath()`, `isOpenableVaultPath()`, `handleOpenVaultPath()`, `resolveVaultFile()`, `collectActiveConflicts()`, and `ActiveConflictResolver` strictly excluding ALL `<configDir>` paths (never accepting or passing `configSyncOptions`), so synced JSON/CSS files under `<configDir>` display as non-clickable text in `SyncLogView` and can never open unexpectedly in Obsidian's workspace.
+  - Add optional 4th parameter `configSyncOptions?: ConfigSyncOptions` to `formatRunSummaryMarkdown()` in `src/ui/sync_log_markdown.ts` (defaulting to omitted/all-disabled) and pass `util.sanitizeConfigSyncOptions(this.plugin?.settings)` from `SyncLogView.handleCopySummary()`. Keep active conflict filtering strictly excluding `<configDir>`, while in `sanitizeMarkdownPath()` validating `util.normalizeVaultPath(path)` and `!util.isExcludedPath(normalized, configDir, undefined, configSyncOptions)` so enabled allowlisted config event paths appear in copied run summaries while hard-denied or disabled-category `<configDir>` paths remain redacted as `(excluded path)`.
+
+### 2.5. Compatibility, Policy, and Security Constraints
 - Zero external dependencies; full Desktop, Android, and iOS compatibility (`isDesktopOnly: false`).
-- Strict compliance with `hardcoded-config-path` (zero `.obsidian` literals in `src/`), `ui/sentence-case`, and declarative `getSettingDefinitions()`.
-- Explicit security boundary: VaultDAV never uploads, downloads, or deletes `<configDir>/plugins/vaultdav/**` or any plugin `data.json` file under any configuration.
+- Strict compliance with `hardcoded-config-path` (zero `.obsidian` literals in `src/`), `ui/sentence-case`, declarative `getSettingDefinitions()`, and acyclic module imports.
+- Explicit security boundary: VaultDAV never uploads, downloads, moves, or deletes `<configDir>/plugins/**` (including `<configDir>/plugins/vaultdav/data.json`, `sync-state.json`, `sync-history.json`, and all third-party `plugins/*/data.json`), `<configDir>/workspace*.json`, hidden dot-entries inside `<configDir>`, or `<configDir>` itself under any configuration.
+- Policy and documentation updates: update `AGENTS.md` (keeping file size `< 24,000` bytes), `README.md` (`Settings` table, `Sync Behavior`, and `Permissions and Privacy`), and `CHANGELOG.md` (`## [Unreleased]` -> `### Added`).
 
 ## 3. Verification Plan
 - `tests/utilities.test.ts`:
-  - Verify default behavior (`configSyncOptions` omitted or all `false`) excludes all `<configDir>` paths identically to current behavior.
-  - Verify each opt-in flag allowlists only its exact files/folders (including custom non-`.obsidian` `configDir` values).
-  - Verify hard-denied paths (`plugins/vaultdav/data.json`, `plugins/other/data.json`, `workspace.json`, `workspace-mobile.json`, `.DS_Store`, traversal attempts, mixed casing) remain excluded even when all toggles are `true`.
-- `tests/engine.test.ts` and `tests/watcher.test.ts`:
-  - Verify toggling a category on invalidates ETag pruning and syncs allowlisted files, and toggling it off does not delete existing local or remote files.
-  - Verify hard-denied paths are never uploaded, downloaded, or deleted during full or targeted sync.
+  - Verify default behavior (`configSyncOptions` omitted, all `false`, malformed, or prototype-polluted) excludes all `<configDir>` paths identically to current behavior across `isExcludedPath`, `isExcludedNormalizedPath`, and `isRawPathExcluded`.
+  - Verify each opt-in flag allowlists only its exact files/folders, required `<configDir>` ancestor, and valid single-level `.conflict-*` copies of enabled root JSON files (including custom non-`.obsidian` and nested `configs/obsidian` `configDir` values), while respecting user `customMatchers` overrides.
+  - Verify hard-denied paths (`plugins`, `plugins/vaultdav/data.json`, `plugins/vaultdav/sync-state.json`, `plugins/other/data.json`, `workspace.json`, `workspace-mobile.json`, `workspaces.json`, `workspace.conflict-20261219-120000.json`, `.DS_Store`, `snippets/.hidden.css`, `themes/MyTheme/node_modules/a.js`, `Thumbs.db`, `desktop.ini`, traversal attempts, mixed casing, non-allowlisted siblings like `appearance.json.bak` or `themes2/x.css`, invalid/forbidden `configDir` values like `.git` or `.hidden/obsidian`) remain excluded even when all toggles are `true`.
+  - Verify `computeIgnoreRulesSignature()` preserves `""` / `v1:...` when all flags are `false`, returns distinct regex-valid `v2:c<mask>:...` signatures for every enabled flag combination (with and without custom rules), and `isConfigDirProtectedRootPath()` matches only `<configDir>` and its ancestors when enabled.
 - `tests/settings.test.ts` and `tests/obsidian_linter.test.ts`:
-  - Verify defaults, sanitizers, declarative controls, zero hardcoded `.obsidian` strings, and `ui/sentence-case` compliance.
+  - Verify defaults (`false`), strict boolean sanitizers, `sanitizeSettings()` round-trips, `sanitizeRemoteBaseDir()` continuing to reject `<configDir>` even when flags are enabled, declarative `"Configuration sync"` group controls and `setControlValue()` persistence, zero hardcoded `.obsidian` literals in `src/`, and strict `ui/sentence-case` compliance.
+- `tests/xml_parser.test.ts`, `tests/client.test.ts`, and `tests/state.test.ts`:
+  - Verify `WebDavClient` allows `walkRemote`, `PROPFIND`, `GET`, `PUT`, `MKCOL`, `DELETE`, and `MOVE` on allowlisted config paths when enabled, still refuses hard-denied/unenabled `<configDir>` paths, refuses `DELETE`/`MOVE` on `<configDir>` root, keeps `assertValidRemoteBaseDir()` and `listDirectories()` excluding `<configDir>`, and silences invalid remote path warnings under hard-denied `plugins/**` while warning on invalid paths under allowlisted `snippets/**`.
+  - Verify `SyncStateStore` persists/loads allowlisted config records and `v2:c*` `ignoreRulesSignature`, updates live via `setConfigSyncOptions()`, and prunes newly excluded config records without error.
+- `tests/engine.test.ts`, `tests/watcher.test.ts`, `tests/sync_log_view.test.ts`, and `tests/main.test.ts`:
+  - Verify toggling a category on invalidates folder ETag pruning and syncs allowlisted files (including custom `configDir` and `keep_both` / `interactive` conflicts on `appearance.json` and `snippets/*.css`), and toggling a category off prunes state non-destructively without deleting local or remote copies.
+  - Verify hard-denied paths are never uploaded, downloaded, moved, or deleted during full or targeted sync, and remote removal of `<configDir>` never triggers `delete_local` or `ENOTEMPTY` errors.
+  - Verify `VaultWatcher` and `SyncScheduler` apply live `setConfigSyncOptions()` updates and drop queued config events when a category is disabled.
+  - Verify `SyncLogView` renders allowlisted config paths as non-clickable text (never opening `<configDir>` files in the workspace) and `formatRunSummaryMarkdown()` exports allowlisted config event paths while redacting hard-denied and disabled-category paths as `(excluded path)`.
 
 ## 4. Implementation Steps
-1. Upon explicit user approval, update the exclusions policy in `AGENTS.md` and `README.md` to document opt-in safe configuration sync and the immutable hard-denylist.
-2. Add `ConfigSyncOptions` and the three opt-in boolean flags to `VaultDavSettings` in `src/types.ts`, with defaults, sanitizers, and declarative settings in `src/settings.ts` and `src/main.ts`.
-3. Update `isExcludedPath()` and `computeIgnoreRulesSignature()` in `src/utilities.ts` with the immutable hard-denylist and dynamic `Vault#configDir` allowlist.
-4. Propagate `configSyncOptions` through `SyncStateStore`, `WebDavClient`, `SyncEngine`, and `VaultWatcher`.
-5. Add comprehensive security and sync tests across all files in Scope, then run `scripts/verify.sh` and `scripts/verify.sh --eslint`.
+1. Update the exclusions policy in `AGENTS.md` (keeping `< 24,000` bytes), document the opt-in configuration sync toggles and immutable hard-denylist in `README.md` (`Settings`, `Sync Behavior`, and `Permissions and Privacy`), and add an entry under `## [Unreleased]` in `CHANGELOG.md`.
+2. Add `ConfigSyncOptions` and the three opt-in boolean fields to `src/types.ts`, add defaults and strict boolean sanitizers in `src/settings_schema.ts`, and wire declarative `"Configuration sync"` settings and `setControlValue()` handlers in `src/settings.ts`.
+3. Move `parseConflictCopyPath()` to `src/util/paths.ts`, implement `DEFAULT_CONFIG_SYNC_OPTIONS`, `sanitizeConfigSyncOptions()`, `hasEnabledConfigSync()`, `isConfigDirProtectedRootPath()`, the immutable hard-denylist, dynamic `Vault#configDir` allowlist (with single-level root conflict-copy closure), and `computeIgnoreRulesSignature()` in `src/util/ignore.ts`, and re-export via `src/utilities.ts`.
+4. Propagate `configSyncOptions` and config-root deletion/move guards through `src/webdav/{xml_parser,walk,client}.ts`, `src/sync/{state,coordinator,scheduler,watcher}.ts`, `src/sync/{engine_helpers,local_fs,etag_pruner,planner,plan_phases,plan_executor,transfers,conflicts,targeted_order,targeted_events,targeted_rename,engine}.ts`, and `src/ui/{sync_log_markdown,sync_log_view}.ts`.
+5. Add comprehensive TDD security, conflict, pruning, watcher, settings, UI, and linter tests across all test files in Scope, then run `scripts/verify.sh` and `scripts/verify.sh --eslint`.
