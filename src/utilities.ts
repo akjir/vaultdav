@@ -114,12 +114,14 @@ export {
 };
 
 export const MAX_FILE_SIZE_BYTES: number = 50 * 1024 * 1024;
+export const MAX_REMOTE_FILE_ID_LENGTH: number = 64;
 
 const CONFLICT_COPY_FILENAME_REGEX: RegExp =
     /^(.+)\.conflict-(\d{8}-\d{6})(?:-\d+)?(\.[^./]+)?$/i;
 const MAX_CONFLICT_TIMESTAMP_MS: number = 253_402_300_799_999;
 const MAX_DATE_TIMESTAMP_MS: number = 8_640_000_000_000_000;
 const MAX_SAFE_TIMEOUT_MS: number = 2_147_483_647;
+const SAFE_FILE_ID_REGEX: RegExp = /^[A-Za-z0-9_-]{1,64}$/;
 
 export function areArrayBuffersEqual(a: ArrayBuffer, b: ArrayBuffer): boolean {
     if (a === b) {
@@ -328,6 +330,22 @@ function isValidConflictStamp(stamp: string): boolean {
     );
 }
 
+export function normalizeRemoteFileId(value: unknown): string | undefined {
+    if (typeof value !== "string") {
+        return undefined;
+    }
+    const trimmed: string = value.trim();
+    if (
+        trimmed.length === 0 ||
+        trimmed.length > MAX_REMOTE_FILE_ID_LENGTH ||
+        hasControlChars(trimmed) ||
+        !SAFE_FILE_ID_REGEX.test(trimmed)
+    ) {
+        return undefined;
+    }
+    return trimmed;
+}
+
 export function parseConflictCopyPath(
     path: string
 ): { originalPath: string; timestampUtc: string } | null {
@@ -444,6 +462,7 @@ export const util = {
     MAX_IGNORE_FILE_BYTES,
     MAX_IGNORE_PATTERN_LENGTH,
     MAX_IGNORE_PATTERNS,
+    MAX_REMOTE_FILE_ID_LENGTH,
     MAX_SKIPPED_PATH_DISPLAY_LENGTH,
     MAX_SKIPPED_PATH_WARNINGS,
     MAX_WALK_DEPTH,
@@ -487,6 +506,7 @@ export const util = {
     isExplicitRootPath,
     isRawPathExcluded,
     normalizeEtag,
+    normalizeRemoteFileId,
     normalizeServerUrl,
     normalizeUsername,
     normalizeVaultPath,

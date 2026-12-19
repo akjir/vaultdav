@@ -52,6 +52,8 @@ import {
     deleteLocalItem as runDeleteLocalItem,
     loadCustomIgnoreMatchers as runLoadCustomIgnoreMatchers,
     type LocalFsContext,
+    type RenamedLocalFileResult,
+    renameLocalFile as runRenameLocalFile,
     walkLocal as runWalkLocal
 } from "./local_fs";
 import {
@@ -147,6 +149,9 @@ export class SyncEngine {
         const deleteLocalItemDelegate = (
             ...args: Parameters<SyncEngine["deleteLocalItem"]>
         ): Promise<void> => this.deleteLocalItem(...args);
+        const renameLocalFileDelegate = (
+            ...args: Parameters<SyncEngine["renameLocalFile"]>
+        ): Promise<RenamedLocalFileResult> => this.renameLocalFile(...args);
         const transferExecutors: SyncTransferExecutors = {
             executeConflict: (
                 ...args: Parameters<SyncEngine["executeConflict"]>
@@ -193,6 +198,7 @@ export class SyncEngine {
             confirmMassDeletion: this.confirmMassDeletion,
             createLocalDirectory: createLocalDirectoryDelegate,
             deleteLocalItem: deleteLocalItemDelegate,
+            renameLocalFile: renameLocalFileDelegate,
             settings: this.settings,
             stateStore: this.stateStore
         };
@@ -371,6 +377,34 @@ export class SyncEngine {
         if (normalized !== "") {
             this.onLocalMutation(normalized);
         }
+    }
+
+    /**
+     * Renames a local file via `FileManager#renameFile` with clean-disk adapter fallback.
+     */
+    public renameLocalFile(
+        oldPath: string,
+        newPath: string,
+        oldLocalItem?: LocalItem,
+        expectedLocalSize?: number,
+        expectedLocalMtime?: number,
+        localMap?: ReadonlyMap<string, LocalItem>,
+        localDirFsPathByLower?: ReadonlyMap<string, string>,
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    ): Promise<RenamedLocalFileResult> {
+        return runRenameLocalFile(
+            this.localFsContext,
+            oldPath,
+            newPath,
+            oldLocalItem,
+            expectedLocalSize,
+            expectedLocalMtime,
+            localMap,
+            localDirFsPathByLower,
+            signal,
+            customMatchers
+        );
     }
 
     public async runSync(signal?: AbortSignal): Promise<SyncResult> {

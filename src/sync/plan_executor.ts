@@ -34,6 +34,7 @@ import {
     executeDirCreationPhase,
     executeDirDeletionPhase,
     executeFileDeletionPhase,
+    executeLocalRenamePhase,
     executeTransferPhase,
     type PlanExecutionIndexes,
     type PlanExecutorRuntime
@@ -49,6 +50,7 @@ interface BucketedPlanActions {
     dirCreationsByDepth: Map<number, SyncAction[]>;
     dirDeletionsByDepth: Map<number, SyncAction[]>;
     fileDeletions: SyncAction[];
+    localRenames: SyncAction[];
     stateDirty: boolean;
     transfers: SyncAction[];
 }
@@ -97,6 +99,7 @@ export async function executePlan(
         downloaded: 0,
         errors: [],
         events,
+        renamedLocal: 0,
         summary,
         timestamp: now,
         uploaded: 0
@@ -161,6 +164,20 @@ export async function executePlan(
         runtime,
         buckets.dirCreationsByDepth,
         indexes,
+        taintedDirsLower,
+        result,
+        now,
+        saveStateCheckpoint,
+        cancelled,
+        signal,
+        customMatchers
+    );
+    cancelled = await executeLocalRenamePhase(
+        runtime,
+        buckets.localRenames,
+        buckets.transfers,
+        indexes,
+        protectedDeleteDirsLower,
         taintedDirsLower,
         result,
         now,
@@ -279,6 +296,7 @@ function bucketAndPreparePlanActions(
         SyncAction[]
     >();
     const fileDeletions: SyncAction[] = [];
+    const localRenames: SyncAction[] = [];
     const transfers: SyncAction[] = [];
     let stateDirty: boolean =
         runtime.stateStore.pruneExcludedRecords(customMatchers) > 0;
@@ -289,6 +307,13 @@ function bucketAndPreparePlanActions(
             action.type === "create_remote_dir"
         ) {
             addActionToDepthMap(dirCreationsByDepth, action);
+        } else if (
+            action.type === "rename_local" &&
+            !action.isDirectory &&
+            typeof action.oldPath === "string" &&
+            action.oldPath !== ""
+        ) {
+            localRenames.push(action);
         } else if (
             action.type === "delete_local" ||
             action.type === "delete_remote"
@@ -322,6 +347,7 @@ function bucketAndPreparePlanActions(
             action.type === "upload" ||
             action.type === "download" ||
             action.type === "conflict" ||
+            action.type === "rename_local" ||
             action.type === "create_local_dir" ||
             action.type === "create_remote_dir"
         ) {
@@ -349,6 +375,7 @@ function bucketAndPreparePlanActions(
         dirCreationsByDepth,
         dirDeletionsByDepth,
         fileDeletions,
+        localRenames,
         stateDirty,
         transfers
     };
@@ -449,6 +476,20 @@ function buildPlanExecutionIndexes(
                 remoteLowerMap.get(lowerActionPath);
             if (matchedRemote !== undefined) {
                 remoteMap.set(normActionPath, matchedRemote);
+            }
+        }
+        if (
+            action.type === "rename_local" &&
+            typeof action.oldPath === "string" &&
+            action.oldPath !== ""
+        ) {
+            const normOldPath: string = util.normalizeVaultPath(action.oldPath);
+            if (normOldPath !== "" && !localMap.has(normOldPath)) {
+                const matchedOldLocal: LocalItem | undefined =
+                    localLowerMap.get(normOldPath.toLowerCase());
+                if (matchedOldLocal !== undefined) {
+                    localMap.set(normOldPath, matchedOldLocal);
+                }
             }
         }
     }
@@ -555,15 +596,23 @@ function refreshNoopStateRecord(
     const normalizedRemoteEtag: string = isDir
         ? ""
         : util.normalizeEtag(remote.etag);
+    const normalizedRemoteFileId: string | undefined = isDir
+        ? undefined
+        : util.normalizeRemoteFileId(remote.remoteFileId);
     const hasAlignedCaseChange: boolean =
         existing !== undefined &&
         existing.path !== normActionPath &&
         util.normalizeVaultPath(local.path) === normActionPath &&
         util.normalizeVaultPath(remote.path) === normActionPath;
+    const hasRemoteFileIdChange: boolean =
+        !isDir &&
+        normalizedRemoteFileId !== undefined &&
+        normalizedRemoteFileId !== existing?.remoteFileId;
     const needsRefresh: boolean =
         existing === undefined ||
         existing.isDirectory !== isDir ||
         hasAlignedCaseChange ||
+        hasRemoteFileIdChange ||
         (!isDir && existing.etag === "" && normalizedRemoteEtag !== "") ||
         (!isDir &&
             isMetadataEqual(local, remote) &&
@@ -572,12 +621,19 @@ function refreshNoopStateRecord(
     if (!needsRefresh) {
         return false;
     }
+    const persistedRemoteFileId: string | undefined = isDir
+        ? undefined
+        : (normalizedRemoteFileId ??
+          util.normalizeRemoteFileId(existing?.remoteFileId));
     stateStore.upsertRecord({
         etag: normalizedRemoteEtag,
         isDirectory: isDir,
         lastSyncTime: now,
         localMtime: util.toSecondPrecision(local.mtime),
         path: normActionPath,
+        ...(persistedRemoteFileId !== undefined
+            ? { remoteFileId: persistedRemoteFileId }
+            : {}),
         remoteMtime: util.toSecondPrecision(remote.mtime),
         size: isDir ? 0 : remote.size
     });

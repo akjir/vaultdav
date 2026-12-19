@@ -21,6 +21,7 @@ export interface EventFilterCounts {
     downloads: number;
     folders: number;
     issues: number;
+    renames: number;
     uploads: number;
 }
 
@@ -45,6 +46,7 @@ export interface NormalizedRunSummaryMetrics {
     dirsCreatedTotal: number;
     downloaded: number;
     errors: number;
+    renamedLocal: number;
     uploaded: number;
     warnings: number;
 }
@@ -82,6 +84,7 @@ export type SyncLogFilter =
     | "downloads"
     | "folders"
     | "issues"
+    | "renames"
     | "uploads";
 
 export type SyncRunFilter = "all" | "changes" | "issues";
@@ -100,6 +103,7 @@ export const FILTER_CHIPS: ReadonlyArray<FilterChipSpec> = Object.freeze([
     { id: "issues", label: "Errors & warnings" },
     { id: "uploads", label: "Uploads" },
     { id: "downloads", label: "Downloads" },
+    { id: "renames", label: "Renames" },
     { id: "deletions", label: "Deletions" },
     { id: "folders", label: "Folders" }
 ]);
@@ -133,6 +137,7 @@ const EVENT_KIND_BADGE_CLASSES: Readonly<Record<SyncEventKind, string>> =
         delete_remote: "vaultdav-log-badge-danger",
         download: "vaultdav-log-badge-info",
         error: "vaultdav-log-badge-danger",
+        rename_local: "vaultdav-log-badge-info",
         upload: "vaultdav-log-badge-success",
         warning: "vaultdav-log-badge-warning"
     });
@@ -145,6 +150,7 @@ const EVENT_KIND_LABELS: Readonly<Record<SyncEventKind, string>> =
         delete_remote: "Deleted remotely",
         download: "Downloaded",
         error: "Error",
+        rename_local: "Renamed locally",
         upload: "Uploaded",
         warning: "Warning"
     });
@@ -159,6 +165,9 @@ export function buildRunSearchHaystack(run: SyncRunRecord): string {
     for (const event of run.events) {
         if (event.path !== undefined && event.path !== "") {
             parts.push(event.path);
+        }
+        if (event.oldPath !== undefined && event.oldPath !== "") {
+            parts.push(event.oldPath);
         }
         if (
             event.conflictCopyPath !== undefined &&
@@ -197,6 +206,12 @@ export function buildSummaryPills(run: SyncRunRecord): SummaryPillSpec[] {
         pills.push({
             badgeCls: "vaultdav-log-badge-info",
             label: `Downloaded ${util.formatByteSize(metrics.bytes.downloaded)}`
+        });
+    }
+    if (metrics.renamedLocal > 0) {
+        pills.push({
+            badgeCls: "vaultdav-log-badge-info",
+            label: `${metrics.renamedLocal} renamed`
         });
     }
     if (metrics.conflictsResolved > 0) {
@@ -340,6 +355,7 @@ export function computeRunEventStats(run: SyncRunRecord): RunEventStats {
     let downloads: number = 0;
     let folders: number = 0;
     let issues: number = 0;
+    let renames: number = 0;
     let uploads: number = 0;
 
     for (const event of run.events) {
@@ -356,6 +372,9 @@ export function computeRunEventStats(run: SyncRunRecord): RunEventStats {
                 break;
             case "download":
                 downloads += 1;
+                break;
+            case "rename_local":
+                renames += 1;
                 break;
             case "delete_local":
             case "delete_remote":
@@ -382,6 +401,7 @@ export function computeRunEventStats(run: SyncRunRecord): RunEventStats {
             downloads,
             folders,
             issues,
+            renames,
             uploads
         },
         hasOmittedCritical: conflicts + issues < summaryCritical
@@ -496,6 +516,9 @@ export function getCompactRunSummaryText(run: SyncRunRecord): string {
         );
     } else if (metrics.bytes.downloaded > 0) {
         parts.push(`down ${util.formatByteSize(metrics.bytes.downloaded)}`);
+    }
+    if (metrics.renamedLocal > 0) {
+        parts.push(`${metrics.renamedLocal} renamed`);
     }
     if (metrics.conflictsResolved > 0) {
         parts.push(
@@ -628,6 +651,11 @@ export function matchesEventFilter(
                 return false;
             }
             break;
+        case "renames":
+            if (event.kind !== "rename_local") {
+                return false;
+            }
+            break;
         case "deletions":
             if (
                 event.kind !== "delete_local" &&
@@ -655,13 +683,16 @@ export function matchesEventFilter(
     const pathMatch: boolean =
         event.path !== undefined &&
         event.path.toLowerCase().includes(queryLower);
+    const oldPathMatch: boolean =
+        event.oldPath !== undefined &&
+        event.oldPath.toLowerCase().includes(queryLower);
     const conflictCopyMatch: boolean =
         event.conflictCopyPath !== undefined &&
         event.conflictCopyPath.toLowerCase().includes(queryLower);
     const messageMatch: boolean =
         event.message !== undefined &&
         event.message.toLowerCase().includes(queryLower);
-    return pathMatch || conflictCopyMatch || messageMatch;
+    return pathMatch || oldPathMatch || conflictCopyMatch || messageMatch;
 }
 
 export function matchesRunFilter(
@@ -745,6 +776,7 @@ export function normalizeRunSummaryMetrics(
         ),
         downloaded: toSafeCount(summary.downloaded),
         errors: toSafeCount(summary.errors),
+        renamedLocal: toSafeCount(summary.renamedLocal),
         uploaded: toSafeCount(summary.uploaded),
         warnings: toSafeCount(summary.warnings)
     };

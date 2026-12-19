@@ -6856,4 +6856,161 @@ ${childrenXml}
             ncClient.getQuota(midAbort.signal)
         ).rejects.toBeInstanceOf(SyncCancelledError);
     });
+
+    it("sends oc:fileid in PROPFIND and preserves remoteFileId on Nextcloud while omitting oc: on standard WebDAV", async () => {
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+
+        // 1. Nextcloud client sends <oc:fileid/> and extracts remoteFileId across listDirectory, walkRemote (including pruned descendants), and statRemote
+        const ncClient: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 0);
+        const ncRootXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"root-etag"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+                <oc:fileid>10</oc:fileid>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/Notes/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getetag>"notes-etag"</d:getetag>
+                <d:resourcetype><d:collection/></d:resourcetype>
+                <oc:fileid>11</oc:fileid>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/readme.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getlastmodified>Mon, 14 Oct 2026 10:00:00 GMT</d:getlastmodified>
+                <d:getcontentlength>12</d:getcontentlength>
+                <d:getetag>"etag-readme"</d:getetag>
+                <d:resourcetype/>
+                <oc:fileid>101</oc:fileid>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        requestSpy.mockReturnValueOnce(createMockResponse(207, ncRootXml));
+        const listed: RemoteItem[] = await ncClient.listDirectory("");
+        const listReq: RequestUrlParam = requestSpy.mock.calls[0]?.[0] as RequestUrlParam;
+        expect(String(listReq.body ?? "")).toContain('xmlns:oc="http://owncloud.org/ns"');
+        expect(String(listReq.body ?? "")).toContain("<oc:fileid/>");
+        expect(listed.find((i: RemoteItem) => i.path === "readme.md")?.remoteFileId).toBe("101");
+        expect(listed.find((i: RemoteItem) => i.path === "Notes")?.remoteFileId).toBeUndefined();
+
+        // walkRemote with ETag pruning preserves sanitized remoteFileId on pruned files and omits invalid/dir IDs
+        requestSpy.mockReturnValueOnce(createMockResponse(207, ncRootXml));
+        const walked: RemoteItem[] = await ncClient.walkRemote({
+            canPruneDirectory: (dir: RemoteItem): RemoteItem[] | null =>
+                dir.path === "Notes"
+                    ? [
+                          {
+                              etag: "etag-sub",
+                              href: "",
+                              isDirectory: true,
+                              mtime: 1000,
+                              path: "Notes/Sub",
+                              remoteFileId: "dir-should-drop",
+                              size: 0
+                          },
+                          {
+                              etag: "etag-pruned",
+                              href: "",
+                              isDirectory: false,
+                              mtime: 2000,
+                              path: "Notes/pruned.md",
+                              remoteFileId: "  202  ",
+                              size: 30
+                          },
+                          {
+                              etag: "etag-bad-id",
+                              href: "",
+                              isDirectory: false,
+                              mtime: 2000,
+                              path: "Notes/badid.md",
+                              remoteFileId: "../invalid",
+                              size: 10
+                          }
+                      ]
+                    : null
+        });
+        expect(walked.find((i: RemoteItem) => i.path === "readme.md")?.remoteFileId).toBe("101");
+        expect(walked.find((i: RemoteItem) => i.path === "Notes/pruned.md")?.remoteFileId).toBe("202");
+        expect(walked.find((i: RemoteItem) => i.path === "Notes/Sub")?.remoteFileId).toBeUndefined();
+        expect(walked.find((i: RemoteItem) => i.path === "Notes/badid.md")?.remoteFileId).toBeUndefined();
+
+        // statRemote populates remoteFileId on Nextcloud
+        const ncStatXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/readme.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>12</d:getcontentlength>
+                <d:getetag>"etag-readme"</d:getetag>
+                <d:resourcetype/>
+                <oc:fileid>101</oc:fileid>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        requestSpy.mockReturnValueOnce(createMockResponse(207, ncStatXml));
+        const statted: RemoteItem | null = await ncClient.statRemote("readme.md");
+        expect(statted?.remoteFileId).toBe("101");
+
+        // 2. Standard WebDAV client omits oc: from PROPFIND and never populates remoteFileId
+        const davClient: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                remoteBaseDir: "Vault",
+                target: "webdav",
+                url: "https://dav.example.com/dav"
+            },
+            0
+        );
+        const davXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+    <d:response>
+        <d:href>/dav/Vault/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/dav/Vault/readme.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>12</d:getcontentlength>
+                <d:getetag>"etag-dav"</d:getetag>
+                <d:resourcetype/>
+                <oc:fileid>999</oc:fileid>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const callsBeforeDav: number = requestSpy.mock.calls.length;
+        requestSpy.mockReturnValueOnce(createMockResponse(207, davXml));
+        const davItems: RemoteItem[] = await davClient.listDirectory("");
+        const davListReq: RequestUrlParam = requestSpy.mock.calls[callsBeforeDav]?.[0] as RequestUrlParam;
+        expect(String(davListReq.body ?? "")).not.toContain("oc:");
+        expect(davItems[0]?.remoteFileId).toBeUndefined();
+
+        requestSpy.mockReturnValueOnce(createMockResponse(207, davXml));
+        const davStat: RemoteItem | null = await davClient.statRemote("readme.md");
+        expect(davStat?.remoteFileId).toBeUndefined();
+    });
 });

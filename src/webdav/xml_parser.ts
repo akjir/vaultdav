@@ -1,11 +1,13 @@
 import { redactSensitiveText } from "../log";
 import type {
+    ExtractedTargetRemoteProps,
     MultiStatusParseOptions,
     MultiStatusResult,
     RemoteItem,
     RemoteQuotaInfo,
     SkippedPathWarningTracker,
-    SyncLogEvent
+    SyncLogEvent,
+    TargetRemotePropsExtractor
 } from "../types";
 import { type ParsedWebDavScope, util } from "../utilities";
 
@@ -553,7 +555,8 @@ function parseMultiStatusWithSelfPrepared(
                 ? parseResponseElementWithScope(
                       responseEl,
                       scope,
-                      options?.expectedOrigin
+                      options?.expectedOrigin,
+                      options?.extractTargetProps
                   )
                 : null;
         if (parsed === null) {
@@ -686,7 +689,8 @@ export function parseQuotaResponse(
 function parseResponseElementDetailed(
     responseEl: Element,
     scope: ParsedWebDavScope,
-    expectedOrigin?: string
+    expectedOrigin?: string,
+    extractTargetProps?: TargetRemotePropsExtractor
 ): ParsedSingleStatResult | null {
     const hrefEl: Element | null = findChildByLocalName(responseEl, "href");
     if (hrefEl === null || hrefEl.textContent === null) {
@@ -728,6 +732,15 @@ function parseResponseElementDetailed(
                 : Number.MAX_SAFE_INTEGER;
     }
 
+    const extractedTargetProps: ExtractedTargetRemoteProps | undefined =
+        !props.isDirectory && extractTargetProps !== undefined
+            ? extractTargetProps(okPropEls)
+            : undefined;
+    const remoteFileId: string | undefined =
+        extractedTargetProps !== undefined
+            ? util.normalizeRemoteFileId(extractedTargetProps.remoteFileId)
+            : undefined;
+
     return {
         isWeakEtag: props.isWeakEtag,
         item: {
@@ -737,6 +750,7 @@ function parseResponseElementDetailed(
             ...(props.isWeakEtag ? { isWeakEtag: true } : {}),
             mtime,
             path: decodedPath,
+            ...(remoteFileId !== undefined ? { remoteFileId } : {}),
             size
         }
     };
@@ -745,11 +759,16 @@ function parseResponseElementDetailed(
 function parseResponseElementWithScope(
     responseEl: Element,
     scope: ParsedWebDavScope,
-    expectedOrigin?: string
+    expectedOrigin?: string,
+    extractTargetProps?: TargetRemotePropsExtractor
 ): RemoteItem | null {
     return (
-        parseResponseElementDetailed(responseEl, scope, expectedOrigin)?.item ??
-        null
+        parseResponseElementDetailed(
+            responseEl,
+            scope,
+            expectedOrigin,
+            extractTargetProps
+        )?.item ?? null
     );
 }
 
@@ -758,14 +777,16 @@ export function parseSingleStat(
     username: string,
     remoteBaseDir: string,
     targetPath: string,
-    expectedOrigin?: string
+    expectedOrigin?: string,
+    extractTargetProps?: TargetRemotePropsExtractor
 ): RemoteItem | null {
     return parseSingleStatDetailed(
         xmlText,
         username,
         remoteBaseDir,
         targetPath,
-        expectedOrigin
+        expectedOrigin,
+        extractTargetProps
     ).item;
 }
 
@@ -774,13 +795,15 @@ export function parseSingleStatDetailed(
     username: string,
     remoteBaseDir: string,
     targetPath: string,
-    expectedOrigin?: string
+    expectedOrigin?: string,
+    extractTargetProps?: TargetRemotePropsExtractor
 ): ParsedSingleStatResult {
     return parseSingleStatDetailedWithScope(
         xmlText,
         util.createWebDavScope(username, remoteBaseDir),
         targetPath,
-        expectedOrigin
+        expectedOrigin,
+        extractTargetProps
     );
 }
 
@@ -788,7 +811,8 @@ export function parseSingleStatDetailedWithScope(
     xmlText: string,
     scope: ParsedWebDavScope | null,
     targetPath: string,
-    expectedOrigin?: string
+    expectedOrigin?: string,
+    extractTargetProps?: TargetRemotePropsExtractor
 ): ParsedSingleStatResult {
     const doc: Document = parseXmlDocument(xmlText);
     if (scope === null) {
@@ -803,7 +827,12 @@ export function parseSingleStatDetailedWithScope(
 
     for (const responseEl of responses) {
         const parsed: ParsedSingleStatResult | null =
-            parseResponseElementDetailed(responseEl, scope, expectedOrigin);
+            parseResponseElementDetailed(
+                responseEl,
+                scope,
+                expectedOrigin,
+                extractTargetProps
+            );
         if (
             parsed !== null &&
             parsed.item !== null &&
@@ -820,13 +849,15 @@ export function parseSingleStatWithScope(
     xmlText: string,
     scope: ParsedWebDavScope | null,
     targetPath: string,
-    expectedOrigin?: string
+    expectedOrigin?: string,
+    extractTargetProps?: TargetRemotePropsExtractor
 ): RemoteItem | null {
     return parseSingleStatDetailedWithScope(
         xmlText,
         scope,
         targetPath,
-        expectedOrigin
+        expectedOrigin,
+        extractTargetProps
     ).item;
 }
 

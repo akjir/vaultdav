@@ -431,6 +431,16 @@ function renderEventRow(
     }
 
     const conflictButton: HTMLButtonElement | null = renderEventConflictDetail(row, event, options);
+    if (
+        event.kind === "rename_local" &&
+        event.oldPath !== undefined &&
+        event.oldPath !== ""
+    ) {
+        row.createDiv({
+            cls: "vaultdav-log-event-detail",
+            text: `From: ${redactSensitiveText(event.oldPath)}`
+        });
+    }
     if (event.message !== undefined && event.message !== "") {
         row.createDiv({
             cls: "vaultdav-log-event-message",

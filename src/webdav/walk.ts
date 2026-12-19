@@ -151,6 +151,9 @@ function ingestPrunedDescendants(
             descendant.size >= 0
                 ? descendant.size
                 : 0;
+        const safeRemoteFileId: string | undefined = !isDescDir
+            ? util.normalizeRemoteFileId(descendant.remoteFileId)
+            : undefined;
         state.discovered.push({
             etag: safeEtag,
             href: safeHref,
@@ -158,6 +161,9 @@ function ingestPrunedDescendants(
             ...(descendant.isWeakEtag === true ? { isWeakEtag: true } : {}),
             mtime: util.toSecondPrecision(descendant.mtime),
             path: normDescPath,
+            ...(safeRemoteFileId !== undefined
+                ? { remoteFileId: safeRemoteFileId }
+                : {}),
             size: safeSize
         });
     }

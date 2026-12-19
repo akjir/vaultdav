@@ -12,6 +12,7 @@ import {
     type PrefixWebDavScope,
     util
 } from "../src/utilities";
+import { NEXTCLOUD_TARGET } from "../src/webdav/targets/nextcloud";
 import {
     buildPropfindBody,
     buildQuotaPropfindBody,
@@ -26,6 +27,7 @@ import {
     parseMultiStatusWithSelfWithScope,
     parseQuotaResponse,
     parseSingleStat,
+    parseSingleStatDetailed,
     parseSingleStatDetailedWithScope,
     parseSingleStatWithScope
 } from "../src/webdav/xml_parser";
@@ -1965,5 +1967,197 @@ describe("webdav xml_parser", () => {
                 '<!DOCTYPE foo [<!ENTITY xxe "boom">]><d:multistatus xmlns:d="DAV:"/>'
             )
         ).toThrow(/DTD and ENTITY/);
+    });
+
+    it("extracts oc:fileid strictly for files when extractTargetProps is supplied and omits it for directories, non-200 propstats, wrong namespaces, or default parser calls", () => {
+        const extractor = NEXTCLOUD_TARGET.extractRemoteProps;
+        expect(extractor).toBeDefined();
+
+        const xml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:other="http://example.com/ns">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:resourcetype><d:collection/></d:resourcetype>
+                <d:getetag>"root-etag"</d:getetag>
+                <oc:fileid>1000</oc:fileid>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Folder/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:resourcetype><d:collection/></d:resourcetype>
+                <d:getetag>"dir-etag"</d:getetag>
+                <oc:fileid>2000</oc:fileid>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/note.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getlastmodified>Mon, 14 Oct 2026 10:00:00 GMT</d:getlastmodified>
+                <d:getcontentlength>42</d:getcontentlength>
+                <d:getetag>"etag-note"</d:getetag>
+                <d:resourcetype/>
+                <oc:fileid>  3001  </oc:fileid>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/wrong-ns.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>10</d:getcontentlength>
+                <d:getetag>"etag-wrong"</d:getetag>
+                <d:resourcetype/>
+                <d:fileid>4001</d:fileid>
+                <other:fileid>4002</other:fileid>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/non200.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>10</d:getcontentlength>
+                <d:getetag>"etag-404"</d:getetag>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+        <d:propstat>
+            <d:prop>
+                <oc:fileid>5001</oc:fileid>
+            </d:prop>
+            <d:status>HTTP/1.1 404 Not Found</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/malformed.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>10</d:getcontentlength>
+                <d:getetag>"etag-bad"</d:getetag>
+                <d:resourcetype/>
+                <oc:fileid>bad/id</oc:fileid>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        // With extractor hook
+        const withSelf: MultiStatusResult = parseMultiStatusWithSelf(
+            xml,
+            "alice",
+            "Vault",
+            "",
+            { extractTargetProps: extractor }
+        );
+        expect(withSelf.self).not.toBeNull();
+        expect(withSelf.self?.remoteFileId).toBeUndefined();
+        expect("remoteFileId" in (withSelf.self ?? {})).toBe(false);
+
+        const byPath: Map<string, RemoteItem> = new Map(
+            withSelf.items.map((item: RemoteItem) => [item.path, item])
+        );
+        expect(byPath.get("Folder")?.remoteFileId).toBeUndefined();
+        expect("remoteFileId" in (byPath.get("Folder") ?? {})).toBe(false);
+        expect(byPath.get("note.md")?.remoteFileId).toBe("3001");
+        expect(byPath.get("wrong-ns.md")?.remoteFileId).toBeUndefined();
+        expect(byPath.get("non200.md")?.remoteFileId).toBeUndefined();
+        expect(byPath.get("malformed.md")?.remoteFileId).toBeUndefined();
+
+        // Without extractor hook, remoteFileId is omitted
+        const withoutExtractor: RemoteItem[] = parseMultiStatus(
+            xml,
+            "alice",
+            "Vault",
+            ""
+        );
+        const noteNoExt: RemoteItem | undefined = withoutExtractor.find(
+            (item: RemoteItem) => item.path === "note.md"
+        );
+        expect(noteNoExt?.remoteFileId).toBeUndefined();
+        expect("remoteFileId" in (noteNoExt ?? {})).toBe(false);
+
+        // Re-sanitizes untrusted extractor output
+        const dirtyItems: RemoteItem[] = parseMultiStatus(
+            xml,
+            "alice",
+            "Vault",
+            "",
+            {
+                extractTargetProps: () => ({ remoteFileId: "bad/../id" })
+            }
+        );
+        expect(
+            dirtyItems.find((item: RemoteItem) => item.path === "note.md")
+                ?.remoteFileId
+        ).toBeUndefined();
+
+        // parseSingleStat* variants propagate extractTargetProps
+        const scope: NextcloudWebDavScope | null = util.createWebDavScope(
+            "alice",
+            "Vault"
+        );
+        const singleWithExtractor: RemoteItem | null = parseSingleStat(
+            xml,
+            "alice",
+            "Vault",
+            "note.md",
+            undefined,
+            extractor
+        );
+        expect(singleWithExtractor?.remoteFileId).toBe("3001");
+        expect(
+            parseSingleStatDetailed(
+                xml,
+                "alice",
+                "Vault",
+                "note.md",
+                undefined,
+                extractor
+            ).item?.remoteFileId
+        ).toBe("3001");
+        expect(
+            parseSingleStatWithScope(
+                xml,
+                scope,
+                "note.md",
+                undefined,
+                extractor
+            )?.remoteFileId
+        ).toBe("3001");
+        expect(
+            parseSingleStatDetailedWithScope(
+                xml,
+                scope,
+                "note.md",
+                undefined,
+                extractor
+            ).item?.remoteFileId
+        ).toBe("3001");
+        expect(
+            parseSingleStat(xml, "alice", "Vault", "note.md")?.remoteFileId
+        ).toBeUndefined();
+        expect(
+            parseSingleStat(
+                xml,
+                "alice",
+                "Vault",
+                "Folder",
+                undefined,
+                extractor
+            )?.remoteFileId
+        ).toBeUndefined();
     });
 });

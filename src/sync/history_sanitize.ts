@@ -34,6 +34,7 @@ const EVENT_PRIORITIES: Readonly<Record<SyncEventKind, number>> = Object.freeze(
         delete_remote: 3,
         download: 4,
         error: 1,
+        rename_local: 4,
         upload: 4,
         warning: 2
     }
@@ -62,6 +63,7 @@ const VALID_EVENT_KINDS: ReadonlySet<string> = new Set<SyncEventKind>([
     "delete_remote",
     "download",
     "error",
+    "rename_local",
     "upload",
     "warning"
 ]);
@@ -141,6 +143,9 @@ export function cloneLogEvent(event: SyncLogEvent): SyncLogEvent {
     if (event.path !== undefined) {
         copy.path = event.path;
     }
+    if (event.oldPath !== undefined) {
+        copy.oldPath = event.oldPath;
+    }
     if (event.conflictCopyPath !== undefined) {
         copy.conflictCopyPath = event.conflictCopyPath;
     }
@@ -196,6 +201,7 @@ export function createEmptyRunSummary(): SyncRunSummary {
         dirsCreatedRemote: 0,
         downloaded: 0,
         errors: 0,
+        renamedLocal: 0,
         uploaded: 0,
         warnings: 0
     };
@@ -249,6 +255,7 @@ export function isNoopRun(run: SyncRunRecord): boolean {
         summary.dirsCreatedRemote === 0 &&
         summary.downloaded === 0 &&
         summary.errors === 0 &&
+        summary.renamedLocal === 0 &&
         summary.uploaded === 0 &&
         summary.warnings === 0 &&
         run.events.length === 0 &&
@@ -464,6 +471,7 @@ function cloneRunSummary(summary: SyncRunSummary): SyncRunSummary {
         dirsCreatedRemote: summary.dirsCreatedRemote,
         downloaded: summary.downloaded,
         errors: summary.errors,
+        renamedLocal: summary.renamedLocal,
         uploaded: summary.uploaded,
         warnings: summary.warnings
     };
@@ -570,6 +578,13 @@ function sanitizeLogEventFromRecord(
             event.path = normPath;
         }
     }
+    const rawOldPath: unknown = readOwn(raw, "oldPath");
+    if (typeof rawOldPath === "string") {
+        const normOldPath: string = util.normalizeVaultPath(rawOldPath);
+        if (normOldPath !== "") {
+            event.oldPath = normOldPath;
+        }
+    }
     const rawConflictPath: unknown = readOwn(raw, "conflictCopyPath");
     if (typeof rawConflictPath === "string") {
         const normConflictPath: string =
@@ -667,6 +682,7 @@ function sanitizeRunSummary(
         ),
         downloaded: sanitizeNonNegativeInt(readOwn(raw, "downloaded")),
         errors: sanitizeNonNegativeInt(readOwn(raw, "errors")),
+        renamedLocal: sanitizeNonNegativeInt(readOwn(raw, "renamedLocal")),
         uploaded: sanitizeNonNegativeInt(readOwn(raw, "uploaded")),
         warnings: sanitizeNonNegativeInt(readOwn(raw, "warnings"))
     };

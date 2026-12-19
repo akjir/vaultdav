@@ -18,7 +18,8 @@ const STANDARD_WEBDAV_CAPABILITIES: Readonly<WebDavTargetCapabilities> =
         supportsMtimeHeader: false,
         supportsQuota: false,
         supportsRangeDownload: true,
-        supportsRecursiveCollectionEtag: false
+        supportsRecursiveCollectionEtag: false,
+        supportsRemoteFileId: false
     });
 
 function buildStandardPropfindBody(): string {

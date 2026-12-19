@@ -816,6 +816,12 @@ async function tryAtomicTargetedMove(
         freshRemote !== null && !freshRemote.isDirectory
             ? freshRemote.size
             : localNewItem.size;
+    const resolvedRemoteFileId: string | undefined =
+        (freshRemote !== null && !freshRemote.isDirectory
+            ? util.normalizeRemoteFileId(freshRemote.remoteFileId)
+            : undefined) ??
+        util.normalizeRemoteFileId(oldRemote.remoteFileId) ??
+        util.normalizeRemoteFileId(oldState.remoteFileId);
     ctx.runtime.stateStore.removeRecord(oldPath);
     ctx.runtime.stateStore.upsertRecord({
         etag: resolvedEtag,
@@ -823,6 +829,9 @@ async function tryAtomicTargetedMove(
         lastSyncTime: ctx.now,
         localMtime: util.toSecondPrecision(localNewItem.mtime),
         path: newPath,
+        ...(resolvedRemoteFileId !== undefined
+            ? { remoteFileId: resolvedRemoteFileId }
+            : {}),
         remoteMtime: resolvedRemoteMtime,
         size: resolvedSize
     });

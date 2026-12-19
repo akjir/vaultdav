@@ -413,12 +413,16 @@ export async function executeDownload(
         targetMtime
     );
 
+    const remoteFileId: string | undefined = util.normalizeRemoteFileId(
+        remote?.remoteFileId
+    );
     ctx.stateStore.upsertRecord({
         etag: effectiveEtag,
         isDirectory: false,
         lastSyncTime: now,
         localMtime: resolvedLocalMtime,
         path: normalizedPath,
+        ...(remoteFileId !== undefined ? { remoteFileId } : {}),
         remoteMtime: targetMtime,
         size: content.byteLength
     });
@@ -543,12 +547,16 @@ export async function executeUpload(
           )
         : await readAndUpload(false);
 
+    const remoteFileId: string | undefined =
+        util.normalizeRemoteFileId(remoteItem.remoteFileId) ??
+        util.normalizeRemoteFileId(remoteMap?.get(normalizedPath)?.remoteFileId);
     ctx.stateStore.upsertRecord({
         etag: util.normalizeEtag(remoteItem.etag),
         isDirectory: false,
         lastSyncTime: now,
         localMtime,
         path: normalizedPath,
+        ...(remoteFileId !== undefined ? { remoteFileId } : {}),
         remoteMtime: util.toSecondPrecision(remoteItem.mtime),
         size: byteLength
     });

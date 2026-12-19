@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 - Add browser-based Nextcloud Login Flow v2 sign-in from plugin settings to authenticate and store an app password directly in Obsidian SecretStorage.
 - Add a read-only remote folder browser in plugin settings to navigate and select the target remote base directory.
 - Add a Nextcloud storage quota indicator in connection tests and a non-blocking low-space warning in the sync log when planned uploads exceed available storage.
+- Detect remote file renames and moves on Nextcloud during full synchronization to rename local files directly, preserving Obsidian internal links and avoiding unnecessary re-downloads.
 
 ### Changed
 - Modularize WebDAV server target handling internally while preserving existing Nextcloud synchronization behavior and settings compatibility.

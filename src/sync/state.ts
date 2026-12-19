@@ -74,12 +74,17 @@ function buildSanitizedRecord(
     normalizedPath: string,
     raw: Readonly<Record<string, unknown>>
 ): SyncStateRecord {
+    const isDirectory: boolean = readOwn(raw, "isDirectory") === true;
+    const remoteFileId: string | undefined = !isDirectory
+        ? sanitizeRecordRemoteFileId(readOwn(raw, "remoteFileId"))
+        : undefined;
     return {
         etag: sanitizeRecordEtag(readOwn(raw, "etag")),
-        isDirectory: readOwn(raw, "isDirectory") === true,
+        isDirectory,
         lastSyncTime: sanitizePositiveTimestamp(readOwn(raw, "lastSyncTime")),
         localMtime: sanitizePositiveTimestamp(readOwn(raw, "localMtime")),
         path: normalizedPath,
+        ...(remoteFileId !== undefined ? { remoteFileId } : {}),
         remoteMtime: sanitizePositiveTimestamp(readOwn(raw, "remoteMtime")),
         size: sanitizeRecordSize(readOwn(raw, "size"))
     };
@@ -92,6 +97,9 @@ function cloneRecord(record: SyncStateRecord): SyncStateRecord {
         lastSyncTime: record.lastSyncTime,
         localMtime: record.localMtime,
         path: record.path,
+        ...(!record.isDirectory && record.remoteFileId !== undefined
+            ? { remoteFileId: record.remoteFileId }
+            : {}),
         remoteMtime: record.remoteMtime,
         size: record.size
     };
@@ -170,6 +178,17 @@ function sanitizeRecordEtag(value: unknown): string {
         return "";
     }
     return util.normalizeEtag(value);
+}
+
+function sanitizeRecordRemoteFileId(value: unknown): string | undefined {
+    if (
+        typeof value !== "string" ||
+        value.length > util.MAX_REMOTE_FILE_ID_LENGTH ||
+        util.hasControlChars(value)
+    ) {
+        return undefined;
+    }
+    return util.normalizeRemoteFileId(value);
 }
 
 function sanitizeRecordSize(value: unknown): number {

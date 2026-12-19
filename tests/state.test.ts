@@ -1667,4 +1667,181 @@ describe("SyncStateStore", () => {
         }
         expect(reloaded.getRemoteTargetId()).toBe("nextcloud");
     });
+
+    it("persists, clones, and reloads valid remoteFileId on files while omitting invalid, oversized, control-char, or directory IDs and supporting legacy state", async () => {
+        const { adapter, files } = createMockAdapter();
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+
+        store.upsertRecord({
+            etag: "e-file",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: "Notes/Alpha.md",
+            remoteFileId: "  12345_abc-9  ",
+            remoteMtime: 1000,
+            size: 42
+        });
+        store.upsertRecord({
+            etag: "e-dir",
+            isDirectory: true,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: "Notes",
+            remoteFileId: "dir-id-must-omit",
+            remoteMtime: 1000,
+            size: 0
+        });
+        store.upsertRecord({
+            etag: "e-empty",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: "Notes/NoId.md",
+            remoteFileId: "",
+            remoteMtime: 1000,
+            size: 10
+        });
+        store.upsertRecord({
+            etag: "e-bad-ctrl",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: "Notes/CtrlId.md",
+            remoteFileId: "123\n",
+            remoteMtime: 1000,
+            size: 10
+        });
+        store.upsertRecord({
+            etag: "e-too-long",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: "Notes/LongId.md",
+            remoteFileId: "a".repeat(65),
+            remoteMtime: 1000,
+            size: 10
+        });
+        store.upsertRecord({
+            etag: "e-slash",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: "Notes/SlashId.md",
+            remoteFileId: "bad/id",
+            remoteMtime: 1000,
+            size: 10
+        });
+
+        const fileRec: SyncStateRecord | undefined =
+            store.getRecord("Notes/Alpha.md");
+        expect(fileRec?.remoteFileId).toBe("12345_abc-9");
+        // Mutating cloned return value must not mutate internal store
+        if (fileRec !== undefined) {
+            fileRec.remoteFileId = "mutated";
+        }
+        expect(store.getRecord("Notes/Alpha.md")?.remoteFileId).toBe(
+            "12345_abc-9"
+        );
+
+        const dirRec: SyncStateRecord | undefined = store.getRecord("Notes");
+        expect(dirRec?.remoteFileId).toBeUndefined();
+        expect(Object.hasOwn(dirRec ?? {}, "remoteFileId")).toBe(false);
+
+        for (const omittedPath of [
+            "Notes/NoId.md",
+            "Notes/CtrlId.md",
+            "Notes/LongId.md",
+            "Notes/SlashId.md"
+        ]) {
+            const rec: SyncStateRecord | undefined = store.getRecord(omittedPath);
+            expect(rec?.remoteFileId, omittedPath).toBeUndefined();
+            expect(Object.hasOwn(rec ?? {}, "remoteFileId"), omittedPath).toBe(
+                false
+            );
+        }
+
+        await store.save();
+        const savedJson: { records: Record<string, Record<string, unknown>> } =
+            JSON.parse(files.get(SYNC_STATE_FILE_PATH) ?? "{}") as {
+                records: Record<string, Record<string, unknown>>;
+            };
+        expect(savedJson.records["Notes/Alpha.md"]?.remoteFileId).toBe(
+            "12345_abc-9"
+        );
+        expect(Object.hasOwn(savedJson.records["Notes"] ?? {}, "remoteFileId")).toBe(
+            false
+        );
+        expect(
+            Object.hasOwn(savedJson.records["Notes/NoId.md"] ?? {}, "remoteFileId")
+        ).toBe(false);
+
+        // Reload from disk preserves valid remoteFileId and strips tampered/legacy values
+        files.set(
+            SYNC_STATE_FILE_PATH,
+            JSON.stringify({
+                records: {
+                    "Notes/Alpha.md": {
+                        etag: "e-file",
+                        isDirectory: false,
+                        lastSyncTime: 1000,
+                        localMtime: 1000,
+                        path: "Notes/Alpha.md",
+                        remoteFileId: "998877",
+                        remoteMtime: 1000,
+                        size: 42
+                    },
+                    "Notes/Legacy.md": {
+                        etag: "e-legacy",
+                        isDirectory: false,
+                        lastSyncTime: 1000,
+                        localMtime: 1000,
+                        path: "Notes/Legacy.md",
+                        remoteMtime: 1000,
+                        size: 12
+                    },
+                    "Notes/Tampered.md": {
+                        etag: "e-tampered",
+                        isDirectory: false,
+                        lastSyncTime: 1000,
+                        localMtime: 1000,
+                        path: "Notes/Tampered.md",
+                        remoteFileId: "bad\x00id",
+                        remoteMtime: 1000,
+                        size: 12
+                    },
+                    "Notes/Dir": {
+                        etag: "e-dir",
+                        isDirectory: true,
+                        lastSyncTime: 1000,
+                        localMtime: 1000,
+                        path: "Notes/Dir",
+                        remoteFileId: "777",
+                        remoteMtime: 1000,
+                        size: 0
+                    }
+                },
+                version: 1
+            })
+        );
+        const reloaded: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const loaded: SyncStateData = await reloaded.load();
+        expect(loaded.records["Notes/Alpha.md"]?.remoteFileId).toBe("998877");
+        expect(loaded.records["Notes/Legacy.md"]?.remoteFileId).toBeUndefined();
+        expect(
+            Object.hasOwn(loaded.records["Notes/Legacy.md"] ?? {}, "remoteFileId")
+        ).toBe(false);
+        expect(
+            loaded.records["Notes/Tampered.md"]?.remoteFileId
+        ).toBeUndefined();
+        expect(loaded.records["Notes/Dir"]?.remoteFileId).toBeUndefined();
+    });
 });

@@ -67,6 +67,7 @@ export function createFallbackSummary(result: SyncResult): SyncRunSummary {
     summary.deletedRemote = result.deletedRemote;
     summary.downloaded = result.downloaded;
     summary.errors = result.errors.length;
+    summary.renamedLocal = getRenamedLocalCount(result);
     summary.uploaded = result.uploaded;
     return summary;
 }
@@ -155,8 +156,11 @@ export async function handleCompletedSyncResult(
         !isTargeted &&
         (trigger === "manual" || hasVisibleSyncChanges(result))
     ) {
+        const renamedLocal: number = getRenamedLocalCount(result);
+        const renamedSuffix: string =
+            renamedLocal > 0 ? `, renamed: ${renamedLocal}` : "";
         log.notify(
-            `Sync complete (up: ${result.uploaded}, down: ${result.downloaded}, conflicts: ${result.conflictsResolved}, del: ${result.deletedLocal + result.deletedRemote}).`
+            `Sync complete (up: ${result.uploaded}, down: ${result.downloaded}, conflicts: ${result.conflictsResolved}, del: ${result.deletedLocal + result.deletedRemote}${renamedSuffix}).`
         );
     }
     return { hasError: false, result };
@@ -228,7 +232,8 @@ export function hasVisibleSyncChanges(result: SyncResult): boolean {
         (Number.isFinite(result.conflictsResolved) &&
             result.conflictsResolved > 0) ||
         (Number.isFinite(result.deletedLocal) && result.deletedLocal > 0) ||
-        (Number.isFinite(result.deletedRemote) && result.deletedRemote > 0)
+        (Number.isFinite(result.deletedRemote) && result.deletedRemote > 0) ||
+        getRenamedLocalCount(result) > 0
     );
 }
 
@@ -300,6 +305,25 @@ export function notifyTestConnectionResult(
     return false;
 }
 
+function getRenamedLocalCount(result: SyncResult): number {
+    if (
+        typeof result.renamedLocal === "number" &&
+        Number.isFinite(result.renamedLocal) &&
+        result.renamedLocal > 0
+    ) {
+        return Math.floor(result.renamedLocal);
+    }
+    const summaryCount: unknown = result.summary?.renamedLocal;
+    if (
+        typeof summaryCount === "number" &&
+        Number.isFinite(summaryCount) &&
+        summaryCount > 0
+    ) {
+        return Math.floor(summaryCount);
+    }
+    return 0;
+}
+
 function notifyCancelledSyncResult(
     result: SyncResult,
     isTargeted: boolean
@@ -314,8 +338,11 @@ function notifyCancelledSyncResult(
         return;
     }
     if (hasVisibleSyncChanges(result)) {
+        const renamedLocal: number = getRenamedLocalCount(result);
+        const renamedSuffix: string =
+            renamedLocal > 0 ? `, renamed: ${renamedLocal}` : "";
         log.notify(
-            `Sync cancelled (up: ${result.uploaded}, down: ${result.downloaded}, conflicts: ${result.conflictsResolved}, del: ${result.deletedLocal + result.deletedRemote}).`
+            `Sync cancelled (up: ${result.uploaded}, down: ${result.downloaded}, conflicts: ${result.conflictsResolved}, del: ${result.deletedLocal + result.deletedRemote}${renamedSuffix}).`
         );
         return;
     }

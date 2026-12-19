@@ -534,10 +534,21 @@ export class WebDavClient {
             throw formatStatusError("PROPFIND", normalizedDir, response.status);
         }
 
+        const targetExtractProps: MultiStatusParseOptions =
+            this.target.extractRemoteProps !== undefined
+                ? { extractTargetProps: this.target.extractRemoteProps }
+                : {};
         const mergedOptions: MultiStatusParseOptions =
             parseOptions !== undefined
-                ? { expectedOrigin: this.endpoint.expectedOrigin, ...parseOptions }
-                : { expectedOrigin: this.endpoint.expectedOrigin };
+                ? {
+                      expectedOrigin: this.endpoint.expectedOrigin,
+                      ...targetExtractProps,
+                      ...parseOptions
+                  }
+                : {
+                      expectedOrigin: this.endpoint.expectedOrigin,
+                      ...targetExtractProps
+                  };
 
         return parseMultiStatusWithSelfWithScope(
             response.text,
@@ -846,7 +857,8 @@ export class WebDavClient {
             response.text,
             this.endpoint.baseScope,
             normalizedPath,
-            this.endpoint.expectedOrigin
+            this.endpoint.expectedOrigin,
+            this.target.extractRemoteProps
         );
     }
 

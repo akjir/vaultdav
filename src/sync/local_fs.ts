@@ -24,6 +24,7 @@ import {
     buildWriteOptions,
     isSignalAborted,
     resolveLocalFsPath,
+    resolveLocalWritePath,
     resolveMaxWalkItems,
     statLocalPathSafe,
     TRANSFER_CONCURRENCY,
@@ -36,6 +37,11 @@ export interface LocalFsContext {
     readonly fileManager: FileManager | null;
     readonly notifyLocalMutation: (path: string) => void;
     readonly vault: Vault;
+}
+
+export interface RenamedLocalFileResult {
+    fsPath: string;
+    localMtime: number;
 }
 
 interface WalkStatCandidate {
@@ -211,6 +217,121 @@ export async function loadCustomIgnoreMatchers(
     return compiled;
 }
 
+export async function renameLocalFile(
+    ctx: LocalFsContext,
+    oldPath: string,
+    newPath: string,
+    oldLocalItem?: LocalItem,
+    expectedLocalSize?: number,
+    expectedLocalMtime?: number,
+    localMap?: ReadonlyMap<string, LocalItem>,
+    localDirFsPathByLower?: ReadonlyMap<string, string>,
+    signal?: AbortSignal,
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): Promise<RenamedLocalFileResult> {
+    util.throwIfAborted(signal);
+    const normOld: string = util.normalizeVaultPath(oldPath);
+    const normNew: string = util.normalizeVaultPath(newPath);
+    if (
+        normOld === "" ||
+        normNew === "" ||
+        util.isExcludedNormalizedPath(
+            normOld,
+            ctx.configDirLower,
+            customMatchers
+        ) ||
+        util.isExcludedNormalizedPath(
+            normNew,
+            ctx.configDirLower,
+            customMatchers
+        )
+    ) {
+        throw new Error(
+            `Local file rename refused on invalid or excluded path: ${oldPath} -> ${newPath}`
+        );
+    }
+    if (normOld.toLowerCase() === normNew.toLowerCase()) {
+        throw new Error(
+            `Local file rename refused on case-insensitively equal paths: ${normOld} -> ${normNew}`
+        );
+    }
+
+    const actualOldPath: string = await resolveRenameSourcePath(
+        ctx,
+        normOld,
+        oldLocalItem,
+        signal
+    );
+    const sourceStat: Stat | null = await statLocalPathSafe(
+        ctx.vault.adapter,
+        actualOldPath
+    );
+    util.throwIfAborted(signal);
+    assertRenameSourceUnchanged(
+        sourceStat,
+        normOld,
+        expectedLocalSize,
+        expectedLocalMtime
+    );
+
+    const destWritePath: string = resolveLocalWritePath(
+        normNew,
+        localMap,
+        localDirFsPathByLower
+    );
+    await assertRenameDestinationAvailable(ctx, destWritePath, normNew, signal);
+
+    const parentDir: string = util.getParentPathNormalized(normNew);
+    if (parentDir !== "") {
+        await createLocalDirectory(
+            ctx,
+            parentDir,
+            util.getParentPathNormalized(destWritePath),
+            signal,
+            customMatchers
+        );
+        util.throwIfAborted(signal);
+    }
+
+    const renamedNatively: boolean = await tryNativeRenameLocalFile(
+        ctx,
+        actualOldPath,
+        normOld,
+        destWritePath,
+        normNew,
+        signal,
+        customMatchers
+    );
+    if (!renamedNatively) {
+        util.throwIfAborted(signal);
+        notifyRenameMutation(ctx, actualOldPath, normOld, destWritePath, normNew);
+        await ctx.vault.adapter.rename(actualOldPath, destWritePath);
+        notifyRenameMutation(ctx, actualOldPath, normOld, destWritePath, normNew);
+    }
+
+    const renamedStat: Stat | null = await statLocalPathSafe(
+        ctx.vault.adapter,
+        destWritePath
+    );
+    const fallbackMtime: number =
+        expectedLocalMtime !== undefined &&
+        Number.isFinite(expectedLocalMtime) &&
+        expectedLocalMtime > 0
+            ? util.toSecondPrecision(expectedLocalMtime)
+            : sourceStat !== null &&
+                Number.isFinite(sourceStat.mtime) &&
+                sourceStat.mtime > 0
+              ? util.toSecondPrecision(sourceStat.mtime)
+              : 0;
+    const localMtime: number =
+        renamedStat !== null &&
+        Number.isFinite(renamedStat.mtime) &&
+        renamedStat.mtime > 0
+            ? util.toSecondPrecision(renamedStat.mtime)
+            : fallbackMtime;
+    return { fsPath: destWritePath, localMtime };
+}
+
 export async function walkLocal(
     ctx: LocalFsContext,
     warnings?: SyncLogEvent[],
@@ -354,6 +475,72 @@ export async function writeLocalFileAndResolveMtime(
         writtenStat.mtime > 0
         ? util.toSecondPrecision(writtenStat.mtime)
         : util.toSecondPrecision(targetMtime);
+}
+
+async function assertRenameDestinationAvailable(
+    ctx: LocalFsContext,
+    destWritePath: string,
+    normNew: string,
+    signal?: AbortSignal
+): Promise<void> {
+    const destWriteExists: boolean =
+        await ctx.vault.adapter.exists(destWritePath);
+    util.throwIfAborted(signal);
+    if (destWriteExists) {
+        throw new Error(
+            `Local file rename refused because destination already exists: ${normNew}`
+        );
+    }
+    if (destWritePath !== normNew) {
+        const normNewExists: boolean = await ctx.vault.adapter.exists(normNew);
+        util.throwIfAborted(signal);
+        if (normNewExists) {
+            throw new Error(
+                `Local file rename refused because destination already exists: ${normNew}`
+            );
+        }
+    }
+    if (typeof ctx.vault.getAbstractFileByPath === "function") {
+        if (
+            ctx.vault.getAbstractFileByPath(destWritePath) !== null ||
+            (destWritePath !== normNew &&
+                ctx.vault.getAbstractFileByPath(normNew) !== null)
+        ) {
+            throw new Error(
+                `Local file rename refused because destination already exists: ${normNew}`
+            );
+        }
+    }
+}
+
+function assertRenameSourceUnchanged(
+    sourceStat: Stat | null,
+    normOld: string,
+    expectedLocalSize?: number,
+    expectedLocalMtime?: number
+): void {
+    if (sourceStat === null) {
+        return;
+    }
+    if (sourceStat.type === "folder") {
+        throw new Error(
+            `Local file rename refused because source is a directory: ${normOld}`
+        );
+    }
+    const sizeMismatch: boolean =
+        expectedLocalSize !== undefined &&
+        Number.isFinite(expectedLocalSize) &&
+        sourceStat.size !== expectedLocalSize;
+    const mtimeMismatch: boolean =
+        expectedLocalMtime !== undefined &&
+        Number.isFinite(expectedLocalMtime) &&
+        util.toSecondPrecision(sourceStat.mtime) !==
+            util.toSecondPrecision(expectedLocalMtime);
+    if (sizeMismatch || mtimeMismatch) {
+        throw new Error(
+            `Local file rename aborted because source file changed on disk: ${normOld}`
+        );
+    }
 }
 
 function classifyAbstractFile(
@@ -500,6 +687,23 @@ function isNotFoundListError(err: unknown): boolean {
         }
     }
     return err instanceof Error && NOT_FOUND_ERROR_REGEX.test(err.message);
+}
+
+function notifyRenameMutation(
+    ctx: LocalFsContext,
+    actualOldPath: string,
+    normOld: string,
+    destWritePath: string,
+    normNew: string
+): void {
+    ctx.notifyLocalMutation(actualOldPath);
+    if (normOld !== actualOldPath) {
+        ctx.notifyLocalMutation(normOld);
+    }
+    ctx.notifyLocalMutation(destWritePath);
+    if (normNew !== destWritePath) {
+        ctx.notifyLocalMutation(normNew);
+    }
 }
 
 function processWalkStatResults(
@@ -686,6 +890,29 @@ function removeVanishedFolders(
     discovered.length = writeIndex;
 }
 
+async function resolveRenameSourcePath(
+    ctx: LocalFsContext,
+    normOld: string,
+    oldLocalItem?: LocalItem,
+    signal?: AbortSignal
+): Promise<string> {
+    const safeOldFsPath: string = resolveLocalFsPath(normOld, oldLocalItem);
+    let actualOldPath: string = normOld;
+    let exists: boolean = await ctx.vault.adapter.exists(actualOldPath);
+    util.throwIfAborted(signal);
+    if (!exists && safeOldFsPath !== normOld) {
+        exists = await ctx.vault.adapter.exists(safeOldFsPath);
+        util.throwIfAborted(signal);
+        if (exists) {
+            actualOldPath = safeOldFsPath;
+        }
+    }
+    if (!exists) {
+        throw new Error(`Local file rename source not found: ${normOld}`);
+    }
+    return actualOldPath;
+}
+
 async function statWalkCandidate(
     ctx: LocalFsContext,
     candidate: WalkStatCandidate,
@@ -715,6 +942,79 @@ async function statWalkCandidate(
         }
     }
     return { resolvedFsPath, stat };
+}
+
+async function tryNativeRenameLocalFile(
+    ctx: LocalFsContext,
+    actualOldPath: string,
+    normOld: string,
+    destWritePath: string,
+    normNew: string,
+    signal?: AbortSignal,
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): Promise<boolean> {
+    if (
+        typeof ctx.vault.getAbstractFileByPath !== "function" ||
+        typeof ctx.fileManager?.renameFile !== "function"
+    ) {
+        return false;
+    }
+    const abstractFile: TAbstractFile | null =
+        ctx.vault.getAbstractFileByPath(actualOldPath) ??
+        (normOld !== actualOldPath
+            ? ctx.vault.getAbstractFileByPath(normOld)
+            : null);
+    if (abstractFile === null) {
+        return false;
+    }
+    const abstractKind: "file" | "folder" | "unknown" =
+        classifyAbstractFile(abstractFile);
+    if (abstractKind === "folder") {
+        throw new Error(
+            `Local file rename refused because source is a directory: ${normOld}`
+        );
+    }
+    const abstractNormPath: string =
+        typeof abstractFile.path === "string"
+            ? util.normalizeVaultPath(abstractFile.path)
+            : "";
+    const isSafeIdentity: boolean =
+        abstractKind === "file" &&
+        abstractNormPath !== "" &&
+        !util.isExcludedNormalizedPath(
+            abstractNormPath,
+            ctx.configDirLower,
+            customMatchers
+        ) &&
+        (abstractFile.path === actualOldPath || abstractNormPath === normOld);
+    if (!isSafeIdentity) {
+        return false;
+    }
+    util.throwIfAborted(signal);
+    notifyRenameMutation(ctx, actualOldPath, normOld, destWritePath, normNew);
+    try {
+        await ctx.fileManager.renameFile(abstractFile, destWritePath);
+    } catch (renameErr: unknown) {
+        if (isSyncCancelledError(renameErr) || isSignalAborted(signal)) {
+            throw isSyncCancelledError(renameErr)
+                ? renameErr
+                : new SyncCancelledError();
+        }
+        const sourceStillExists: boolean =
+            await ctx.vault.adapter.exists(actualOldPath);
+        util.throwIfAborted(signal);
+        const destExistsAfterError: boolean =
+            (await ctx.vault.adapter.exists(destWritePath)) ||
+            (destWritePath !== normNew &&
+                (await ctx.vault.adapter.exists(normNew)));
+        util.throwIfAborted(signal);
+        if (!sourceStillExists || destExistsAfterError) {
+            throw renameErr;
+        }
+        return false;
+    }
+    notifyRenameMutation(ctx, actualOldPath, normOld, destWritePath, normNew);
+    return true;
 }
 
 async function tryNativeTrashLocalItem(

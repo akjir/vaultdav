@@ -248,12 +248,18 @@ function collectPrunedDescendants(
                     rec.size >= 0
                         ? rec.size
                         : 0;
+                const safeRemoteFileId: string | undefined = !rec.isDirectory
+                    ? util.normalizeRemoteFileId(rec.remoteFileId)
+                    : undefined;
                 mapped.push({
                     etag: util.normalizeEtag(rec.etag),
                     href: "",
                     isDirectory: rec.isDirectory,
                     mtime: util.toSecondPrecision(rec.remoteMtime),
                     path: rec.path,
+                    ...(safeRemoteFileId !== undefined
+                        ? { remoteFileId: safeRemoteFileId }
+                        : {}),
                     size: safeSize
                 });
             }

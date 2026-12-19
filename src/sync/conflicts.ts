@@ -286,7 +286,8 @@ async function executeBufferConflict(
             now,
             resolvedLocalMtime,
             effectiveRemoteMtime,
-            remoteBuffer.byteLength
+            remoteBuffer.byteLength,
+            util.normalizeRemoteFileId(remote.remoteFileId)
         );
         return {
             bytesDownloaded: remoteBuffer.byteLength,
@@ -377,7 +378,8 @@ async function executeInteractiveConflictChoice(
                 params.now,
                 resolvedMainMtime,
                 buffers.effectiveRemoteMtime,
-                buffers.remoteBuffer.byteLength
+                buffers.remoteBuffer.byteLength,
+                util.normalizeRemoteFileId(params.remote.remoteFileId)
             );
             return {
                 bytesDownloaded: buffers.remoteBuffer.byteLength,
@@ -506,7 +508,8 @@ async function executeKeepBothConflict(
         params.now,
         resolvedMainMtime,
         buffers.effectiveRemoteMtime,
-        buffers.remoteBuffer.byteLength
+        buffers.remoteBuffer.byteLength,
+        util.normalizeRemoteFileId(params.remote.remoteFileId)
     );
     return {
         bytesDownloaded: buffers.remoteBuffer.byteLength,
@@ -815,6 +818,11 @@ async function uploadAndRecordConflictFile(
         params.totalFiles,
         params.signal
     );
+    const remoteFileId: string | undefined =
+        util.normalizeRemoteFileId(uploaded.remoteFileId) ??
+        (targetPath === params.normalizedPath
+            ? util.normalizeRemoteFileId(params.remote.remoteFileId)
+            : undefined);
     upsertConflictFileState(
         ctx,
         targetPath,
@@ -822,7 +830,8 @@ async function uploadAndRecordConflictFile(
         params.now,
         recordedLocalMtime,
         util.toSecondPrecision(uploaded.mtime),
-        content.byteLength
+        content.byteLength,
+        remoteFileId
     );
 }
 
@@ -833,14 +842,20 @@ function upsertConflictFileState(
     lastSyncTime: number,
     localMtime: number,
     remoteMtime: number,
-    size: number
+    size: number,
+    remoteFileId?: string
 ): void {
+    const normalizedRemoteFileId: string | undefined =
+        util.normalizeRemoteFileId(remoteFileId);
     ctx.stateStore.upsertRecord({
         etag,
         isDirectory: false,
         lastSyncTime,
         localMtime,
         path,
+        ...(normalizedRemoteFileId !== undefined
+            ? { remoteFileId: normalizedRemoteFileId }
+            : {}),
         remoteMtime,
         size
     });

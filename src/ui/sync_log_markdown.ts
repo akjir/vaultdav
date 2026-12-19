@@ -114,6 +114,9 @@ function appendRunMarkdownSection(
         `- Warnings: ${metrics.warnings}`,
         `- Errors: ${metrics.errors}`
     );
+    if (metrics.renamedLocal > 0) {
+        lines.push(`- Renamed locally: ${metrics.renamedLocal}`);
+    }
     if (metrics.collapsedCount > 1) {
         lines.push(`- Consecutive no-op checks: ${metrics.collapsedCount}`);
     }
@@ -163,6 +166,13 @@ function formatEventMarkdownLine(
     const parts: string[] = [`- [${label}]`];
     if (event.path !== undefined && event.path !== "") {
         parts.push(sanitizeMarkdownPath(event.path, configDir));
+    }
+    if (
+        event.kind === "rename_local" &&
+        event.oldPath !== undefined &&
+        event.oldPath !== ""
+    ) {
+        parts.push(`(from ${sanitizeMarkdownPath(event.oldPath, configDir)})`);
     }
     if (event.resolution !== undefined) {
         const resText: string | null = getConflictResolutionLabel(

@@ -5605,6 +5605,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     dirsCreatedRemote: 0,
                     downloaded: 0,
                     errors: 0,
+                    renamedLocal: 0,
                     uploaded: 0,
                     warnings: 0
                 },
@@ -6764,6 +6765,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 dirsCreatedRemote: 0,
                 downloaded: 0,
                 errors: 0,
+                renamedLocal: 0,
                 uploaded: 0,
                 warnings: 0
             },
@@ -16985,6 +16987,7 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
                     dirsCreatedRemote: 0,
                     downloaded: 0,
                     errors: 0,
+                    renamedLocal: 0,
                     uploaded: 0,
                     warnings: 0
                 },
@@ -17773,5 +17776,1613 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             warnSpy.mockRestore();
             debugSpy.mockRestore();
         }
+    });
+
+    it("propagates remoteFileId across ETag pruner, noop backfill, transfers, conflicts, and targeted sync without triggering false remote modifications", async () => {
+        const encoder: TextEncoder = new TextEncoder();
+        const t1: number = 1728928291000;
+        const t2: number = t1 + 5000;
+
+        // 1. isRemoteModified() ignores remoteFileId-only changes (Nextcloud occ files:scan)
+        const scannedRemote: RemoteItem = {
+            ...makeRemote("Notes/Scan.md", t1, 10, "etag-1"),
+            remoteFileId: "new-id-999"
+        };
+        const priorState: SyncStateRecord = {
+            etag: "etag-1",
+            isDirectory: false,
+            lastSyncTime: t1,
+            localMtime: t1,
+            path: "Notes/Scan.md",
+            remoteFileId: "old-id-111",
+            remoteMtime: t1,
+            size: 10
+        };
+        expect(isRemoteModified(scannedRemote, priorState)).toBe(false);
+
+        // 2. createDirectoryPruner preserves sanitized remoteFileId on non-directory pruned items
+        const pruner = createDirectoryPruner(
+            {
+                Notes: {
+                    etag: "dir-etag-1",
+                    isDirectory: true,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "Notes",
+                    remoteMtime: t1,
+                    size: 0
+                },
+                "Notes/Sub": {
+                    etag: "sub-etag-1",
+                    isDirectory: true,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "Notes/Sub",
+                    remoteFileId: "dir-ignored",
+                    remoteMtime: t1,
+                    size: 0
+                },
+                "Notes/Sub/A.md": {
+                    etag: "file-etag-1",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "Notes/Sub/A.md",
+                    remoteFileId: "id-555",
+                    remoteMtime: t1,
+                    size: 20
+                }
+            },
+            TEST_CONFIG_DIR
+        );
+        const pruned: RemoteItem[] | null = pruner(
+            makeRemote("Notes", t1, 0, "dir-etag-1", true)
+        );
+        expect(pruned).not.toBeNull();
+        expect(
+            pruned?.find((item: RemoteItem) => item.path === "Notes/Sub/A.md")
+                ?.remoteFileId
+        ).toBe("id-555");
+        expect(
+            pruned?.find((item: RemoteItem) => item.path === "Notes/Sub")
+                ?.remoteFileId
+        ).toBeUndefined();
+
+        // 3. noop refresh backfills remoteFileId on legacy records and updates changed IDs without transferring bytes
+        const localBinaries: Map<string, ArrayBuffer> = new Map<
+            string,
+            ArrayBuffer
+        >();
+        const localMtimes: Map<string, number> = new Map<string, number>();
+        const textFiles: Map<string, string> = new Map<string, string>();
+        const adapter: DataAdapter = {
+            exists: async (p: string): Promise<boolean> =>
+                localBinaries.has(p) || textFiles.has(p),
+            list: async (): Promise<ListedFiles> => ({ files: [], folders: [] }),
+            mkdir: async (): Promise<void> => undefined,
+            read: async (p: string): Promise<string> => textFiles.get(p) ?? "",
+            readBinary: async (p: string): Promise<ArrayBuffer> => {
+                const buf: ArrayBuffer | undefined = localBinaries.get(p);
+                if (buf === undefined) {
+                    throw new Error(`Missing local binary: ${p}`);
+                }
+                return buf;
+            },
+            remove: async (p: string): Promise<void> => {
+                localBinaries.delete(p);
+                localMtimes.delete(p);
+            },
+            rename: async (src: string, dst: string): Promise<void> => {
+                const buf: ArrayBuffer | undefined = localBinaries.get(src);
+                if (buf !== undefined) {
+                    localBinaries.set(dst, buf);
+                    localBinaries.delete(src);
+                    localMtimes.set(dst, localMtimes.get(src) ?? t1);
+                    localMtimes.delete(src);
+                }
+            },
+            rmdir: async (): Promise<void> => undefined,
+            stat: async (p: string): Promise<Stat | null> => {
+                const buf: ArrayBuffer | undefined = localBinaries.get(p);
+                if (buf !== undefined) {
+                    const mtime: number = localMtimes.get(p) ?? t1;
+                    return {
+                        ctime: mtime,
+                        mtime,
+                        size: buf.byteLength,
+                        type: "file"
+                    };
+                }
+                const txt: string | undefined = textFiles.get(p);
+                if (txt !== undefined) {
+                    return { ctime: t1, mtime: t1, size: txt.length, type: "file" };
+                }
+                return null;
+            },
+            write: async (p: string, data: string): Promise<void> => {
+                textFiles.set(p, data);
+            },
+            writeBinary: async (
+                p: string,
+                data: ArrayBuffer,
+                opts?: { mtime?: number }
+            ): Promise<void> => {
+                localBinaries.set(p, data);
+                localMtimes.set(p, opts?.mtime ?? t2);
+            }
+        } as unknown as DataAdapter;
+        const vault: Vault = {
+            adapter,
+            configDir: TEST_CONFIG_DIR
+        } as unknown as Vault;
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        stateStore.upsertRecord({
+            etag: "etag-legacy",
+            isDirectory: false,
+            lastSyncTime: t1,
+            localMtime: t1,
+            path: "Legacy.md",
+            remoteMtime: t1,
+            size: 5
+        });
+        const downloadMock = vi.fn(
+            async (): Promise<DownloadedFile> => ({
+                content: encoder.encode("remote-bytes").buffer,
+                etag: "etag-dl",
+                mtime: t2
+            })
+        );
+        const uploadMock = vi.fn(
+            async (p: string, content: ArrayBuffer): Promise<RemoteItem> => ({
+                etag: "etag-up",
+                href: `/remote.php/dav/files/alice/Vault/${p}`,
+                isDirectory: false,
+                mtime: t2,
+                path: p,
+                size: content.byteLength
+            })
+        );
+        const statRemoteMock = vi.fn(async (): Promise<RemoteItem | null> => null);
+        const moveItemMock = vi.fn(async (): Promise<boolean> => true);
+        const mockClient: WebDavClient = {
+            createDirectory: vi.fn(async (): Promise<void> => undefined),
+            deleteItem: vi.fn(async (): Promise<void> => undefined),
+            downloadFile: vi.fn(async (): Promise<ArrayBuffer> => new ArrayBuffer(0)),
+            downloadFileChunked: vi.fn(
+                async (): Promise<ArrayBuffer> => new ArrayBuffer(0)
+            ),
+            downloadFileWithMetadata: downloadMock,
+            ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+            getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                NEXTCLOUD_TARGET.capabilities,
+            getRemoteTarget: (): string =>
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+            getTargetId: (): WebDavTargetId => "nextcloud",
+            moveItem: moveItemMock,
+            statRemote: statRemoteMock,
+            uploadFile: uploadMock,
+            uploadFileChunked: uploadMock,
+            walkRemote: vi.fn(async (): Promise<RemoteItem[]> => [])
+        } as unknown as WebDavClient;
+        const settings: VaultDavSettings = {
+            appPasswordSecret: "vaultdav-secret",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            conflictStrategy: "keep_both",
+            enableRealtimeSync: false,
+            ignorePatterns: "",
+            massDeleteFileThreshold: 50,
+            massDeletePercentThreshold: 10,
+            maxFileSizeMB: 0,
+            pauseAutoSyncOnLowBattery: false,
+            realtimeDebounceSeconds: 5,
+            remoteBaseDir: "Vault",
+            resumeSyncCooldownSeconds: 60,
+            serverTarget: "nextcloud",
+            startupSyncDelaySeconds: 5,
+            syncInterval: 0,
+            syncLogRetentionDays: 30,
+            syncOnReconnect: false,
+            syncOnResume: false,
+            syncOnStartup: false,
+            syncOnlyOnWifi: false,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+        const engine: SyncEngine = new SyncEngine(
+            vault,
+            mockClient,
+            stateStore,
+            settings
+        );
+
+        const noopPlan: SyncPlan = {
+            actions: [
+                { depth: 1, isDirectory: false, path: "Legacy.md", type: "noop" }
+            ],
+            timestamp: t2,
+            warnings: []
+        };
+        await engine.executePlan(
+            noopPlan,
+            [makeLocal("Legacy.md", t1, 5)],
+            [
+                {
+                    ...makeRemote("Legacy.md", t1, 5, "etag-legacy"),
+                    remoteFileId: "backfilled-42"
+                }
+            ]
+        );
+        expect(stateStore.getRecord("Legacy.md")?.remoteFileId).toBe(
+            "backfilled-42"
+        );
+
+        // 4. executeDownload persists remoteFileId
+        const dlRemoteMap: Map<string, RemoteItem> = new Map<string, RemoteItem>([
+            [
+                "Down.md",
+                {
+                    ...makeRemote("Down.md", t2, 12, "etag-dl"),
+                    remoteFileId: "dl-id-77"
+                }
+            ]
+        ]);
+        await engine.executeDownload("Down.md", dlRemoteMap, t2);
+        expect(stateStore.getRecord("Down.md")?.remoteFileId).toBe("dl-id-77");
+
+        // 5. executeUpload preserves existing remoteMap remoteFileId when upload response omits it, and prefers uploadItem.remoteFileId when present
+        localBinaries.set("Up.md", encoder.encode("local-v2").buffer);
+        localMtimes.set("Up.md", t2);
+        const upLocalMap: Map<string, LocalItem> = new Map<string, LocalItem>([
+            ["Up.md", makeLocal("Up.md", t2, 8)]
+        ]);
+        const upRemoteMap: Map<string, RemoteItem> = new Map<string, RemoteItem>([
+            [
+                "Up.md",
+                {
+                    ...makeRemote("Up.md", t1, 5, "etag-old"),
+                    remoteFileId: "existing-up-88"
+                }
+            ]
+        ]);
+        await engine.executeUpload("Up.md", upLocalMap, t2, 1, 1, upRemoteMap);
+        expect(stateStore.getRecord("Up.md")?.remoteFileId).toBe("existing-up-88");
+
+        // Real WebDavClient uploadFile with HTTP OC-FileId header does NOT mix composite oc:id header into remoteFileId
+        const reqSpy = vi.spyOn(obsidian, "requestUrl");
+        try {
+            const realClient: WebDavClient = new WebDavClient(
+                {
+                    appPassword: "pass",
+                    chunkSizeMB: 10,
+                    chunkingThresholdMB: 90,
+                    remoteBaseDir: "Vault",
+                    url: "https://cloud.example.com",
+                    username: "alice"
+                },
+                0
+            );
+            reqSpy.mockReturnValueOnce(
+                Object.assign(
+                    Promise.resolve({
+                        arrayBuffer: new ArrayBuffer(0),
+                        headers: {
+                            ETag: '"put-etag-1"',
+                            "OC-FileId": "00000123oc99999999"
+                        },
+                        json: {},
+                        status: 201,
+                        text: ""
+                    }),
+                    {
+                        arrayBuffer: Promise.resolve(new ArrayBuffer(0)),
+                        json: Promise.resolve({}),
+                        text: Promise.resolve("")
+                    }
+                ) as RequestUrlResponsePromise
+            );
+            const putResult: RemoteItem = await realClient.uploadFile(
+                "Fresh.md",
+                encoder.encode("hello").buffer,
+                t2
+            );
+            expect(putResult.remoteFileId).toBeUndefined();
+        } finally {
+            reqSpy.mockRestore();
+        }
+
+        // 6. Conflict resolutions preserve remoteFileId (identical, keep_both main file, interactive keep_remote/keep_local/merge)
+        const sameBytes: ArrayBuffer = encoder.encode("same-body").buffer;
+        localBinaries.set("Identical.md", sameBytes);
+        localMtimes.set("Identical.md", t2);
+        downloadMock.mockResolvedValueOnce({
+            content: sameBytes,
+            etag: "etag-same",
+            mtime: t2
+        });
+        await engine.executeConflict(
+            { depth: 1, isDirectory: false, path: "Identical.md", type: "conflict" },
+            new Map([["Identical.md", makeLocal("Identical.md", t2, sameBytes.byteLength)]]),
+            new Map([
+                [
+                    "Identical.md",
+                    {
+                        ...makeRemote("Identical.md", t2, sameBytes.byteLength, "etag-same"),
+                        remoteFileId: "conf-same-1"
+                    }
+                ]
+            ]),
+            new Set(["Identical.md"]),
+            t2
+        );
+        expect(stateStore.getRecord("Identical.md")?.remoteFileId).toBe("conf-same-1");
+
+        const localDiff: ArrayBuffer = encoder.encode("local-diff").buffer;
+        const remoteDiff: ArrayBuffer = encoder.encode("remote-diff").buffer;
+        localBinaries.set("Both.md", localDiff);
+        localMtimes.set("Both.md", t2);
+        downloadMock.mockResolvedValueOnce({
+            content: remoteDiff,
+            etag: "etag-both",
+            mtime: t2
+        });
+        const bothOutcome = await engine.executeConflict(
+            { depth: 1, isDirectory: false, path: "Both.md", type: "conflict" },
+            new Map([["Both.md", makeLocal("Both.md", t2, localDiff.byteLength)]]),
+            new Map([
+                [
+                    "Both.md",
+                    {
+                        ...makeRemote("Both.md", t2, remoteDiff.byteLength, "etag-both"),
+                        remoteFileId: "conf-main-2"
+                    }
+                ]
+            ]),
+            new Set(["Both.md"]),
+            t2
+        );
+        expect(stateStore.getRecord("Both.md")?.remoteFileId).toBe("conf-main-2");
+        expect(bothOutcome?.conflictCopyPath).toBeDefined();
+        if (bothOutcome?.conflictCopyPath !== undefined) {
+            expect(
+                stateStore.getRecord(bothOutcome.conflictCopyPath)?.remoteFileId
+            ).toBeUndefined();
+        }
+
+        // Interactive keep_remote and keep_local preserve main file remoteFileId
+        const interactiveDecisions: ConflictResolutionDecision[] = [
+            { choice: "keep_remote" },
+            { choice: "keep_local" }
+        ];
+        const interactiveEngine: SyncEngine = new SyncEngine(
+            vault,
+            mockClient,
+            stateStore,
+            { ...settings, conflictStrategy: "interactive" },
+            null,
+            null,
+            null,
+            async (): Promise<ConflictResolutionDecision> =>
+                interactiveDecisions.shift() ?? { choice: "keep_both" }
+        );
+        for (const [fileName, expectedId] of [
+            ["KeepRemote.md", "conf-kr-3"],
+            ["KeepLocal.md", "conf-kl-4"]
+        ] as const) {
+            localBinaries.set(fileName, localDiff);
+            localMtimes.set(fileName, t2);
+            downloadMock.mockResolvedValueOnce({
+                content: remoteDiff,
+                etag: "etag-int",
+                mtime: t2
+            });
+            await interactiveEngine.executeConflict(
+                { depth: 1, isDirectory: false, path: fileName, type: "conflict" },
+                new Map([[fileName, makeLocal(fileName, t2, localDiff.byteLength)]]),
+                new Map([
+                    [
+                        fileName,
+                        {
+                            ...makeRemote(fileName, t2, remoteDiff.byteLength, "etag-int"),
+                            remoteFileId: expectedId
+                        }
+                    ]
+                ]),
+                new Set([fileName]),
+                t2
+            );
+            expect(stateStore.getRecord(fileName)?.remoteFileId).toBe(expectedId);
+        }
+
+        // 7. Targeted sync preserves remoteFileId in isMetadataEqual branch and atomic MOVE
+        const metaBytes: ArrayBuffer = encoder.encode("equal").buffer;
+        localBinaries.set("Equal.md", metaBytes);
+        localMtimes.set("Equal.md", t2);
+        statRemoteMock.mockResolvedValueOnce({
+            ...makeRemote("Equal.md", t2, metaBytes.byteLength, "etag-eq"),
+            remoteFileId: "targeted-eq-5"
+        });
+        await stateStore.save();
+        await engine.runTargetedSync([
+            { isDirectory: false, path: "Equal.md", timestamp: t2, type: "create" }
+        ]);
+        expect(stateStore.getRecord("Equal.md")?.remoteFileId).toBe("targeted-eq-5");
+
+        const movedBytes: ArrayBuffer = encoder.encode("moved-note").buffer;
+        localBinaries.set("MovedNew.md", movedBytes);
+        localMtimes.set("MovedNew.md", t1);
+        stateStore.upsertRecord({
+            etag: "etag-mv",
+            isDirectory: false,
+            lastSyncTime: t1,
+            localMtime: t1,
+            path: "MovedOld.md",
+            remoteFileId: "mv-id-6",
+            remoteMtime: t1,
+            size: movedBytes.byteLength
+        });
+        await stateStore.save();
+        statRemoteMock
+            .mockResolvedValueOnce({
+                ...makeRemote("MovedOld.md", t1, movedBytes.byteLength, "etag-mv"),
+                remoteFileId: "mv-id-6"
+            })
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce({
+                ...makeRemote("MovedNew.md", t1, movedBytes.byteLength, "etag-mv"),
+                remoteFileId: "mv-id-6"
+            });
+        await engine.runTargetedSync([
+            {
+                isDirectory: false,
+                oldPath: "MovedOld.md",
+                path: "MovedNew.md",
+                timestamp: t2,
+                type: "rename"
+            }
+        ]);
+        expect(moveItemMock).toHaveBeenCalledWith(
+            "MovedOld.md",
+            "MovedNew.md",
+            false,
+            undefined
+        );
+        expect(stateStore.getRecord("MovedNew.md")?.remoteFileId).toBe("mv-id-6");
+    });
+
+    it("detects unambiguous 1-to-1 remote file renames in buildSyncPlan() (pure and rename+edit) while falling back conservatively on ambiguity, local edits, collisions, or missing IDs", () => {
+        const t1: number = 1728928291000;
+        const t2: number = t1 + 10_000;
+
+        // 1. Pure same-folder and cross-folder remote rename + empty OldDir deletion + mass deletion exclusion
+        const purePlan: SyncPlan = buildSyncPlan(
+            [
+                makeLocal("Notes", t1, 0, true),
+                makeLocal("Notes/same-old.md", t1, 100),
+                makeLocal("OldDir", t1, 0, true),
+                makeLocal("OldDir/moved.md", t1, 200)
+            ],
+            [
+                makeRemote("Notes", t1, 0, "e-notes", true),
+                {
+                    ...makeRemote("Notes/same-new.md", t1, 100, "e-same"),
+                    remoteFileId: "fid-same"
+                },
+                makeRemote("NewDir", t1, 0, "e-newdir", true),
+                {
+                    ...makeRemote("NewDir/renamed.md", t1, 200, "e-moved"),
+                    remoteFileId: "fid-moved"
+                }
+            ],
+            {
+                Notes: {
+                    etag: "e-notes",
+                    isDirectory: true,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "Notes",
+                    remoteMtime: t1,
+                    size: 0
+                },
+                "Notes/same-old.md": {
+                    etag: "e-same",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "Notes/same-old.md",
+                    remoteFileId: "fid-same",
+                    remoteMtime: t1,
+                    size: 100
+                },
+                OldDir: {
+                    etag: "e-olddir",
+                    isDirectory: true,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "OldDir",
+                    remoteMtime: t1,
+                    size: 0
+                },
+                "OldDir/moved.md": {
+                    etag: "e-moved",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "OldDir/moved.md",
+                    remoteFileId: "fid-moved",
+                    remoteMtime: t1,
+                    size: 200
+                }
+            },
+            t2,
+            TEST_CONFIG_DIR
+        );
+
+        expect(purePlan.actions).toContainEqual({
+            depth: 2,
+            isDirectory: false,
+            oldPath: "Notes/same-old.md",
+            path: "Notes/same-new.md",
+            type: "rename_local"
+        });
+        expect(purePlan.actions).toContainEqual({
+            depth: 2,
+            isDirectory: false,
+            oldPath: "OldDir/moved.md",
+            path: "NewDir/renamed.md",
+            type: "rename_local"
+        });
+        expect(purePlan.actions).toContainEqual({
+            depth: 1,
+            isDirectory: true,
+            path: "NewDir",
+            type: "create_local_dir"
+        });
+        expect(purePlan.actions).toContainEqual({
+            depth: 1,
+            isDirectory: true,
+            path: "OldDir",
+            type: "delete_local"
+        });
+        expect(
+            purePlan.actions.some(
+                (a: SyncAction) => !a.isDirectory && a.type === "delete_local"
+            )
+        ).toBe(false);
+        expect(
+            purePlan.actions.some((a: SyncAction) => a.type === "download")
+        ).toBe(false);
+        expect(
+            evaluateMassDeletionRisk(
+                purePlan,
+                2,
+                { massDeleteFileThreshold: 1, massDeletePercentThreshold: 1 },
+                TEST_CONFIG_DIR
+            )
+        ).toBeNull();
+
+        // 2. Simultaneous remote rename + remote content modification emits rename_local AND retains download
+        const renameEditPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("a.md", t1, 100)],
+            [
+                {
+                    ...makeRemote("b.md", t2, 150, "e-b-updated"),
+                    remoteFileId: "fid-edit"
+                }
+            ],
+            {
+                "a.md": {
+                    etag: "e-a-orig",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "a.md",
+                    remoteFileId: "fid-edit",
+                    remoteMtime: t1,
+                    size: 100
+                }
+            },
+            t2,
+            TEST_CONFIG_DIR
+        );
+        expect(renameEditPlan.actions).toEqual([
+            {
+                depth: 1,
+                isDirectory: false,
+                oldPath: "a.md",
+                path: "b.md",
+                type: "rename_local"
+            },
+            {
+                depth: 1,
+                isDirectory: false,
+                path: "b.md",
+                type: "download"
+            }
+        ]);
+
+        // 3. Conservative fallback cases must NOT emit rename_local
+        // 3a. Local file modified -> upload old + download new
+        const localModPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("a.md", t2, 120)],
+            [{ ...makeRemote("b.md", t1, 100, "e-1"), remoteFileId: "fid-1" }],
+            {
+                "a.md": {
+                    etag: "e-1",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "a.md",
+                    remoteFileId: "fid-1",
+                    remoteMtime: t1,
+                    size: 100
+                }
+            },
+            t2,
+            TEST_CONFIG_DIR
+        );
+        expect(
+            localModPlan.actions.some((a: SyncAction) => a.type === "rename_local")
+        ).toBe(false);
+
+        // 3b. Duplicate remoteFileId in stateMap (including untouched noop file in pruned subtree)
+        const dupStatePlan: SyncPlan = buildSyncPlan(
+            [makeLocal("a.md", t1, 10), makeLocal("Pruned/keep.md", t1, 10)],
+            [
+                { ...makeRemote("b.md", t1, 10, "e-1"), remoteFileId: "dup-id" },
+                {
+                    ...makeRemote("Pruned/keep.md", t1, 10, "e-k"),
+                    remoteFileId: "other-id"
+                }
+            ],
+            {
+                "a.md": {
+                    etag: "e-1",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "a.md",
+                    remoteFileId: "dup-id",
+                    remoteMtime: t1,
+                    size: 10
+                },
+                "Pruned/keep.md": {
+                    etag: "e-k",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "Pruned/keep.md",
+                    remoteFileId: "dup-id",
+                    remoteMtime: t1,
+                    size: 10
+                }
+            },
+            t2,
+            TEST_CONFIG_DIR
+        );
+        expect(
+            dupStatePlan.actions.some((a: SyncAction) => a.type === "rename_local")
+        ).toBe(false);
+
+        // 3c. Duplicate remoteFileId in remoteMap (including untouched file in pruned subtree)
+        const dupRemotePlan: SyncPlan = buildSyncPlan(
+            [makeLocal("a.md", t1, 10), makeLocal("Pruned/keep.md", t1, 10)],
+            [
+                { ...makeRemote("b.md", t1, 10, "e-1"), remoteFileId: "dup-r" },
+                {
+                    ...makeRemote("Pruned/keep.md", t1, 10, "e-k"),
+                    remoteFileId: "dup-r"
+                }
+            ],
+            {
+                "a.md": {
+                    etag: "e-1",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "a.md",
+                    remoteFileId: "dup-r",
+                    remoteMtime: t1,
+                    size: 10
+                },
+                "Pruned/keep.md": {
+                    etag: "e-k",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "Pruned/keep.md",
+                    remoteFileId: "unique-k",
+                    remoteMtime: t1,
+                    size: 10
+                }
+            },
+            t2,
+            TEST_CONFIG_DIR
+        );
+        expect(
+            dupRemotePlan.actions.some((a: SyncAction) => a.type === "rename_local")
+        ).toBe(false);
+
+        // 3d. Existing destination file (case-insensitive) or destination is a directory or case-only rename or missing ID
+        const existingDestPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("a.md", t1, 10), makeLocal("B.MD", t1, 50)],
+            [{ ...makeRemote("b.md", t1, 10, "e-1"), remoteFileId: "fid-dest" }],
+            {
+                "a.md": {
+                    etag: "e-1",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "a.md",
+                    remoteFileId: "fid-dest",
+                    remoteMtime: t1,
+                    size: 10
+                }
+            },
+            t2,
+            TEST_CONFIG_DIR
+        );
+        expect(
+            existingDestPlan.actions.some(
+                (a: SyncAction) => a.type === "rename_local"
+            )
+        ).toBe(false);
+
+        const caseOnlyPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("note.md", t1, 10)],
+            [{ ...makeRemote("Note.md", t1, 10, "e-1"), remoteFileId: "fid-case" }],
+            {
+                "note.md": {
+                    etag: "e-1",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "note.md",
+                    remoteFileId: "fid-case",
+                    remoteMtime: t1,
+                    size: 10
+                }
+            },
+            t2,
+            TEST_CONFIG_DIR
+        );
+        expect(
+            caseOnlyPlan.actions.some((a: SyncAction) => a.type === "rename_local")
+        ).toBe(false);
+
+        // 3e. Destination is a directory in directoryPaths or oversized file falls back safely
+        const destDirPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("a.md", t1, 10), makeLocal("TargetDir", t1, 0, true), makeLocal("TargetDir/child.md", t1, 5)],
+            [
+                { ...makeRemote("TargetDir", t1, 10, "e-1"), remoteFileId: "fid-dir" },
+                makeRemote("TargetDir/child.md", t1, 5, "e-child")
+            ],
+            {
+                "a.md": {
+                    etag: "e-1",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "a.md",
+                    remoteFileId: "fid-dir",
+                    remoteMtime: t1,
+                    size: 10
+                }
+            },
+            t2,
+            TEST_CONFIG_DIR
+        );
+        expect(
+            destDirPlan.actions.some((a: SyncAction) => a.type === "rename_local")
+        ).toBe(false);
+
+        const oversizedRenamePlan: SyncPlan = buildSyncPlan(
+            [makeLocal("huge-old.bin", t1, 2048)],
+            [{ ...makeRemote("huge-new.bin", t1, 2048, "e-huge"), remoteFileId: "fid-huge" }],
+            {
+                "huge-old.bin": {
+                    etag: "e-huge",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "huge-old.bin",
+                    remoteFileId: "fid-huge",
+                    remoteMtime: t1,
+                    size: 2048
+                }
+            },
+            t2,
+            TEST_CONFIG_DIR,
+            undefined,
+            1024
+        );
+        expect(
+            oversizedRenamePlan.actions.some(
+                (a: SyncAction) => a.type === "rename_local"
+            )
+        ).toBe(false);
+
+        const missingIdPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("a.md", t1, 10)],
+            [makeRemote("b.md", t1, 10, "e-1")],
+            {
+                "a.md": {
+                    etag: "e-1",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "a.md",
+                    remoteMtime: t1,
+                    size: 10
+                }
+            },
+            t2,
+            TEST_CONFIG_DIR
+        );
+        expect(
+            missingIdPlan.actions.some((a: SyncAction) => a.type === "rename_local")
+        ).toBe(false);
+    });
+
+    it("executes Phase 2 local renames sequentially with FileManager preference, clean-disk adapter fallback, TOCTOU/overwrite/error guards, rename+edit pre-download state commit, and watcher echo suppression", async () => {
+        const encoder: TextEncoder = new TextEncoder();
+        const t1: number = 1728928291000;
+        const t2: number = t1 + 10_000;
+
+        interface RenameFixture {
+            adapter: DataAdapter;
+            callOrder: string[];
+            dirs: Set<string>;
+            downloadSpy: ReturnType<typeof vi.fn>;
+            engine: SyncEngine;
+            fileManagerRenameSpy: ReturnType<typeof vi.fn>;
+            indexedFiles: Map<string, TAbstractFile>;
+            localFiles: Map<string, ArrayBuffer>;
+            localMtimes: Map<string, number>;
+            mutations: string[];
+            renameSpy: ReturnType<typeof vi.fn>;
+            stateStore: SyncStateStore;
+            watcher: VaultWatcher;
+        }
+
+        const createRenameFixture = (opts?: {
+            fileManagerRenameImpl?: (
+                file: TAbstractFile,
+                newPath: string
+            ) => Promise<void>;
+            omitFileManager?: boolean;
+        }): RenameFixture => {
+            const localFiles: Map<string, ArrayBuffer> = new Map<
+                string,
+                ArrayBuffer
+            >();
+            const localMtimes: Map<string, number> = new Map<string, number>();
+            const textFiles: Map<string, string> = new Map<string, string>();
+            const dirs: Set<string> = new Set<string>();
+            const indexedFiles: Map<string, TAbstractFile> = new Map<
+                string,
+                TAbstractFile
+            >();
+            const callOrder: string[] = [];
+            const mutations: string[] = [];
+
+            const makeAbstractFile = (filePath: string): TAbstractFile =>
+                Object.assign(new MockTFile(), {
+                    name: filePath.split("/").pop() ?? filePath,
+                    path: filePath
+                }) as unknown as TAbstractFile;
+
+            const moveInMaps = (src: string, dst: string): void => {
+                const buf: ArrayBuffer | undefined = localFiles.get(src);
+                if (buf === undefined) {
+                    throw new Error(`ENOENT: ${src}`);
+                }
+                localFiles.set(dst, buf);
+                localFiles.delete(src);
+                const mtime: number = localMtimes.get(src) ?? t1;
+                localMtimes.set(dst, mtime);
+                localMtimes.delete(src);
+                const abs: TAbstractFile | undefined = indexedFiles.get(src);
+                if (abs !== undefined) {
+                    indexedFiles.delete(src);
+                    indexedFiles.set(dst, makeAbstractFile(dst));
+                }
+            };
+
+            const renameSpy = vi.fn(
+                async (src: string, dst: string): Promise<void> => {
+                    callOrder.push(`adapter.rename:${src}->${dst}`);
+                    moveInMaps(src, dst);
+                }
+            );
+            const adapter: DataAdapter = {
+                exists: async (p: string): Promise<boolean> =>
+                    localFiles.has(p) || textFiles.has(p) || dirs.has(p),
+                list: async (dirPath: string): Promise<ListedFiles> => {
+                    const prefix: string = dirPath === "" ? "" : `${dirPath}/`;
+                    const files: string[] = [];
+                    const folders: string[] = [];
+                    for (const fp of localFiles.keys()) {
+                        if (fp.startsWith(prefix)) {
+                            const rest: string = fp.slice(prefix.length);
+                            if (!rest.includes("/")) {
+                                files.push(fp);
+                            }
+                        }
+                    }
+                    for (const dp of dirs) {
+                        if (dp.startsWith(prefix)) {
+                            const rest: string = dp.slice(prefix.length);
+                            if (rest !== "" && !rest.includes("/")) {
+                                folders.push(dp);
+                            }
+                        }
+                    }
+                    return { files, folders };
+                },
+                mkdir: async (dirPath: string): Promise<void> => {
+                    if (!dirPath.startsWith(TEST_CONFIG_DIR)) {
+                        callOrder.push(`mkdir:${dirPath}`);
+                    }
+                    dirs.add(dirPath);
+                },
+                read: async (p: string): Promise<string> =>
+                    textFiles.get(p) ?? "",
+                readBinary: async (p: string): Promise<ArrayBuffer> => {
+                    const buf: ArrayBuffer | undefined = localFiles.get(p);
+                    if (buf === undefined) {
+                        throw new Error(`Missing: ${p}`);
+                    }
+                    return buf;
+                },
+                remove: async (p: string): Promise<void> => {
+                    callOrder.push(`remove:${p}`);
+                    localFiles.delete(p);
+                    localMtimes.delete(p);
+                    indexedFiles.delete(p);
+                },
+                rename: renameSpy,
+                rmdir: async (p: string): Promise<void> => {
+                    callOrder.push(`rmdir:${p}`);
+                    dirs.delete(p);
+                },
+                stat: async (p: string): Promise<Stat | null> => {
+                    const buf: ArrayBuffer | undefined = localFiles.get(p);
+                    if (buf !== undefined) {
+                        const mtime: number = localMtimes.get(p) ?? t1;
+                        return {
+                            ctime: mtime,
+                            mtime,
+                            size: buf.byteLength,
+                            type: "file"
+                        };
+                    }
+                    if (dirs.has(p)) {
+                        return { ctime: t1, mtime: t1, size: 0, type: "folder" };
+                    }
+                    const txt: string | undefined = textFiles.get(p);
+                    if (txt !== undefined) {
+                        return {
+                            ctime: t1,
+                            mtime: t1,
+                            size: txt.length,
+                            type: "file"
+                        };
+                    }
+                    return null;
+                },
+                write: async (p: string, data: string): Promise<void> => {
+                    textFiles.set(p, data);
+                },
+                writeBinary: async (
+                    p: string,
+                    data: ArrayBuffer,
+                    wOpts?: { mtime?: number }
+                ): Promise<void> => {
+                    callOrder.push(`writeBinary:${p}`);
+                    localFiles.set(p, data);
+                    localMtimes.set(p, wOpts?.mtime ?? t2);
+                }
+            } as unknown as DataAdapter;
+
+            const vault: Vault = {
+                adapter,
+                configDir: TEST_CONFIG_DIR,
+                getAbstractFileByPath: (p: string): TAbstractFile | null =>
+                    indexedFiles.get(p) ?? null
+            } as unknown as Vault;
+
+            const fileManagerRenameSpy = vi.fn(
+                async (file: TAbstractFile, newPath: string): Promise<void> => {
+                    callOrder.push(`fileManager.renameFile:${file.path}->${newPath}`);
+                    if (opts?.fileManagerRenameImpl !== undefined) {
+                        await opts.fileManagerRenameImpl(file, newPath);
+                        return;
+                    }
+                    moveInMaps(file.path, newPath);
+                }
+            );
+            const fileManager: FileManager | null = opts?.omitFileManager
+                ? null
+                : ({
+                      renameFile: fileManagerRenameSpy,
+                      trashFile: vi.fn(async (file: TAbstractFile): Promise<void> => {
+                          callOrder.push(`fileManager.trashFile:${file.path}`);
+                          dirs.delete(file.path);
+                          localFiles.delete(file.path);
+                          indexedFiles.delete(file.path);
+                      })
+                  } as unknown as FileManager);
+
+            const downloadSpy = vi.fn(
+                async (p: string): Promise<DownloadedFile> => {
+                    callOrder.push(`download:${p}`);
+                    return {
+                        content: encoder.encode("updated-remote-bytes").buffer,
+                        etag: "e-updated",
+                        mtime: t2
+                    };
+                }
+            );
+            const mockClient: WebDavClient = {
+                createDirectory: vi.fn(async (): Promise<void> => undefined),
+                deleteItem: vi.fn(async (): Promise<void> => undefined),
+                downloadFile: vi.fn(
+                    async (): Promise<ArrayBuffer> => new ArrayBuffer(0)
+                ),
+                downloadFileChunked: vi.fn(
+                    async (): Promise<ArrayBuffer> => new ArrayBuffer(0)
+                ),
+                downloadFileWithMetadata: downloadSpy,
+                ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+                getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                    NEXTCLOUD_TARGET.capabilities,
+                getRemoteTarget: (): string =>
+                    "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+                getTargetId: (): WebDavTargetId => "nextcloud",
+                statRemote: vi.fn(async (): Promise<RemoteItem | null> => null),
+                uploadFile: vi.fn(),
+                uploadFileChunked: vi.fn(),
+                walkRemote: vi.fn(async (): Promise<RemoteItem[]> => [])
+            } as unknown as WebDavClient;
+
+            const watcher: VaultWatcher = new VaultWatcher({
+                configDir: TEST_CONFIG_DIR,
+                debounceSeconds: 5,
+                isSyncing: (): boolean => false,
+                onFlush: (): void => undefined
+            });
+            const stateStore: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const settings: VaultDavSettings = {
+                appPasswordSecret: "vaultdav-secret",
+                chunkSizeMB: 10,
+                chunkingThresholdMB: 90,
+                conflictStrategy: "keep_both",
+                enableRealtimeSync: true,
+                ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
+                pauseAutoSyncOnLowBattery: false,
+                realtimeDebounceSeconds: 5,
+                remoteBaseDir: "Vault",
+                resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
+                startupSyncDelaySeconds: 5,
+                syncInterval: 0,
+                syncLogRetentionDays: 30,
+                syncOnReconnect: false,
+                syncOnResume: false,
+                syncOnStartup: false,
+                syncOnlyOnWifi: false,
+                url: "https://cloud.example.com",
+                username: "alice"
+            };
+            const engine: SyncEngine = new SyncEngine(
+                vault,
+                mockClient,
+                stateStore,
+                settings,
+                null,
+                (mutatedPath: string): void => {
+                    mutations.push(mutatedPath);
+                    watcher.suppressLocalMutation(mutatedPath, t2);
+                },
+                null,
+                null,
+                fileManager
+            );
+            return {
+                adapter,
+                callOrder,
+                dirs,
+                downloadSpy,
+                engine,
+                fileManagerRenameSpy,
+                indexedFiles,
+                localFiles,
+                localMtimes,
+                mutations,
+                renameSpy,
+                stateStore,
+                watcher
+            };
+        };
+
+        const makeIndexedFile = (filePath: string): TAbstractFile =>
+            Object.assign(new MockTFile(), {
+                name: filePath.split("/").pop() ?? filePath,
+                path: filePath
+            }) as unknown as TAbstractFile;
+
+        // 1. Cross-folder rename: Phase 1 mkdir(NewDir) -> Phase 2 rename_local -> Phase 4 rmdir(OldDir) without ENOTEMPTY, zero downloads, watcher echo suppressed
+        const fx1: RenameFixture = createRenameFixture();
+        const noteBytes: ArrayBuffer = encoder.encode("# Hello [[Link]]").buffer;
+        fx1.dirs.add("OldDir");
+        fx1.localFiles.set("OldDir/a.md", noteBytes);
+        fx1.localMtimes.set("OldDir/a.md", t1);
+        fx1.indexedFiles.set("OldDir/a.md", makeIndexedFile("OldDir/a.md"));
+        fx1.stateStore.upsertRecord({
+            etag: "e-olddir",
+            isDirectory: true,
+            lastSyncTime: t1,
+            localMtime: t1,
+            path: "OldDir",
+            remoteMtime: t1,
+            size: 0
+        });
+        fx1.stateStore.upsertRecord({
+            etag: "e-a",
+            isDirectory: false,
+            lastSyncTime: t1,
+            localMtime: t1,
+            path: "OldDir/a.md",
+            remoteFileId: "fid-100",
+            remoteMtime: t1,
+            size: noteBytes.byteLength
+        });
+        const localItems1: LocalItem[] = [
+            makeLocal("OldDir", t1, 0, true),
+            makeLocal("OldDir/a.md", t1, noteBytes.byteLength)
+        ];
+        const remoteItems1: RemoteItem[] = [
+            makeRemote("NewDir", t1, 0, "e-newdir", true),
+            {
+                ...makeRemote("NewDir/b.md", t1, noteBytes.byteLength, "e-a"),
+                remoteFileId: "fid-100"
+            }
+        ];
+        const plan1: SyncPlan = buildSyncPlan(
+            localItems1,
+            remoteItems1,
+            fx1.stateStore.getAll(),
+            t2,
+            TEST_CONFIG_DIR
+        );
+        const res1: SyncResult = await fx1.engine.executePlan(
+            plan1,
+            localItems1,
+            remoteItems1
+        );
+        expect(res1.errors).toEqual([]);
+        expect(res1.downloaded).toBe(0);
+        expect(res1.deletedLocal).toBe(0);
+        expect(res1.renamedLocal).toBe(1);
+        expect(res1.summary.renamedLocal).toBe(1);
+        expect(res1.summary.dirsCreatedLocal).toBe(1);
+        expect(res1.summary.deletedLocalDirs).toBe(1);
+        expect(res1.events).toContainEqual({
+            isDirectory: false,
+            kind: "rename_local",
+            oldPath: "OldDir/a.md",
+            path: "NewDir/b.md",
+            size: noteBytes.byteLength
+        });
+        expect(fx1.callOrder).toEqual([
+            "mkdir:NewDir",
+            "fileManager.renameFile:OldDir/a.md->NewDir/b.md",
+            "rmdir:OldDir"
+        ]);
+        expect(fx1.downloadSpy).not.toHaveBeenCalled();
+        expect(fx1.localFiles.has("OldDir/a.md")).toBe(false);
+        expect(fx1.localFiles.has("NewDir/b.md")).toBe(true);
+        expect(fx1.dirs.has("OldDir")).toBe(false);
+        expect(fx1.stateStore.getRecord("OldDir/a.md")).toBeUndefined();
+        expect(fx1.stateStore.getRecord("NewDir/b.md")?.remoteFileId).toBe("fid-100");
+        // Dual-path VaultWatcher suppression suppresses the rename echo cleanly
+        fx1.watcher.enqueueEvent("rename", "NewDir/b.md", false, "OldDir/a.md", t2 + 100);
+        expect(fx1.watcher.getPendingCount()).toBe(0);
+        fx1.watcher.dispose();
+
+        // 2. Sequential execution guarantee: multiple rename_local actions never overlap
+        let activeRenames: number = 0;
+        let maxConcurrentRenames: number = 0;
+        const fxSeq: RenameFixture = createRenameFixture({
+            fileManagerRenameImpl: async (
+                file: TAbstractFile,
+                newPath: string
+            ): Promise<void> => {
+                activeRenames += 1;
+                maxConcurrentRenames = Math.max(maxConcurrentRenames, activeRenames);
+                await new Promise<void>((resolve) => setTimeout(resolve, 10));
+                const buf: ArrayBuffer = fxSeq.localFiles.get(file.path) as ArrayBuffer;
+                fxSeq.localFiles.set(newPath, buf);
+                fxSeq.localFiles.delete(file.path);
+                fxSeq.localMtimes.set(newPath, t1);
+                fxSeq.localMtimes.delete(file.path);
+                activeRenames -= 1;
+            }
+        });
+        for (const n of ["1", "2", "3"]) {
+            const b: ArrayBuffer = encoder.encode(`file-${n}`).buffer;
+            fxSeq.localFiles.set(`old-${n}.md`, b);
+            fxSeq.localMtimes.set(`old-${n}.md`, t1);
+            fxSeq.indexedFiles.set(`old-${n}.md`, makeIndexedFile(`old-${n}.md`));
+            fxSeq.stateStore.upsertRecord({
+                etag: `e-${n}`,
+                isDirectory: false,
+                lastSyncTime: t1,
+                localMtime: t1,
+                path: `old-${n}.md`,
+                remoteFileId: `seq-${n}`,
+                remoteMtime: t1,
+                size: b.byteLength
+            });
+        }
+        const seqLocals: LocalItem[] = ["1", "2", "3"].map((n: string) =>
+            makeLocal(`old-${n}.md`, t1, 6)
+        );
+        const seqRemotes: RemoteItem[] = ["1", "2", "3"].map((n: string) => ({
+            ...makeRemote(`new-${n}.md`, t1, 6, `e-${n}`),
+            remoteFileId: `seq-${n}`
+        }));
+        const seqPlan: SyncPlan = buildSyncPlan(
+            seqLocals,
+            seqRemotes,
+            fxSeq.stateStore.getAll(),
+            t2,
+            TEST_CONFIG_DIR
+        );
+        const seqRes: SyncResult = await fxSeq.engine.executePlan(
+            seqPlan,
+            seqLocals,
+            seqRemotes
+        );
+        expect(seqRes.renamedLocal).toBe(3);
+        expect(maxConcurrentRenames).toBe(1);
+        fxSeq.watcher.dispose();
+
+        // 3. Rename + simultaneous remote edit: Phase 2 renames first, Phase 5 downloads; if download fails, pre-download state is committed at newPath so next sync downloads cleanly without conflict
+        const fxEditFail: RenameFixture = createRenameFixture();
+        const origBytes: ArrayBuffer = encoder.encode("orig-body").buffer;
+        fxEditFail.localFiles.set("old.md", origBytes);
+        fxEditFail.localMtimes.set("old.md", t1);
+        fxEditFail.indexedFiles.set("old.md", makeIndexedFile("old.md"));
+        fxEditFail.stateStore.upsertRecord({
+            etag: "e-orig",
+            isDirectory: false,
+            lastSyncTime: t1,
+            localMtime: t1,
+            path: "old.md",
+            remoteFileId: "fid-edit",
+            remoteMtime: t1,
+            size: origBytes.byteLength
+        });
+        fxEditFail.downloadSpy.mockRejectedValueOnce(new Error("Network 503"));
+        const editLocals: LocalItem[] = [makeLocal("old.md", t1, origBytes.byteLength)];
+        const editRemotes: RemoteItem[] = [
+            {
+                ...makeRemote("new.md", t2, 20, "e-updated"),
+                remoteFileId: "fid-edit"
+            }
+        ];
+        const editPlan: SyncPlan = buildSyncPlan(
+            editLocals,
+            editRemotes,
+            fxEditFail.stateStore.getAll(),
+            t2,
+            TEST_CONFIG_DIR
+        );
+        const editFailRes: SyncResult = await fxEditFail.engine.executePlan(
+            editPlan,
+            editLocals,
+            editRemotes
+        );
+        expect(editFailRes.renamedLocal).toBe(1);
+        expect(editFailRes.downloaded).toBe(0);
+        expect(editFailRes.errors).toHaveLength(1);
+        expect(fxEditFail.stateStore.getRecord("old.md")).toBeUndefined();
+        // Pre-download state committed at new.md (original etag/size/mtime)
+        expect(fxEditFail.stateStore.getRecord("new.md")).toEqual({
+            etag: "e-orig",
+            isDirectory: false,
+            lastSyncTime: t2,
+            localMtime: t1,
+            path: "new.md",
+            remoteFileId: "fid-edit",
+            remoteMtime: t1,
+            size: origBytes.byteLength
+        });
+        // Next sync plans a clean download (no conflict!)
+        const retryPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("new.md", t1, origBytes.byteLength)],
+            editRemotes,
+            fxEditFail.stateStore.getAll(),
+            t2 + 5000,
+            TEST_CONFIG_DIR
+        );
+        expect(retryPlan.actions).toEqual([
+            { depth: 1, isDirectory: false, path: "new.md", type: "download" }
+        ]);
+        fxEditFail.watcher.dispose();
+
+        // 3a. Rename + simultaneous remote edit happy path: Phase 2 renames before Phase 5 downloads updated bytes
+        const fxEditOk: RenameFixture = createRenameFixture();
+        fxEditOk.localFiles.set("old.md", origBytes);
+        fxEditOk.localMtimes.set("old.md", t1);
+        fxEditOk.indexedFiles.set("old.md", makeIndexedFile("old.md"));
+        fxEditOk.stateStore.upsertRecord({
+            etag: "e-orig",
+            isDirectory: false,
+            lastSyncTime: t1,
+            localMtime: t1,
+            path: "old.md",
+            remoteFileId: "fid-edit-ok",
+            remoteMtime: t1,
+            size: origBytes.byteLength
+        });
+        const editOkRemotes: RemoteItem[] = [
+            {
+                ...makeRemote("new.md", t2, 20, "e-updated"),
+                remoteFileId: "fid-edit-ok"
+            }
+        ];
+        const editOkPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("old.md", t1, origBytes.byteLength)],
+            editOkRemotes,
+            fxEditOk.stateStore.getAll(),
+            t2,
+            TEST_CONFIG_DIR
+        );
+        const editOkRes: SyncResult = await fxEditOk.engine.executePlan(
+            editOkPlan,
+            [makeLocal("old.md", t1, origBytes.byteLength)],
+            editOkRemotes
+        );
+        expect(editOkRes.errors).toEqual([]);
+        expect(editOkRes.renamedLocal).toBe(1);
+        expect(editOkRes.downloaded).toBe(1);
+        expect(fxEditOk.callOrder).toEqual([
+            "fileManager.renameFile:old.md->new.md",
+            "download:new.md",
+            "writeBinary:new.md"
+        ]);
+        expect(fxEditOk.stateStore.getRecord("new.md")).toEqual({
+            etag: "e-updated",
+            isDirectory: false,
+            lastSyncTime: t2,
+            localMtime: t2,
+            path: "new.md",
+            remoteFileId: "fid-edit-ok",
+            remoteMtime: t2,
+            size: 20
+        });
+        fxEditOk.watcher.dispose();
+
+        // 3b. Rename+edit with oldState === undefined leaves normNew unset if download fails
+        const fxNoOldState: RenameFixture = createRenameFixture();
+        fxNoOldState.localFiles.set("orphan-old.md", origBytes);
+        fxNoOldState.localMtimes.set("orphan-old.md", t1);
+        fxNoOldState.downloadSpy.mockRejectedValueOnce(new Error("Offline"));
+        await fxNoOldState.engine.executePlan(
+            {
+                actions: [
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        oldPath: "orphan-old.md",
+                        path: "orphan-new.md",
+                        type: "rename_local"
+                    },
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "orphan-new.md",
+                        type: "download"
+                    }
+                ],
+                timestamp: t2,
+                warnings: []
+            },
+            [makeLocal("orphan-old.md", t1, origBytes.byteLength)],
+            [{ ...makeRemote("orphan-new.md", t2, 20, "e-new"), remoteFileId: "fid-orphan" }]
+        );
+        expect(fxNoOldState.stateStore.getRecord("orphan-new.md")).toBeUndefined();
+        fxNoOldState.watcher.dispose();
+
+        // 4. Fallback to adapter.rename() ONLY when unindexed or when fileManager.renameFile() throws cleanly without mutating disk; rethrows when disk was mutated
+        const fxCleanFallback: RenameFixture = createRenameFixture({
+            fileManagerRenameImpl: async (): Promise<void> => {
+                throw new Error("Folder not yet indexed");
+            }
+        });
+        fxCleanFallback.localFiles.set("a.md", origBytes);
+        fxCleanFallback.localMtimes.set("a.md", t1);
+        fxCleanFallback.indexedFiles.set("a.md", makeIndexedFile("a.md"));
+        const fallbackRenamed = await fxCleanFallback.engine.renameLocalFile(
+            "a.md",
+            "b.md",
+            makeLocal("a.md", t1, origBytes.byteLength),
+            origBytes.byteLength,
+            t1
+        );
+        expect(fallbackRenamed.fsPath).toBe("b.md");
+        expect(fxCleanFallback.fileManagerRenameSpy).toHaveBeenCalledTimes(1);
+        expect(fxCleanFallback.renameSpy).toHaveBeenCalledWith("a.md", "b.md");
+        expect(fxCleanFallback.localFiles.has("b.md")).toBe(true);
+        fxCleanFallback.watcher.dispose();
+
+        const fxMutatedErr: RenameFixture = createRenameFixture({
+            fileManagerRenameImpl: async (
+                file: TAbstractFile,
+                newPath: string
+            ): Promise<void> => {
+                // Simulate file moved on disk before post-hook error
+                fxMutatedErr.localFiles.set(newPath, origBytes);
+                fxMutatedErr.localFiles.delete(file.path);
+                throw new Error("Post-rename link update failed");
+            }
+        });
+        fxMutatedErr.localFiles.set("a.md", origBytes);
+        fxMutatedErr.localMtimes.set("a.md", t1);
+        fxMutatedErr.indexedFiles.set("a.md", makeIndexedFile("a.md"));
+        await expect(
+            fxMutatedErr.engine.renameLocalFile(
+                "a.md",
+                "b.md",
+                makeLocal("a.md", t1, origBytes.byteLength),
+                origBytes.byteLength,
+                t1
+            )
+        ).rejects.toThrow("Post-rename link update failed");
+        expect(fxMutatedErr.renameSpy).not.toHaveBeenCalled();
+        fxMutatedErr.watcher.dispose();
+
+        // 5. TOCTOU guard, destination overwrite guard, and Phase 4 OldDir protection on rename failure
+        const fxGuards: RenameFixture = createRenameFixture();
+        fxGuards.dirs.add("OldDir");
+        fxGuards.localFiles.set("OldDir/edited.md", encoder.encode("edited-on-disk-longer").buffer);
+        fxGuards.localMtimes.set("OldDir/edited.md", t2);
+        fxGuards.stateStore.upsertRecord({
+            etag: "e-olddir",
+            isDirectory: true,
+            lastSyncTime: t1,
+            localMtime: t1,
+            path: "OldDir",
+            remoteMtime: t1,
+            size: 0
+        });
+        fxGuards.stateStore.upsertRecord({
+            etag: "e-orig",
+            isDirectory: false,
+            lastSyncTime: t1,
+            localMtime: t1,
+            path: "OldDir/edited.md",
+            remoteFileId: "fid-toctou",
+            remoteMtime: t1,
+            size: origBytes.byteLength
+        });
+        const warnSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+        try {
+            const toctouRes: SyncResult = await fxGuards.engine.executePlan(
+                {
+                    actions: [
+                        {
+                            depth: 2,
+                            isDirectory: false,
+                            oldPath: "OldDir/edited.md",
+                            path: "NewDir/edited.md",
+                            type: "rename_local"
+                        },
+                        {
+                            depth: 1,
+                            isDirectory: true,
+                            path: "OldDir",
+                            type: "delete_local"
+                        }
+                    ],
+                    timestamp: t2,
+                    warnings: []
+                },
+                [
+                    makeLocal("OldDir", t1, 0, true),
+                    makeLocal("OldDir/edited.md", t1, origBytes.byteLength)
+                ],
+                [
+                    {
+                        ...makeRemote("NewDir/edited.md", t1, origBytes.byteLength, "e-orig"),
+                        remoteFileId: "fid-toctou"
+                    }
+                ]
+            );
+            expect(toctouRes.renamedLocal).toBe(0);
+            expect(toctouRes.errors.length).toBeGreaterThanOrEqual(1);
+            expect(toctouRes.errors[0]).toContain(
+                "Local file rename aborted because source file changed on disk: OldDir/edited.md"
+            );
+            // OldDir must NOT have been deleted because Phase 2 failure protected OldDir ancestors
+            expect(fxGuards.dirs.has("OldDir")).toBe(true);
+            expect(fxGuards.stateStore.getRecord("OldDir")?.etag).toBe("");
+        } finally {
+            warnSpy.mockRestore();
+        }
+
+        // Refuse overwriting existing destination (on disk or in Obsidian index) and refuse directory source; unindexed file falls back cleanly to adapter.rename()
+        fxGuards.localFiles.set("unindexed.md", origBytes);
+        fxGuards.localMtimes.set("unindexed.md", t1);
+        await fxGuards.engine.renameLocalFile(
+            "unindexed.md",
+            "unindexed-moved.md",
+            undefined,
+            origBytes.byteLength,
+            t1
+        );
+        expect(fxGuards.fileManagerRenameSpy).not.toHaveBeenCalled();
+        expect(fxGuards.renameSpy).toHaveBeenCalledWith(
+            "unindexed.md",
+            "unindexed-moved.md"
+        );
+
+        fxGuards.localFiles.set("src.md", origBytes);
+        fxGuards.localMtimes.set("src.md", t1);
+        fxGuards.localFiles.set("dst.md", origBytes);
+        fxGuards.localMtimes.set("dst.md", t1);
+        await expect(
+            fxGuards.engine.renameLocalFile("src.md", "dst.md", undefined, origBytes.byteLength, t1)
+        ).rejects.toThrow(/destination already exists/i);
+        fxGuards.indexedFiles.set("indexed-dst.md", makeIndexedFile("indexed-dst.md"));
+        await expect(
+            fxGuards.engine.renameLocalFile("src.md", "indexed-dst.md", undefined, origBytes.byteLength, t1)
+        ).rejects.toThrow(/destination already exists/i);
+        fxGuards.dirs.add("FolderSource");
+        await expect(
+            fxGuards.engine.renameLocalFile("FolderSource", "FolderDest")
+        ).rejects.toThrow(/source is a directory/i);
+
+        // AbortSignal pre-abort rejects with SyncCancelledError
+        const abortedController: AbortController = new AbortController();
+        abortedController.abort();
+        const cancelRes: SyncResult = await fxGuards.engine.executePlan(
+            {
+                actions: [
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        oldPath: "src.md",
+                        path: "unused.md",
+                        type: "rename_local"
+                    }
+                ],
+                timestamp: t2,
+                warnings: []
+            },
+            [makeLocal("src.md", t1, origBytes.byteLength)],
+            [{ ...makeRemote("unused.md", t1, origBytes.byteLength, "e-1"), remoteFileId: "fid-c" }],
+            [],
+            abortedController.signal
+        );
+        expect(cancelRes.cancelled).toBe(true);
+        expect(fxGuards.localFiles.has("src.md")).toBe(true);
+        fxGuards.watcher.dispose();
     });
 });

@@ -1546,4 +1546,164 @@ describe("SyncHistoryStore and Hybrid Tiered Retention", () => {
         expect(inputRun.events.length).toBe(30);
         expect(inputRun.detailsPruned).toBe(false);
     });
+
+    it("sanitizes rename_local events with oldPath normalization and priority 4, hydrates renamedLocal from legacy history, and treats rename-only runs as non-noop", async () => {
+        const { adapter, files } = createMockHistoryAdapter();
+        const historyPath: string = ".obsidian/plugins/vaultdav/sync-history.json";
+        const baseNow: number = 1_760_000_000_000;
+
+        // 1. createEmptyRunSummary includes renamedLocal: 0 and isNoopRun returns false for rename-only runs
+        expect(createEmptyRunSummary().renamedLocal).toBe(0);
+        const renameOnlyRun: SyncRunRecord = makeRun({
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "rename_local",
+                    oldPath: "OldDir/a.md",
+                    path: "NewDir/b.md",
+                    size: 128
+                }
+            ],
+            finishedAt: baseNow,
+            id: "rename-only",
+            summary: { ...createEmptyRunSummary(), renamedLocal: 1 }
+        });
+        expect(isNoopRun(renameOnlyRun)).toBe(false);
+        expect(
+            isNoopRun(
+                makeRun({
+                    events: [],
+                    finishedAt: baseNow,
+                    id: "rename-count-only",
+                    summary: { ...createEmptyRunSummary(), renamedLocal: 2 }
+                })
+            )
+        ).toBe(false);
+
+        // 2. capRunEvents ranks rename_local at priority 4 (below delete_local/3, above create_local_dir/5)
+        const capped = capRunEvents(
+            [
+                { isDirectory: true, kind: "create_local_dir", path: "DirA" },
+                {
+                    isDirectory: false,
+                    kind: "rename_local",
+                    oldPath: "Old/a.md",
+                    path: "New/b.md",
+                    size: 64
+                },
+                { isDirectory: false, kind: "delete_local", path: "Deleted.md" }
+            ],
+            2
+        );
+        expect(capped.events.map((ev: SyncLogEvent) => ev.kind)).toEqual([
+            "delete_local",
+            "rename_local"
+        ]);
+        expect(capped.events[1]?.oldPath).toBe("Old/a.md");
+
+        // 3. Reloading legacy JSON hydrates renamedLocal to 0 and sanitizes rename_local oldPath
+        files.set(
+            historyPath,
+            JSON.stringify({
+                runs: [
+                    {
+                        collapsedCount: 1,
+                        detailsPruned: false,
+                        durationMs: 120,
+                        events: [
+                            {
+                                isDirectory: false,
+                                kind: "rename_local",
+                                oldPath: " /OldDir//Note.md ",
+                                path: "NewDir/Note.md",
+                                size: 256
+                            },
+                            {
+                                isDirectory: false,
+                                kind: "rename_local",
+                                oldPath: "../escape.md",
+                                path: "Safe.md",
+                                size: 32
+                            }
+                        ],
+                        finishedAt: baseNow,
+                        id: "rename-sanitized",
+                        omittedEvents: 0,
+                        startedAt: baseNow - 120,
+                        status: "success",
+                        summary: {
+                            bytesDownloaded: 0,
+                            bytesUploaded: 0,
+                            conflictsIdentical: 0,
+                            conflictsInteractive: 0,
+                            conflictsKeepBoth: 0,
+                            conflictsNewestWins: 0,
+                            conflictsResolved: 0,
+                            deletedLocal: 0,
+                            deletedLocalDirs: 0,
+                            deletedRemote: 0,
+                            deletedRemoteDirs: 0,
+                            dirsCreatedLocal: 0,
+                            dirsCreatedRemote: 0,
+                            downloaded: 0,
+                            errors: 0,
+                            renamedLocal: 2.9,
+                            uploaded: 0,
+                            warnings: 0
+                        },
+                        trigger: "manual"
+                    },
+                    {
+                        collapsedCount: 1,
+                        detailsPruned: false,
+                        durationMs: 80,
+                        events: [],
+                        finishedAt: baseNow - 5000,
+                        id: "legacy-without-renamed",
+                        omittedEvents: 0,
+                        startedAt: baseNow - 5080,
+                        status: "success",
+                        summary: {
+                            bytesDownloaded: 0,
+                            bytesUploaded: 0,
+                            conflictsIdentical: 0,
+                            conflictsInteractive: 0,
+                            conflictsKeepBoth: 0,
+                            conflictsNewestWins: 0,
+                            conflictsResolved: 0,
+                            deletedLocal: 0,
+                            deletedLocalDirs: 0,
+                            deletedRemote: 0,
+                            deletedRemoteDirs: 0,
+                            dirsCreatedLocal: 0,
+                            dirsCreatedRemote: 0,
+                            downloaded: 0,
+                            errors: 0,
+                            uploaded: 0,
+                            warnings: 0
+                        },
+                        trigger: "auto"
+                    }
+                ],
+                version: CURRENT_HISTORY_VERSION
+            })
+        );
+        const store: SyncHistoryStore = new SyncHistoryStore(
+            adapter,
+            historyPath,
+            ".obsidian"
+        );
+        const loaded = await store.load(30, baseNow);
+        expect(loaded.runs).toHaveLength(2);
+        const renamedRun: SyncRunRecord | undefined = loaded.runs.find(
+            (r: SyncRunRecord) => r.id === "rename-sanitized"
+        );
+        expect(renamedRun?.summary.renamedLocal).toBe(2);
+        expect(renamedRun?.events[0]?.oldPath).toBe("OldDir/Note.md");
+        expect(renamedRun?.events[1]?.oldPath).toBeUndefined();
+        const legacyRun: SyncRunRecord | undefined = loaded.runs.find(
+            (r: SyncRunRecord) => r.id === "legacy-without-renamed"
+        );
+        expect(legacyRun?.summary.renamedLocal).toBe(0);
+    });
 });

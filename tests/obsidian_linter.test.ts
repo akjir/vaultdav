@@ -1361,6 +1361,10 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             (file: SourceFileEntry): boolean =>
                 file.relativePath === "src/sync/engine.ts"
         );
+        const localFsFile: SourceFileEntry | undefined = sourceFiles.find(
+            (file: SourceFileEntry): boolean =>
+                file.relativePath === "src/sync/local_fs.ts"
+        );
         const utilitiesFile: SourceFileEntry | undefined = sourceFiles.find(
             (file: SourceFileEntry): boolean =>
                 file.relativePath === "src/utilities.ts"
@@ -1369,11 +1373,13 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(mainFile).toBeDefined();
         expect(typesFile).toBeDefined();
         expect(engineFile).toBeDefined();
+        expect(localFsFile).toBeDefined();
         expect(utilitiesFile).toBeDefined();
         const settingsContent: string = settingsFile?.content ?? "";
         const mainContent: string = mainFile?.content ?? "";
         const typesContent: string = typesFile?.content ?? "";
         const engineContent: string = engineFile?.content ?? "";
+        const localFsContent: string = localFsFile?.content ?? "";
         const utilitiesContent: string = utilitiesFile?.content ?? "";
 
         expect(manifestJson.minAppVersion).toBe("1.13.2");
@@ -1393,7 +1399,10 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(mainContent).toContain("fileManager");
         expect(mainContent).not.toContain("requireApiVersion");
         expect(engineContent).toContain("trashFile");
+        expect(engineContent).toContain("renameFile");
         expect(engineContent).not.toContain("requireApiVersion");
+        expect(localFsContent).toContain("renameFile");
+        expect(localFsContent).not.toContain("vault.rename(");
         expect(utilitiesContent).toContain("formatSkippedPathForLog");
         expect(utilitiesContent).toContain("inspectInvalidWebDavHref");
 
@@ -1857,6 +1866,8 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain("Select current folder");
         expect(extractedLiterals).toContain("Root");
         expect(extractedLiterals).toContain("Retry");
+        expect(isSentenceCase("Renamed locally")).toBe(true);
+        expect(isSentenceCase("Renames")).toBe(true);
         expect(extractedLiterals.length).toBeGreaterThanOrEqual(80);
     });
 });

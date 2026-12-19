@@ -29,10 +29,12 @@ import {
     MAX_IGNORE_FILE_BYTES,
     MAX_IGNORE_PATTERN_LENGTH,
     MAX_IGNORE_PATTERNS,
+    MAX_REMOTE_FILE_ID_LENGTH,
     MAX_SKIPPED_PATH_DISPLAY_LENGTH,
     MAX_SKIPPED_PATH_WARNINGS,
     MAX_WALK_DEPTH,
     type NextcloudWebDavScope,
+    normalizeRemoteFileId,
     PLUGIN_DATA_RELATIVE_PATH,
     type PrefixWebDavScope,
     SYNC_STATE_RELATIVE_PATH,
@@ -2905,6 +2907,50 @@ describe("skipped-path diagnostic helpers", () => {
                     ""
                 )
             ).toBeNull();
+        }
+    });
+
+    it("exports MAX_REMOTE_FILE_ID_LENGTH and validates remote file IDs via normalizeRemoteFileId()", () => {
+        expect(MAX_REMOTE_FILE_ID_LENGTH).toBe(64);
+        expect(util.MAX_REMOTE_FILE_ID_LENGTH).toBe(64);
+        expect(util.normalizeRemoteFileId).toBe(normalizeRemoteFileId);
+
+        expect(normalizeRemoteFileId("12345")).toBe("12345");
+        expect(normalizeRemoteFileId("  00012345oc1234567890  ")).toBe(
+            "00012345oc1234567890"
+        );
+        expect(normalizeRemoteFileId("\n\tFile_ID-09AZ\r\n")).toBe(
+            "File_ID-09AZ"
+        );
+        expect(normalizeRemoteFileId("a".repeat(64))).toBe("a".repeat(64));
+
+        for (const invalid of [
+            "",
+            "   ",
+            "a".repeat(65),
+            "123 456",
+            "123\t456",
+            "123\n456",
+            "123\x00456",
+            "\x07123",
+            "123\x1f456",
+            "123\x7f456",
+            "abc.def",
+            "abc/def",
+            "abc\\def",
+            "../123",
+            "123:456",
+            "123?foo=1",
+            null,
+            undefined,
+            12345,
+            {},
+            ["12345"]
+        ]) {
+            expect(
+                normalizeRemoteFileId(invalid),
+                `expected invalid file id ${JSON.stringify(invalid)} to return undefined`
+            ).toBeUndefined();
         }
     });
 });

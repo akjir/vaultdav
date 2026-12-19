@@ -714,12 +714,15 @@ async function executeTargetedFileTransfer(
         remoteMap.set(normalizedPath, remoteItem);
         if (state === undefined) {
             if (isMetadataEqual(localItem, remoteItem)) {
+                const remoteFileId: string | undefined =
+                    util.normalizeRemoteFileId(remoteItem.remoteFileId);
                 ctx.runtime.stateStore.upsertRecord({
                     etag: util.normalizeEtag(remoteItem.etag),
                     isDirectory: false,
                     lastSyncTime: ctx.now,
                     localMtime: util.toSecondPrecision(localItem.mtime),
                     path: normalizedPath,
+                    ...(remoteFileId !== undefined ? { remoteFileId } : {}),
                     remoteMtime: util.toSecondPrecision(remoteItem.mtime),
                     size: remoteItem.size
                 });

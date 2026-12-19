@@ -31,6 +31,7 @@ import {
     type SyncTransferExecutors,
     TRANSFER_CONCURRENCY
 } from "./engine_helpers";
+import type { RenamedLocalFileResult } from "./local_fs";
 import type { SyncStateStore } from "./state";
 import { addSafeNonNegativeInt } from "./storage";
 
@@ -63,6 +64,17 @@ export interface PlanExecutorRuntime extends SyncTransferExecutors {
         signal?: AbortSignal,
         customMatchers?: ReadonlyArray<CompiledIgnoreRule>
     ) => Promise<void>;
+    readonly renameLocalFile: (
+        oldPath: string,
+        newPath: string,
+        oldLocalItem?: LocalItem,
+        expectedLocalSize?: number,
+        expectedLocalMtime?: number,
+        localMap?: ReadonlyMap<string, LocalItem>,
+        localDirFsPathByLower?: ReadonlyMap<string, string>,
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    ) => Promise<RenamedLocalFileResult>;
     readonly settings: VaultDavSettings;
     readonly stateStore: SyncStateStore;
 }
@@ -446,6 +458,158 @@ export async function executeFileDeletionPhase(
     return false;
 }
 
+export async function executeLocalRenamePhase(
+    runtime: PlanExecutorRuntime,
+    localRenames: ReadonlyArray<SyncAction>,
+    transfers: ReadonlyArray<SyncAction>,
+    indexes: PlanExecutionIndexes,
+    protectedDeleteDirsLower: Set<string>,
+    taintedDirsLower: Set<string>,
+    result: SyncResult,
+    now: number,
+    saveStateCheckpoint: () => Promise<void>,
+    initialCancelled: boolean,
+    signal?: AbortSignal,
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): Promise<boolean> {
+    if (initialCancelled || isSignalAborted(signal)) {
+        return true;
+    }
+    if (localRenames.length === 0) {
+        return false;
+    }
+
+    const followUpDownloadPaths: Set<string> = collectFollowUpDownloadPaths(
+        transfers
+    );
+    let completedRenames: number = 0;
+    let savedAtCompletedCount: number = 0;
+
+    for (const action of localRenames) {
+        if (isSignalAborted(signal)) {
+            return true;
+        }
+        const normOld: string =
+            typeof action.oldPath === "string"
+                ? util.normalizeVaultPath(action.oldPath)
+                : "";
+        const normNew: string = util.normalizeVaultPath(action.path);
+        try {
+            util.throwIfAborted(signal);
+            if (
+                normOld === "" ||
+                normNew === "" ||
+                util.isExcludedNormalizedPath(
+                    normOld,
+                    runtime.configDirLower,
+                    customMatchers
+                ) ||
+                util.isExcludedNormalizedPath(
+                    normNew,
+                    runtime.configDirLower,
+                    customMatchers
+                ) ||
+                normOld.toLowerCase() === normNew.toLowerCase()
+            ) {
+                throw new Error(
+                    `Local rename refused on invalid or excluded path: ${action.oldPath ?? ""} -> ${action.path}`
+                );
+            }
+            const remote: RemoteItem | undefined =
+                indexes.remoteMap.get(normNew);
+            if (remote === undefined || remote.isDirectory) {
+                throw new Error(
+                    `Local rename refused because remote destination metadata is missing: ${normNew}`
+                );
+            }
+            const oldState: SyncStateRecord | undefined =
+                runtime.stateStore.getRecord(normOld);
+            const oldLocal: LocalItem | undefined =
+                indexes.localMap.get(normOld);
+            const renamed: RenamedLocalFileResult =
+                await runtime.renameLocalFile(
+                    normOld,
+                    normNew,
+                    oldLocal,
+                    oldState?.size ?? oldLocal?.size,
+                    oldState?.localMtime ?? oldLocal?.mtime,
+                    indexes.localMap,
+                    indexes.localDirFsPathByLower,
+                    signal,
+                    customMatchers
+                );
+            commitLocalRenameSuccess(
+                runtime,
+                indexes,
+                normOld,
+                normNew,
+                oldState,
+                oldLocal,
+                remote,
+                renamed,
+                followUpDownloadPaths.has(normNew),
+                now,
+                result
+            );
+            completedRenames += 1;
+            if (
+                completedRenames - savedAtCompletedCount >=
+                STATE_CHECKPOINT_INTERVAL
+            ) {
+                savedAtCompletedCount = completedRenames;
+                try {
+                    await saveStateCheckpoint();
+                } catch (saveErr: unknown) {
+                    const safeMsg: string = redactSensitiveText(
+                        saveErr instanceof Error
+                            ? saveErr.message
+                            : String(saveErr)
+                    );
+                    log.warn(`Sync state checkpoint save failed: ${safeMsg}`);
+                    savedAtCompletedCount =
+                        completedRenames - STATE_CHECKPOINT_INTERVAL;
+                }
+            }
+        } catch (err: unknown) {
+            if (normOld !== "") {
+                addProtectedAncestors(protectedDeleteDirsLower, normOld);
+                addTaintedDirectoryChain(taintedDirsLower, normOld, false);
+            } else if (
+                typeof action.oldPath === "string" &&
+                action.oldPath !== ""
+            ) {
+                addTaintedDirectoryChain(
+                    taintedDirsLower,
+                    action.oldPath,
+                    false
+                );
+            }
+            addTaintedDirectoryChain(
+                taintedDirsLower,
+                normNew || action.path,
+                false
+            );
+            if (isSyncCancelledError(err)) {
+                return true;
+            }
+            recordPlanError(
+                "Local rename failed",
+                action.path,
+                normNew || action.path,
+                false,
+                err,
+                result
+            );
+        }
+    }
+
+    if (isSignalAborted(signal)) {
+        return true;
+    }
+    await saveStateCheckpoint();
+    return false;
+}
+
 export async function executeTransferPhase(
     runtime: PlanExecutorRuntime,
     transfers: ReadonlyArray<SyncAction>,
@@ -637,6 +801,102 @@ export async function executeTransferPhase(
     }
     await saveStateCheckpoint();
     return false;
+}
+
+function collectFollowUpDownloadPaths(
+    transfers: ReadonlyArray<SyncAction>
+): Set<string> {
+    const downloadPaths: Set<string> = new Set<string>();
+    for (const action of transfers) {
+        if (action.type !== "download") {
+            continue;
+        }
+        const normalized: string = util.normalizeVaultPath(action.path);
+        if (normalized !== "") {
+            downloadPaths.add(normalized);
+        }
+    }
+    return downloadPaths;
+}
+
+function commitLocalRenameSuccess(
+    runtime: PlanExecutorRuntime,
+    indexes: PlanExecutionIndexes,
+    normOld: string,
+    normNew: string,
+    oldState: SyncStateRecord | undefined,
+    oldLocal: LocalItem | undefined,
+    remote: RemoteItem,
+    renamed: RenamedLocalFileResult,
+    hasFollowUpDownload: boolean,
+    now: number,
+    result: SyncResult
+): void {
+    runtime.stateStore.removeRecord(normOld);
+    const resolvedRemoteFileId: string | undefined =
+        util.normalizeRemoteFileId(remote.remoteFileId) ??
+        oldState?.remoteFileId;
+    if (hasFollowUpDownload) {
+        if (oldState !== undefined) {
+            runtime.stateStore.upsertRecord({
+                etag: oldState.etag,
+                isDirectory: false,
+                lastSyncTime: now,
+                localMtime: renamed.localMtime,
+                path: normNew,
+                ...(resolvedRemoteFileId !== undefined
+                    ? { remoteFileId: resolvedRemoteFileId }
+                    : {}),
+                remoteMtime: oldState.remoteMtime,
+                size: oldState.size
+            });
+        }
+    } else {
+        runtime.stateStore.upsertRecord({
+            etag: util.normalizeEtag(remote.etag),
+            isDirectory: false,
+            lastSyncTime: now,
+            localMtime: renamed.localMtime,
+            path: normNew,
+            ...(resolvedRemoteFileId !== undefined
+                ? { remoteFileId: resolvedRemoteFileId }
+                : {}),
+            remoteMtime: util.toSecondPrecision(remote.mtime),
+            size: remote.size
+        });
+    }
+
+    indexes.localMap.delete(normOld);
+    if (oldLocal !== undefined) {
+        const oldLocalNorm: string = util.normalizeVaultPath(oldLocal.path);
+        if (oldLocalNorm !== "" && oldLocalNorm !== normOld) {
+            indexes.localMap.delete(oldLocalNorm);
+        }
+    }
+    indexes.localLowerMap.delete(normOld.toLowerCase());
+    const movedSize: number = oldState?.size ?? oldLocal?.size ?? remote.size;
+    const movedLocalItem: LocalItem = {
+        ctime: oldLocal?.ctime ?? renamed.localMtime,
+        ...(renamed.fsPath !== normNew ? { fsPath: renamed.fsPath } : {}),
+        isDirectory: false,
+        mtime: renamed.localMtime,
+        path: normNew,
+        size: movedSize
+    };
+    indexes.localMap.set(normNew, movedLocalItem);
+    indexes.localLowerMap.set(normNew.toLowerCase(), movedLocalItem);
+    indexes.existingPaths.add(normNew);
+    indexes.existingPathsLower.add(normNew.toLowerCase());
+
+    result.renamedLocal = (result.renamedLocal ?? 0) + 1;
+    result.summary.renamedLocal += 1;
+    result.events.push({
+        isDirectory: false,
+        kind: "rename_local",
+        oldPath: normOld,
+        path: normNew,
+        size: oldState?.size ?? remote.size
+    });
 }
 
 function recordPlanError(

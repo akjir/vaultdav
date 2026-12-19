@@ -116,9 +116,21 @@ describe("WebDAV target registry and descriptors", () => {
             supportsMtimeHeader: true,
             supportsQuota: true,
             supportsRangeDownload: true,
-            supportsRecursiveCollectionEtag: true
+            supportsRecursiveCollectionEtag: true,
+            supportsRemoteFileId: true
         });
-        expect(NEXTCLOUD_TARGET.buildPropfindBody()).toBe(buildPropfindBody());
+        const expectedNextcloudPropfind: string = buildPropfindBody(
+            { oc: "http://owncloud.org/ns" },
+            ["oc:fileid"]
+        );
+        expect(NEXTCLOUD_TARGET.buildPropfindBody()).toBe(
+            expectedNextcloudPropfind
+        );
+        expect(NEXTCLOUD_TARGET.buildPropfindBody()).toContain(
+            'xmlns:oc="http://owncloud.org/ns"'
+        );
+        expect(NEXTCLOUD_TARGET.buildPropfindBody()).toContain("<oc:fileid/>");
+        expect(typeof NEXTCLOUD_TARGET.extractRemoteProps).toBe("function");
         expect(NEXTCLOUD_TARGET.buildSingleUploadHeaders(1700000000)).toEqual({
             "X-OC-Mtime": "1700000000"
         });
@@ -142,9 +154,12 @@ describe("WebDAV target registry and descriptors", () => {
             supportsMtimeHeader: false,
             supportsQuota: false,
             supportsRangeDownload: true,
-            supportsRecursiveCollectionEtag: false
+            supportsRecursiveCollectionEtag: false,
+            supportsRemoteFileId: false
         });
         expect(STANDARD_WEBDAV_TARGET.buildPropfindBody()).toBe(buildPropfindBody());
+        expect(STANDARD_WEBDAV_TARGET.buildPropfindBody()).not.toContain("oc:");
+        expect(STANDARD_WEBDAV_TARGET.extractRemoteProps).toBeUndefined();
         expect(STANDARD_WEBDAV_TARGET.buildSingleUploadHeaders(1700000000)).toEqual({});
         expect(STANDARD_WEBDAV_TARGET.uploadFileChunked).toBeUndefined();
     });
@@ -249,5 +264,41 @@ describe("WebDAV target registry and descriptors", () => {
         await expect(
             upload(createStubTransferContext({ uploadsRootUrl: "" }), "a.bin", payload, 1000)
         ).rejects.toThrow("Nextcloud chunked upload requires uploadsRootUrl");
+    });
+
+    it("extracts oc:fileid strictly under http://owncloud.org/ns in NEXTCLOUD_TARGET.extractRemoteProps", () => {
+        const extractor = NEXTCLOUD_TARGET.extractRemoteProps;
+        expect(extractor).toBeDefined();
+        if (extractor === undefined) {
+            return;
+        }
+        const parser: DOMParser = new DOMParser();
+        const parseProp = (xml: string): Element => {
+            const doc: Document = parser.parseFromString(xml, "application/xml");
+            const prop: Element | null = doc.documentElement;
+            expect(prop).not.toBeNull();
+            return prop as Element;
+        };
+
+        // Valid oc:fileid with arbitrary prefix bound to http://owncloud.org/ns
+        const validProp: Element = parseProp(
+            '<d:prop xmlns:d="DAV:" xmlns:x="http://owncloud.org/ns"><x:fileid> 987654321 </x:fileid></d:prop>'
+        );
+        expect(extractor([validProp])).toEqual({ remoteFileId: "987654321" });
+
+        // Rejects wrong namespace (DAV: or custom namespace) even if local name is fileid
+        const wrongNsProp: Element = parseProp(
+            '<d:prop xmlns:d="DAV:" xmlns:oc="https://evil.example/ns"><d:fileid>111</d:fileid><oc:fileid>222</oc:fileid></d:prop>'
+        );
+        expect(extractor([wrongNsProp])).toBeUndefined();
+
+        // Skips malformed/empty values and returns first valid match across prop elements
+        const malformedProp: Element = parseProp(
+            '<d:prop xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><oc:fileid>   </oc:fileid><oc:fileid>bad/id</oc:fileid></d:prop>'
+        );
+        expect(extractor([malformedProp])).toBeUndefined();
+        expect(extractor([malformedProp, validProp])).toEqual({
+            remoteFileId: "987654321"
+        });
     });
 });

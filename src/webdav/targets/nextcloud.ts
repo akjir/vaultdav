@@ -1,6 +1,7 @@
 import type { RequestUrlResponse } from "obsidian";
 import { log } from "../../log";
 import {
+    type ExtractedTargetRemoteProps,
     isSyncCancelledError,
     isWebDavTimeoutError,
     type RemoteItem,
@@ -39,12 +40,18 @@ const NEXTCLOUD_CAPABILITIES: Readonly<WebDavTargetCapabilities> =
         supportsMtimeHeader: true,
         supportsQuota: true,
         supportsRangeDownload: true,
-        supportsRecursiveCollectionEtag: true
+        supportsRecursiveCollectionEtag: true,
+        supportsRemoteFileId: true
     });
+const NEXTCLOUD_PROPFIND_XML_BODY: string = buildPropfindBody(
+    { oc: "http://owncloud.org/ns" },
+    ["oc:fileid"]
+);
+const OWNCLOUD_NAMESPACE_URI: string = "http://owncloud.org/ns";
 const UPLOADS_DAV_MARKER: string = "/remote.php/dav/uploads/";
 
 function buildNextcloudPropfindBody(): string {
-    return buildPropfindBody();
+    return NEXTCLOUD_PROPFIND_XML_BODY;
 }
 
 function buildNextcloudSingleUploadHeaders(
@@ -77,6 +84,31 @@ async function cleanupTransferDir(
     }
 }
 
+function extractNextcloudRemoteProps(
+    propElements: ReadonlyArray<Element>
+): ExtractedTargetRemoteProps | undefined {
+    for (const propEl of propElements) {
+        const children: HTMLCollection = propEl.children;
+        for (let i: number = 0; i < children.length; i += 1) {
+            const child: Element | undefined = children[i];
+            if (
+                child === undefined ||
+                child.namespaceURI !== OWNCLOUD_NAMESPACE_URI ||
+                getChildLocalName(child) !== "fileid"
+            ) {
+                continue;
+            }
+            const normalized: string | undefined = util.normalizeRemoteFileId(
+                child.textContent ?? ""
+            );
+            if (normalized !== undefined) {
+                return { remoteFileId: normalized };
+            }
+        }
+    }
+    return undefined;
+}
+
 function generateTransferId(): string {
     if (
         typeof crypto !== "undefined" &&
@@ -86,6 +118,12 @@ function generateTransferId(): string {
     }
     const randomSuffix: string = Math.floor(Math.random() * 1e9).toString(36);
     return `${Date.now()}-${randomSuffix}`;
+}
+
+function getChildLocalName(element: Element): string {
+    const rawTag: string = (element.localName || element.tagName).toLowerCase();
+    const colonIndex: number = rawTag.indexOf(":");
+    return colonIndex === -1 ? rawTag : rawTag.slice(colonIndex + 1);
 }
 
 function resolveNextcloudEndpoint(
@@ -284,6 +322,7 @@ export const NEXTCLOUD_TARGET: Readonly<WebDavTarget> =
         displayName: "Nextcloud",
         emptyPasswordError:
             "Nextcloud app password must not be empty or invalid",
+        extractRemoteProps: extractNextcloudRemoteProps,
         id: "nextcloud",
         resolveEndpoint: resolveNextcloudEndpoint,
         rootVerificationErrorReason:

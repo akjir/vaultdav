@@ -93,6 +93,10 @@ export interface DownloadedFile {
     mtime: number;
 }
 
+export interface ExtractedTargetRemoteProps {
+    remoteFileId?: string;
+}
+
 export interface LocalItem {
     ctime: number;
     fsPath?: string;
@@ -121,6 +125,7 @@ export interface MultiStatusParseOptions {
     customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>;
     emitSummary?: boolean;
     expectedOrigin?: string;
+    extractTargetProps?: TargetRemotePropsExtractor;
     tracker?: SkippedPathWarningTracker;
     warnings?: SyncLogEvent[];
 }
@@ -173,6 +178,7 @@ export interface RemoteItem {
     isWeakEtag?: boolean;
     mtime: number;
     path: string;
+    remoteFileId?: string;
     size: number;
 }
 
@@ -200,6 +206,7 @@ export interface SyncAction {
     conflictCopyPath?: string;
     depth: number;
     isDirectory: boolean;
+    oldPath?: string;
     path: string;
     type: SyncActionType;
 }
@@ -213,6 +220,7 @@ export type SyncActionType =
     | "download"
     | "noop"
     | "prune_state"
+    | "rename_local"
     | "upload";
 
 export type SyncEventKind =
@@ -223,6 +231,7 @@ export type SyncEventKind =
     | "delete_remote"
     | "download"
     | "error"
+    | "rename_local"
     | "upload"
     | "warning";
 
@@ -236,6 +245,7 @@ export interface SyncLogEvent {
     isDirectory?: boolean;
     kind: SyncEventKind;
     message?: string;
+    oldPath?: string;
     path?: string;
     resolution?: ConflictResolutionMode;
     size?: number;
@@ -256,6 +266,7 @@ export interface SyncResult {
     downloaded: number;
     errors: string[];
     events: SyncLogEvent[];
+    renamedLocal?: number;
     summary: SyncRunSummary;
     timestamp: number;
     uploaded: number;
@@ -294,6 +305,7 @@ export interface SyncRunSummary {
     dirsCreatedRemote: number;
     downloaded: number;
     errors: number;
+    renamedLocal: number;
     uploaded: number;
     warnings: number;
 }
@@ -316,9 +328,14 @@ export interface SyncStateRecord {
     lastSyncTime: number;
     localMtime: number;
     path: string;
+    remoteFileId?: string;
     remoteMtime: number;
     size: number;
 }
+
+export type TargetRemotePropsExtractor = (
+    propElements: ReadonlyArray<Element>
+) => ExtractedTargetRemoteProps | undefined;
 
 export interface VaultDavSettings {
     appPasswordSecret: string;
@@ -392,6 +409,7 @@ export interface WebDavTargetCapabilities {
     readonly supportsQuota: boolean;
     readonly supportsRangeDownload: boolean;
     readonly supportsRecursiveCollectionEtag: boolean;
+    readonly supportsRemoteFileId: boolean;
 }
 
 export type WebDavTargetId = "nextcloud" | "webdav";

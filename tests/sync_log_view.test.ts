@@ -3329,6 +3329,7 @@ describe("SyncLogView and formatting helpers", () => {
                 dirsCreatedRemote: Number.POSITIVE_INFINITY,
                 downloaded: 4,
                 errors: 1,
+                renamedLocal: 0,
                 uploaded: 5,
                 warnings: -9
             }
@@ -3350,11 +3351,167 @@ describe("SyncLogView and formatting helpers", () => {
             dirsCreatedTotal: 2,
             downloaded: 4,
             errors: 1,
+            renamedLocal: 0,
             uploaded: 5,
             warnings: 0
         });
         expect(addSafeBytes(Number.MAX_SAFE_INTEGER - 2, 10)).toBe(
             Number.MAX_SAFE_INTEGER
         );
+    });
+
+    it("renders rename_local badge, Renames filter chip, From detail, oldPath search, summary pills, and conditional Markdown export", async () => {
+        const renameEvent: SyncLogEvent = {
+            isDirectory: false,
+            kind: "rename_local",
+            oldPath: "Archive/OldNote.md",
+            path: "Notes/NewNote.md",
+            size: 2048
+        };
+        const renameRun: SyncRunRecord = createSampleRun({
+            events: [renameEvent],
+            id: "run-rename",
+            summary: {
+                ...createEmptyRunSummary(),
+                renamedLocal: 1
+            }
+        });
+        const zeroRenameRun: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "upload",
+                    path: "Notes/Up.md",
+                    size: 512
+                }
+            ],
+            id: "run-zero-rename",
+            summary: {
+                ...createEmptyRunSummary(),
+                bytesUploaded: 512,
+                uploaded: 1
+            }
+        });
+
+        // 1. Model filtering & search on oldPath
+        expect(matchesEventFilter(renameEvent, "renames", "")).toBe(true);
+        expect(matchesEventFilter(renameEvent, "downloads", "")).toBe(false);
+        expect(matchesEventFilter(renameEvent, "all", "oldnote")).toBe(true);
+        expect(matchesEventFilter(renameEvent, "all", "newnote")).toBe(true);
+        expect(matchesRunFilter(renameRun, "changes", "")).toBe(true);
+        expect(matchesRunFilter(renameRun, "all", "archive/oldnote")).toBe(true);
+
+        // 2. Markdown export: conditional - Renamed locally line & (from ...) formatting with sanitization
+        const mdWithRename: string = formatRunSummaryMarkdown(
+            renameRun,
+            [],
+            ".obsidian"
+        );
+        expect(mdWithRename).toContain("- Renamed locally: 1");
+        expect(mdWithRename).toContain(
+            "- [Renamed locally] Notes/NewNote.md (from Archive/OldNote.md) [2.0 KB]"
+        );
+
+        const mdWithoutRename: string = formatRunSummaryMarkdown(
+            zeroRenameRun,
+            [],
+            ".obsidian"
+        );
+        expect(mdWithoutRename).not.toContain("- Renamed locally:");
+
+        const excludedOldPathRun: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "rename_local",
+                    oldPath: ".obsidian/secret.md",
+                    path: "Notes/Public.md"
+                }
+            ],
+            id: "run-excluded-old",
+            summary: { ...createEmptyRunSummary(), renamedLocal: 1 }
+        });
+        const mdExcludedOld: string = formatRunSummaryMarkdown(
+            excludedOldPathRun,
+            [],
+            ".obsidian"
+        );
+        expect(mdExcludedOld).toContain(
+            "- [Renamed locally] Notes/Public.md (from (excluded path))"
+        );
+
+        // 3. SyncLogView DOM rendering: badge, Renames chip, clickable path, From detail, summary pill
+        const openLinkTextMock = vi.fn().mockResolvedValue(undefined);
+        const targetFile: TFile = Object.assign(new MockTFile(), {
+            name: "NewNote.md",
+            path: "Notes/NewNote.md"
+        }) as unknown as TFile;
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getAbstractFileByPath: (p: string): TAbstractFile | null =>
+                    p === "Notes/NewNote.md" ? targetFile : null,
+                getFiles: (): TFile[] => [targetFile],
+                offref: (): void => undefined,
+                on: (): EventRef => ({}) as EventRef
+            },
+            workspace: {
+                openLinkText: openLinkTextMock
+            }
+        } as unknown as App;
+        const mockPlugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [renameRun, zeroRenameRun],
+            isSyncing: false,
+            loadSyncHistory: vi
+                .fn()
+                .mockResolvedValue([renameRun, zeroRenameRun]),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+        const leaf: MockWorkspaceLeaf = new MockWorkspaceLeaf(mockApp);
+        const view: SyncLogView = new SyncLogView(
+            leaf as unknown as WorkspaceLeaf,
+            mockPlugin
+        );
+        await view.onOpen();
+
+        // Compact summary & summary pill display "1 renamed"
+        expect(view.contentEl.textContent).toContain("1 renamed");
+        // Renames chip is visible for renameRun
+        const chips: string[] = Array.from(
+            view.contentEl.querySelectorAll(".vaultdav-log-chip")
+        ).map((el: Element) => el.textContent ?? "");
+        expect(chips).toContain("Renames (1)");
+        // Event badge & From detail
+        const eventRow: Element | null = view.contentEl.querySelector(
+            ".vaultdav-log-event-row"
+        );
+        expect(eventRow).not.toBeNull();
+        const badge: Element | null =
+            eventRow?.querySelector(".vaultdav-log-badge") ?? null;
+        expect(badge?.textContent).toBe("Renamed locally");
+        expect(badge?.classList.contains("vaultdav-log-badge-info")).toBe(true);
+        const detail: Element | null =
+            eventRow?.querySelector(".vaultdav-log-event-detail") ?? null;
+        expect(detail?.textContent).toBe("From: Archive/OldNote.md");
+        // Destination path is clickable to open the renamed note
+        const pathLink: HTMLButtonElement | null =
+            (eventRow?.querySelector(
+                "button.vaultdav-log-path-link"
+            ) as HTMLButtonElement | null) ?? null;
+        expect(pathLink?.textContent).toBe("Notes/NewNote.md");
+        pathLink?.click();
+        expect(openLinkTextMock).toHaveBeenCalledWith("Notes/NewNote.md", "", false);
+
+        // Selecting zeroRenameRun hides the Renames chip (count 0)
+        const runButtons: NodeListOf<HTMLButtonElement> =
+            view.contentEl.querySelectorAll(".vaultdav-log-run-item");
+        runButtons[1]?.click();
+        const zeroChips: string[] = Array.from(
+            view.contentEl.querySelectorAll(".vaultdav-log-chip")
+        ).map((el: Element) => el.textContent ?? "");
+        expect(zeroChips.some((c: string) => c.startsWith("Renames"))).toBe(false);
+
+        await view.onClose();
     });
 });

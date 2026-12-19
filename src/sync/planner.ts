@@ -225,6 +225,11 @@ export function buildSyncPlan(
         );
     }
 
+    const finalActions: SyncAction[] = applyRemoteFileRenameMatches(
+        actions,
+        state
+    );
+
     appendOversizedSummaryWarning(oversizedTracker, state.warnings);
     if (state.conflictWarningTracker.omitted > 0) {
         const summaryMsg: string = `Skipped ${state.conflictWarningTracker.omitted} additional path collision or conflict warning(s).`;
@@ -236,7 +241,7 @@ export function buildSyncPlan(
     }
 
     return {
-        actions,
+        actions: finalActions,
         timestamp: safeTimestamp,
         warnings: state.warnings
     };
@@ -342,6 +347,154 @@ function addAncestorsToPlanSets(
     }
 }
 
+function applyRemoteFileRenameMatches(
+    actions: SyncAction[],
+    state: PlanIndexState
+): SyncAction[] {
+    if (actions.length < 2) {
+        return actions;
+    }
+    const stateIdCounts: Map<string, number> = countStateRemoteFileIds(
+        state.stateMap
+    );
+    if (stateIdCounts.size === 0) {
+        return actions;
+    }
+    const remoteIdCounts: Map<string, number> = countRemoteItemFileIds(
+        state.remoteMap
+    );
+    if (remoteIdCounts.size === 0) {
+        return actions;
+    }
+
+    const deleteIndexById: Map<string, number> = new Map<string, number>();
+    const downloadIndexById: Map<string, number> = new Map<string, number>();
+    for (let i: number = 0; i < actions.length; i += 1) {
+        const action: SyncAction | undefined = actions[i];
+        if (action === undefined || action.isDirectory) {
+            continue;
+        }
+        if (action.type === "delete_local") {
+            const local: LocalItem | undefined = state.localMap.get(action.path);
+            const stateRec: SyncStateRecord | undefined = state.stateMap.get(
+                action.path
+            );
+            if (
+                local === undefined ||
+                local.isDirectory ||
+                stateRec === undefined ||
+                stateRec.isDirectory ||
+                isLocalModified(local, stateRec)
+            ) {
+                continue;
+            }
+            const stateId: string | undefined = util.normalizeRemoteFileId(
+                stateRec.remoteFileId
+            );
+            if (
+                stateId !== undefined &&
+                stateIdCounts.get(stateId) === 1 &&
+                remoteIdCounts.get(stateId) === 1
+            ) {
+                deleteIndexById.set(stateId, i);
+            }
+        } else if (action.type === "download") {
+            const remote: RemoteItem | undefined = state.remoteMap.get(
+                action.path
+            );
+            if (
+                remote === undefined ||
+                remote.isDirectory ||
+                state.localLowerMap.has(action.path.toLowerCase()) ||
+                state.directoryPaths.has(action.path)
+            ) {
+                continue;
+            }
+            const remoteId: string | undefined = util.normalizeRemoteFileId(
+                remote.remoteFileId
+            );
+            if (
+                remoteId !== undefined &&
+                stateIdCounts.get(remoteId) === 1 &&
+                remoteIdCounts.get(remoteId) === 1
+            ) {
+                downloadIndexById.set(remoteId, i);
+            }
+        }
+    }
+    if (deleteIndexById.size === 0 || downloadIndexById.size === 0) {
+        return actions;
+    }
+
+    const removedIndices: Set<number> = new Set<number>();
+    const renameByDownloadIndex: Map<
+        number,
+        { keepDownload: boolean; renameAction: SyncAction }
+    > = new Map<number, { keepDownload: boolean; renameAction: SyncAction }>();
+    for (const [fileId, deleteIndex] of deleteIndexById.entries()) {
+        const downloadIndex: number | undefined = downloadIndexById.get(fileId);
+        if (downloadIndex === undefined) {
+            continue;
+        }
+        const deleteAction: SyncAction | undefined = actions[deleteIndex];
+        const downloadAction: SyncAction | undefined = actions[downloadIndex];
+        if (
+            deleteAction === undefined ||
+            downloadAction === undefined ||
+            deleteAction.path.toLowerCase() ===
+                downloadAction.path.toLowerCase()
+        ) {
+            continue;
+        }
+        const stateRec: SyncStateRecord | undefined = state.stateMap.get(
+            deleteAction.path
+        );
+        const remote: RemoteItem | undefined = state.remoteMap.get(
+            downloadAction.path
+        );
+        if (stateRec === undefined || remote === undefined) {
+            continue;
+        }
+        removedIndices.add(deleteIndex);
+        renameByDownloadIndex.set(downloadIndex, {
+            keepDownload: isRemoteModified(remote, stateRec),
+            renameAction: {
+                depth: downloadAction.depth,
+                isDirectory: false,
+                oldPath: deleteAction.path,
+                path: downloadAction.path,
+                type: "rename_local"
+            }
+        });
+    }
+    if (removedIndices.size === 0) {
+        return actions;
+    }
+
+    const rewritten: SyncAction[] = [];
+    for (let i: number = 0; i < actions.length; i += 1) {
+        if (removedIndices.has(i)) {
+            continue;
+        }
+        const action: SyncAction | undefined = actions[i];
+        if (action === undefined) {
+            continue;
+        }
+        const matched:
+            | { keepDownload: boolean; renameAction: SyncAction }
+            | undefined = renameByDownloadIndex.get(i);
+        if (matched !== undefined) {
+            rewritten.push(matched.renameAction);
+            if (matched.keepDownload) {
+                rewritten.push(action);
+            }
+            continue;
+        }
+        rewritten.push(action);
+    }
+    return rewritten;
+}
+
 function collectTypeConflictPaths(
     allPathsSet: ReadonlySet<string>,
     localMap: ReadonlyMap<string, LocalItem>,
@@ -372,6 +525,36 @@ function collectTypeConflictPaths(
         }
     }
     return { typeConflictLower, typeConflictPaths };
+}
+
+function countRemoteItemFileIds(
+    remoteMap: ReadonlyMap<string, RemoteItem>
+): Map<string, number> {
+    const counts: Map<string, number> = new Map<string, number>();
+    for (const item of remoteMap.values()) {
+        const id: string | undefined = util.normalizeRemoteFileId(
+            item.remoteFileId
+        );
+        if (id !== undefined) {
+            counts.set(id, (counts.get(id) ?? 0) + 1);
+        }
+    }
+    return counts;
+}
+
+function countStateRemoteFileIds(
+    stateMap: ReadonlyMap<string, SyncStateRecord>
+): Map<string, number> {
+    const counts: Map<string, number> = new Map<string, number>();
+    for (const rec of stateMap.values()) {
+        const id: string | undefined = util.normalizeRemoteFileId(
+            rec.remoteFileId
+        );
+        if (id !== undefined) {
+            counts.set(id, (counts.get(id) ?? 0) + 1);
+        }
+    }
+    return counts;
 }
 
 function hasTypeConflictAncestor(

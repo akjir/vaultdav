@@ -9905,4 +9905,85 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(await reloadBrowse).toBeNull();
         plugin.onunload();
     });
+
+    it("appends conditional renamed count to sync completion and cancellation toasts while preserving zero-rename wording and notifying on rename-only auto-sync", async () => {
+        const { plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        await plugin.onload();
+        plugin.settings = createConfiguredSettings();
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+
+        // 1. Zero-rename manual sync keeps exact existing toast wording
+        vi.spyOn(SyncEngine.prototype, "runSync").mockResolvedValueOnce({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 1,
+            errors: [],
+            events: [],
+            renamedLocal: 0,
+            summary: { ...createEmptyRunSummary(), downloaded: 1 },
+            timestamp: Date.now(),
+            uploaded: 2
+        });
+        await plugin.triggerSync("manual");
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Sync complete (up: 2, down: 1, conflicts: 0, del: 0)."
+        );
+
+        // 2. Rename-only auto sync counts as visible change and appends ", renamed: 3"
+        notifySpy.mockClear();
+        vi.spyOn(SyncEngine.prototype, "runSync").mockResolvedValueOnce({
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "rename_local",
+                    oldPath: "a.md",
+                    path: "b.md",
+                    size: 10
+                }
+            ],
+            renamedLocal: 3,
+            summary: { ...createEmptyRunSummary(), renamedLocal: 3 },
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        await plugin.triggerSync("auto");
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Sync complete (up: 0, down: 0, conflicts: 0, del: 0, renamed: 3)."
+        );
+
+        // 3. Cancelled sync with partial renames appends ", renamed: 2"
+        notifySpy.mockClear();
+        vi.spyOn(SyncEngine.prototype, "runSync").mockResolvedValueOnce({
+            cancelled: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            renamedLocal: 2,
+            summary: { ...createEmptyRunSummary(), renamedLocal: 2 },
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        await plugin.triggerSync("manual");
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Sync cancelled (up: 0, down: 0, conflicts: 0, del: 0, renamed: 2)."
+        );
+
+        plugin.onunload();
+    });
 });

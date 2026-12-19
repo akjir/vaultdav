@@ -1,5 +1,6 @@
 import type {
     RemoteItem,
+    TargetRemotePropsExtractor,
     WebDavTargetCapabilities,
     WebDavTargetId
 } from "../../types";
@@ -23,6 +24,7 @@ export interface WebDavTarget {
     readonly capabilities: Readonly<WebDavTargetCapabilities>;
     readonly displayName: string;
     readonly emptyPasswordError: string;
+    readonly extractRemoteProps?: TargetRemotePropsExtractor;
     readonly id: WebDavTargetId;
     readonly resolveEndpoint: (
         input: WebDavTargetEndpointInput
