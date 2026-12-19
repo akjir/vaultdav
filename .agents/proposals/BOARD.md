@@ -11,7 +11,6 @@ This directory serves as the collaborative feature roadmap and specification hub
 | `007` | Client-Side End-to-End Encryption | `2026-10-15` | `Draft` | [007-client-side-e2ee.md](007-client-side-e2ee.md) |
 | `022` | Dry-Run Sync Preview Modal | `2026-12-13` | `Draft` | [022-dry-run-sync-preview.md](022-dry-run-sync-preview.md) |
 | `023` | Sync Direction Modes and State Recovery Commands | `2026-12-13` | `Draft` | [023-sync-direction-and-recovery-tools.md](023-sync-direction-and-recovery-tools.md) |
-| `025` | Remote Folder Browser and Nextcloud Storage Quota Indicator | `2026-12-13` | `Approved` | [025-remote-folder-browser-and-quota.md](025-remote-folder-browser-and-quota.md) |
 | `026` | Remote Rename Detection via Nextcloud File IDs | `2026-12-13` | `Draft` | [026-remote-rename-detection-oc-fileid.md](026-remote-rename-detection-oc-fileid.md) |
 | `027` | File Explorer Context Menu Actions | `2026-12-13` | `Draft` | [027-file-explorer-context-actions.md](027-file-explorer-context-actions.md) |
 | `028` | Opt-In Safe Obsidian Configuration Sync | `2026-12-13` | `Draft` | [028-opt-in-safe-config-sync.md](028-opt-in-safe-config-sync.md) |
@@ -41,6 +40,7 @@ This directory serves as the collaborative feature roadmap and specification hub
 | `020` | Per-Device Maximum File Size Filter | `2026-12-13` | `Implemented` | [020-per-device-max-file-size.md](020-per-device-max-file-size.md) |
 | `021` | Resolve Active Conflict Copies from Sync Log | `2026-12-13` | `Implemented` | [021-sync-log-conflict-resolution.md](021-sync-log-conflict-resolution.md) |
 | `024` | Nextcloud Login Flow v2 Authentication | `2026-12-13` | `Implemented` | [024-nextcloud-login-flow-v2.md](024-nextcloud-login-flow-v2.md) |
+| `025` | Remote Folder Browser and Nextcloud Storage Quota Indicator | `2026-12-13` | `Implemented` | [025-remote-folder-browser-and-quota.md](025-remote-folder-browser-and-quota.md) |
 | `029` | Modular WebDAV Target Architecture | `2026-12-13` | `Implemented` | [029-modular-webdav-target-architecture.md](029-modular-webdav-target-architecture.md) |
 
 ## Status Lifecycle

@@ -9651,7 +9651,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             "Connection succeeded (0 B available); remote base directory will be created on first sync."
         );
 
-        // 3. Unlimited (availableBytes: null) preserves exact static notices
+        // 3. Unlimited (availableBytes: null) and absent (null) preserve exact static notices
         probeSpy.mockResolvedValueOnce({ baseDirExists: true, ok: true });
         quotaSpy.mockResolvedValueOnce({
             availableBytes: null,
@@ -9660,6 +9660,13 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(await plugin.testConnection()).toBe(true);
         expect(notifySpy).toHaveBeenLastCalledWith(
             "Connection to Nextcloud WebDAV succeeded."
+        );
+
+        probeSpy.mockResolvedValueOnce({ baseDirExists: false, ok: true });
+        quotaSpy.mockResolvedValueOnce(null);
+        expect(await plugin.testConnection()).toBe(true);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Connection succeeded; remote base directory will be created on first sync."
         );
 
         // 4. Non-cancel error in getQuota logs debug and preserves static success notice
@@ -9804,15 +9811,30 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(await browsePromise).toBe("Vault");
         expect(listSpy).toHaveBeenCalledWith("Vault", expect.any(AbortSignal));
 
-        // 3. Unexpected client/modal error logs error, notifies redacted message, and cleans up
-        notifySpy.mockClear();
+        // 3. Unexpected client/modal error logs error, notifies redacted Notice, and detaches external abort listener
+        notifySpy.mockRestore();
         errorSpy.mockClear();
+        const noticeMessages: string[] = [];
+        const noticeSpy = vi
+            .spyOn(obsidian, "Notice")
+            .mockImplementation(function (
+                this: obsidian.Notice,
+                message: string | DocumentFragment
+            ): obsidian.Notice {
+                noticeMessages.push(String(message));
+                return this;
+            });
         const badUrlPlugin = createTestPlugin("MyVault");
         badUrlPlugin.secretStorage.setSecret(
             DEFAULT_APP_PASSWORD_SECRET_ID,
             "app-password-123"
         );
         badUrlPlugin.plugin.settings = createConfiguredSettings();
+        const errSignalController: AbortController = new AbortController();
+        const errRemoveSpy = vi.spyOn(
+            errSignalController.signal,
+            "removeEventListener"
+        );
         const openSpy = vi
             .spyOn(MockModal.prototype, "open")
             .mockImplementationOnce((): never => {
@@ -9820,15 +9842,26 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
                     "Modal crash at https://alice:topsecret@cloud.example.com/dav"
                 );
             });
-        expect(await badUrlPlugin.plugin.browseRemoteFolders("Vault")).toBeNull();
+        expect(
+            await badUrlPlugin.plugin.browseRemoteFolders(
+                "Vault",
+                errSignalController.signal
+            )
+        ).toBeNull();
         expect(errorSpy).toHaveBeenCalledWith(
             "Remote folder browser failed:",
             expect.any(Error)
         );
-        expect(notifySpy).toHaveBeenCalledWith(
-            expect.stringContaining("Could not open folder browser:")
+        expect(noticeMessages).toHaveLength(1);
+        expect(noticeMessages[0]).toContain("Could not open folder browser:");
+        expect(noticeMessages[0]).not.toContain("topsecret");
+        expect(errRemoveSpy).toHaveBeenCalledWith(
+            "abort",
+            expect.any(Function)
         );
         openSpy.mockRestore();
+        noticeSpy.mockRestore();
+        badUrlPlugin.plugin.onunload();
 
         // 4. onunload() and re-entrant onload() abort an open browse modal cleanly
         const unloadSignals: AbortSignal[] = [];

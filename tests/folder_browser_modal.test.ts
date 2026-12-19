@@ -593,4 +593,123 @@ describe("RemoteFolderBrowserModal and browseRemoteFolderModal", () => {
         expect(directResolve).toHaveBeenCalledTimes(1);
         expect(directResolve).toHaveBeenCalledWith(null);
     });
+
+    it("detaches external AbortSignal listeners synchronously on close and rapid navigation even when listDirectories never settles, and normalizes/filters returned item paths", async () => {
+        const app: App = createMockApp();
+
+        // 1. Synchronous externalSignal listener detachment on close while listing hangs (DEF-01)
+        const closeExtController: AbortController = new AbortController();
+        const addCloseSpy = vi.spyOn(
+            closeExtController.signal,
+            "addEventListener"
+        );
+        const removeCloseSpy = vi.spyOn(
+            closeExtController.signal,
+            "removeEventListener"
+        );
+        const hangingClient: RemoteDirectoryBrowserClient = {
+            listDirectories: vi.fn(
+                (): Promise<RemoteItem[]> =>
+                    new Promise<RemoteItem[]>(() => undefined)
+            )
+        };
+        const closePromise: Promise<string | null> = browseRemoteFolderModal(
+            app,
+            hangingClient,
+            "Vault",
+            ".obsidian",
+            closeExtController.signal
+        );
+        expect(addCloseSpy).toHaveBeenCalledTimes(2);
+        MockModal.instances[0]?.close();
+        await expect(closePromise).resolves.toBeNull();
+        expect(removeCloseSpy).toHaveBeenCalledTimes(2);
+
+        // 2. Synchronous externalSignal listener detachment on rapid navigation while prior listing hangs (DEF-01)
+        const navExtController: AbortController = new AbortController();
+        const addNavSpy = vi.spyOn(navExtController.signal, "addEventListener");
+        const removeNavSpy = vi.spyOn(
+            navExtController.signal,
+            "removeEventListener"
+        );
+        let navCallCount: number = 0;
+        const rapidClient: RemoteDirectoryBrowserClient = {
+            listDirectories: vi.fn((): Promise<RemoteItem[]> => {
+                navCallCount += 1;
+                if (navCallCount === 1) {
+                    return new Promise<RemoteItem[]>(() => undefined);
+                }
+                return Promise.resolve([]);
+            })
+        };
+        const navPromise: Promise<string | null> = browseRemoteFolderModal(
+            app,
+            rapidClient,
+            "Vault",
+            ".obsidian",
+            navExtController.signal
+        );
+        expect(addNavSpy).toHaveBeenCalledTimes(2);
+        // Click Parent folder while initial Vault load never settles
+        (
+            MockModal.instances[1]?.contentEl.querySelector(
+                "button.vaultdav-folder-browser-parent"
+            ) as HTMLButtonElement | null
+        )?.click();
+        expect(removeNavSpy).toHaveBeenCalledTimes(1);
+        await flushMicrotasks();
+        MockModal.instances[1]?.close();
+        await expect(navPromise).resolves.toBeNull();
+        expect(removeNavSpy).toHaveBeenCalledTimes(addNavSpy.mock.calls.length);
+
+        // 3. Normalizes unnormalized item paths for display labels and filters non-directory, excluded, and over-depth items (DEF-02)
+        const tooDeepPath: string = Array.from(
+            { length: util.MAX_WALK_DEPTH + 1 },
+            (_unused: unknown, index: number): string => `d${index}`
+        ).join("/");
+        const mixedClient: RemoteDirectoryBrowserClient = {
+            listDirectories: vi.fn(
+                async (dir: string = ""): Promise<RemoteItem[]> => {
+                    if (dir === "") {
+                        return [
+                            createDirItem("Documents/Vault/"),
+                            createDirItem("Documents\\Sub"),
+                            {
+                                ...createDirItem("Documents/note.md"),
+                                isDirectory: false
+                            },
+                            createDirItem(".custom-cfg"),
+                            createDirItem(".git"),
+                            createDirItem(tooDeepPath)
+                        ];
+                    }
+                    return [];
+                }
+            )
+        };
+        const mixPromise: Promise<string | null> = browseRemoteFolderModal(
+            app,
+            mixedClient,
+            "",
+            ".custom-cfg"
+        );
+        await flushMicrotasks();
+        const mixModal: MockModal | undefined = MockModal.instances[2];
+        const renderedButtons: HTMLButtonElement[] = Array.from(
+            mixModal?.contentEl.querySelectorAll(
+                "button.vaultdav-folder-browser-item"
+            ) ?? []
+        );
+        expect(renderedButtons.map((btn) => btn.textContent)).toEqual([
+            "Vault",
+            "Sub"
+        ]);
+        renderedButtons[0]?.click();
+        await flushMicrotasks();
+        const mixSelectBtn =
+            MockSetting.instances[MockSetting.instances.length - 1]?.buttons[1];
+        expect(mixSelectBtn?.disabled).toBe(false);
+        mixSelectBtn?.buttonEl.click();
+        await expect(mixPromise).resolves.toBe("Documents/Vault");
+    });
 });

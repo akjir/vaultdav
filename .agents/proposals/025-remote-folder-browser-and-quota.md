@@ -1,6 +1,6 @@
 # Proposal 025: Remote Folder Browser and Nextcloud Storage Quota Indicator
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-12-13
 - **Scope:** `src/types.ts`, `src/webdav/targets/nextcloud.ts`, `src/webdav/targets/webdav.ts`, `src/webdav/xml_parser.ts`, `src/webdav/client.ts`, `src/ui/folder_browser_modal.ts`, `src/sync/coordinator_results.ts`, `src/sync/coordinator.ts`, `src/sync/plan_executor.ts`, `src/main.ts`, `src/settings.ts`, `styles.css`, `AGENTS.md`, `README.md`, `CHANGELOG.md`, `tests/targets.test.ts`, `tests/xml_parser.test.ts`, `tests/client.test.ts`, `tests/folder_browser_modal.test.ts`, `tests/settings.test.ts`, `tests/main.test.ts`, `tests/engine.test.ts`, `tests/obsidian_linter.test.ts`
 

@@ -46,8 +46,9 @@ export function browseRemoteFolderModal(
 }
 
 function getFolderDisplayName(folderPath: string): string {
-    const lastSlash: number = folderPath.lastIndexOf("/");
-    return lastSlash === -1 ? folderPath : folderPath.slice(lastSlash + 1);
+    const normalized: string = util.normalizeVaultPath(folderPath);
+    const lastSlash: number = normalized.lastIndexOf("/");
+    return lastSlash === -1 ? normalized : normalized.slice(lastSlash + 1);
 }
 
 function isSafeBrowseFolderPath(path: string, configDir: string): boolean {
@@ -71,6 +72,7 @@ function sanitizeInitialBrowsePath(
 }
 
 export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
+    private activeExternalAbortDetach: (() => void) | null = null;
     private activeNavController: AbortController | null = null;
     private breadcrumbsEl: HTMLDivElement | null = null;
     private readonly client: RemoteDirectoryBrowserClient;
@@ -102,6 +104,11 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
     }
 
     private abortActiveNavigation(): void {
+        if (this.activeExternalAbortDetach !== null) {
+            const detach: () => void = this.activeExternalAbortDetach;
+            this.activeExternalAbortDetach = null;
+            detach();
+        }
         if (this.activeNavController === null) {
             return;
         }
@@ -165,14 +172,27 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
         const navController: AbortController = new AbortController();
         this.activeNavController = navController;
 
-        let onExternalAbort: (() => void) | null = null;
+        let detachExternalAbort: (() => void) | null = null;
         if (this.externalSignal !== undefined) {
-            onExternalAbort = (): void => {
+            const externalSignal: AbortSignal = this.externalSignal;
+            const onExternalAbort = (): void => {
                 if (!navController.signal.aborted) {
                     navController.abort();
                 }
             };
-            this.externalSignal.addEventListener("abort", onExternalAbort, {
+            let detached: boolean = false;
+            detachExternalAbort = (): void => {
+                if (detached) {
+                    return;
+                }
+                detached = true;
+                externalSignal.removeEventListener("abort", onExternalAbort);
+                if (this.activeExternalAbortDetach === detachExternalAbort) {
+                    this.activeExternalAbortDetach = null;
+                }
+            };
+            this.activeExternalAbortDetach = detachExternalAbort;
+            externalSignal.addEventListener("abort", onExternalAbort, {
                 once: true
             });
         }
@@ -238,11 +258,8 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
             if (this.activeNavController === navController) {
                 this.activeNavController = null;
             }
-            if (this.externalSignal !== undefined && onExternalAbort !== null) {
-                this.externalSignal.removeEventListener(
-                    "abort",
-                    onExternalAbort
-                );
+            if (detachExternalAbort !== null) {
+                detachExternalAbort();
             }
         }
 

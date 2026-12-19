@@ -2332,13 +2332,18 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(browseBtn?.disabled).toBe(false);
         expect(dirInput?.value).toBe("InitialDir");
 
-        // 1. Clicking Browse... disables button, passes current path, and selecting updates setting + input + preview
+        // 1. Clicking Browse... disables button, blocks concurrent clicks, passes current/draft path, clears invalid draft, and updates setting + input + preview
+        await dirSetting.textOnChange?.("../invalid");
+        expect(previewEl?.classList.contains("is-error")).toBe(true);
+        saveSettingsSpy.mockClear();
+
         const firstClick: Promise<unknown> = Promise.resolve(
             dirSetting.buttonOnClick?.()
         );
+        await dirSetting.buttonOnClick?.();
         expect(browseBtn?.disabled).toBe(true);
         expect(browseCalls).toHaveLength(1);
-        expect(browseCalls[0]?.initialPath).toBe("InitialDir");
+        expect(browseCalls[0]?.initialPath).toBe("../invalid");
         expect(browseCalls[0]?.signal?.aborted).toBe(false);
 
         browseResolvers[0]?.("  /Picked//Folder/  ");
@@ -2346,6 +2351,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(browseBtn?.disabled).toBe(false);
         expect(plugin.settings.remoteBaseDir).toBe("Picked/Folder");
         expect(dirInput?.value).toBe("Picked/Folder");
+        expect(previewEl?.classList.contains("is-error")).toBe(false);
         expect(previewEl?.textContent).toBe(
             "https://cloud.example.com/remote.php/dav/files/alice/Picked/Folder/"
         );

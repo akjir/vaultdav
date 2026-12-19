@@ -6782,11 +6782,38 @@ ${childrenXml}
             "<d:quota-used-bytes/>"
         );
 
-        // 3. Returns null gracefully on non-207/200 without retrying (maxRetries: 0), empty body, or missing quota properties
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(
+                200,
+                `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:quota-available-bytes>512</d:quota-available-bytes>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+            )
+        );
+        expect(await ncClient.getQuota()).toEqual({
+            availableBytes: 512,
+            usedBytes: null
+        });
+
+        // 3. Returns null gracefully on non-207/200 without retrying (maxRetries: 0), empty body, or missing quota properties; network errors fail in 1 attempt
         const callsBefore503: number = requestSpy.mock.calls.length;
         requestSpy.mockReturnValueOnce(createMockResponse(503));
         expect(await ncClient.getQuota()).toBeNull();
         expect(requestSpy.mock.calls.length - callsBefore503).toBe(1);
+
+        const callsBeforeNetErr: number = requestSpy.mock.calls.length;
+        requestSpy.mockRejectedValueOnce(new Error("Network offline"));
+        await expect(ncClient.getQuota()).rejects.toThrow("Network offline");
+        expect(requestSpy.mock.calls.length - callsBeforeNetErr).toBe(1);
 
         requestSpy.mockReturnValueOnce(createMockResponse(404));
         expect(await ncClient.getQuota()).toBeNull();
