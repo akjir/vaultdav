@@ -485,6 +485,26 @@ export async function executeLocalRenamePhase(
     let completedRenames: number = 0;
     let savedAtCompletedCount: number = 0;
 
+    const maybeCheckpointState = async (): Promise<void> => {
+        completedRenames += 1;
+        if (
+            completedRenames - savedAtCompletedCount >=
+            STATE_CHECKPOINT_INTERVAL
+        ) {
+            savedAtCompletedCount = completedRenames;
+            try {
+                await saveStateCheckpoint();
+            } catch (saveErr: unknown) {
+                const safeMsg: string = redactSensitiveText(
+                    saveErr instanceof Error ? saveErr.message : String(saveErr)
+                );
+                log.warn(`Sync state checkpoint save failed: ${safeMsg}`);
+                savedAtCompletedCount =
+                    completedRenames - STATE_CHECKPOINT_INTERVAL;
+            }
+        }
+    };
+
     for (const action of localRenames) {
         if (isSignalAborted(signal)) {
             return true;
@@ -551,25 +571,7 @@ export async function executeLocalRenamePhase(
                 now,
                 result
             );
-            completedRenames += 1;
-            if (
-                completedRenames - savedAtCompletedCount >=
-                STATE_CHECKPOINT_INTERVAL
-            ) {
-                savedAtCompletedCount = completedRenames;
-                try {
-                    await saveStateCheckpoint();
-                } catch (saveErr: unknown) {
-                    const safeMsg: string = redactSensitiveText(
-                        saveErr instanceof Error
-                            ? saveErr.message
-                            : String(saveErr)
-                    );
-                    log.warn(`Sync state checkpoint save failed: ${safeMsg}`);
-                    savedAtCompletedCount =
-                        completedRenames - STATE_CHECKPOINT_INTERVAL;
-                }
-            }
+            await maybeCheckpointState();
         } catch (err: unknown) {
             if (normOld !== "") {
                 addProtectedAncestors(protectedDeleteDirsLower, normOld);

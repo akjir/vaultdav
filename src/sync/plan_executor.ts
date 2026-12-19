@@ -479,17 +479,19 @@ function buildPlanExecutionIndexes(
             }
         }
         if (
-            action.type === "rename_local" &&
-            typeof action.oldPath === "string" &&
-            action.oldPath !== ""
+            action.type !== "rename_local" ||
+            typeof action.oldPath !== "string" ||
+            action.oldPath === ""
         ) {
-            const normOldPath: string = util.normalizeVaultPath(action.oldPath);
-            if (normOldPath !== "" && !localMap.has(normOldPath)) {
-                const matchedOldLocal: LocalItem | undefined =
-                    localLowerMap.get(normOldPath.toLowerCase());
-                if (matchedOldLocal !== undefined) {
-                    localMap.set(normOldPath, matchedOldLocal);
-                }
+            continue;
+        }
+        const normOldPath: string = util.normalizeVaultPath(action.oldPath);
+        if (normOldPath !== "" && !localMap.has(normOldPath)) {
+            const matchedOldLocal: LocalItem | undefined = localLowerMap.get(
+                normOldPath.toLowerCase()
+            );
+            if (matchedOldLocal !== undefined) {
+                localMap.set(normOldPath, matchedOldLocal);
             }
         }
     }

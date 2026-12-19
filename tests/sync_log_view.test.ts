@@ -3440,6 +3440,34 @@ describe("SyncLogView and formatting helpers", () => {
             "- [Renamed locally] Notes/Public.md (from (excluded path))"
         );
 
+        // Omit (from ...) when oldPath is absent and escape Markdown/wikilink injection in oldPath
+        const mdEdgeCases: string = formatRunSummaryMarkdown(
+            createSampleRun({
+                events: [
+                    {
+                        isDirectory: false,
+                        kind: "rename_local",
+                        path: "Notes/NoOld.md"
+                    },
+                    {
+                        isDirectory: false,
+                        kind: "rename_local",
+                        oldPath: "Archive/[[Injected]](x).md",
+                        path: "Notes/Escaped.md"
+                    }
+                ],
+                id: "run-md-edges",
+                summary: { ...createEmptyRunSummary(), renamedLocal: 2 }
+            }),
+            [],
+            ".obsidian"
+        );
+        expect(mdEdgeCases).toContain("- [Renamed locally] Notes/NoOld.md\n");
+        expect(mdEdgeCases).not.toContain("Notes/NoOld.md (from");
+        expect(mdEdgeCases).toContain(
+            "- [Renamed locally] Notes/Escaped.md (from Archive/\\[\\[Injected\\]\\](x).md)"
+        );
+
         // 3. SyncLogView DOM rendering: badge, Renames chip, clickable path, From detail, summary pill
         const openLinkTextMock = vi.fn().mockResolvedValue(undefined);
         const targetFile: TFile = Object.assign(new MockTFile(), {
@@ -3511,6 +3539,58 @@ describe("SyncLogView and formatting helpers", () => {
             view.contentEl.querySelectorAll(".vaultdav-log-chip")
         ).map((el: Element) => el.textContent ?? "");
         expect(zeroChips.some((c: string) => c.startsWith("Renames"))).toBe(false);
+
+        // Clicking the Renames chip filters out non-rename events cleanly
+        const mixedRun: SyncRunRecord = createSampleRun({
+            events: [
+                renameEvent,
+                {
+                    isDirectory: false,
+                    kind: "upload",
+                    path: "Notes/Other.md",
+                    size: 128
+                }
+            ],
+            id: "run-mixed",
+            summary: {
+                ...createEmptyRunSummary(),
+                bytesUploaded: 128,
+                renamedLocal: 1,
+                uploaded: 1
+            }
+        });
+        const mixedPlugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [mixedRun],
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue([mixedRun]),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+        const mixedLeaf: MockWorkspaceLeaf = new MockWorkspaceLeaf(mockApp);
+        const mixedView: SyncLogView = new SyncLogView(
+            mixedLeaf as unknown as WorkspaceLeaf,
+            mixedPlugin
+        );
+        await mixedView.onOpen();
+        expect(
+            mixedView.contentEl.querySelectorAll(".vaultdav-log-event-row").length
+        ).toBe(2);
+        const renamesChipBtn: HTMLButtonElement | undefined = Array.from(
+            mixedView.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-chip"
+            )
+        ).find((btn: HTMLButtonElement) =>
+            (btn.textContent ?? "").startsWith("Renames")
+        );
+        expect(renamesChipBtn).toBeDefined();
+        renamesChipBtn?.click();
+        const filteredRows: NodeListOf<Element> =
+            mixedView.contentEl.querySelectorAll(".vaultdav-log-event-row");
+        expect(filteredRows.length).toBe(1);
+        expect(
+            filteredRows[0]?.querySelector(".vaultdav-log-badge")?.textContent
+        ).toBe("Renamed locally");
+        await mixedView.onClose();
 
         await view.onClose();
     });

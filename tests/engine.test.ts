@@ -18020,6 +18020,22 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
         expect(stateStore.getRecord("Legacy.md")?.remoteFileId).toBe(
             "backfilled-42"
         );
+        // Subsequent noop refresh updates changed remoteFileId (occ files:scan) with zero transfers
+        await engine.executePlan(
+            noopPlan,
+            [makeLocal("Legacy.md", t1, 5)],
+            [
+                {
+                    ...makeRemote("Legacy.md", t1, 5, "etag-legacy"),
+                    remoteFileId: "rescanned-99"
+                }
+            ]
+        );
+        expect(stateStore.getRecord("Legacy.md")?.remoteFileId).toBe(
+            "rescanned-99"
+        );
+        expect(downloadMock).not.toHaveBeenCalled();
+        expect(uploadMock).not.toHaveBeenCalled();
 
         // 4. executeDownload persists remoteFileId
         const dlRemoteMap: Map<string, RemoteItem> = new Map<string, RemoteItem>([
@@ -18626,6 +18642,67 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
         expect(
             missingIdPlan.actions.some((a: SyncAction) => a.type === "rename_local")
         ).toBe(false);
+
+        // 3f. Excluded destination (configDir or custom ignore rule) must NOT emit rename_local
+        const excludedConfigDirPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("a.md", t1, 10)],
+            [
+                {
+                    ...makeRemote(`${TEST_CONFIG_DIR}/b.md`, t1, 10, "e-1"),
+                    remoteFileId: "fid-excl-cfg"
+                }
+            ],
+            {
+                "a.md": {
+                    etag: "e-1",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "a.md",
+                    remoteFileId: "fid-excl-cfg",
+                    remoteMtime: t1,
+                    size: 10
+                }
+            },
+            t2,
+            TEST_CONFIG_DIR
+        );
+        expect(
+            excludedConfigDirPlan.actions.some(
+                (a: SyncAction) => a.type === "rename_local"
+            )
+        ).toBe(false);
+
+        const customIgnoreMatchers = util.compileIgnorePatterns(["Private/**"]);
+        const excludedCustomPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("a.md", t1, 10)],
+            [
+                {
+                    ...makeRemote("Private/b.md", t1, 10, "e-1"),
+                    remoteFileId: "fid-excl-custom"
+                }
+            ],
+            {
+                "a.md": {
+                    etag: "e-1",
+                    isDirectory: false,
+                    lastSyncTime: t1,
+                    localMtime: t1,
+                    path: "a.md",
+                    remoteFileId: "fid-excl-custom",
+                    remoteMtime: t1,
+                    size: 10
+                }
+            },
+            t2,
+            TEST_CONFIG_DIR,
+            customIgnoreMatchers
+        );
+        expect(
+            excludedCustomPlan.actions.some(
+                (a: SyncAction) => a.type === "rename_local"
+            )
+        ).toBe(false);
     });
 
     it("executes Phase 2 local renames sequentially with FileManager preference, clean-disk adapter fallback, TOCTOU/overwrite/error guards, rename+edit pre-download state commit, and watcher echo suppression", async () => {
@@ -19177,6 +19254,75 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
         });
         fxEditOk.watcher.dispose();
 
+        // 3a-cancel. Rename + edit mid-sync cancellation during Phase 5 download commits pre-download state at newPath so next sync downloads cleanly without conflict
+        const fxEditCancel: RenameFixture = createRenameFixture();
+        fxEditCancel.localFiles.set("old.md", origBytes);
+        fxEditCancel.localMtimes.set("old.md", t1);
+        fxEditCancel.indexedFiles.set("old.md", makeIndexedFile("old.md"));
+        fxEditCancel.stateStore.upsertRecord({
+            etag: "e-orig",
+            isDirectory: false,
+            lastSyncTime: t1,
+            localMtime: t1,
+            path: "old.md",
+            remoteFileId: "fid-edit-cancel",
+            remoteMtime: t1,
+            size: origBytes.byteLength
+        });
+        const cancelDuringDownload: AbortController = new AbortController();
+        fxEditCancel.downloadSpy.mockImplementationOnce(
+            async (): Promise<DownloadedFile> => {
+                cancelDuringDownload.abort();
+                throw new SyncCancelledError();
+            }
+        );
+        const editCancelRemotes: RemoteItem[] = [
+            {
+                ...makeRemote("new.md", t2, 20, "e-updated"),
+                remoteFileId: "fid-edit-cancel"
+            }
+        ];
+        const editCancelPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("old.md", t1, origBytes.byteLength)],
+            editCancelRemotes,
+            fxEditCancel.stateStore.getAll(),
+            t2,
+            TEST_CONFIG_DIR
+        );
+        const editCancelRes: SyncResult = await fxEditCancel.engine.executePlan(
+            editCancelPlan,
+            [makeLocal("old.md", t1, origBytes.byteLength)],
+            editCancelRemotes,
+            [],
+            cancelDuringDownload.signal
+        );
+        expect(editCancelRes.cancelled).toBe(true);
+        expect(editCancelRes.renamedLocal).toBe(1);
+        expect(editCancelRes.downloaded).toBe(0);
+        expect(fxEditCancel.localFiles.has("new.md")).toBe(true);
+        expect(fxEditCancel.stateStore.getRecord("old.md")).toBeUndefined();
+        expect(fxEditCancel.stateStore.getRecord("new.md")).toEqual({
+            etag: "e-orig",
+            isDirectory: false,
+            lastSyncTime: t2,
+            localMtime: t1,
+            path: "new.md",
+            remoteFileId: "fid-edit-cancel",
+            remoteMtime: t1,
+            size: origBytes.byteLength
+        });
+        const retryAfterCancelPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("new.md", t1, origBytes.byteLength)],
+            editCancelRemotes,
+            fxEditCancel.stateStore.getAll(),
+            t2 + 5000,
+            TEST_CONFIG_DIR
+        );
+        expect(retryAfterCancelPlan.actions).toEqual([
+            { depth: 1, isDirectory: false, path: "new.md", type: "download" }
+        ]);
+        fxEditCancel.watcher.dispose();
+
         // 3b. Rename+edit with oldState === undefined leaves normNew unset if download fails
         const fxNoOldState: RenameFixture = createRenameFixture();
         fxNoOldState.localFiles.set("orphan-old.md", origBytes);
@@ -19359,6 +19505,27 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             fxGuards.engine.renameLocalFile("FolderSource", "FolderDest")
         ).rejects.toThrow(/source is a directory/i);
 
+        // Refuse excluded (configDir, custom ignore) and path-traversal destinations/sources
+        await expect(
+            fxGuards.engine.renameLocalFile("src.md", `${TEST_CONFIG_DIR}/escape.md`)
+        ).rejects.toThrow(/invalid or excluded path/i);
+        await expect(
+            fxGuards.engine.renameLocalFile("src.md", "../escape.md")
+        ).rejects.toThrow(/invalid or excluded path/i);
+        await expect(
+            fxGuards.engine.renameLocalFile(
+                "src.md",
+                "Private/secret.md",
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                util.compileIgnorePatterns(["Private/**"])
+            )
+        ).rejects.toThrow(/invalid or excluded path/i);
+
         // AbortSignal pre-abort rejects with SyncCancelledError
         const abortedController: AbortController = new AbortController();
         abortedController.abort();
@@ -19384,5 +19551,112 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
         expect(cancelRes.cancelled).toBe(true);
         expect(fxGuards.localFiles.has("src.md")).toBe(true);
         fxGuards.watcher.dispose();
+    });
+
+    it("aborts immediately between post-error exists() probes in renameLocalFile() when destWritePath differs from normNew", async () => {
+        const encoder: TextEncoder = new TextEncoder();
+        const t1: number = 1728928291000;
+        const origBytes: ArrayBuffer = encoder.encode("content").buffer;
+        const controller: AbortController = new AbortController();
+        const existsCallsAfterRenameError: string[] = [];
+        let renameErrored: boolean = false;
+
+        const adapter: DataAdapter = {
+            exists: async (p: string): Promise<boolean> => {
+                if (renameErrored) {
+                    existsCallsAfterRenameError.push(p);
+                    if (p === "notes/moved.md") {
+                        controller.abort();
+                    }
+                }
+                return p === "a.md" || p === "notes";
+            },
+            list: async (): Promise<ListedFiles> => ({ files: [], folders: [] }),
+            mkdir: async (): Promise<void> => undefined,
+            read: async (): Promise<string> => "",
+            readBinary: async (): Promise<ArrayBuffer> => origBytes,
+            remove: async (): Promise<void> => undefined,
+            rename: vi.fn(async (): Promise<void> => undefined),
+            rmdir: async (): Promise<void> => undefined,
+            stat: async (p: string): Promise<Stat | null> =>
+                p === "a.md"
+                    ? { ctime: t1, mtime: t1, size: origBytes.byteLength, type: "file" }
+                    : null,
+            write: async (): Promise<void> => undefined,
+            writeBinary: async (): Promise<void> => undefined
+        } as unknown as DataAdapter;
+
+        const indexedFile: TAbstractFile = Object.assign(new MockTFile(), {
+            name: "a.md",
+            path: "a.md"
+        }) as unknown as TAbstractFile;
+        const vault: Vault = {
+            adapter,
+            configDir: TEST_CONFIG_DIR,
+            getAbstractFileByPath: (p: string): TAbstractFile | null =>
+                p === "a.md" ? indexedFile : null
+        } as unknown as Vault;
+        const fileManager: FileManager = {
+            renameFile: vi.fn(async (): Promise<void> => {
+                renameErrored = true;
+                throw new Error("Folder not indexed yet");
+            }),
+            trashFile: vi.fn(async (): Promise<void> => undefined)
+        } as unknown as FileManager;
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const engine: SyncEngine = new SyncEngine(
+            vault,
+            {} as WebDavClient,
+            stateStore,
+            {
+                appPasswordSecret: "vaultdav-secret",
+                chunkSizeMB: 10,
+                chunkingThresholdMB: 90,
+                conflictStrategy: "keep_both",
+                enableRealtimeSync: false,
+                ignorePatterns: "",
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 10,
+                maxFileSizeMB: 0,
+                pauseAutoSyncOnLowBattery: false,
+                realtimeDebounceSeconds: 5,
+                remoteBaseDir: "Vault",
+                resumeSyncCooldownSeconds: 60,
+                serverTarget: "nextcloud",
+                startupSyncDelaySeconds: 5,
+                syncInterval: 0,
+                syncLogRetentionDays: 30,
+                syncOnReconnect: false,
+                syncOnResume: false,
+                syncOnStartup: false,
+                syncOnlyOnWifi: false,
+                url: "https://cloud.example.com",
+                username: "alice"
+            },
+            null,
+            null,
+            null,
+            null,
+            fileManager
+        );
+
+        await expect(
+            engine.renameLocalFile(
+                "a.md",
+                "Notes/moved.md",
+                makeLocal("a.md", t1, origBytes.byteLength),
+                origBytes.byteLength,
+                t1,
+                new Map<string, LocalItem>([["a.md", makeLocal("a.md", t1, origBytes.byteLength)]]),
+                new Map<string, string>([["notes", "notes"]]),
+                controller.signal
+            )
+        ).rejects.toBeInstanceOf(SyncCancelledError);
+
+        expect(existsCallsAfterRenameError).toEqual(["a.md", "notes/moved.md"]);
     });
 });

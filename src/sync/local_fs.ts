@@ -1003,11 +1003,13 @@ async function tryNativeRenameLocalFile(
         const sourceStillExists: boolean =
             await ctx.vault.adapter.exists(actualOldPath);
         util.throwIfAborted(signal);
-        const destExistsAfterError: boolean =
-            (await ctx.vault.adapter.exists(destWritePath)) ||
-            (destWritePath !== normNew &&
-                (await ctx.vault.adapter.exists(normNew)));
+        let destExistsAfterError: boolean =
+            await ctx.vault.adapter.exists(destWritePath);
         util.throwIfAborted(signal);
+        if (!destExistsAfterError && destWritePath !== normNew) {
+            destExistsAfterError = await ctx.vault.adapter.exists(normNew);
+            util.throwIfAborted(signal);
+        }
         if (!sourceStillExists || destExistsAfterError) {
             throw renameErr;
         }

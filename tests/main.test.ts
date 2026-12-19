@@ -9920,6 +9920,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             .mockImplementation((): void => undefined);
 
         // 1. Zero-rename manual sync keeps exact existing toast wording
+        const fixedTimestamp: number = 1_760_000_000_000;
         vi.spyOn(SyncEngine.prototype, "runSync").mockResolvedValueOnce({
             conflictsResolved: 0,
             deletedLocal: 0,
@@ -9929,7 +9930,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             events: [],
             renamedLocal: 0,
             summary: { ...createEmptyRunSummary(), downloaded: 1 },
-            timestamp: Date.now(),
+            timestamp: fixedTimestamp,
             uploaded: 2
         });
         await plugin.triggerSync("manual");
@@ -9956,7 +9957,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             ],
             renamedLocal: 3,
             summary: { ...createEmptyRunSummary(), renamedLocal: 3 },
-            timestamp: Date.now(),
+            timestamp: fixedTimestamp,
             uploaded: 0
         });
         await plugin.triggerSync("auto");
@@ -9976,7 +9977,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             events: [],
             renamedLocal: 2,
             summary: { ...createEmptyRunSummary(), renamedLocal: 2 },
-            timestamp: Date.now(),
+            timestamp: fixedTimestamp,
             uploaded: 0
         });
         await plugin.triggerSync("manual");
