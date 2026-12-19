@@ -10107,7 +10107,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(historyClearSpy).not.toHaveBeenCalled();
         expect(notifySpy).toHaveBeenLastCalledWith("Local sync index reset.");
 
-        // 4. Post-confirmation TOCTOU race: sync starts before user confirms
+        // 4. Post-confirmation TOCTOU race: sync or conflict resolution starts before user confirms
         MockModal.instances.length = 0;
         MockSetting.instances.length = 0;
         const toctouReset: Promise<boolean> = plugin.resetSyncIndex();
@@ -10119,6 +10119,18 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             "Wait for synchronization to finish before resetting the local sync index."
         );
         plugin.isSyncing = false;
+
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        const toctouConflictReset: Promise<boolean> = plugin.resetSyncIndex();
+        activeConflictsInternal.resolvingConflict = true;
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        expect(await toctouConflictReset).toBe(false);
+        expect(clearSpy).toHaveBeenCalledTimes(1);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Finish resolving conflicts before resetting the local sync index."
+        );
+        activeConflictsInternal.resolvingConflict = false;
 
         // 5. Blocks triggerSync (manual + auto) and triggerTargetedSync while stateStore.clear() is in flight
         MockModal.instances.length = 0;
@@ -10186,6 +10198,63 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(MockModal.instances[0]?.isOpen).toBe(false);
         expect(await unloadReset).toBe(false);
         expect(clearSpy).not.toHaveBeenCalled();
+
+        // 8. Stale in-flight clear() settling after unload+reload does not notify or clear new lifecycle's reset lock
+        await plugin.onload();
+        plugin.settings = createConfiguredSettings({ enableRealtimeSync: true });
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        notifySpy.mockClear();
+        const staleClearDeferred: { resolve: (() => void) | null } = {
+            resolve: null
+        };
+        const reloadedClearDeferred: { resolve: (() => void) | null } = {
+            resolve: null
+        };
+        clearSpy
+            .mockImplementationOnce(
+                (): Promise<void> =>
+                    new Promise<void>((resolve: () => void): void => {
+                        staleClearDeferred.resolve = resolve;
+                    })
+            )
+            .mockImplementationOnce(
+                (): Promise<void> =>
+                    new Promise<void>((resolve: () => void): void => {
+                        reloadedClearDeferred.resolve = resolve;
+                    })
+            );
+        const staleReset: Promise<boolean> = plugin.resetSyncIndex();
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        await vi.waitFor(() => {
+            expect(staleClearDeferred.resolve).not.toBeNull();
+        });
+
+        plugin.onunload();
+        await plugin.onload();
+        plugin.settings = createConfiguredSettings({ enableRealtimeSync: true });
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+
+        const reloadedReset: Promise<boolean> = plugin.resetSyncIndex();
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        await vi.waitFor(() => {
+            expect(reloadedClearDeferred.resolve).not.toBeNull();
+        });
+
+        // Stale clear resolves: must return false, emit no notice, and keep reloaded reset lock intact
+        staleClearDeferred.resolve?.();
+        expect(await staleReset).toBe(false);
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(await plugin.triggerSync("manual")).toBeNull();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Local sync index reset is in progress."
+        );
+
+        reloadedClearDeferred.resolve?.();
+        expect(await reloadedReset).toBe(true);
+        expect(notifySpy).toHaveBeenLastCalledWith("Local sync index reset.");
+        plugin.onunload();
     });
 
     it("suspends real-time watcher and blocks targeted syncs in download_only without mutating enableRealtimeSync, and restores on switching back", async () => {

@@ -1,6 +1,6 @@
 # Proposal 023: Sync Direction Modes and State Recovery Commands
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-12-13
 - **Scope:** `src/types.ts`, `src/settings_schema.ts`, `src/settings.ts`, `src/main.ts`, `src/sync/coordinator.ts`, `src/sync/scheduler.ts`, `src/sync/engine.ts`, `src/sync/engine_helpers.ts`, `src/sync/planner.ts`, `src/sync/plan_executor.ts`, `src/sync/conflicts.ts`, `src/sync/transfers.ts`, `src/sync/targeted.ts`, `src/sync/targeted_events.ts`, `src/webdav/walk.ts`, `src/ui/safety_modal.ts`, `tests/settings.test.ts`, `tests/engine.test.ts`, `tests/main.test.ts`, `tests/safety_modal.test.ts`, `tests/client.test.ts`, `tests/obsidian_linter.test.ts`, `README.md`, `AGENTS.md`, `CHANGELOG.md`
 
@@ -81,7 +81,7 @@ VaultDAV currently supports only bidirectional synchronization and provides no u
     - Add direction guards in `src/sync/transfers.ts`: `executeUpload()` throws `"Upload refused in download-only mode: <path>"` when `sanitizeSyncDirection(ctx.settings.syncDirection) === "download_only"`, and `executeDownload()` throws `"Download refused in upload-only mode: <path>"` when `sanitizeSyncDirection(ctx.settings.syncDirection) === "upload_only"`.
     - Preserve existing Mass Deletion Safety Guard behavior on permitted deletions (`delete_local` in `download_only`, `delete_remote` in `upload_only`).
   - **`refreshNoopStateRecord()` integrity (`src/sync/plan_executor.ts`):**
-    - For non-directory files (`!isDir`), return `false` unless local and remote are actually synchronized: when `existing === undefined`, require `isMetadataEqual(local, remote)`; when `existing !== undefined`, require `isMetadataEqual(local, remote) || (!isLocalModified(local, existing) && !isRemoteModified(remote, existing))`. This prevents diverged one-way `noop` pairs from corrupting `sync-state.json` and ensures `reconcileDirectoryEtags()` continues tainting directories containing unsynced remote changes.
+    - For non-directory files (`!isDir`), return `false` unless local and remote are actually synchronized: when `existing === undefined`, require `isMetadataEqual(local, remote)`; when `existing !== undefined`, require `!isLocalModified(local, existing) && !isRemoteModified(remote, existing)` (removing the legacy `isMetadataEqual && (isLocalModified || isRemoteModified)` refresh clause so equal `(mtime, size)` cannot mask a remote ETag change in `upload_only` or a `localMtime` drift in `download_only`). This prevents diverged one-way `noop` pairs from corrupting `sync-state.json` and ensures `reconcileDirectoryEtags()` continues tainting directories containing unsynced remote changes.
 - **Real-Time Watcher and Targeted Sync (`src/sync/scheduler.ts`, `src/sync/coordinator.ts`, `src/sync/targeted.ts`, `src/sync/targeted_events.ts`):**
   - **`download_only`:**
     - `SyncScheduler.configureRealtimeSync()` clears and suspends the watcher whenever `!settings.enableRealtimeSync || sanitizeSyncDirection(settings.syncDirection) === "download_only"`, without mutating `settings.enableRealtimeSync`.

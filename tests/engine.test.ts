@@ -20958,7 +20958,10 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             "https://cloud.example.com/remote.php/dav/files/alice/Vault";
         const emptyIgnoreSig: string = util.computeIgnoreRulesSignature([]);
 
-        const runScenario = async (mode: "abort" | "cancel" | "clean" | "error") => {
+        const runScenario = async (
+            mode: "abort" | "cancel" | "clean" | "error",
+            forceFullWalk: boolean = true
+        ) => {
             const callOrder: string[] = [];
             let stateJson: string = JSON.stringify({
                 ignoreRulesSignature: emptyIgnoreSig,
@@ -21057,11 +21060,21 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
                     massDeletePercentThreshold: 0
                 }
             );
-            const result: SyncResult = await engine.runSync(controller.signal, {
-                forceFullWalk: true
-            });
+            const result: SyncResult = forceFullWalk
+                ? await engine.runSync(controller.signal, {
+                      forceFullWalk: true
+                  })
+                : await engine.runSync(controller.signal);
             return { callOrder, result, stateStore, walkOptionsSeen };
         };
+
+        // 0. Baseline without forceFullWalk: pruning is enabled on this fixture
+        const baselinePruned = await runScenario("clean", false);
+        expect(baselinePruned.result.errors).toEqual([]);
+        expect(baselinePruned.walkOptionsSeen[0]?.canPruneDirectory).toBeTypeOf(
+            "function"
+        );
+        expect(baselinePruned.stateStore.getSyncsSinceFullWalk()).toBe(5);
 
         // 1. Clean run: bypasses pruning, zero pre-walk state writes, resets syncsSinceFullWalk to 0
         const clean = await runScenario("clean");
@@ -21087,5 +21100,127 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
         expect(cancelled.result.cancelled).toBe(true);
         expect(cancelled.walkOptionsSeen[0]?.canPruneDirectory).toBeUndefined();
         expect(cancelled.stateStore.getSyncsSinceFullWalk()).toBe(4);
+    });
+
+    it("does not overwrite tracked sync-state records in refreshNoopStateRecord() when equal (mtime, size) masks a remote ETag change in upload_only or a local mtime drift in download_only", async () => {
+        const t0: number = 1728928000000;
+        const t1: number = 1728929000000;
+
+        const createNoopFixture = (
+            direction: "download_only" | "upload_only",
+            initialRecords: Record<string, SyncStateRecord>
+        ) => {
+            let stateJson: string = JSON.stringify({
+                records: initialRecords,
+                remoteTarget:
+                    "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+                version: 1
+            });
+            const adapter: DataAdapter = {
+                exists: vi.fn(
+                    async (p: string): Promise<boolean> => p === TEST_STATE_PATH
+                ),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (): Promise<string> => stateJson),
+                stat: vi.fn(async (p: string): Promise<Stat | null> =>
+                    p === TEST_STATE_PATH
+                        ? {
+                              ctime: t0,
+                              mtime: t0,
+                              size: stateJson.length,
+                              type: "file"
+                          }
+                        : null
+                ),
+                write: vi.fn(async (p: string, data: string): Promise<void> => {
+                    if (p === TEST_STATE_PATH) {
+                        stateJson = data;
+                    }
+                })
+            } as unknown as DataAdapter;
+            const stateStore: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const engine: SyncEngine = new SyncEngine(
+                { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                {} as unknown as WebDavClient,
+                stateStore,
+                {
+                    ...DEFAULT_SETTINGS,
+                    syncDirection: direction
+                }
+            );
+            return { engine, stateStore };
+        };
+
+        // 1. upload_only: remote changed within the same second with the same byte size (different ETag)
+        const ul = createNoopFixture("upload_only", {
+            Sub: makeState("Sub", t0, t0, 0, "dir-etag-0", true),
+            "Sub/same-meta.md": makeState("Sub/same-meta.md", t0, t0, 10, "e-old")
+        });
+        await ul.stateStore.load();
+        const ulLocal: LocalItem[] = [
+            makeLocal("Sub", t0, 0, true),
+            makeLocal("Sub/same-meta.md", t0, 10)
+        ];
+        const ulRemote: RemoteItem[] = [
+            makeRemote("Sub", t0, 0, "dir-etag-1", true),
+            makeRemote("Sub/same-meta.md", t0, 10, "e-new")
+        ];
+        const ulPlan: SyncPlan = buildSyncPlan(
+            ulLocal,
+            ulRemote,
+            ul.stateStore.getAll(),
+            t1,
+            TEST_CONFIG_DIR,
+            undefined,
+            0,
+            "upload_only"
+        );
+        expect(
+            ulPlan.actions.find((a: SyncAction) => a.path === "Sub/same-meta.md")
+                ?.type
+        ).toBe("noop");
+        const ulRes: SyncResult = await ul.engine.executePlan(
+            ulPlan,
+            ulLocal,
+            ulRemote
+        );
+        expect(ulRes.errors).toEqual([]);
+        expect(ul.stateStore.getRecord("Sub/same-meta.md")?.etag).toBe("e-old");
+        expect(ul.stateStore.getRecord("Sub")?.etag).toBe("");
+
+        // 2. download_only: local edit coincides with remote mtime & size while differing from tracked localMtime
+        const dl = createNoopFixture("download_only", {
+            "local-drift.md": makeState("local-drift.md", t0, t1, 10, "e-same")
+        });
+        await dl.stateStore.load();
+        const dlLocal: LocalItem[] = [makeLocal("local-drift.md", t1, 10)];
+        const dlRemote: RemoteItem[] = [
+            makeRemote("local-drift.md", t1, 10, "e-same")
+        ];
+        const dlPlan: SyncPlan = buildSyncPlan(
+            dlLocal,
+            dlRemote,
+            dl.stateStore.getAll(),
+            t1,
+            TEST_CONFIG_DIR,
+            undefined,
+            0,
+            "download_only"
+        );
+        expect(
+            dlPlan.actions.find((a: SyncAction) => a.path === "local-drift.md")
+                ?.type
+        ).toBe("noop");
+        const dlRes: SyncResult = await dl.engine.executePlan(
+            dlPlan,
+            dlLocal,
+            dlRemote
+        );
+        expect(dlRes.errors).toEqual([]);
+        expect(dl.stateStore.getRecord("local-drift.md")?.localMtime).toBe(t0);
     });
 });

@@ -669,9 +669,8 @@ function refreshNoopStateRecord(
         const isSynchronized: boolean =
             existing === undefined
                 ? isMetadataEqual(local, remote)
-                : isMetadataEqual(local, remote) ||
-                  (!isLocalModified(local, existing) &&
-                      !isRemoteModified(remote, existing));
+                : !isLocalModified(local, existing) &&
+                  !isRemoteModified(remote, existing);
         if (!isSynchronized) {
             return false;
         }
@@ -696,11 +695,7 @@ function refreshNoopStateRecord(
         existing.isDirectory !== isDir ||
         hasAlignedCaseChange ||
         hasRemoteFileIdChange ||
-        (!isDir && existing.etag === "" && normalizedRemoteEtag !== "") ||
-        (!isDir &&
-            isMetadataEqual(local, remote) &&
-            (isLocalModified(local, existing) ||
-                isRemoteModified(remote, existing)));
+        (!isDir && existing.etag === "" && normalizedRemoteEtag !== "");
     if (!needsRefresh) {
         return false;
     }
