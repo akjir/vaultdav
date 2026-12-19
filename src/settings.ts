@@ -145,11 +145,13 @@ function parseNumericInput(value: unknown): number {
 }
 
 export class VaultDavSettingTab extends PluginSettingTab {
+    private browseFoldersCleanup: (() => void) | null = null;
     private draftFromInputKey: DraftSettingKey | null = null;
     private draftRemoteBaseDir: string | null = null;
     private draftUrl: string | null = null;
     private draftUsername: string | null = null;
     private readonly pluginInstance: VaultDavPlugin;
+    private remoteBaseDirInputEl: HTMLInputElement | null = null;
     private resolvedUrlEl: HTMLElement | null = null;
     private signInCleanup: (() => void) | null = null;
     private testConnectionCleanup: (() => void) | null = null;
@@ -162,11 +164,90 @@ export class VaultDavSettingTab extends PluginSettingTab {
     }
 
     private attachRemoteBaseDirControl(setting: Setting): () => void {
-        return this.attachTextSettingControl(setting, "remoteBaseDir", {
-            configureText: (text: TextComponent): void => {
-                text.setPlaceholder(this.app.vault.getName());
+        this.browseFoldersCleanup?.();
+        const cleanupText: () => void = this.attachTextSettingControl(
+            setting,
+            "remoteBaseDir",
+            {
+                configureText: (text: TextComponent): void => {
+                    text.setPlaceholder(this.app.vault.getName());
+                }
             }
-        });
+        );
+        let activeController: AbortController | null = null;
+        let disposed: boolean = false;
+        const cleanup = (): void => {
+            if (disposed) {
+                return;
+            }
+            disposed = true;
+            if (this.browseFoldersCleanup === cleanup) {
+                this.browseFoldersCleanup = null;
+            }
+            const controller: AbortController | null = activeController;
+            activeController = null;
+            abortIfActive(controller);
+            cleanupText();
+        };
+        this.browseFoldersCleanup = cleanup;
+        setting.addButton((button) =>
+            button.setButtonText("Browse...").onClick(async (): Promise<void> => {
+                if (disposed || activeController !== null) {
+                    return;
+                }
+                const controller: AbortController = new AbortController();
+                activeController = controller;
+                button.setDisabled(true);
+                let selectedPath: string | null = null;
+                try {
+                    const currentPath: string =
+                        this.draftRemoteBaseDir ??
+                        this.pluginInstance.settings.remoteBaseDir;
+                    selectedPath =
+                        await this.pluginInstance.browseRemoteFolders(
+                            currentPath,
+                            controller.signal
+                        );
+                } finally {
+                    if (activeController === controller) {
+                        activeController = null;
+                        if (!disposed) {
+                            button.setDisabled(false);
+                        }
+                    }
+                }
+                if (
+                    disposed ||
+                    selectedPath === null ||
+                    selectedPath.trim() === ""
+                ) {
+                    return;
+                }
+                let pendingSave: Promise<void> = Promise.resolve();
+                try {
+                    pendingSave = this.setControlValue(
+                        "remoteBaseDir",
+                        selectedPath
+                    );
+                } catch (err: unknown) {
+                    log.error(
+                        'Failed to update setting "remoteBaseDir":',
+                        err
+                    );
+                    return;
+                }
+                if (this.remoteBaseDirInputEl !== null) {
+                    this.remoteBaseDirInputEl.value =
+                        this.pluginInstance.settings.remoteBaseDir;
+                }
+                try {
+                    await pendingSave;
+                } catch (err: unknown) {
+                    log.error('Failed to save setting "remoteBaseDir":', err);
+                }
+            })
+        );
+        return cleanup;
     }
 
     private attachResolvedUrlPreview(setting: Setting): () => void {
@@ -336,7 +417,9 @@ export class VaultDavSettingTab extends PluginSettingTab {
 
         setting.addText((text) => {
             inputEl = text.inputEl;
-            if (key === "url") {
+            if (key === "remoteBaseDir") {
+                this.remoteBaseDirInputEl = text.inputEl;
+            } else if (key === "url") {
                 this.urlInputEl = text.inputEl;
             } else if (key === "username") {
                 this.usernameInputEl = text.inputEl;
@@ -378,7 +461,12 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 if (blurListener !== null) {
                     inputEl.removeEventListener("blur", blurListener);
                 }
-                if (key === "url" && this.urlInputEl === inputEl) {
+                if (
+                    key === "remoteBaseDir" &&
+                    this.remoteBaseDirInputEl === inputEl
+                ) {
+                    this.remoteBaseDirInputEl = null;
+                } else if (key === "url" && this.urlInputEl === inputEl) {
                     this.urlInputEl = null;
                 } else if (
                     key === "username" &&
@@ -714,6 +802,11 @@ export class VaultDavSettingTab extends PluginSettingTab {
 
     public hide(): void {
         super.hide();
+        if (this.browseFoldersCleanup !== null) {
+            const cleanup: () => void = this.browseFoldersCleanup;
+            this.browseFoldersCleanup = null;
+            cleanup();
+        }
         if (this.signInCleanup !== null) {
             const cleanup: () => void = this.signInCleanup;
             this.signInCleanup = null;
@@ -728,6 +821,7 @@ export class VaultDavSettingTab extends PluginSettingTab {
         this.draftRemoteBaseDir = null;
         this.draftUrl = null;
         this.draftUsername = null;
+        this.remoteBaseDirInputEl = null;
         this.resolvedUrlEl = null;
         this.urlInputEl = null;
         this.usernameInputEl = null;

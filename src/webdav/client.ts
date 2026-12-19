@@ -5,6 +5,7 @@ import type {
     MultiStatusParseOptions,
     MultiStatusResult,
     RemoteItem,
+    RemoteQuotaInfo,
     RemoteWalkOptions,
     WebDavClientConfig,
     WebDavRequestOptions,
@@ -33,9 +34,11 @@ import {
 } from "./transfers";
 import { walkRemote as runWalkRemote, type WebDavWalkContext } from "./walk";
 import {
+    buildQuotaPropfindBody,
     inspectRemoteDirectoryEmptyWithScope,
     type ParsedSingleStatResult,
     parseMultiStatusWithSelfWithScope,
+    parseQuotaResponse,
     parseSingleStatDetailedWithScope,
     parseSingleStatWithScope,
     type RemoteDirectoryEmptyCheck
@@ -50,7 +53,26 @@ interface SanitizedClientSettings {
     username: string;
 }
 
+const QUOTA_PROBE_TIMEOUT_MS: number = 10_000;
 const XML_CONTENT_TYPE: string = "application/xml; charset=utf-8";
+
+function compareDirectoryItems(left: RemoteItem, right: RemoteItem): number {
+    const leftLower: string = left.path.toLowerCase();
+    const rightLower: string = right.path.toLowerCase();
+    if (leftLower < rightLower) {
+        return -1;
+    }
+    if (leftLower > rightLower) {
+        return 1;
+    }
+    if (left.path < right.path) {
+        return -1;
+    }
+    if (left.path > right.path) {
+        return 1;
+    }
+    return 0;
+}
 
 export class WebDavClient {
     private readonly authHeader: string;
@@ -376,12 +398,114 @@ export class WebDavClient {
         return this.target.capabilities;
     }
 
+    public async getQuota(signal?: AbortSignal): Promise<RemoteQuotaInfo | null> {
+        if (!this.target.capabilities.supportsQuota) {
+            return null;
+        }
+        util.throwIfAborted(signal);
+        const response: RequestUrlResponse = await this.requestWithRetry(
+            {
+                body: buildQuotaPropfindBody(),
+                contentType: XML_CONTENT_TYPE,
+                depth: "0",
+                maxRetries: 0,
+                method: "PROPFIND",
+                path: "/",
+                signal,
+                timeoutMs: QUOTA_PROBE_TIMEOUT_MS
+            },
+            true,
+            `${this.endpoint.rootUrl}/`
+        );
+        util.throwIfAborted(signal);
+        if (
+            (response.status !== 207 && response.status !== 200) ||
+            response.text.trim() === ""
+        ) {
+            return null;
+        }
+        return parseQuotaResponse(
+            response.text,
+            this.endpoint.rootScope,
+            this.endpoint.expectedOrigin
+        );
+    }
+
     public getRemoteTarget(): string {
         return this.endpoint.baseUrl;
     }
 
     public getTargetId(): WebDavTargetId {
         return this.target.id;
+    }
+
+    public async listDirectories(
+        relativeDirPath: string = "",
+        signal?: AbortSignal
+    ): Promise<RemoteItem[]> {
+        util.throwIfAborted(signal);
+        let normalizedDir: string = "";
+        if (!util.isExplicitRootPath(relativeDirPath)) {
+            normalizedDir = util.normalizeVaultPath(relativeDirPath);
+            if (normalizedDir === "") {
+                throw new Error(
+                    `Invalid WebDAV directory path: ${relativeDirPath}`
+                );
+            }
+            if (
+                util.isExcludedNormalizedPath(
+                    normalizedDir,
+                    this.configDirLower
+                )
+            ) {
+                throw new Error(
+                    `WebDAV PROPFIND refused on excluded path: ${normalizedDir}`
+                );
+            }
+            if (
+                util.countNormalizedPathDepth(normalizedDir) >
+                util.MAX_WALK_DEPTH
+            ) {
+                throw new Error(
+                    `WebDAV PROPFIND refused on path exceeding maximum depth: ${normalizedDir}`
+                );
+            }
+        }
+        const targetUrl: string =
+            normalizedDir === ""
+                ? `${this.endpoint.rootUrl}/`
+                : `${this.endpoint.rootUrl}/${util.encodeWebDavPath(normalizedDir)}/`;
+        const response: RequestUrlResponse = await this.sendPropfind(
+            normalizedDir || "/",
+            "1",
+            true,
+            signal,
+            targetUrl
+        );
+        util.throwIfAborted(signal);
+        if (response.status !== 207 && response.status !== 200) {
+            throw formatStatusError(
+                "PROPFIND",
+                normalizedDir || "/",
+                response.status
+            );
+        }
+        const parsed: MultiStatusResult = parseMultiStatusWithSelfWithScope(
+            response.text,
+            this.endpoint.rootScope,
+            normalizedDir,
+            { expectedOrigin: this.endpoint.expectedOrigin }
+        );
+        return parsed.items
+            .filter(
+                (item: RemoteItem): boolean =>
+                    item.isDirectory &&
+                    !util.isExcludedNormalizedPath(
+                        item.path,
+                        this.configDirLower
+                    )
+            )
+            .sort(compareDirectoryItems);
     }
 
     public async listDirectory(dirPath: string, signal?: AbortSignal): Promise<RemoteItem[]> {

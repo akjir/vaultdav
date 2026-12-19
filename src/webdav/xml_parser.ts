@@ -3,6 +3,7 @@ import type {
     MultiStatusParseOptions,
     MultiStatusResult,
     RemoteItem,
+    RemoteQuotaInfo,
     SkippedPathWarningTracker,
     SyncLogEvent
 } from "../types";
@@ -25,6 +26,11 @@ interface ExtractedPropValues {
     isWeakEtag: boolean;
     rawLastModified: string;
     rawSize: string;
+}
+
+interface ExtractedQuotaValues {
+    rawAvailable: string;
+    rawUsed: string;
 }
 
 interface PreparedDirectoryMultiStatus {
@@ -50,6 +56,17 @@ const PROPFIND_XML_BODY: string = [
     "    </d:prop>",
     "</d:propfind>"
 ].join("\n");
+const QUOTA_PROPFIND_XML_BODY: string = [
+    '<?xml version="1.0" encoding="utf-8"?>',
+    '<d:propfind xmlns:d="DAV:">',
+    "    <d:prop>",
+    "        <d:resourcetype/>",
+    "        <d:quota-available-bytes/>",
+    "        <d:quota-used-bytes/>",
+    "    </d:prop>",
+    "</d:propfind>"
+].join("\n");
+const SIGNED_INT_REGEX: RegExp = /^[+-]?\d+$/;
 const STATUS_OK_REGEX: RegExp = /^HTTP\/\d+(?:\.\d+)?\s+200(?:\s|$)/i;
 const XML_FORBIDDEN_URI_CHARS_REGEX: RegExp = /["'<>&]/;
 const XML_PREFIX_REGEX: RegExp = /^[a-zA-Z_][a-zA-Z0-9._-]*$/;
@@ -120,6 +137,10 @@ export function buildPropfindBody(
         "    </d:prop>",
         "</d:propfind>"
     ].join("\n");
+}
+
+export function buildQuotaPropfindBody(): string {
+    return QUOTA_PROPFIND_XML_BODY;
 }
 
 function collectOkPropElements(responseEl: Element): Element[] {
@@ -200,6 +221,30 @@ function extractPropValues(
         }
     }
     return { etag, isDirectory, isWeakEtag, rawLastModified, rawSize };
+}
+
+function extractQuotaValues(
+    propElements: ReadonlyArray<Element>
+): ExtractedQuotaValues {
+    let rawAvailable: string = "";
+    let rawUsed: string = "";
+
+    for (const propEl of propElements) {
+        const children: HTMLCollection = propEl.children;
+        for (let i: number = 0; i < children.length; i += 1) {
+            const child: Element | undefined = children[i];
+            if (child === undefined) {
+                continue;
+            }
+            const name: string = getElementLocalName(child);
+            if (name === "quota-available-bytes" && rawAvailable === "") {
+                rawAvailable = (child.textContent ?? "").trim();
+            } else if (name === "quota-used-bytes" && rawUsed === "") {
+                rawUsed = (child.textContent ?? "").trim();
+            }
+        }
+    }
+    return { rawAvailable, rawUsed };
 }
 
 function finalizeDirectoryMultiStatus(
@@ -593,6 +638,51 @@ export function parseMultiStatusWithSelfWithScope(
     return parseMultiStatusWithSelfPrepared(prepared, options);
 }
 
+function parseQuotaInteger(raw: string): number | null {
+    if (raw === "" || !SIGNED_INT_REGEX.test(raw) || raw.startsWith("-")) {
+        return null;
+    }
+    const digits: string = raw.startsWith("+") ? raw.slice(1) : raw;
+    const parsed: number = Number.parseInt(digits, 10);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+        return null;
+    }
+    if (!Number.isSafeInteger(parsed)) {
+        return Number.MAX_SAFE_INTEGER;
+    }
+    return parsed;
+}
+
+export function parseQuotaResponse(
+    xmlText: string,
+    scope?: ParsedWebDavScope | null,
+    expectedOrigin?: string
+): RemoteQuotaInfo | null {
+    const doc: Document = parseXmlDocument(xmlText);
+    const responses: Element[] = findChildrenByLocalName(doc, "response");
+    const responseEl: Element | null = selectQuotaResponseElement(
+        responses,
+        scope,
+        expectedOrigin
+    );
+    if (responseEl === null) {
+        return null;
+    }
+    const okPropEls: Element[] = collectOkPropElements(responseEl);
+    if (okPropEls.length === 0) {
+        return null;
+    }
+    const extracted: ExtractedQuotaValues = extractQuotaValues(okPropEls);
+    const availableBytes: number | null = parseQuotaInteger(
+        extracted.rawAvailable
+    );
+    const usedBytes: number | null = parseQuotaInteger(extracted.rawUsed);
+    if (availableBytes === null && usedBytes === null) {
+        return null;
+    }
+    return { availableBytes, usedBytes };
+}
+
 function parseResponseElementDetailed(
     responseEl: Element,
     scope: ParsedWebDavScope,
@@ -861,4 +951,32 @@ function recordInvalidResponseWarning(
         kind: "warning",
         message: msg
     });
+}
+
+function selectQuotaResponseElement(
+    responses: ReadonlyArray<Element>,
+    scope: ParsedWebDavScope | null | undefined,
+    expectedOrigin?: string
+): Element | null {
+    if (scope === undefined) {
+        return responses[0] ?? null;
+    }
+    if (scope === null) {
+        return null;
+    }
+    for (const responseEl of responses) {
+        const hrefEl: Element | null = findChildByLocalName(responseEl, "href");
+        if (hrefEl === null || hrefEl.textContent === null) {
+            continue;
+        }
+        const decodedPath: string | null = util.decodeWebDavHrefWithScope(
+            hrefEl.textContent.trim(),
+            scope,
+            expectedOrigin
+        );
+        if (decodedPath === "") {
+            return responseEl;
+        }
+    }
+    return null;
 }

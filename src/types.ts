@@ -176,6 +176,11 @@ export interface RemoteItem {
     size: number;
 }
 
+export interface RemoteQuotaInfo {
+    availableBytes: number | null;
+    usedBytes: number | null;
+}
+
 export interface RemoteWalkOptions {
     canPruneDirectory?: (dir: RemoteItem) => RemoteItem[] | null;
     customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>;
@@ -384,6 +389,7 @@ export interface WebDavTargetCapabilities {
     readonly requiresUsernameInUrl: boolean;
     readonly supportsLoginFlowV2: boolean;
     readonly supportsMtimeHeader: boolean;
+    readonly supportsQuota: boolean;
     readonly supportsRangeDownload: boolean;
     readonly supportsRecursiveCollectionEtag: boolean;
 }

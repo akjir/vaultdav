@@ -37,6 +37,7 @@ const NEXTCLOUD_CAPABILITIES: Readonly<WebDavTargetCapabilities> =
         requiresUsernameInUrl: true,
         supportsLoginFlowV2: true,
         supportsMtimeHeader: true,
+        supportsQuota: true,
         supportsRangeDownload: true,
         supportsRecursiveCollectionEtag: true
     });

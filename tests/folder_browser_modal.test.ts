@@ -1,0 +1,596 @@
+import type { App } from "obsidian";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { type RemoteItem, SyncCancelledError } from "../src/types";
+import {
+    browseRemoteFolderModal,
+    MAX_BROWSE_RENDERED_DIRECTORIES,
+    type RemoteDirectoryBrowserClient,
+    RemoteFolderBrowserModal
+} from "../src/ui/folder_browser_modal";
+import { util } from "../src/utilities";
+import { Modal as MockModal, Setting as MockSetting } from "./obsidian_mock";
+
+function createDirItem(path: string): RemoteItem {
+    return {
+        etag: "",
+        href: `/remote.php/dav/files/alice/${path}/`,
+        isDirectory: true,
+        mtime: 0,
+        path,
+        size: 0
+    };
+}
+
+function createMockApp(): App {
+    return {} as unknown as App;
+}
+
+async function flushMicrotasks(): Promise<void> {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+}
+
+describe("RemoteFolderBrowserModal and browseRemoteFolderModal", () => {
+    beforeEach(() => {
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        vi.restoreAllMocks();
+    });
+
+    it("exports MAX_BROWSE_RENDERED_DIRECTORIES as 500", () => {
+        expect(MAX_BROWSE_RENDERED_DIRECTORIES).toBe(500);
+    });
+
+    it("renders breadcrumbs, child folders, Parent folder, native buttons, default Cancel focus, and selects a normalized subfolder", async () => {
+        const app: App = createMockApp();
+        const listingByPath: ReadonlyMap<string, RemoteItem[]> = new Map<
+            string,
+            RemoteItem[]
+        >([
+            [
+                "",
+                [
+                    createDirItem("Documents"),
+                    createDirItem("<img src=x onerror=alert(1)>")
+                ]
+            ],
+            ["Documents", [createDirItem("Documents/Obsidian Vault")]],
+            ["Documents/Obsidian Vault", []]
+        ]);
+        const listDirectories = vi.fn(
+            async (relativeDirPath: string = ""): Promise<RemoteItem[]> =>
+                listingByPath.get(relativeDirPath) ?? []
+        );
+        const client: RemoteDirectoryBrowserClient = { listDirectories };
+        const focusSpy = vi.spyOn(HTMLElement.prototype, "focus");
+
+        const resultPromise: Promise<string | null> = browseRemoteFolderModal(
+            app,
+            client,
+            "",
+            ".obsidian"
+        );
+        await flushMicrotasks();
+
+        const modal: MockModal | undefined = MockModal.instances[0];
+        expect(modal?.isOpen).toBe(true);
+        expect(modal?.title).toBe("Browse remote folders");
+        expect(
+            modal?.contentEl.classList.contains("vaultdav-folder-browser-modal")
+        ).toBe(true);
+        expect(
+            modal?.contentEl.querySelectorAll("h1, h2, h3, h4, h5, h6").length
+        ).toBe(0);
+
+        const navEl: Element | null =
+            modal?.contentEl.querySelector(
+                ".vaultdav-folder-browser-breadcrumbs"
+            ) ?? null;
+        expect(navEl?.getAttribute("role")).toBe("navigation");
+        expect(navEl?.getAttribute("aria-label")).toBe("Remote folder path");
+
+        const rootCrumbs: NodeListOf<HTMLButtonElement> =
+            modal?.contentEl.querySelectorAll(
+                "button.vaultdav-folder-browser-crumb"
+            ) as NodeListOf<HTMLButtonElement>;
+        expect(rootCrumbs.length).toBe(1);
+        expect(rootCrumbs[0]?.textContent).toBe("Root");
+        expect(rootCrumbs[0]?.disabled).toBe(true);
+        expect(rootCrumbs[0]?.getAttribute("aria-current")).toBe("location");
+
+        const listRegionEl: Element | null =
+            modal?.contentEl.querySelector(".vaultdav-folder-browser-list") ??
+            null;
+        expect(listRegionEl?.getAttribute("role")).toBe("region");
+        expect(listRegionEl?.getAttribute("aria-label")).toBe("Remote folders");
+        expect(listRegionEl?.getAttribute("tabindex")).toBe("0");
+
+        // No Parent folder button at root
+        expect(
+            modal?.contentEl.querySelector(".vaultdav-folder-browser-parent")
+        ).toBeNull();
+
+        // Child rows are native <button type="button"> with escaped textContent
+        const childButtons: HTMLButtonElement[] = Array.from(
+            modal?.contentEl.querySelectorAll(
+                "button.vaultdav-folder-browser-item"
+            ) ?? []
+        );
+        expect(childButtons.map((btn) => btn.textContent)).toEqual([
+            "Documents",
+            "<img src=x onerror=alert(1)>"
+        ]);
+        expect(childButtons.every((btn) => btn.type === "button")).toBe(true);
+        expect(modal?.contentEl.querySelector("img")).toBeNull();
+
+        // Actions bar: Cancel focused, Select current folder disabled at root
+        const actionsSetting: MockSetting | undefined = MockSetting.instances[0];
+        expect(
+            actionsSetting?.settingEl.classList.contains(
+                "vaultdav-folder-browser-actions"
+            )
+        ).toBe(true);
+        const cancelBtn = actionsSetting?.buttons[0];
+        const selectBtn = actionsSetting?.buttons[1];
+        expect(cancelBtn?.buttonEl.textContent).toBe("Cancel");
+        expect(selectBtn?.buttonEl.textContent).toBe("Select current folder");
+        expect(selectBtn?.cta).toBe(true);
+        expect(selectBtn?.disabled).toBe(true);
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(focusSpy.mock.instances[0]).toBe(cancelBtn?.buttonEl);
+
+        // Zero inline styles
+        for (const el of Array.from(
+            modal?.contentEl.querySelectorAll("*") ?? []
+        )) {
+            expect(el.getAttribute("style")).toBeNull();
+        }
+
+        // Navigate into Documents -> Obsidian Vault -> empty state -> Parent folder -> breadcrumb Root -> back to Documents
+        childButtons[0]?.click();
+        await flushMicrotasks();
+        expect(selectBtn?.disabled).toBe(false);
+        expect(
+            modal?.contentEl.querySelector(
+                "button.vaultdav-folder-browser-parent"
+            )?.textContent
+        ).toBe("Parent folder");
+
+        const nestedChildBtns: HTMLButtonElement[] = Array.from(
+            modal?.contentEl.querySelectorAll(
+                "button.vaultdav-folder-browser-item:not(.vaultdav-folder-browser-parent)"
+            ) ?? []
+        );
+        expect(nestedChildBtns.map((btn) => btn.textContent)).toEqual([
+            "Obsidian Vault"
+        ]);
+        nestedChildBtns[0]?.click();
+        await flushMicrotasks();
+
+        const deepCrumbs: HTMLButtonElement[] = Array.from(
+            modal?.contentEl.querySelectorAll(
+                "button.vaultdav-folder-browser-crumb"
+            ) ?? []
+        );
+        expect(deepCrumbs.map((btn) => btn.textContent)).toEqual([
+            "Root",
+            "Documents",
+            "Obsidian Vault"
+        ]);
+        expect(deepCrumbs[0]?.disabled).toBe(false);
+        expect(deepCrumbs[1]?.disabled).toBe(false);
+        expect(deepCrumbs[2]?.disabled).toBe(true);
+        expect(deepCrumbs[2]?.getAttribute("aria-current")).toBe("location");
+        expect(
+            modal?.contentEl.querySelector(".vaultdav-folder-browser-empty")
+                ?.textContent
+        ).toBe("No subfolders found.");
+
+        // Navigate up via Parent folder
+        (
+            modal?.contentEl.querySelector(
+                "button.vaultdav-folder-browser-parent"
+            ) as HTMLButtonElement | null
+        )?.click();
+        await flushMicrotasks();
+        expect(listDirectories).toHaveBeenLastCalledWith(
+            "Documents",
+            expect.any(AbortSignal)
+        );
+
+        // Navigate to Root via breadcrumb, then back into Documents and select it
+        const docsCrumbs: HTMLButtonElement[] = Array.from(
+            modal?.contentEl.querySelectorAll(
+                "button.vaultdav-folder-browser-crumb"
+            ) ?? []
+        );
+        docsCrumbs[0]?.click();
+        await flushMicrotasks();
+        expect(selectBtn?.disabled).toBe(true);
+
+        const rootButtonsAgain: HTMLButtonElement[] = Array.from(
+            modal?.contentEl.querySelectorAll(
+                "button.vaultdav-folder-browser-item"
+            ) ?? []
+        );
+        rootButtonsAgain[0]?.click();
+        await flushMicrotasks();
+        expect(selectBtn?.disabled).toBe(false);
+        selectBtn?.buttonEl.click();
+
+        await expect(resultPromise).resolves.toBe("Documents");
+        expect(modal?.isOpen).toBe(false);
+        expect(
+            modal?.contentEl.classList.contains("vaultdav-folder-browser-modal")
+        ).toBe(false);
+        expect(modal?.contentEl.childElementCount).toBe(0);
+    });
+
+    it("falls back once to root on initial 404 without false-matching folder names containing 404, and sanitizes invalid/excluded/over-depth initial paths", async () => {
+        const app: App = createMockApp();
+
+        // 1. Initial non-empty path 404 falls back once to root
+        const fallbackClient: RemoteDirectoryBrowserClient = {
+            listDirectories: vi.fn(
+                async (dir: string = ""): Promise<RemoteItem[]> => {
+                    if (dir === "Missing/Folder") {
+                        throw new Error(
+                            "WebDAV PROPFIND Missing/Folder failed (404 Not Found)"
+                        );
+                    }
+                    return [createDirItem("ExistingVault")];
+                }
+            )
+        };
+        const p1: Promise<string | null> = browseRemoteFolderModal(
+            app,
+            fallbackClient,
+            "/Missing/Folder/",
+            ".obsidian"
+        );
+        await flushMicrotasks();
+        expect(fallbackClient.listDirectories).toHaveBeenNthCalledWith(
+            1,
+            "Missing/Folder",
+            expect.any(AbortSignal)
+        );
+        expect(fallbackClient.listDirectories).toHaveBeenNthCalledWith(
+            2,
+            "",
+            expect.any(AbortSignal)
+        );
+        const modal1: MockModal | undefined = MockModal.instances[0];
+        expect(
+            modal1?.contentEl.querySelector(
+                "button.vaultdav-folder-browser-item"
+            )?.textContent
+        ).toBe("ExistingVault");
+        modal1?.close();
+        await expect(p1).resolves.toBeNull();
+
+        // 2. Non-404 error on a folder whose name contains "404" does NOT fall back to root
+        const non404Client: RemoteDirectoryBrowserClient = {
+            listDirectories: vi.fn(async (): Promise<RemoteItem[]> => {
+                throw new Error(
+                    "WebDAV PROPFIND Folder 404 Notes failed (500 Internal Server Error)"
+                );
+            })
+        };
+        const p2: Promise<string | null> = browseRemoteFolderModal(
+            app,
+            non404Client,
+            "Folder 404 Notes",
+            ".obsidian"
+        );
+        await flushMicrotasks();
+        expect(non404Client.listDirectories).toHaveBeenCalledTimes(1);
+        const modal2: MockModal | undefined = MockModal.instances[1];
+        expect(
+            modal2?.contentEl.querySelector(".vaultdav-folder-browser-error-text")
+                ?.textContent
+        ).toContain("500 Internal Server Error");
+        expect(MockSetting.instances[1]?.buttons[1]?.disabled).toBe(true);
+        modal2?.close();
+        await expect(p2).resolves.toBeNull();
+
+        // 3. Root 404 shows error state cleanly without looping
+        const root404Client: RemoteDirectoryBrowserClient = {
+            listDirectories: vi.fn(async (): Promise<RemoteItem[]> => {
+                throw new Error("WebDAV PROPFIND / failed (404 Not Found)");
+            })
+        };
+        const p3: Promise<string | null> = browseRemoteFolderModal(
+            app,
+            root404Client,
+            "Nonexistent",
+            ".obsidian"
+        );
+        await flushMicrotasks();
+        expect(root404Client.listDirectories).toHaveBeenCalledTimes(2);
+        expect(
+            MockModal.instances[2]?.contentEl.querySelector(
+                ".vaultdav-folder-browser-error-text"
+            )?.textContent
+        ).toContain("404 Not Found");
+        MockModal.instances[2]?.close();
+        await expect(p3).resolves.toBeNull();
+
+        // 4. Invalid, excluded (including custom configDir), or over-depth initialPath starts at root
+        const tooDeep: string = Array.from(
+            { length: util.MAX_WALK_DEPTH + 1 },
+            (_unused: unknown, index: number): string => `d${index}`
+        ).join("/");
+        for (const badInitial of [
+            "../escape",
+            ".git",
+            ".custom-cfg/sub",
+            "node_modules",
+            tooDeep
+        ]) {
+            const sanitizeClient: RemoteDirectoryBrowserClient = {
+                listDirectories: vi.fn(async (): Promise<RemoteItem[]> => [])
+            };
+            const pSanitize: Promise<string | null> = browseRemoteFolderModal(
+                app,
+                sanitizeClient,
+                badInitial,
+                ".custom-cfg"
+            );
+            await flushMicrotasks();
+            expect(
+                sanitizeClient.listDirectories,
+                `initialPath "${badInitial}" should fall back to root`
+            ).toHaveBeenCalledWith("", expect.any(AbortSignal));
+            MockModal.instances[MockModal.instances.length - 1]?.close();
+            await expect(pSanitize).resolves.toBeNull();
+        }
+    });
+
+    it("redacts error text, supports Retry, guards selection during loading/errors, and ignores stale rapid-navigation responses", async () => {
+        const app: App = createMockApp();
+        const signals: AbortSignal[] = [];
+        const deferred: Array<{
+            reject: (err: unknown) => void;
+            resolve: (items: RemoteItem[]) => void;
+        }> = [];
+        let failFirstRoot: boolean = true;
+
+        const client: RemoteDirectoryBrowserClient = {
+            listDirectories: vi.fn(
+                (
+                    dir: string = "",
+                    signal?: AbortSignal
+                ): Promise<RemoteItem[]> => {
+                    if (signal !== undefined) {
+                        signals.push(signal);
+                    }
+                    if (dir === "" && failFirstRoot) {
+                        failFirstRoot = false;
+                        return Promise.reject(
+                            new Error(
+                                "Failed at https://alice:super-secret@cloud.example.com/dav"
+                            )
+                        );
+                    }
+                    return new Promise<RemoteItem[]>((resolve, reject) => {
+                        deferred.push({ reject, resolve });
+                    });
+                }
+            )
+        };
+
+        const promise: Promise<string | null> = browseRemoteFolderModal(
+            app,
+            client,
+            "",
+            ".obsidian"
+        );
+        await flushMicrotasks();
+
+        const modal: MockModal | undefined = MockModal.instances[0];
+        const selectBtn = MockSetting.instances[0]?.buttons[1];
+
+        // Redacted error + Retry button
+        const errorText: string =
+            modal?.contentEl.querySelector(
+                ".vaultdav-folder-browser-error-text"
+            )?.textContent ?? "";
+        expect(errorText).not.toContain("super-secret");
+        expect(selectBtn?.disabled).toBe(true);
+
+        const retryBtn: HTMLButtonElement | null =
+            modal?.contentEl.querySelector(
+                "button.vaultdav-folder-browser-retry"
+            ) ?? null;
+        expect(retryBtn?.textContent).toBe("Retry");
+        retryBtn?.click();
+
+        // Loading state disables select button and exposes role="status"
+        const statusEl: Element | null =
+            modal?.contentEl.querySelector(".vaultdav-folder-browser-status") ??
+            null;
+        expect(statusEl?.textContent).toBe("Loading folders...");
+        expect(statusEl?.getAttribute("role")).toBe("status");
+        expect(selectBtn?.disabled).toBe(true);
+
+        // Resolve root listing with two folders A and B
+        deferred[0]?.resolve([createDirItem("FolderA"), createDirItem("FolderB")]);
+        await flushMicrotasks();
+
+        const rootItems: HTMLButtonElement[] = Array.from(
+            modal?.contentEl.querySelectorAll(
+                "button.vaultdav-folder-browser-item"
+            ) ?? []
+        );
+        // Rapidly click FolderA, then before FolderA resolves click Root crumb -> FolderB (via Parent folder)
+        rootItems[0]?.click();
+        expect(signals[2]?.aborted).toBe(false);
+        expect(selectBtn?.disabled).toBe(true);
+
+        // Click Parent folder while FolderA is still loading
+        const parentBtn: HTMLButtonElement | null =
+            modal?.contentEl.querySelector(
+                "button.vaultdav-folder-browser-parent"
+            ) ?? null;
+        parentBtn?.click();
+        expect(signals[2]?.aborted).toBe(true);
+
+        // Stale resolution of FolderA is ignored
+        deferred[1]?.resolve([createDirItem("FolderA/StaleChild")]);
+        await flushMicrotasks();
+        expect(
+            modal?.contentEl.querySelector(".vaultdav-folder-browser-status")
+                ?.textContent
+        ).toBe("Loading folders...");
+
+        // Resolve second root listing and verify FolderA/StaleChild never appeared
+        deferred[2]?.resolve([createDirItem("FolderB")]);
+        await flushMicrotasks();
+        const visibleAfter: HTMLButtonElement[] = Array.from(
+            modal?.contentEl.querySelectorAll(
+                "button.vaultdav-folder-browser-item"
+            ) ?? []
+        );
+        expect(visibleAfter.map((btn) => btn.textContent)).toEqual(["FolderB"]);
+
+        // Cancel closes and resolves null
+        MockSetting.instances[0]?.buttons[0]?.buttonEl.click();
+        await expect(promise).resolves.toBeNull();
+    });
+
+    it("caps rendered directories at MAX_BROWSE_RENDERED_DIRECTORIES (500) with truncation note", async () => {
+        const app: App = createMockApp();
+        const manyDirs: RemoteItem[] = Array.from(
+            { length: MAX_BROWSE_RENDERED_DIRECTORIES + 5 },
+            (_unused: unknown, index: number): RemoteItem =>
+                createDirItem(`Folder-${String(index + 1).padStart(3, "0")}`)
+        );
+        const exactDirs: RemoteItem[] = manyDirs.slice(
+            0,
+            MAX_BROWSE_RENDERED_DIRECTORIES
+        );
+
+        // Over limit: 505 -> 500 rendered + note
+        const overPromise: Promise<string | null> = browseRemoteFolderModal(
+            app,
+            { listDirectories: async (): Promise<RemoteItem[]> => manyDirs },
+            "",
+            ".obsidian"
+        );
+        await flushMicrotasks();
+        const overModal: MockModal | undefined = MockModal.instances[0];
+        expect(
+            overModal?.contentEl.querySelectorAll(
+                "button.vaultdav-folder-browser-item"
+            ).length
+        ).toBe(MAX_BROWSE_RENDERED_DIRECTORIES);
+        expect(
+            overModal?.contentEl.querySelector(".vaultdav-folder-browser-more")
+                ?.textContent
+        ).toBe("Showing first 500 folders.");
+        overModal?.close();
+        await expect(overPromise).resolves.toBeNull();
+
+        // Exact limit: 500 -> 500 rendered, no note
+        const exactPromise: Promise<string | null> = browseRemoteFolderModal(
+            app,
+            { listDirectories: async (): Promise<RemoteItem[]> => exactDirs },
+            "",
+            ".obsidian"
+        );
+        await flushMicrotasks();
+        const exactModal: MockModal | undefined = MockModal.instances[1];
+        expect(
+            exactModal?.contentEl.querySelectorAll(
+                "button.vaultdav-folder-browser-item"
+            ).length
+        ).toBe(MAX_BROWSE_RENDERED_DIRECTORIES);
+        expect(
+            exactModal?.contentEl.querySelector(".vaultdav-folder-browser-more")
+        ).toBeNull();
+        exactModal?.close();
+        await expect(exactPromise).resolves.toBeNull();
+    });
+
+    it("handles pre-aborted AbortSignal, external abort while open, and close during in-flight listing cleanly", async () => {
+        const app: App = createMockApp();
+
+        // 1. Pre-aborted resolves null immediately without opening modal
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        const preList = vi.fn(async (): Promise<RemoteItem[]> => []);
+        await expect(
+            browseRemoteFolderModal(
+                app,
+                { listDirectories: preList },
+                "Vault",
+                ".obsidian",
+                preAborted.signal
+            )
+        ).resolves.toBeNull();
+        expect(MockModal.instances.length).toBe(0);
+        expect(preList).not.toHaveBeenCalled();
+
+        // 2. External abort while in-flight aborts navigation signal, closes modal, detaches listener, and resolves null
+        const extController: AbortController = new AbortController();
+        const removeSpy = vi.spyOn(extController.signal, "removeEventListener");
+        const capturedNavSignals: AbortSignal[] = [];
+        const abortClient: RemoteDirectoryBrowserClient = {
+            listDirectories: vi.fn(
+                (
+                    _dir: string = "",
+                    signal?: AbortSignal
+                ): Promise<RemoteItem[]> => {
+                    if (signal !== undefined) {
+                        capturedNavSignals.push(signal);
+                    }
+                    return new Promise<RemoteItem[]>((_resolve, reject) => {
+                        signal?.addEventListener(
+                            "abort",
+                            () => reject(new SyncCancelledError()),
+                            { once: true }
+                        );
+                    });
+                }
+            )
+        };
+        const openPromise: Promise<string | null> = browseRemoteFolderModal(
+            app,
+            abortClient,
+            "Vault",
+            ".obsidian",
+            extController.signal
+        );
+        await flushMicrotasks();
+        const modal: MockModal | undefined = MockModal.instances[0];
+        expect(modal?.isOpen).toBe(true);
+        expect(capturedNavSignals[0]?.aborted).toBe(false);
+
+        extController.abort();
+        await expect(openPromise).resolves.toBeNull();
+        expect(capturedNavSignals[0]?.aborted).toBe(true);
+        expect(modal?.isOpen).toBe(false);
+        expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+
+        // 3. Direct RemoteFolderBrowserModal instantiation prevents selecting excluded path
+        const directResolve = vi.fn();
+        const directModal: RemoteFolderBrowserModal =
+            new RemoteFolderBrowserModal(
+                app,
+                { listDirectories: async (): Promise<RemoteItem[]> => [] },
+                ".obsidian",
+                ".obsidian",
+                directResolve
+            );
+        directModal.open();
+        await flushMicrotasks();
+        expect(
+            MockSetting.instances[MockSetting.instances.length - 1]?.buttons[1]
+                ?.disabled
+        ).toBe(true);
+        directModal.close();
+        expect(directResolve).toHaveBeenCalledTimes(1);
+        expect(directResolve).toHaveBeenCalledWith(null);
+    });
+});

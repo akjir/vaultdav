@@ -2286,4 +2286,129 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(detachedUserInput?.value).toBe(prevUserVal);
         tab.hide();
     });
+
+    it("wires Browse... on Remote base directory to browseRemoteFolders, syncs input and preview, and cleans up on dispose/hide", async () => {
+        const { app, plugin } = createTestPlugin();
+        plugin.settings.url = "https://cloud.example.com";
+        plugin.settings.username = "alice";
+        plugin.settings.remoteBaseDir = "InitialDir";
+        const saveSettingsSpy = vi
+            .spyOn(plugin, "saveSettings")
+            .mockResolvedValue(undefined);
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+
+        const browseCalls: Array<{
+            initialPath: string | undefined;
+            signal: AbortSignal | undefined;
+        }> = [];
+        const browseResolvers: Array<(selected: string | null) => void> = [];
+        vi.spyOn(plugin, "browseRemoteFolders").mockImplementation(
+            (
+                initialPath?: string,
+                signal?: AbortSignal
+            ): Promise<string | null> => {
+                browseCalls.push({ initialPath, signal });
+                return new Promise<string | null>((resolve) => {
+                    browseResolvers.push(resolve);
+                });
+            }
+        );
+
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+        let rendered = renderDeclarativeTab(tab);
+
+        const dirSetting: MockSetting = getSettingByName(
+            "Remote base directory"
+        );
+        const browseBtn = dirSetting.buttonComponent;
+        const dirInput: HTMLInputElement | undefined =
+            dirSetting.textComponent?.inputEl;
+        const previewEl: Element | null = getSettingByName(
+            "Resolved WebDAV URL"
+        ).descEl.querySelector(".vaultdav-settings-endpoint-preview");
+        expect(browseBtn?.buttonEl.textContent).toBe("Browse...");
+        expect(browseBtn?.disabled).toBe(false);
+        expect(dirInput?.value).toBe("InitialDir");
+
+        // 1. Clicking Browse... disables button, passes current path, and selecting updates setting + input + preview
+        const firstClick: Promise<unknown> = Promise.resolve(
+            dirSetting.buttonOnClick?.()
+        );
+        expect(browseBtn?.disabled).toBe(true);
+        expect(browseCalls).toHaveLength(1);
+        expect(browseCalls[0]?.initialPath).toBe("InitialDir");
+        expect(browseCalls[0]?.signal?.aborted).toBe(false);
+
+        browseResolvers[0]?.("  /Picked//Folder/  ");
+        await firstClick;
+        expect(browseBtn?.disabled).toBe(false);
+        expect(plugin.settings.remoteBaseDir).toBe("Picked/Folder");
+        expect(dirInput?.value).toBe("Picked/Folder");
+        expect(previewEl?.textContent).toBe(
+            "https://cloud.example.com/remote.php/dav/files/alice/Picked/Folder/"
+        );
+        expect(saveSettingsSpy).toHaveBeenCalledTimes(1);
+
+        // 2. Cancelling (null) preserves setting and skips saveSettings
+        saveSettingsSpy.mockClear();
+        const cancelClick: Promise<unknown> = Promise.resolve(
+            dirSetting.buttonOnClick?.()
+        );
+        expect(browseBtn?.disabled).toBe(true);
+        browseResolvers[1]?.(null);
+        await cancelClick;
+        expect(browseBtn?.disabled).toBe(false);
+        expect(plugin.settings.remoteBaseDir).toBe("Picked/Folder");
+        expect(dirInput?.value).toBe("Picked/Folder");
+        expect(saveSettingsSpy).not.toHaveBeenCalled();
+
+        // 3. Save rejection is caught and logged without unhandled rejection
+        saveSettingsSpy.mockRejectedValueOnce(new Error("Disk full"));
+        const failSaveClick: Promise<unknown> = Promise.resolve(
+            dirSetting.buttonOnClick?.()
+        );
+        browseResolvers[2]?.("NextFolder");
+        await failSaveClick;
+        expect(plugin.settings.remoteBaseDir).toBe("NextFolder");
+        expect(dirInput?.value).toBe("NextFolder");
+        expect(errorSpy).toHaveBeenCalledWith(
+            'Failed to save setting "remoteBaseDir":',
+            expect.any(Error)
+        );
+
+        // 4. Disposing render cleanup aborts active browse signal and skips mutating detached controls/settings
+        saveSettingsSpy.mockClear();
+        const disposeClick: Promise<unknown> = Promise.resolve(
+            dirSetting.buttonOnClick?.()
+        );
+        expect(browseCalls[3]?.signal?.aborted).toBe(false);
+        for (const fn of rendered.cleanups) {
+            fn();
+        }
+        expect(browseCalls[3]?.signal?.aborted).toBe(true);
+        browseResolvers[3]?.("LateFolder");
+        await disposeClick;
+        expect(plugin.settings.remoteBaseDir).toBe("NextFolder");
+        expect(dirInput?.value).toBe("NextFolder");
+        expect(saveSettingsSpy).not.toHaveBeenCalled();
+
+        // 5. hide() also aborts active browse modal when cleanup was not invoked directly
+        MockSetting.instances.length = 0;
+        rendered = renderDeclarativeTab(tab);
+        const dirSetting2: MockSetting = getSettingByName(
+            "Remote base directory"
+        );
+        const hideClick: Promise<unknown> = Promise.resolve(
+            dirSetting2.buttonOnClick?.()
+        );
+        expect(browseCalls[4]?.signal?.aborted).toBe(false);
+        tab.hide();
+        expect(browseCalls[4]?.signal?.aborted).toBe(true);
+        browseResolvers[4]?.("AfterHideFolder");
+        await hideClick;
+        expect(plugin.settings.remoteBaseDir).toBe("NextFolder");
+        expect(saveSettingsSpy).not.toHaveBeenCalled();
+    });
 });

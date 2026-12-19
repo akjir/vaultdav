@@ -15,6 +15,7 @@ import {
     type MassDeletionSummary,
     type ProgressReporter,
     type QueuedVaultEvent,
+    type RemoteQuotaInfo,
     type SyncLogEvent,
     type SyncResult,
     type SyncRunRecord,
@@ -25,9 +26,11 @@ import {
     type WebDavClientConfig
 } from "../types";
 import { resolveConflictModal } from "../ui/conflict_modal";
+import { browseRemoteFolderModal } from "../ui/folder_browser_modal";
 import { confirmMassDeletionModal } from "../ui/safety_modal";
 import { util } from "../utilities";
 import { WebDavClient } from "../webdav/client";
+import { resolveClientCapabilities } from "../webdav/targets/registry";
 import {
     buildSyncRunRecord,
     type CompletedSyncOutcome,
@@ -108,6 +111,70 @@ export class SyncCoordinator {
             }
         }
         this.lastAutoConfigFailureState = null;
+    }
+
+    public async browseRemoteFolders(
+        initialPath?: string,
+        externalSignal?: AbortSignal
+    ): Promise<string | null> {
+        if (this.host.isUnloaded() || externalSignal?.aborted === true) {
+            return null;
+        }
+        const browseVersion: number = this.host.getLifecycleVersion();
+        const creds: ActiveCredentialsResult =
+            this.host.resolveActiveCredentials();
+        if (creds.failureState !== null) {
+            notifyTestConnectionFailureState(creds.failureState);
+            return null;
+        }
+
+        const controller: AbortController = new AbortController();
+        this.activeConnectionProbes.add(controller);
+        const onExternalAbort = (): void => {
+            if (!controller.signal.aborted) {
+                controller.abort();
+            }
+        };
+        if (externalSignal !== undefined) {
+            externalSignal.addEventListener("abort", onExternalAbort, {
+                once: true
+            });
+        }
+
+        try {
+            const client: WebDavClient = this.createWebDavClient(
+                this.host.getResolvedSettings(),
+                creds.appPassword
+            );
+            const selected: string | null = await browseRemoteFolderModal(
+                this.host.app,
+                client,
+                initialPath ?? this.host.getSettings().remoteBaseDir,
+                this.host.app.vault.configDir,
+                controller.signal
+            );
+            if (this.isStale(browseVersion) || controller.signal.aborted) {
+                return null;
+            }
+            return selected;
+        } catch (err: unknown) {
+            if (
+                this.isStale(browseVersion) ||
+                controller.signal.aborted ||
+                isSyncCancelledError(err)
+            ) {
+                return null;
+            }
+            const msg: string = err instanceof Error ? err.message : String(err);
+            log.error("Remote folder browser failed:", err);
+            log.notify(`Could not open folder browser: ${msg}`);
+            return null;
+        } finally {
+            this.activeConnectionProbes.delete(controller);
+            if (externalSignal !== undefined) {
+                externalSignal.removeEventListener("abort", onExternalAbort);
+            }
+        }
     }
 
     public cancelActiveSync(): void {
@@ -476,6 +543,35 @@ export class SyncCoordinator {
         }
     }
 
+    private async probeOptionalQuota(
+        client: WebDavClient,
+        controller: AbortController,
+        testVersion: number
+    ): Promise<{ cancelled: boolean; quota: RemoteQuotaInfo | null }> {
+        if (!resolveClientCapabilities(client).supportsQuota) {
+            return { cancelled: false, quota: null };
+        }
+        try {
+            const quota: RemoteQuotaInfo | null = await client.getQuota(
+                controller.signal
+            );
+            if (this.isStale(testVersion) || controller.signal.aborted) {
+                return { cancelled: true, quota: null };
+            }
+            return { cancelled: false, quota };
+        } catch (quotaErr: unknown) {
+            if (
+                this.isStale(testVersion) ||
+                controller.signal.aborted ||
+                isSyncCancelledError(quotaErr)
+            ) {
+                return { cancelled: true, quota: null };
+            }
+            log.debug("Storage quota probe failed:", quotaErr);
+            return { cancelled: false, quota: null };
+        }
+    }
+
     private async recordSyncRunSafely(run: SyncRunRecord): Promise<void> {
         try {
             const store: SyncHistoryStore = this.getHistoryStore();
@@ -545,7 +641,17 @@ export class SyncCoordinator {
             if (this.isStale(testVersion) || controller.signal.aborted) {
                 return false;
             }
-            return notifyTestConnectionResult(result);
+            if (!result.ok) {
+                return notifyTestConnectionResult(result);
+            }
+            const quotaOutcome: {
+                cancelled: boolean;
+                quota: RemoteQuotaInfo | null;
+            } = await this.probeOptionalQuota(client, controller, testVersion);
+            if (quotaOutcome.cancelled) {
+                return false;
+            }
+            return notifyTestConnectionResult(result, quotaOutcome.quota);
         } catch (err: unknown) {
             if (
                 this.isStale(testVersion) ||

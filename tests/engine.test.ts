@@ -47,6 +47,7 @@ import {
     type ProgressReporter,
     type QueuedVaultEvent,
     type RemoteItem,
+    type RemoteQuotaInfo,
     type RemoteWalkOptions,
     type SyncAction,
     SyncCancelledError,
@@ -17325,6 +17326,452 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             expect(noRangeChunkedDlSpy).not.toHaveBeenCalled();
         } finally {
             warnSpy.mockRestore();
+        }
+    });
+
+    it("emits non-blocking pre-upload quota warning in executePlan() and handles capability, bounds, errors, and abort cleanly", async () => {
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        const debugSpy = vi
+            .spyOn(log, "debug")
+            .mockImplementation((): void => undefined);
+
+        try {
+            const createQuotaTestEngine = (
+                clientOverrides: Partial<WebDavClient>,
+                settingsOverrides: Partial<VaultDavSettings> = {}
+            ): {
+                engine: SyncEngine;
+                localBinaries: Map<string, ArrayBuffer>;
+                stateStore: SyncStateStore;
+            } => {
+                const stateFiles: Map<string, string> = new Map<string, string>();
+                const localBinaries: Map<string, ArrayBuffer> = new Map<
+                    string,
+                    ArrayBuffer
+                >();
+                const adapter: Partial<DataAdapter> = {
+                    exists: async (p: string): Promise<boolean> =>
+                        stateFiles.has(p) || localBinaries.has(p),
+                    list: async (): Promise<ListedFiles> => ({
+                        files: Array.from(localBinaries.keys()),
+                        folders: []
+                    }),
+                    mkdir: async (): Promise<void> => undefined,
+                    read: async (p: string): Promise<string> =>
+                        stateFiles.get(p) ?? "",
+                    readBinary: async (p: string): Promise<ArrayBuffer> =>
+                        localBinaries.get(p) ?? new ArrayBuffer(0),
+                    stat: async (p: string): Promise<Stat | null> => {
+                        const buf: ArrayBuffer | undefined =
+                            localBinaries.get(p);
+                        if (buf !== undefined) {
+                            return {
+                                ctime: 1000,
+                                mtime: 2000,
+                                size: buf.byteLength,
+                                type: "file"
+                            };
+                        }
+                        if (stateFiles.has(p)) {
+                            return {
+                                ctime: 1000,
+                                mtime: 2000,
+                                size: stateFiles.get(p)?.length ?? 0,
+                                type: "file"
+                            };
+                        }
+                        return null;
+                    },
+                    write: async (p: string, data: string): Promise<void> => {
+                        stateFiles.set(p, data);
+                    }
+                };
+                const vault: Vault = {
+                    adapter: adapter as DataAdapter,
+                    configDir: ".obsidian"
+                } as unknown as Vault;
+                const stateStore: SyncStateStore = new SyncStateStore(
+                    adapter as DataAdapter,
+                    ".obsidian/plugins/vaultdav/sync-state.json",
+                    ".obsidian"
+                );
+                const settings: VaultDavSettings = {
+                    appPasswordSecret: "vaultdav-app-password",
+                    chunkSizeMB: 10,
+                    chunkingThresholdMB: 90,
+                    conflictStrategy: "keep_both",
+                    enableRealtimeSync: false,
+                    ignorePatterns: "",
+                    massDeleteFileThreshold: 50,
+                    massDeletePercentThreshold: 10,
+                    maxFileSizeMB: 0,
+                    pauseAutoSyncOnLowBattery: false,
+                    realtimeDebounceSeconds: 5,
+                    remoteBaseDir: "Vault",
+                    resumeSyncCooldownSeconds: 60,
+                    serverTarget: "nextcloud",
+                    startupSyncDelaySeconds: 5,
+                    syncInterval: 0,
+                    syncLogRetentionDays: 30,
+                    syncOnReconnect: false,
+                    syncOnResume: false,
+                    syncOnStartup: false,
+                    syncOnlyOnWifi: false,
+                    url: "https://cloud.example.com",
+                    username: "alice",
+                    ...settingsOverrides
+                };
+                const baseClient: Partial<WebDavClient> = {
+                    getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                        NEXTCLOUD_TARGET.capabilities,
+                    getTargetId: (): WebDavTargetId => "nextcloud",
+                    uploadFile: async (
+                        p: string,
+                        content: ArrayBuffer
+                    ): Promise<RemoteItem> => ({
+                        etag: `etag-${p}`,
+                        href: `/remote.php/dav/files/alice/Vault/${p}`,
+                        isDirectory: false,
+                        mtime: 2000,
+                        path: p,
+                        size: content.byteLength
+                    }),
+                    ...clientOverrides
+                };
+                const engine: SyncEngine = new SyncEngine(
+                    vault,
+                    baseClient as WebDavClient,
+                    stateStore,
+                    settings
+                );
+                return { engine, localBinaries, stateStore };
+            };
+
+            // 1. Warns non-blockingly when plannedUploadBytes > availableBytes, increments summary.warnings, and still uploads
+            const quotaSpy = vi.fn(
+                async (): Promise<RemoteQuotaInfo | null> => ({
+                    availableBytes: 1024,
+                    usedBytes: 2048
+                })
+            );
+            const fx1 = createQuotaTestEngine({ getQuota: quotaSpy });
+            fx1.localBinaries.set("a.bin", new Uint8Array(1000).buffer);
+            fx1.localBinaries.set("b.bin", new Uint8Array(500).buffer);
+            const localItems1: LocalItem[] = [
+                {
+                    ctime: 1000,
+                    isDirectory: false,
+                    mtime: 2000,
+                    path: "a.bin",
+                    size: 1000
+                },
+                {
+                    ctime: 1000,
+                    isDirectory: false,
+                    mtime: 2000,
+                    path: "b.bin",
+                    size: 500
+                }
+            ];
+            const plan1: SyncPlan = {
+                actions: [
+                    { depth: 1, isDirectory: false, path: "a.bin", type: "upload" },
+                    { depth: 1, isDirectory: false, path: "b.bin", type: "upload" }
+                ],
+                timestamp: 3000,
+                warnings: []
+            };
+            const res1: SyncResult = await fx1.engine.executePlan(
+                plan1,
+                localItems1,
+                []
+            );
+            expect(quotaSpy).toHaveBeenCalledTimes(1);
+            expect(res1.uploaded).toBe(2);
+            expect(res1.errors).toEqual([]);
+            expect(res1.summary.warnings).toBe(1);
+            const expectedWarning: string =
+                "Planned upload size exceeds reported Nextcloud available quota (1.5 KB planned, 1.0 KB available).";
+            expect(res1.events[0]).toEqual({
+                kind: "warning",
+                message: expectedWarning
+            });
+            expect(warnSpy).toHaveBeenCalledWith(expectedWarning);
+
+            // 2. Exact 0 availableBytes warns cleanly; equal size (planned === available) and unlimited (null) do not warn
+            const fxZero = createQuotaTestEngine({
+                getQuota: async (): Promise<RemoteQuotaInfo | null> => ({
+                    availableBytes: 0,
+                    usedBytes: 500
+                })
+            });
+            fxZero.localBinaries.set("tiny.md", new Uint8Array(10).buffer);
+            const resZero: SyncResult = await fxZero.engine.executePlan(
+                {
+                    actions: [
+                        {
+                            depth: 1,
+                            isDirectory: false,
+                            path: "tiny.md",
+                            type: "upload"
+                        }
+                    ],
+                    timestamp: 3000,
+                    warnings: []
+                },
+                [
+                    {
+                        ctime: 1000,
+                        isDirectory: false,
+                        mtime: 2000,
+                        path: "tiny.md",
+                        size: 10
+                    }
+                ],
+                []
+            );
+            expect(resZero.summary.warnings).toBe(1);
+            expect(resZero.events[0]?.message).toBe(
+                "Planned upload size exceeds reported Nextcloud available quota (10 B planned, 0 B available)."
+            );
+
+            for (const okQuota of [
+                { availableBytes: 10, usedBytes: 0 },
+                { availableBytes: null, usedBytes: 9999 },
+                null
+            ]) {
+                const fxOk = createQuotaTestEngine({
+                    getQuota: async (): Promise<RemoteQuotaInfo | null> =>
+                        okQuota
+                });
+                fxOk.localBinaries.set("tiny.md", new Uint8Array(10).buffer);
+                const resOk: SyncResult = await fxOk.engine.executePlan(
+                    {
+                        actions: [
+                            {
+                                depth: 1,
+                                isDirectory: false,
+                                path: "tiny.md",
+                                type: "upload"
+                            }
+                        ],
+                        timestamp: 3000,
+                        warnings: []
+                    },
+                    [
+                        {
+                            ctime: 1000,
+                            isDirectory: false,
+                            mtime: 2000,
+                            path: "tiny.md",
+                            size: 10
+                        }
+                    ],
+                    []
+                );
+                expect(resOk.uploaded).toBe(1);
+                expect(resOk.summary.warnings).toBe(0);
+            }
+
+            // 3. Skips getQuota when no uploads, when all uploads exceed maxFileSizeMB, on webdav (supportsQuota: false), or when getQuota is absent on partial mock
+            const skipSpy = vi.fn(
+                async (): Promise<RemoteQuotaInfo | null> => ({
+                    availableBytes: 0,
+                    usedBytes: 0
+                })
+            );
+            const fxNoUploads = createQuotaTestEngine({ getQuota: skipSpy });
+            await fxNoUploads.engine.executePlan(
+                { actions: [], timestamp: 3000, warnings: [] },
+                [],
+                []
+            );
+            expect(skipSpy).not.toHaveBeenCalled();
+
+            const fxOversized = createQuotaTestEngine(
+                { getQuota: skipSpy },
+                { maxFileSizeMB: 1 }
+            );
+            const bigSize: number = 2 * 1024 * 1024;
+            fxOversized.localBinaries.set("huge.bin", new Uint8Array(4).buffer);
+            await fxOversized.engine.executePlan(
+                {
+                    actions: [
+                        {
+                            depth: 1,
+                            isDirectory: false,
+                            path: "huge.bin",
+                            type: "upload"
+                        }
+                    ],
+                    timestamp: 3000,
+                    warnings: []
+                },
+                [
+                    {
+                        ctime: 1000,
+                        isDirectory: false,
+                        mtime: 2000,
+                        path: "huge.bin",
+                        size: bigSize
+                    }
+                ],
+                []
+            );
+            expect(skipSpy).not.toHaveBeenCalled();
+
+            const fxDav = createQuotaTestEngine(
+                {
+                    getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                        STANDARD_WEBDAV_TARGET.capabilities,
+                    getQuota: skipSpy,
+                    getTargetId: (): WebDavTargetId => "webdav"
+                },
+                { serverTarget: "webdav" }
+            );
+            fxDav.localBinaries.set("a.md", new Uint8Array(10).buffer);
+            const resDav: SyncResult = await fxDav.engine.executePlan(
+                {
+                    actions: [
+                        {
+                            depth: 1,
+                            isDirectory: false,
+                            path: "a.md",
+                            type: "upload"
+                        }
+                    ],
+                    timestamp: 3000,
+                    warnings: []
+                },
+                [
+                    {
+                        ctime: 1000,
+                        isDirectory: false,
+                        mtime: 2000,
+                        path: "a.md",
+                        size: 10
+                    }
+                ],
+                []
+            );
+            expect(skipSpy).not.toHaveBeenCalled();
+            expect(resDav.uploaded).toBe(1);
+
+            const fxPartial = createQuotaTestEngine({});
+            fxPartial.localBinaries.set("a.md", new Uint8Array(10).buffer);
+            const resPartial: SyncResult = await fxPartial.engine.executePlan(
+                {
+                    actions: [
+                        {
+                            depth: 1,
+                            isDirectory: false,
+                            path: "a.md",
+                            type: "upload"
+                        }
+                    ],
+                    timestamp: 3000,
+                    warnings: []
+                },
+                [
+                    {
+                        ctime: 1000,
+                        isDirectory: false,
+                        mtime: 2000,
+                        path: "a.md",
+                        size: 10
+                    }
+                ],
+                []
+            );
+            expect(resPartial.uploaded).toBe(1);
+            expect(resPartial.summary.warnings).toBe(0);
+
+            // 4. Non-cancel getQuota error logs debug and continues uploads
+            debugSpy.mockClear();
+            const fxErr = createQuotaTestEngine({
+                getQuota: async (): Promise<RemoteQuotaInfo | null> => {
+                    throw new Error("Quota HTTP 500");
+                }
+            });
+            fxErr.localBinaries.set("a.md", new Uint8Array(10).buffer);
+            const resErr: SyncResult = await fxErr.engine.executePlan(
+                {
+                    actions: [
+                        {
+                            depth: 1,
+                            isDirectory: false,
+                            path: "a.md",
+                            type: "upload"
+                        }
+                    ],
+                    timestamp: 3000,
+                    warnings: []
+                },
+                [
+                    {
+                        ctime: 1000,
+                        isDirectory: false,
+                        mtime: 2000,
+                        path: "a.md",
+                        size: 10
+                    }
+                ],
+                []
+            );
+            expect(debugSpy).toHaveBeenCalledWith(
+                "Pre-upload quota check failed:",
+                expect.any(Error)
+            );
+            expect(resErr.uploaded).toBe(1);
+            expect(resErr.summary.warnings).toBe(0);
+            expect(resErr.errors).toEqual([]);
+
+            // 5. Abort / SyncCancelledError during getQuota cancels cleanly before transfers and saves checkpoint
+            const abortController: AbortController = new AbortController();
+            const uploadAfterAbort = vi.fn();
+            const fxAbort = createQuotaTestEngine({
+                getQuota: async (): Promise<RemoteQuotaInfo | null> => {
+                    abortController.abort();
+                    throw new SyncCancelledError();
+                },
+                uploadFile: uploadAfterAbort
+            });
+            fxAbort.localBinaries.set("a.md", new Uint8Array(10).buffer);
+            const saveSpy = vi.spyOn(fxAbort.stateStore, "save");
+            const resAbort: SyncResult = await fxAbort.engine.executePlan(
+                {
+                    actions: [
+                        {
+                            depth: 1,
+                            isDirectory: false,
+                            path: "a.md",
+                            type: "upload"
+                        }
+                    ],
+                    timestamp: 3000,
+                    warnings: []
+                },
+                [
+                    {
+                        ctime: 1000,
+                        isDirectory: false,
+                        mtime: 2000,
+                        path: "a.md",
+                        size: 10
+                    }
+                ],
+                [],
+                [],
+                abortController.signal
+            );
+            expect(resAbort.cancelled).toBe(true);
+            expect(uploadAfterAbort).not.toHaveBeenCalled();
+            expect(saveSpy).toHaveBeenCalled();
+        } finally {
+            warnSpy.mockRestore();
+            debugSpy.mockRestore();
         }
     });
 });

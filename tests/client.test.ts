@@ -10,6 +10,7 @@ import {
     type CompiledIgnoreRule,
     type ConnectionCheckResult,
     type RemoteItem,
+    type RemoteQuotaInfo,
     SyncCancelledError,
     type SyncLogEvent,
     type WebDavClientConfig
@@ -6438,5 +6439,394 @@ ${childrenXml}
         );
         const listed: RemoteItem[] = await davClient.listDirectory("");
         expect(listed.map((item: RemoteItem): string => item.path)).toEqual(["ok.md"]);
+    });
+
+    it("lists non-excluded remote directories across Nextcloud and WebDAV roots via listDirectories()", async () => {
+        const calls: Array<{
+            depth: string | undefined;
+            method: string;
+            url: string;
+        }> = [];
+        const requestSpy = vi
+            .spyOn(obsidian, "requestUrl")
+            .mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    calls.push({
+                        depth: param.headers?.["Depth"],
+                        method: param.method ?? "GET",
+                        url: param.url
+                    });
+                    if (
+                        param.url ===
+                        "https://cloud.example.com/remote.php/dav/files/alice/"
+                    ) {
+                        return createMockResponse(
+                            207,
+                            `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Zoo/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/alpha/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Alpha/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/beta/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/readme.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/><d:getcontentlength>12</d:getcontentlength></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/.git/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/.custom-cfg/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/node_modules/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+                        );
+                    }
+                    if (
+                        param.url ===
+                        "https://cloud.example.com/remote.php/dav/files/alice/My%20Docs/Caf%C3%A9/"
+                    ) {
+                        return createMockResponse(
+                            207,
+                            `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/My%20Docs/Caf%C3%A9/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/My%20Docs/Caf%C3%A9/Vault/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+                        );
+                    }
+                    if (param.url === "https://dav.example.com/dav/") {
+                        return createMockResponse(
+                            207,
+                            `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/dav/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/dav/TeamVault/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/dav/notes.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/><d:getcontentlength>5</d:getcontentlength></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+                        );
+                    }
+                    return createMockResponse(404);
+                }
+            );
+
+        // 1. Works when remoteBaseDir is "" (no assertValidRemoteBaseDir), filters files & excluded folders, sorts deterministically
+        const ncClient: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                remoteBaseDir: ""
+            },
+            0,
+            ".custom-cfg"
+        );
+        const rootDirs: RemoteItem[] = await ncClient.listDirectories();
+        expect(rootDirs.map((item: RemoteItem): string => item.path)).toEqual([
+            "Alpha",
+            "alpha",
+            "beta",
+            "Zoo"
+        ]);
+        expect(rootDirs.every((item: RemoteItem): boolean => item.isDirectory)).toBe(
+            true
+        );
+
+        // Explicit "/" also targets root
+        const slashRootDirs: RemoteItem[] = await ncClient.listDirectories("/");
+        expect(slashRootDirs.map((item: RemoteItem): string => item.path)).toEqual([
+            "Alpha",
+            "alpha",
+            "beta",
+            "Zoo"
+        ]);
+
+        // 2. Nested path with spaces and UTF-8
+        const nestedDirs: RemoteItem[] = await ncClient.listDirectories(
+            "My Docs/Caf\u00e9"
+        );
+        expect(nestedDirs.map((item: RemoteItem): string => item.path)).toEqual([
+            "My Docs/Caf\u00e9/Vault"
+        ]);
+
+        // 3. Target-agnostic across standard RFC 4918 WebDAV
+        const davClient: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                remoteBaseDir: "",
+                target: "webdav",
+                url: "https://dav.example.com/dav"
+            },
+            0,
+            ".custom-cfg"
+        );
+        const davDirs: RemoteItem[] = await davClient.listDirectories("");
+        expect(davDirs.map((item: RemoteItem): string => item.path)).toEqual([
+            "TeamVault"
+        ]);
+
+        expect(calls).toEqual([
+            {
+                depth: "1",
+                method: "PROPFIND",
+                url: "https://cloud.example.com/remote.php/dav/files/alice/"
+            },
+            {
+                depth: "1",
+                method: "PROPFIND",
+                url: "https://cloud.example.com/remote.php/dav/files/alice/"
+            },
+            {
+                depth: "1",
+                method: "PROPFIND",
+                url: "https://cloud.example.com/remote.php/dav/files/alice/My%20Docs/Caf%C3%A9/"
+            },
+            {
+                depth: "1",
+                method: "PROPFIND",
+                url: "https://dav.example.com/dav/"
+            }
+        ]);
+
+        // 4. Rejects traversal, invalid, excluded, and over-depth paths before any network I/O
+        const callsBeforeRejects: number = requestSpy.mock.calls.length;
+        const tooDeepPath: string = Array.from(
+            { length: util.MAX_WALK_DEPTH + 1 },
+            (_unused: unknown, index: number): string => `d${index}`
+        ).join("/");
+        for (const badDir of [
+            "..",
+            "Notes/../Secret",
+            ".",
+            "bad:name",
+            "bad\u0000name",
+            ".git",
+            ".custom-cfg",
+            ".custom-cfg/plugins",
+            "node_modules",
+            tooDeepPath
+        ]) {
+            await expect(
+                ncClient.listDirectories(badDir),
+                `expected rejection for "${badDir}"`
+            ).rejects.toThrow();
+        }
+        expect(requestSpy.mock.calls.length).toBe(callsBeforeRejects);
+
+        // 5. Throws formatStatusError on non-207/200 statuses
+        await expect(ncClient.listDirectories("MissingFolder")).rejects.toThrow(
+            "WebDAV PROPFIND MissingFolder failed (404 Not Found)"
+        );
+        requestSpy.mockReturnValueOnce(createMockResponse(403));
+        await expect(ncClient.listDirectories("")).rejects.toThrow(
+            "WebDAV PROPFIND / failed (403 Forbidden)"
+        );
+
+        // 6. Honors AbortSignal before and during request
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        const callsBeforeAbort: number = requestSpy.mock.calls.length;
+        await expect(
+            ncClient.listDirectories("", preAborted.signal)
+        ).rejects.toBeInstanceOf(SyncCancelledError);
+        expect(requestSpy.mock.calls.length).toBe(callsBeforeAbort);
+
+        const midAbort: AbortController = new AbortController();
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise => {
+            midAbort.abort();
+            return createMockResponse(207, "");
+        });
+        await expect(
+            ncClient.listDirectories("", midAbort.signal)
+        ).rejects.toBeInstanceOf(SyncCancelledError);
+    });
+
+    it("probes Nextcloud storage quota via capability-gated getQuota() with zero retries and graceful fallbacks", async () => {
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+
+        // 1. Standard WebDAV target skips network call completely
+        const davClient: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                target: "webdav",
+                url: "https://dav.example.com/dav"
+            },
+            0
+        );
+        const davQuota: RemoteQuotaInfo | null = await davClient.getQuota();
+        expect(davQuota).toBeNull();
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        // 2. Nextcloud target sends Depth: 0 PROPFIND to rootUrl with RFC 4331 properties
+        const ncClient: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                remoteBaseDir: ""
+            },
+            0
+        );
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(
+                207,
+                `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:resourcetype><d:collection/></d:resourcetype>
+                <d:quota-available-bytes>1073741824</d:quota-available-bytes>
+                <d:quota-used-bytes>52428800</d:quota-used-bytes>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+            )
+        );
+        const quota: RemoteQuotaInfo | null = await ncClient.getQuota();
+        expect(quota).toEqual({
+            availableBytes: 1073741824,
+            usedBytes: 52428800
+        });
+        const quotaParam: RequestUrlParam | undefined = requestSpy.mock.calls[0]?.[0] as
+            | RequestUrlParam
+            | undefined;
+        expect(quotaParam?.method).toBe("PROPFIND");
+        expect(quotaParam?.url).toBe(
+            "https://cloud.example.com/remote.php/dav/files/alice/"
+        );
+        expect(quotaParam?.headers?.["Depth"]).toBe("0");
+        expect(String(quotaParam?.body ?? "")).toContain(
+            "<d:quota-available-bytes/>"
+        );
+        expect(String(quotaParam?.body ?? "")).toContain(
+            "<d:quota-used-bytes/>"
+        );
+
+        // 3. Returns null gracefully on non-207/200 without retrying (maxRetries: 0), empty body, or missing quota properties
+        const callsBefore503: number = requestSpy.mock.calls.length;
+        requestSpy.mockReturnValueOnce(createMockResponse(503));
+        expect(await ncClient.getQuota()).toBeNull();
+        expect(requestSpy.mock.calls.length - callsBefore503).toBe(1);
+
+        requestSpy.mockReturnValueOnce(createMockResponse(404));
+        expect(await ncClient.getQuota()).toBeNull();
+
+        requestSpy.mockReturnValueOnce(createMockResponse(207, "   "));
+        expect(await ncClient.getQuota()).toBeNull();
+
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(
+                207,
+                `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+            )
+        );
+        expect(await ncClient.getQuota()).toBeNull();
+
+        // 4. Propagates SyncCancelledError on pre-aborted or mid-request abort
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        const callsBeforePreAbort: number = requestSpy.mock.calls.length;
+        await expect(
+            ncClient.getQuota(preAborted.signal)
+        ).rejects.toBeInstanceOf(SyncCancelledError);
+        expect(requestSpy.mock.calls.length).toBe(callsBeforePreAbort);
+
+        const midAbort: AbortController = new AbortController();
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise => {
+            midAbort.abort();
+            return createMockResponse(207, "");
+        });
+        await expect(
+            ncClient.getQuota(midAbort.signal)
+        ).rejects.toBeInstanceOf(SyncCancelledError);
     });
 });

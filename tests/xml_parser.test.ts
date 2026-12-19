@@ -3,6 +3,7 @@ import type {
     CompiledIgnoreRule,
     MultiStatusResult,
     RemoteItem,
+    RemoteQuotaInfo,
     SkippedPathWarningTracker,
     SyncLogEvent
 } from "../src/types";
@@ -13,14 +14,17 @@ import {
 } from "../src/utilities";
 import {
     buildPropfindBody,
+    buildQuotaPropfindBody,
     inspectRemoteDirectoryEmpty,
     inspectRemoteDirectoryEmptyWithScope,
     isRemoteDirectoryEmpty,
     isRemoteDirectoryEmptyWithScope,
+    MAX_XML_BODY_LENGTH,
     parseMultiStatus,
     parseMultiStatusWithScope,
     parseMultiStatusWithSelf,
     parseMultiStatusWithSelfWithScope,
+    parseQuotaResponse,
     parseSingleStat,
     parseSingleStatDetailedWithScope,
     parseSingleStatWithScope
@@ -1699,5 +1703,267 @@ describe("webdav xml_parser", () => {
         ]) {
             expect(() => buildPropfindBody(undefined, [badProp])).toThrow();
         }
+    });
+
+    it("builds RFC 4331 quota PROPFIND body as a cached static string", () => {
+        const first: string = buildQuotaPropfindBody();
+        const second: string = buildQuotaPropfindBody();
+        expect(first).toBe(second);
+        expect(first).toContain('<d:propfind xmlns:d="DAV:">');
+        expect(first).toContain("<d:resourcetype/>");
+        expect(first).toContain("<d:quota-available-bytes/>");
+        expect(first).toContain("<d:quota-used-bytes/>");
+    });
+
+    it("parses RFC 4331 quota responses with strict numeric validation, negative sentinels, scope/origin pinning, and XML safety guards", () => {
+        // 1. Positive integers and exact 0 preserved
+        const normalXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:resourcetype><d:collection/></d:resourcetype>
+                <d:quota-available-bytes> 45634027520 </d:quota-available-bytes>
+                <d:quota-used-bytes>+1048576</d:quota-used-bytes>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const rootScope: NextcloudWebDavScope | null = util.createWebDavScope(
+            "alice",
+            ""
+        );
+        expect(rootScope).not.toBeNull();
+        const parsedNormal: RemoteQuotaInfo | null = parseQuotaResponse(
+            normalXml,
+            rootScope,
+            "https://cloud.example.com"
+        );
+        expect(parsedNormal).toEqual({
+            availableBytes: 45634027520,
+            usedBytes: 1048576
+        });
+        expect(parseQuotaResponse(normalXml)).toEqual({
+            availableBytes: 45634027520,
+            usedBytes: 1048576
+        });
+
+        // 2. Exact 0 is preserved as 0 (not null)
+        const zeroXml: string = `<?xml version="1.0"?>
+<multistatus xmlns="DAV:">
+    <response>
+        <href>/remote.php/dav/files/alice/</href>
+        <propstat>
+            <prop>
+                <quota-available-bytes>0</quota-available-bytes>
+                <quota-used-bytes>0</quota-used-bytes>
+            </prop>
+            <status>HTTP/2 200</status>
+        </propstat>
+    </response>
+</multistatus>`;
+        expect(parseQuotaResponse(zeroXml, rootScope)).toEqual({
+            availableBytes: 0,
+            usedBytes: 0
+        });
+
+        // 3. Unsafe positive integer (> Number.MAX_SAFE_INTEGER) clamps to MAX_SAFE_INTEGER
+        const hugeXml: string = `<?xml version="1.0"?>
+<D:multistatus xmlns:D="DAV:">
+    <D:response>
+        <D:href>/remote.php/dav/files/alice/</D:href>
+        <D:propstat>
+            <D:prop>
+                <D:quota-available-bytes>999999999999999999999999</D:quota-available-bytes>
+                <D:quota-used-bytes>9007199254740993</D:quota-used-bytes>
+            </D:prop>
+            <D:status>HTTP/1.1 200 OK</D:status>
+        </D:propstat>
+    </D:response>
+</D:multistatus>`;
+        expect(parseQuotaResponse(hugeXml, rootScope)).toEqual({
+            availableBytes: Number.MAX_SAFE_INTEGER,
+            usedBytes: Number.MAX_SAFE_INTEGER
+        });
+
+        // 4. Negative sentinels (-3 unlimited, -2 unknown, -1 uncomputed) map to null while preserving sibling field
+        for (const sentinel of ["-3", "-2", "-1"]) {
+            const sentinelXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:quota-available-bytes>${sentinel}</d:quota-available-bytes>
+                <d:quota-used-bytes>8192</d:quota-used-bytes>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+            expect(
+                parseQuotaResponse(sentinelXml, rootScope),
+                `sentinel ${sentinel} should map availableBytes to null`
+            ).toEqual({
+                availableBytes: null,
+                usedBytes: 8192
+            });
+        }
+
+        // 5. Non-numeric values map to null; preserves availableBytes when usedBytes is invalid/absent
+        for (const badNum of ["", "abc", "12.5", "1e5", "100px", "--5"]) {
+            const partialXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:quota-available-bytes>4096</d:quota-available-bytes>
+                <d:quota-used-bytes>${badNum}</d:quota-used-bytes>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+            expect(
+                parseQuotaResponse(partialXml, rootScope),
+                `invalid usedBytes "${badNum}" should become null`
+            ).toEqual({
+                availableBytes: 4096,
+                usedBytes: null
+            });
+        }
+
+        // 6. Both properties absent, negative, or inside non-200 propstat returns null
+        const missingQuotaXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:resourcetype><d:collection/></d:resourcetype>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+        <d:propstat>
+            <d:prop>
+                <d:quota-available-bytes>1000</d:quota-available-bytes>
+                <d:quota-used-bytes>500</d:quota-used-bytes>
+            </d:prop>
+            <d:status>HTTP/1.1 404 Not Found</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        expect(parseQuotaResponse(missingQuotaXml, rootScope)).toBeNull();
+
+        const bothNegativeXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:quota-available-bytes>-3</d:quota-available-bytes>
+                <d:quota-used-bytes>-2</d:quota-used-bytes>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        expect(parseQuotaResponse(bothNegativeXml, rootScope)).toBeNull();
+
+        const emptyResponsesXml: string = `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"/>`;
+        expect(parseQuotaResponse(emptyResponsesXml)).toBeNull();
+        expect(parseQuotaResponse(emptyResponsesXml, rootScope)).toBeNull();
+
+        // 7. Scope and origin pinning: null scope -> null, skips non-root responses, rejects mismatched origin
+        expect(parseQuotaResponse(normalXml, null)).toBeNull();
+
+        const multiResponseXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>https://evil.example.net/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:quota-available-bytes>1</d:quota-available-bytes>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/SubFolder/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:quota-available-bytes>2</d:quota-available-bytes>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>https://cloud.example.com/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:quota-available-bytes>999</d:quota-available-bytes>
+                <d:quota-used-bytes>111</d:quota-used-bytes>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        expect(
+            parseQuotaResponse(
+                multiResponseXml,
+                rootScope,
+                "https://cloud.example.com"
+            )
+        ).toEqual({ availableBytes: 999, usedBytes: 111 });
+        expect(
+            parseQuotaResponse(
+                multiResponseXml,
+                rootScope,
+                "https://other.example.com"
+            )
+        ).toBeNull();
+
+        const prefixScope: PrefixWebDavScope | null =
+            util.createPrefixWebDavScope("https://dav.example.com/dav", "");
+        const prefixXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/dav/</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:quota-available-bytes>2048</d:quota-available-bytes>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        expect(
+            parseQuotaResponse(
+                prefixXml,
+                prefixScope,
+                "https://dav.example.com"
+            )
+        ).toEqual({ availableBytes: 2048, usedBytes: null });
+
+        // 8. Rejects empty, oversized, malformed, non-multistatus, and DTD/ENTITY XML
+        expect(() => parseQuotaResponse("")).toThrow(/empty body/);
+        expect(() => parseQuotaResponse("   ")).toThrow(/empty body/);
+        expect(() =>
+            parseQuotaResponse("a".repeat(MAX_XML_BODY_LENGTH + 1))
+        ).toThrow(/maximum length/);
+        expect(() =>
+            parseQuotaResponse("<d:multistatus><unclosed></d:multistatus>")
+        ).toThrow(/Invalid WebDAV XML response/);
+        expect(() => parseQuotaResponse("<html><body>Nope</body></html>")).toThrow(
+            /missing multistatus root element/
+        );
+        expect(() =>
+            parseQuotaResponse(
+                '<!DOCTYPE foo [<!ENTITY xxe "boom">]><d:multistatus xmlns:d="DAV:"/>'
+            )
+        ).toThrow(/DTD and ENTITY/);
     });
 });

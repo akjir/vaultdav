@@ -3,6 +3,7 @@ import type { AutoConfigFailureState } from "../settings_store";
 import {
     type ConnectionCheckResult,
     isSyncCancelledError,
+    type RemoteQuotaInfo,
     type SyncLogEvent,
     type SyncResult,
     type SyncRunRecord,
@@ -10,6 +11,7 @@ import {
     type SyncRunSummary,
     type SyncRunTrigger
 } from "../types";
+import { util } from "../utilities";
 import { createEmptyRunSummary } from "./history";
 
 export interface CompletedSyncOutcome {
@@ -255,16 +257,38 @@ export function notifyTestConnectionFailureState(
 }
 
 export function notifyTestConnectionResult(
-    result: ConnectionCheckResult
+    result: ConnectionCheckResult,
+    quota?: RemoteQuotaInfo | null
 ): boolean {
+    const hasAvailableQuota: boolean =
+        quota !== null &&
+        quota !== undefined &&
+        quota.availableBytes !== null &&
+        Number.isFinite(quota.availableBytes) &&
+        quota.availableBytes >= 0;
+    const availableText: string = hasAvailableQuota
+        ? util.formatByteSize(quota?.availableBytes ?? 0)
+        : "";
     if (result.ok && result.baseDirExists) {
-        log.notify("Connection to Nextcloud WebDAV succeeded.");
+        if (hasAvailableQuota) {
+            log.notify(
+                `Connection to Nextcloud WebDAV succeeded (${availableText} available).`
+            );
+        } else {
+            log.notify("Connection to Nextcloud WebDAV succeeded.");
+        }
         return true;
     }
     if (result.ok) {
-        log.notify(
-            "Connection succeeded; remote base directory will be created on first sync."
-        );
+        if (hasAvailableQuota) {
+            log.notify(
+                `Connection succeeded (${availableText} available); remote base directory will be created on first sync.`
+            );
+        } else {
+            log.notify(
+                "Connection succeeded; remote base directory will be created on first sync."
+            );
+        }
         return true;
     }
     const reason: string = (result.reason ?? "").trim();

@@ -184,6 +184,13 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         }
     }
 
+    public async browseRemoteFolders(
+        initialPath?: string,
+        signal?: AbortSignal
+    ): Promise<string | null> {
+        return await this.coordinator.browseRemoteFolders(initialPath, signal);
+    }
+
     public cancelActiveSync(): void {
         this.coordinator.cancelActiveSync();
     }

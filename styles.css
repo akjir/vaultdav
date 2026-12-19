@@ -24,14 +24,17 @@
 }
 
 .vaultdav-log-chip:focus-visible,
-.vaultdav-log-path-link:focus-visible {
+.vaultdav-log-path-link:focus-visible,
+.vaultdav-folder-browser-crumb:focus-visible {
     outline: 2px solid var(--background-modifier-border-focus);
     outline-offset: 2px;
 }
 
 .vaultdav-log-run-item:focus-visible,
 .vaultdav-conflict-diff:focus-visible,
-.vaultdav-safety-list:focus-visible {
+.vaultdav-safety-list:focus-visible,
+.vaultdav-folder-browser-list:focus-visible,
+.vaultdav-folder-browser-item:focus-visible {
     outline: 2px solid var(--background-modifier-border-focus);
     outline-offset: -2px;
 }
@@ -726,20 +729,163 @@
     overflow-wrap: break-word;
 }
 
+.vaultdav-folder-browser-modal {
+    display: flex;
+    flex-direction: column;
+    gap: var(--size-4-2);
+    min-width: 0;
+}
+
+.vaultdav-folder-browser-breadcrumbs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--size-4-1);
+    min-width: 0;
+    padding: var(--size-4-1) var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-secondary);
+}
+
+.vaultdav-folder-browser-crumb[type="button"] {
+    height: auto;
+    min-height: 24px;
+    padding: var(--size-2-1) var(--size-4-1);
+    border: var(--border-width) solid transparent;
+    border-radius: var(--radius-s);
+    background-color: transparent;
+    color: var(--text-accent);
+    font-size: var(--font-ui-smaller);
+    text-align: start;
+    word-break: break-all;
+    box-shadow: none;
+    cursor: pointer;
+}
+
+.vaultdav-folder-browser-crumb[type="button"]:hover {
+    background-color: var(--background-modifier-hover);
+    color: var(--text-accent-hover);
+}
+
+.vaultdav-folder-browser-crumb[type="button"].is-current {
+    color: var(--text-normal);
+    font-weight: var(--font-semibold);
+    cursor: default;
+}
+
+.vaultdav-folder-browser-crumb[type="button"].is-current:hover {
+    background-color: transparent;
+    color: var(--text-normal);
+}
+
+.vaultdav-folder-browser-crumb-sep {
+    color: var(--text-muted);
+    font-size: var(--font-ui-smaller);
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+.vaultdav-folder-browser-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--size-4-1);
+    min-height: 160px;
+    max-height: 280px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    min-width: 0;
+    padding: var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-primary);
+}
+
+.vaultdav-folder-browser-item[type="button"] {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    flex-shrink: 0;
+    width: 100%;
+    min-width: 0;
+    height: auto;
+    min-height: 28px;
+    padding: var(--size-4-1) var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-secondary);
+    color: var(--text-normal);
+    font-size: var(--font-ui-small);
+    text-align: start;
+    white-space: normal;
+    word-break: break-all;
+    box-shadow: none;
+    cursor: pointer;
+}
+
+.vaultdav-folder-browser-item[type="button"]:hover {
+    border-color: var(--background-modifier-border-hover);
+    background-color: var(--background-modifier-hover);
+}
+
+.vaultdav-folder-browser-parent[type="button"] {
+    color: var(--text-muted);
+    font-weight: var(--font-medium);
+}
+
+.vaultdav-folder-browser-status,
+.vaultdav-folder-browser-empty,
+.vaultdav-folder-browser-more {
+    font-size: var(--font-ui-smaller);
+    color: var(--text-muted);
+    text-align: start;
+    overflow-wrap: break-word;
+    padding: var(--size-4-1) var(--size-2-1);
+}
+
+.vaultdav-folder-browser-error {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--size-4-2);
+    padding: var(--size-4-2);
+    border: var(--border-width) solid var(--text-error);
+    border-radius: var(--radius-s);
+    background-color: var(--background-secondary);
+}
+
+.vaultdav-folder-browser-error-text {
+    margin: 0;
+    font-size: var(--font-ui-smaller);
+    color: var(--text-error);
+    text-align: start;
+    overflow-wrap: break-word;
+}
+
+.vaultdav-folder-browser-retry[type="button"] {
+    height: auto;
+    min-height: 28px;
+    padding: var(--size-4-1) var(--size-4-2);
+    font-size: var(--font-ui-smaller);
+}
+
 .vaultdav-safety-actions,
-.vaultdav-conflict-actions {
+.vaultdav-conflict-actions,
+.vaultdav-folder-browser-actions {
     border-top: var(--border-width) solid var(--background-modifier-border);
     padding-top: var(--size-4-3);
     margin-top: var(--size-4-1);
 }
 
 .vaultdav-safety-actions .setting-item-info,
-.vaultdav-conflict-actions .setting-item-info {
+.vaultdav-conflict-actions .setting-item-info,
+.vaultdav-folder-browser-actions .setting-item-info {
     display: none;
 }
 
 .vaultdav-safety-actions .setting-item-control,
-.vaultdav-conflict-actions .setting-item-control {
+.vaultdav-conflict-actions .setting-item-control,
+.vaultdav-folder-browser-actions .setting-item-control {
     flex-wrap: wrap;
     gap: var(--size-4-2);
 }
@@ -814,8 +960,16 @@
     }
 
     .vaultdav-safety-actions button,
-    .vaultdav-conflict-actions button {
+    .vaultdav-conflict-actions button,
+    .vaultdav-folder-browser-actions button,
+    .vaultdav-folder-browser-crumb[type="button"],
+    .vaultdav-folder-browser-retry[type="button"] {
         min-height: 36px;
+    }
+
+    .vaultdav-folder-browser-item[type="button"] {
+        min-height: 44px;
+        padding: var(--size-4-2);
     }
 
     @container (max-width: 679.98px) {

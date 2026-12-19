@@ -19,6 +19,7 @@ import {
     VaultDavSettingTab
 } from "../src/settings";
 import { SettingsStore } from "../src/settings_store";
+import { notifyTestConnectionResult } from "../src/sync/coordinator_results";
 import { MAX_DIFF_TEXT_BYTES } from "../src/sync/diff";
 import { SyncEngine } from "../src/sync/engine";
 import { createEmptyRunSummary, SyncHistoryStore } from "../src/sync/history";
@@ -31,6 +32,7 @@ import {
     type LocalItem,
     type QueuedVaultEvent,
     type RemoteItem,
+    type RemoteQuotaInfo,
     SyncCancelledError,
     type SyncResult,
     type SyncRunRecord,
@@ -600,6 +602,9 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
 
         secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-password-123");
         let capturedBaseUrl: string = "";
+        const quotaStub = vi
+            .spyOn(WebDavClient.prototype, "getQuota")
+            .mockResolvedValue(null);
         const probeSpy = vi
             .spyOn(WebDavClient.prototype, "probeConnection")
             .mockImplementationOnce(async function (
@@ -719,6 +724,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
 
         // End-to-end non-mutating testConnection() through real WebDavClient.probeConnection()
         probeSpy.mockRestore();
+        quotaStub.mockRestore();
         const endToEndCalls: Array<{
             depth: string | undefined;
             method: string;
@@ -774,6 +780,11 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
                 depth: "0",
                 method: "PROPFIND",
                 url: "https://cloud.example.com/remote.php/dav/files/alice/CustomDir/Sub/"
+            },
+            {
+                depth: "0",
+                method: "PROPFIND",
+                url: "https://cloud.example.com/remote.php/dav/files/alice/"
             }
         ]);
         expect(notifySpy).toHaveBeenLastCalledWith(
@@ -9138,6 +9149,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             });
         try {
             expect(await plugin.testConnection()).toBe(true);
+            expect(requestSpy).toHaveBeenCalledTimes(2);
             const firstUrl: string = (
                 requestSpy.mock.calls[0]?.[0] as RequestUrlParam | undefined
             )?.url ?? "";
@@ -9600,5 +9612,264 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(await stalePlugin.signInWithNextcloud()).toBe(false);
         expect(notifySpy).toHaveBeenLastCalledWith("Sign-in failed.");
         stalePlugin.onunload();
+    });
+
+    it("surfaces formatted Nextcloud storage quota in testConnection() while keeping static notices on unlimited, absent, error, or standard WebDAV", async () => {
+        const { plugin, secretStorage } = createTestPlugin("MyVault");
+        secretStorage.setSecret(
+            DEFAULT_APP_PASSWORD_SECRET_ID,
+            "app-password-123"
+        );
+        plugin.settings = createConfiguredSettings({
+            remoteBaseDir: "Vault"
+        });
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const debugSpy = vi
+            .spyOn(log, "debug")
+            .mockImplementation((): void => undefined);
+        const probeSpy = vi.spyOn(WebDavClient.prototype, "probeConnection");
+        const quotaSpy = vi.spyOn(WebDavClient.prototype, "getQuota");
+
+        // 1. Formatted available space when baseDirExists is true
+        probeSpy.mockResolvedValueOnce({ baseDirExists: true, ok: true });
+        quotaSpy.mockResolvedValueOnce({
+            availableBytes: 45_634_027_520,
+            usedBytes: 1_048_576
+        });
+        expect(await plugin.testConnection()).toBe(true);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Connection to Nextcloud WebDAV succeeded (42.50 GB available)."
+        );
+
+        // 2. Exact 0 B available when baseDirExists is false
+        probeSpy.mockResolvedValueOnce({ baseDirExists: false, ok: true });
+        quotaSpy.mockResolvedValueOnce({ availableBytes: 0, usedBytes: 1024 });
+        expect(await plugin.testConnection()).toBe(true);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Connection succeeded (0 B available); remote base directory will be created on first sync."
+        );
+
+        // 3. Unlimited (availableBytes: null) preserves exact static notices
+        probeSpy.mockResolvedValueOnce({ baseDirExists: true, ok: true });
+        quotaSpy.mockResolvedValueOnce({
+            availableBytes: null,
+            usedBytes: 5000
+        });
+        expect(await plugin.testConnection()).toBe(true);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Connection to Nextcloud WebDAV succeeded."
+        );
+
+        // 4. Non-cancel error in getQuota logs debug and preserves static success notice
+        probeSpy.mockResolvedValueOnce({ baseDirExists: false, ok: true });
+        quotaSpy.mockRejectedValueOnce(new Error("Temporary quota timeout"));
+        expect(await plugin.testConnection()).toBe(true);
+        expect(debugSpy).toHaveBeenCalledWith(
+            "Storage quota probe failed:",
+            expect.any(Error)
+        );
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Connection succeeded; remote base directory will be created on first sync."
+        );
+
+        // 5. Standard WebDAV target skips getQuota completely
+        plugin.settings.serverTarget = "webdav";
+        plugin.settings.url = "https://dav.example.com/dav";
+        probeSpy.mockResolvedValueOnce({ baseDirExists: true, ok: true });
+        quotaSpy.mockClear();
+        expect(await plugin.testConnection()).toBe(true);
+        expect(quotaSpy).not.toHaveBeenCalled();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Connection to Nextcloud WebDAV succeeded."
+        );
+        plugin.settings.serverTarget = "nextcloud";
+        plugin.settings.url = "https://cloud.example.com";
+
+        // 6. External abort during getQuota returns false without notice
+        const extAbort: AbortController = new AbortController();
+        let resolveQuota: (value: RemoteQuotaInfo | null) => void = (): void =>
+            undefined;
+        probeSpy.mockResolvedValueOnce({ baseDirExists: true, ok: true });
+        quotaSpy.mockImplementationOnce(
+            (): Promise<RemoteQuotaInfo | null> =>
+                new Promise<RemoteQuotaInfo | null>((resolve) => {
+                    resolveQuota = resolve;
+                })
+        );
+        notifySpy.mockClear();
+        const abortPromise: Promise<boolean> = plugin.testConnection(
+            extAbort.signal
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        extAbort.abort();
+        resolveQuota({ availableBytes: 1024, usedBytes: 0 });
+        expect(await abortPromise).toBe(false);
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        // 7. Unload during getQuota rejection with SyncCancelledError returns false without notice
+        probeSpy.mockResolvedValueOnce({ baseDirExists: true, ok: true });
+        quotaSpy.mockRejectedValueOnce(new SyncCancelledError());
+        notifySpy.mockClear();
+        expect(await plugin.testConnection()).toBe(false);
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        // 8. notifyTestConnectionResult rejects negative, NaN, and Infinity availableBytes cleanly
+        for (const invalidAvailable of [
+            -1,
+            Number.NaN,
+            Number.POSITIVE_INFINITY,
+            Number.NEGATIVE_INFINITY
+        ]) {
+            notifySpy.mockClear();
+            expect(
+                notifyTestConnectionResult(
+                    { baseDirExists: true, ok: true },
+                    { availableBytes: invalidAvailable, usedBytes: 0 }
+                )
+            ).toBe(true);
+            expect(notifySpy).toHaveBeenLastCalledWith(
+                "Connection to Nextcloud WebDAV succeeded."
+            );
+        }
+    });
+
+    it("guards browseRemoteFolders() credentials, unexpected errors, and unload/reload aborts cleanly", async () => {
+        const { plugin, secretStorage } = createTestPlugin("MyVault");
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+
+        // 1. Unconfigured, missing secret, missing SecretStorage, and pre-aborted
+        expect(await plugin.browseRemoteFolders()).toBeNull();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Configure server URL, username, and app password first."
+        );
+
+        plugin.settings = createConfiguredSettings({ remoteBaseDir: "Vault" });
+        expect(await plugin.browseRemoteFolders()).toBeNull();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "App password secret was not found in secret storage."
+        );
+
+        const { plugin: noSecretPlugin } = createTestPlugin(
+            "MyVault",
+            ".obsidian",
+            false
+        );
+        noSecretPlugin.settings = createConfiguredSettings();
+        expect(await noSecretPlugin.browseRemoteFolders()).toBeNull();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Obsidian 1.13.2 or newer is required for secure password storage."
+        );
+
+        secretStorage.setSecret(
+            DEFAULT_APP_PASSWORD_SECRET_ID,
+            "app-password-123"
+        );
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        expect(
+            await plugin.browseRemoteFolders("Vault", preAborted.signal)
+        ).toBeNull();
+
+        // 2. Happy path: opens modal, selects folder, returns normalized path
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        const listSpy = vi
+            .spyOn(WebDavClient.prototype, "listDirectories")
+            .mockResolvedValueOnce([
+                {
+                    etag: "",
+                    href: "/remote.php/dav/files/alice/Vault/Sub/",
+                    isDirectory: true,
+                    mtime: 0,
+                    path: "Vault/Sub",
+                    size: 0
+                }
+            ]);
+        const browsePromise: Promise<string | null> =
+            plugin.browseRemoteFolders("Vault");
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        const selectBtn = MockSetting.instances[0]?.buttons[1];
+        expect(selectBtn?.disabled).toBe(false);
+        selectBtn?.buttonEl.click();
+        expect(await browsePromise).toBe("Vault");
+        expect(listSpy).toHaveBeenCalledWith("Vault", expect.any(AbortSignal));
+
+        // 3. Unexpected client/modal error logs error, notifies redacted message, and cleans up
+        notifySpy.mockClear();
+        errorSpy.mockClear();
+        const badUrlPlugin = createTestPlugin("MyVault");
+        badUrlPlugin.secretStorage.setSecret(
+            DEFAULT_APP_PASSWORD_SECRET_ID,
+            "app-password-123"
+        );
+        badUrlPlugin.plugin.settings = createConfiguredSettings();
+        const openSpy = vi
+            .spyOn(MockModal.prototype, "open")
+            .mockImplementationOnce((): never => {
+                throw new Error(
+                    "Modal crash at https://alice:topsecret@cloud.example.com/dav"
+                );
+            });
+        expect(await badUrlPlugin.plugin.browseRemoteFolders("Vault")).toBeNull();
+        expect(errorSpy).toHaveBeenCalledWith(
+            "Remote folder browser failed:",
+            expect.any(Error)
+        );
+        expect(notifySpy).toHaveBeenCalledWith(
+            expect.stringContaining("Could not open folder browser:")
+        );
+        openSpy.mockRestore();
+
+        // 4. onunload() and re-entrant onload() abort an open browse modal cleanly
+        const unloadSignals: AbortSignal[] = [];
+        listSpy.mockImplementationOnce(
+            (_dir?: string, signal?: AbortSignal): Promise<RemoteItem[]> => {
+                if (signal !== undefined) {
+                    unloadSignals.push(signal);
+                }
+                return new Promise<RemoteItem[]>(() => undefined);
+            }
+        );
+        MockModal.instances.length = 0;
+        const unloadBrowse: Promise<string | null> =
+            plugin.browseRemoteFolders("Vault");
+        await Promise.resolve();
+        expect(unloadSignals[0]?.aborted).toBe(false);
+        plugin.onunload();
+        expect(unloadSignals[0]?.aborted).toBe(true);
+        expect(await unloadBrowse).toBeNull();
+
+        await plugin.onload();
+        plugin.settings = createConfiguredSettings({ remoteBaseDir: "Vault" });
+        const reloadSignals: AbortSignal[] = [];
+        listSpy.mockImplementationOnce(
+            (_dir?: string, signal?: AbortSignal): Promise<RemoteItem[]> => {
+                if (signal !== undefined) {
+                    reloadSignals.push(signal);
+                }
+                return new Promise<RemoteItem[]>(() => undefined);
+            }
+        );
+        const reloadBrowse: Promise<string | null> =
+            plugin.browseRemoteFolders("Vault");
+        await Promise.resolve();
+        expect(reloadSignals[0]?.aborted).toBe(false);
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+            createConfiguredSettings({ remoteBaseDir: "Vault" })
+        );
+        await plugin.onload();
+        expect(reloadSignals[0]?.aborted).toBe(true);
+        expect(await reloadBrowse).toBeNull();
+        plugin.onunload();
     });
 });

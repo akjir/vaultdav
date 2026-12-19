@@ -688,6 +688,12 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(
             sourceFiles.some(
                 (file: SourceFileEntry): boolean =>
+                    file.relativePath === "src/ui/folder_browser_modal.ts"
+            )
+        ).toBe(true);
+        expect(
+            sourceFiles.some(
+                (file: SourceFileEntry): boolean =>
                     file.relativePath === "src/ui/safety_modal.ts"
             )
         ).toBe(true);
@@ -823,6 +829,20 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(cssClasses.has("vaultdav-safety-path")).toBe(true);
         expect(cssClasses.has("vaultdav-safety-more")).toBe(true);
         expect(cssClasses.has("vaultdav-safety-actions")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-modal")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-breadcrumbs")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-crumb")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-crumb-sep")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-list")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-item")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-parent")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-status")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-empty")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-error")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-error-text")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-retry")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-more")).toBe(true);
+        expect(cssClasses.has("vaultdav-folder-browser-actions")).toBe(true);
         const deadClasses: string[] = findDeadCssClasses(
             stylesCssContent,
             sourceFiles.map((file: SourceFileEntry): string => file.content),
@@ -1831,6 +1851,12 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain("Signed in to Nextcloud.");
         expect(extractedLiterals).toContain("Nextcloud sign-in timed out.");
         expect(extractedLiterals).toContain("Sign-in failed.");
+        expect(extractedLiterals).toContain("Browse...");
+        expect(extractedLiterals).toContain("Browse remote folders");
+        expect(extractedLiterals).toContain("Parent folder");
+        expect(extractedLiterals).toContain("Select current folder");
+        expect(extractedLiterals).toContain("Root");
+        expect(extractedLiterals).toContain("Retry");
         expect(extractedLiterals.length).toBeGreaterThanOrEqual(80);
     });
 });

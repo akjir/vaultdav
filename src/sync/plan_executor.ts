@@ -1,14 +1,17 @@
-import type {
-    CompiledIgnoreRule,
-    LocalItem,
-    MassDeletionSummary,
-    RemoteItem,
-    SyncAction,
-    SyncLogEvent,
-    SyncPlan,
-    SyncResult,
-    SyncRunSummary,
-    SyncStateRecord
+import { log } from "../log";
+import {
+    type CompiledIgnoreRule,
+    isSyncCancelledError,
+    type LocalItem,
+    type MassDeletionSummary,
+    type RemoteItem,
+    type RemoteQuotaInfo,
+    type SyncAction,
+    type SyncLogEvent,
+    type SyncPlan,
+    type SyncResult,
+    type SyncRunSummary,
+    type SyncStateRecord
 } from "../types";
 import { util } from "../utilities";
 import { resolveClientCapabilities } from "../webdav/targets/registry";
@@ -16,6 +19,7 @@ import { bindPlanReservedConflictPaths } from "./conflicts";
 import {
     addProtectedAncestors,
     countTrackedFilesInStore,
+    exceedsMaxFileSize,
     flushTaintedDirectoryEtags,
     isLocalModified,
     isMetadataEqual,
@@ -36,6 +40,7 @@ import {
 } from "./plan_phases";
 import { evaluateMassDeletionRisk } from "./planner";
 import type { SyncStateStore } from "./state";
+import { addSafeNonNegativeInt } from "./storage";
 import { enforceMassDeletionGuard } from "./transfers";
 
 export type { PlanExecutorRuntime };
@@ -190,6 +195,21 @@ export async function executePlan(
         signal,
         customMatchers
     );
+    if (!cancelled && !isSignalAborted(signal)) {
+        const plannedUploadBytes: number = computePlannedUploadBytes(
+            buckets.transfers,
+            indexes.localMap,
+            runtime.configDirLower,
+            resolveMaxFileSizeBytes(runtime.settings.maxFileSizeMB),
+            customMatchers
+        );
+        cancelled = await warnIfUploadExceedsQuota(
+            runtime,
+            plannedUploadBytes,
+            result,
+            signal
+        );
+    }
     cancelled = await executeTransferPhase(
         runtime,
         buckets.transfers,
@@ -477,6 +497,44 @@ function buildPlanExecutionIndexes(
     };
 }
 
+function computePlannedUploadBytes(
+    transfers: ReadonlyArray<SyncAction>,
+    localMap: ReadonlyMap<string, LocalItem>,
+    configDirLower: string,
+    maxFileSizeBytes: number,
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): number {
+    let totalBytes: number = 0;
+    for (const action of transfers) {
+        if (action.type !== "upload") {
+            continue;
+        }
+        const normalizedPath: string = util.normalizeVaultPath(action.path);
+        if (
+            normalizedPath === "" ||
+            util.isExcludedNormalizedPath(
+                normalizedPath,
+                configDirLower,
+                customMatchers
+            )
+        ) {
+            continue;
+        }
+        const localItem: LocalItem | undefined = localMap.get(normalizedPath);
+        if (
+            localItem === undefined ||
+            localItem.isDirectory ||
+            !Number.isFinite(localItem.size) ||
+            localItem.size <= 0 ||
+            exceedsMaxFileSize(localItem.size, maxFileSizeBytes)
+        ) {
+            continue;
+        }
+        totalBytes = addSafeNonNegativeInt(totalBytes, localItem.size);
+    }
+    return totalBytes;
+}
+
 function refreshNoopStateRecord(
     stateStore: SyncStateStore,
     normActionPath: string,
@@ -524,4 +582,45 @@ function refreshNoopStateRecord(
         size: isDir ? 0 : remote.size
     });
     return true;
+}
+
+async function warnIfUploadExceedsQuota(
+    runtime: PlanExecutorRuntime,
+    plannedUploadBytes: number,
+    result: SyncResult,
+    signal?: AbortSignal
+): Promise<boolean> {
+    if (
+        plannedUploadBytes <= 0 ||
+        !resolveClientCapabilities(runtime.client).supportsQuota ||
+        typeof runtime.client.getQuota !== "function"
+    ) {
+        return false;
+    }
+    let quota: RemoteQuotaInfo | null = null;
+    try {
+        quota = await runtime.client.getQuota(signal);
+    } catch (err: unknown) {
+        if (isSyncCancelledError(err) || isSignalAborted(signal)) {
+            return true;
+        }
+        log.debug("Pre-upload quota check failed:", err);
+        return false;
+    }
+    if (isSignalAborted(signal)) {
+        return true;
+    }
+    if (
+        quota !== null &&
+        quota.availableBytes !== null &&
+        Number.isFinite(quota.availableBytes) &&
+        quota.availableBytes >= 0 &&
+        plannedUploadBytes > quota.availableBytes
+    ) {
+        const message: string = `Planned upload size exceeds reported Nextcloud available quota (${util.formatByteSize(plannedUploadBytes)} planned, ${util.formatByteSize(quota.availableBytes)} available).`;
+        log.warn(message);
+        result.events.push({ kind: "warning", message });
+        result.summary.warnings += 1;
+    }
+    return false;
 }

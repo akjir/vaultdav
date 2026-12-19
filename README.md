@@ -22,15 +22,15 @@ Bidirectional Nextcloud WebDAV sync for Obsidian on Desktop, Android, and iOS. R
 
 1. In Obsidian, open **Settings > VaultDAV** and enter your **Server URL** (for example, `https://cloud.example.com`).
 2. Click **Sign in with Nextcloud** to open your Nextcloud instance in your browser and approve access (click **Cancel sign-in** to stop waiting). VaultDAV fills in **Server URL** and **Username** and stores the generated app password in Obsidian SecretStorage automatically.
-3. Optionally set **Remote base directory** (defaults to the vault name), check **Resolved WebDAV URL** (`https://<domain>/remote.php/dav/files/<user>/<remote-base-dir>/`), and click **Test connection**.
+3. Optionally set **Remote base directory** (defaults to the vault name, or click **Browse...** to select an existing remote folder), check **Resolved WebDAV URL** (`https://<domain>/remote.php/dav/files/<user>/<remote-base-dir>/`), and click **Test connection** (which also reports available Nextcloud storage space when advertised by the server).
 
 ### Manual app password
 
 Use manual setup for reverse proxies or custom authentication setups:
 
 1. In Nextcloud, go to **Settings > Security > Devices & sessions**, enter a device name, and click **Create new app password**.
-2. In Obsidian, open **Settings > VaultDAV** and set **Server URL**, **Username**, **App password** (via Obsidian SecretStorage), and optionally **Remote base directory** (defaults to the vault name).
-3. Check **Resolved WebDAV URL** (`https://<domain>/remote.php/dav/files/<user>/<remote-base-dir>/`) and click **Test connection**.
+2. In Obsidian, open **Settings > VaultDAV** and set **Server URL**, **Username**, **App password** (via Obsidian SecretStorage), and optionally **Remote base directory** (defaults to the vault name, or click **Browse...** to select an existing remote folder).
+3. Check **Resolved WebDAV URL** (`https://<domain>/remote.php/dav/files/<user>/<remote-base-dir>/`) and click **Test connection** (which also reports available Nextcloud storage space when advertised by the server).
 
 ## Settings
 
@@ -40,7 +40,7 @@ Use manual setup for reverse proxies or custom authentication setups:
 | Sign in with Nextcloud | Authenticate in your browser to create and store a Nextcloud app password automatically. |
 | Username | Nextcloud account username. |
 | App password | Obsidian SecretStorage entry for your Nextcloud app password. |
-| Remote base directory | Target folder inside your Nextcloud files root. Defaults to the vault name. |
+| Remote base directory | Target folder inside your Nextcloud files root. Defaults to the vault name; use **Browse...** to navigate and choose an existing folder. |
 | Sync interval | Auto-sync interval in minutes (`0` to `10080`; `0` disables auto-sync). |
 | Real-time sync | Automatically sync local file changes shortly after editing (disabled by default). |
 | Real-time debounce delay | Seconds to wait after the last local edit before syncing changes (`1` to `300`, default `5`). |
@@ -63,7 +63,7 @@ Use manual setup for reverse proxies or custom authentication setups:
 ## Commands
 
 - **Synchronize now**: Run a sync immediately (also available via the **Synchronize with Nextcloud** ribbon icon).
-- **Test Nextcloud WebDAV connection**: Verify credentials and remote folder access.
+- **Test Nextcloud WebDAV connection**: Verify credentials, remote folder access, and available Nextcloud storage space when advertised by the server.
 - **Open sync log**: Open the sync log pane with run history, transfer byte totals, file events, active conflict copies (with direct compare and resolve actions), and Markdown export (also available via the ribbon icon).
 - **Cancel synchronization**: Cancel an active sync gracefully (also available via the **Cancel sync** button in the sync log toolbar).
 - **Pause or resume automatic sync**: Pause or resume scheduled background, lifecycle, and real-time sync for the current session without changing saved settings (also available via the **Pause auto-sync** / **Resume auto-sync** button in the sync log toolbar).
@@ -79,7 +79,7 @@ On desktop, the status bar displays live vault discovery and transfer progress, 
 - Tracks modification times and ETags locally to sync additions, edits, and deletions. Changing the server, username, or remote base directory resets local sync state automatically so existing files are not deleted.
 - Removes locally deleted vault items using Obsidian's configured deletion preference via `FileManager` (system trash, `.trash`, or permanent delete) for indexed items, falling back to adapter trash or removal when an item is unindexed.
 - Records bounded, sanitized warnings in the sync log when local or remote files or folders are skipped because of invalid cross-platform path names (such as colons, trailing dots, leading or trailing segment spaces, forbidden names, or control characters) or exceeding the 64-level folder depth limit, while keeping excluded paths silent.
-- Transfers files as binary data, using Nextcloud chunked uploads above the configured threshold and parallel range downloads for files larger than 5 MB.
+- Transfers files as binary data, using Nextcloud chunked uploads above the configured threshold and parallel range downloads for files larger than 5 MB. Records a non-blocking low-space warning in the sync log before transfers start when planned uploads exceed Nextcloud's reported available storage quota.
 - Resolves identical concurrent edits without creating copies. For differing edits, `Keep both` creates a `.conflict-*` copy, `Newest wins` keeps the newer file, and `Ask me (visual diff)` opens a unified diff and merge modal during manual syncs (with metadata-only selection for binary, >1 MB, or >5000-line files, and non-interruptive `Keep both` fallback during automatic background and real-time syncs). Existing `.conflict-*` copies can also be compared, merged, promoted, or trashed directly from the sync log pane or via the **Resolve active conflicts** command.
 - Supports optional real-time sync (disabled by default) that coalesces rapid local edits, renames, and deletions and syncs only changed paths after the configured debounce delay, falling back to a full sync on large bursts.
 - Supports optional lifecycle sync triggers (all disabled by default): a once-per-load startup sync after vault layout finishes loading, an app resume sync on focus or visibility return bounded by a configurable cooldown across full syncs, and a debounced reconnect sync shortly after regaining connectivity from an offline state. All lifecycle triggers follow the same quiet and network/battery eligibility rules as scheduled background auto-sync.

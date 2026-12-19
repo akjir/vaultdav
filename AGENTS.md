@@ -21,7 +21,7 @@
 - `src/sync/{engine,engine_helpers,etag_pruner,planner,local_fs,transfers,conflicts,plan_phases,plan_executor}.ts`: `SyncEngine` facade, shared helpers, directory ETag pruner, delta planner and mass-deletion evaluator, local walker/trash, concurrency-gated transfers, conflict resolver, and phased plan executor.
 - `src/sync/{targeted,targeted_order,targeted_events,targeted_rename}.ts`: Real-time targeted sync orchestrator, event DAG ordering/remapping, single-path execution, and atomic `MOVE`/case-only rename handling.
 - `src/sync/{coordinator,coordinator_results,scheduler,active_conflicts,active_conflict_io}.ts`: Lifecycle-guarded sync coordinator and result recorder, pause/eligibility scheduler, and TOCTOU-safe active `.conflict-*` resolver and I/O layer.
-- `src/ui/{ui_utils,conflict_modal,safety_modal,sync_log_view,sync_log_model,sync_log_markdown,sync_log_panels,sync_log_details_panel}.ts` & `styles.css`: Shared `AbortableModal`/UI controls, visual diff/merge and mass-deletion modals, dockable `SyncLogView` modules, and `.vaultdav-*` theme-token CSS.
+- `src/ui/{ui_utils,conflict_modal,folder_browser_modal,safety_modal,sync_log_view,sync_log_model,sync_log_markdown,sync_log_panels,sync_log_details_panel}.ts` & `styles.css`: Shared `AbortableModal`/UI controls, visual diff/merge, remote folder browser, and mass-deletion modals, dockable `SyncLogView` modules, and `.vaultdav-*` theme-token CSS.
 - `scripts/{verify.sh,check-rules.mjs}` & `scripts/rules/{css,hygiene,proposals,typescript,utils}.mjs`: Unified verification gate (`--fast`, default, `--eslint`, `--show-advisories`) and modular Node built-in static rules.
 
 ## Technical Constraints

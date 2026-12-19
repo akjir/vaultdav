@@ -16,6 +16,7 @@ const STANDARD_WEBDAV_CAPABILITIES: Readonly<WebDavTargetCapabilities> =
         requiresUsernameInUrl: false,
         supportsLoginFlowV2: false,
         supportsMtimeHeader: false,
+        supportsQuota: false,
         supportsRangeDownload: true,
         supportsRecursiveCollectionEtag: false
     });

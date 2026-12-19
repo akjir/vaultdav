@@ -114,6 +114,7 @@ describe("WebDAV target registry and descriptors", () => {
             requiresUsernameInUrl: true,
             supportsLoginFlowV2: true,
             supportsMtimeHeader: true,
+            supportsQuota: true,
             supportsRangeDownload: true,
             supportsRecursiveCollectionEtag: true
         });
@@ -139,6 +140,7 @@ describe("WebDAV target registry and descriptors", () => {
             requiresUsernameInUrl: false,
             supportsLoginFlowV2: false,
             supportsMtimeHeader: false,
+            supportsQuota: false,
             supportsRangeDownload: true,
             supportsRecursiveCollectionEtag: false
         });
