@@ -182,6 +182,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -385,6 +386,9 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         const resolveActiveConflictsSpy = vi
             .spyOn(plugin, "resolveActiveConflicts")
             .mockResolvedValue(undefined);
+        const resetSyncIndexSpy = vi
+            .spyOn(plugin, "resetSyncIndex")
+            .mockResolvedValue(true);
         const notifySpy = vi
             .spyOn(log, "notify")
             .mockImplementation((): void => undefined);
@@ -416,14 +420,16 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
         plugin.reportProgress("");
         expect(statusBarEl.getAttribute("title")).toBeNull();
-        expect(commandSpy).toHaveBeenCalledTimes(6);
+        expect(commandSpy).toHaveBeenCalledTimes(8);
         expect(registeredCommands.map((cmd: Command) => cmd.id)).toEqual([
             "sync-now",
             "test-connection",
             "open-sync-log",
             "cancel-sync",
             "toggle-pause-auto-sync",
-            "resolve-active-conflicts"
+            "resolve-active-conflicts",
+            "force-full-scan",
+            "reset-sync-index"
         ]);
         expect(registeredCommands.map((cmd: Command) => cmd.name)).toEqual([
             "Synchronize now",
@@ -431,7 +437,9 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             "Open sync log",
             "Cancel synchronization",
             "Pause or resume automatic sync",
-            "Resolve active conflicts"
+            "Resolve active conflicts",
+            "Force full remote scan",
+            "Reset local sync index"
         ]);
         expect(settingTabSpy).toHaveBeenCalledTimes(1);
         expect(settingTabSpy.mock.calls[0]?.[0]).toBeInstanceOf(VaultDavSettingTab);
@@ -494,19 +502,27 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         registeredCommands[5]?.callback?.();
         expect(resolveActiveConflictsSpy).toHaveBeenCalledTimes(1);
 
+        registeredCommands[6]?.callback?.();
+        expect(triggerSyncSpy).toHaveBeenLastCalledWith("manual", {
+            forceFullWalk: true
+        });
+
+        registeredCommands[7]?.callback?.();
+        expect(resetSyncIndexSpy).toHaveBeenCalledTimes(1);
+
         statusBarEl.dispatchEvent(new MouseEvent("click"));
         expect(openSyncLogSpy).toHaveBeenCalledTimes(3);
 
         vi.advanceTimersByTime(10 * 60 * 1000);
         expect(triggerSyncSpy).toHaveBeenCalledWith("auto");
-        expect(triggerSyncSpy).toHaveBeenCalledTimes(3);
+        expect(triggerSyncSpy).toHaveBeenCalledTimes(4);
 
         plugin.onunload();
         expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
         expect(setTextSpy).toHaveBeenLastCalledWith("");
 
         vi.advanceTimersByTime(10 * 60 * 1000);
-        expect(triggerSyncSpy).toHaveBeenCalledTimes(3);
+        expect(triggerSyncSpy).toHaveBeenCalledTimes(4);
     });
 
     it("does not recreate auto-sync interval when syncInterval is unchanged, and clears interval when set to 0", async () => {
@@ -9986,5 +10002,321 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         );
 
         plugin.onunload();
+    });
+
+    it("forwards SyncRunOptions from force-full-scan and triggerSync() to SyncEngine.runSync()", async () => {
+        const { plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        const commands: Command[] = [];
+        vi.spyOn(plugin, "addCommand").mockImplementation(
+            (cmd: Command): Command => {
+                commands.push(cmd);
+                return cmd;
+            }
+        );
+        await plugin.onload();
+        plugin.settings = createConfiguredSettings();
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+
+        await plugin.triggerSync("manual", { forceFullWalk: true });
+        expect(runSyncSpy).toHaveBeenCalledTimes(1);
+        expect(runSyncSpy.mock.calls[0]?.[1]).toEqual({ forceFullWalk: true });
+
+        const forceCmd: Command | undefined = commands.find(
+            (c: Command) => c.id === "force-full-scan"
+        );
+        expect(forceCmd).toBeDefined();
+        forceCmd?.callback?.();
+        await vi.waitFor(() => {
+            expect(runSyncSpy).toHaveBeenCalledTimes(2);
+            expect(plugin.isSyncing).toBe(false);
+        });
+        expect(runSyncSpy.mock.calls[1]?.[1]).toEqual({ forceFullWalk: true });
+
+        await plugin.triggerSync("manual");
+        expect(runSyncSpy).toHaveBeenCalledTimes(3);
+        expect(runSyncSpy.mock.calls[2]?.[1]).toBeUndefined();
+
+        plugin.onunload();
+    });
+
+    it("guards resetSyncIndex() against active sync, conflict resolution, duplicate modals, unload, TOCTOU races, concurrent sync starts, and storage errors", async () => {
+        const { plugin, secretStorage } = createTestPlugin();
+        await plugin.onload();
+        // Deliberately leave plugin unconfigured to verify offline / unconfigured reset works
+        plugin.settings = { ...DEFAULT_SETTINGS };
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+        const historyClearSpy = vi.spyOn(SyncHistoryStore.prototype, "clear");
+
+        // 1. Blocks during active sync
+        plugin.isSyncing = true;
+        expect(await plugin.resetSyncIndex()).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Wait for synchronization to finish before resetting the local sync index."
+        );
+        expect(MockModal.instances.length).toBe(0);
+        plugin.isSyncing = false;
+
+        // 2. Blocks during conflict resolution
+        const activeConflictsInternal = (
+            plugin as unknown as {
+                activeConflicts: { resolvingConflict: boolean };
+            }
+        ).activeConflicts;
+        activeConflictsInternal.resolvingConflict = true;
+        expect(await plugin.resetSyncIndex()).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Finish resolving conflicts before resetting the local sync index."
+        );
+        expect(MockModal.instances.length).toBe(0);
+        activeConflictsInternal.resolvingConflict = false;
+
+        // 3. Prevents duplicate modals and succeeds unconfigured while leaving sync history untouched
+        const clearSpy = vi
+            .spyOn(SyncStateStore.prototype, "clear")
+            .mockResolvedValue(undefined);
+        const firstReset: Promise<boolean> = plugin.resetSyncIndex();
+        expect(MockModal.instances.length).toBe(1);
+        expect(await plugin.resetSyncIndex()).toBe(false);
+        expect(MockModal.instances.length).toBe(1);
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        expect(await firstReset).toBe(true);
+        expect(clearSpy).toHaveBeenCalledTimes(1);
+        expect(historyClearSpy).not.toHaveBeenCalled();
+        expect(notifySpy).toHaveBeenLastCalledWith("Local sync index reset.");
+
+        // 4. Post-confirmation TOCTOU race: sync starts before user confirms
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        const toctouReset: Promise<boolean> = plugin.resetSyncIndex();
+        plugin.isSyncing = true;
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        expect(await toctouReset).toBe(false);
+        expect(clearSpy).toHaveBeenCalledTimes(1);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Wait for synchronization to finish before resetting the local sync index."
+        );
+        plugin.isSyncing = false;
+
+        // 5. Blocks triggerSync (manual + auto) and triggerTargetedSync while stateStore.clear() is in flight
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        plugin.settings = createConfiguredSettings({ enableRealtimeSync: true });
+        const clearDeferred: { resolve: (() => void) | null } = {
+            resolve: null
+        };
+        clearSpy.mockImplementationOnce(
+            (): Promise<void> =>
+                new Promise<void>((resolve: () => void): void => {
+                    clearDeferred.resolve = resolve;
+                })
+        );
+        const runSyncSpy = vi.spyOn(SyncEngine.prototype, "runSync");
+        const targetedSpy = vi.spyOn(SyncEngine.prototype, "runTargetedSync");
+        const inflightReset: Promise<boolean> = plugin.resetSyncIndex();
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        await vi.waitFor(() => {
+            expect(clearDeferred.resolve).not.toBeNull();
+        });
+
+        expect(await plugin.triggerSync("manual")).toBeNull();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Local sync index reset is in progress."
+        );
+        notifySpy.mockClear();
+        expect(await plugin.triggerSync("auto")).toBeNull();
+        expect(notifySpy).not.toHaveBeenCalled();
+        expect(
+            await plugin.triggerTargetedSync([
+                { isDirectory: false, path: "a.md", timestamp: Date.now(), type: "modify" }
+            ])
+        ).toBeNull();
+        expect(runSyncSpy).not.toHaveBeenCalled();
+        expect(targetedSpy).not.toHaveBeenCalled();
+
+        clearDeferred.resolve?.();
+        expect(await inflightReset).toBe(true);
+        expect(notifySpy).toHaveBeenLastCalledWith("Local sync index reset.");
+
+        // 6. Storage error notifies failure, logs error, returns false, and unblocks future operations
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        clearSpy.mockRejectedValueOnce(new Error("Disk full"));
+        const failedReset: Promise<boolean> = plugin.resetSyncIndex();
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        expect(await failedReset).toBe(false);
+        expect(errorSpy).toHaveBeenCalledWith(
+            "Failed to reset local sync index:",
+            expect.any(Error)
+        );
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Failed to reset local sync index."
+        );
+
+        // 7. onunload() aborts open confirmation modal without clearing state
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        clearSpy.mockClear();
+        const unloadReset: Promise<boolean> = plugin.resetSyncIndex();
+        expect(MockModal.instances[0]?.isOpen).toBe(true);
+        plugin.onunload();
+        expect(MockModal.instances[0]?.isOpen).toBe(false);
+        expect(await unloadReset).toBe(false);
+        expect(clearSpy).not.toHaveBeenCalled();
+    });
+
+    it("suspends real-time watcher and blocks targeted syncs in download_only without mutating enableRealtimeSync, and restores on switching back", async () => {
+        vi.useFakeTimers();
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+
+        const vaultHandlers: Map<string, Set<(...args: unknown[]) => void>> =
+            new Map();
+        const vault = app.vault as unknown as {
+            on: (name: string, cb: (...args: unknown[]) => void) => EventRef;
+            offref: (ref: EventRef) => void;
+        };
+        vault.on = vi.fn(
+            (name: string, cb: (...args: unknown[]) => void): EventRef => {
+                let set = vaultHandlers.get(name);
+                if (set === undefined) {
+                    set = new Set();
+                    vaultHandlers.set(name, set);
+                }
+                set.add(cb);
+                return { cb, e: vault, name } as unknown as EventRef;
+            }
+        );
+        vault.offref = vi.fn((ref: EventRef): void => {
+            const entry = ref as unknown as {
+                cb: (...args: unknown[]) => void;
+                name: string;
+            };
+            vaultHandlers.get(entry.name)?.delete(entry.cb);
+        });
+        const layoutHolder: { cb: (() => void) | null } = { cb: null };
+        (app as unknown as { workspace: unknown }).workspace = {
+            getLeavesOfType: (): MockWorkspaceLeaf[] => [],
+            onLayoutReady: (cb: () => void): void => {
+                layoutHolder.cb = cb;
+            }
+        };
+
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+            createConfiguredSettings({
+                enableRealtimeSync: true,
+                realtimeDebounceSeconds: 1,
+                syncDirection: "bidirectional"
+            })
+        );
+        vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
+        const targetedSpy = vi
+            .spyOn(SyncEngine.prototype, "runTargetedSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 1
+            });
+
+        await plugin.onload();
+        layoutHolder.cb?.();
+        expect(vaultHandlers.get("modify")?.size).toBe(1);
+
+        // Switching to download_only suspends watcher without mutating enableRealtimeSync
+        plugin.settings.syncDirection = "download_only";
+        await plugin.saveSettings();
+        expect(plugin.settings.enableRealtimeSync).toBe(true);
+        expect(vaultHandlers.get("modify")?.size ?? 0).toBe(0);
+
+        // Direct triggerTargetedSync is blocked in download_only
+        expect(
+            await plugin.triggerTargetedSync([
+                { isDirectory: false, path: "note.md", timestamp: Date.now(), type: "modify" }
+            ])
+        ).toBeNull();
+        expect(targetedSpy).not.toHaveBeenCalled();
+
+        // Switching back to upload_only restores watcher automatically
+        plugin.settings.syncDirection = "upload_only";
+        await plugin.saveSettings();
+        expect(plugin.settings.enableRealtimeSync).toBe(true);
+        expect(vaultHandlers.get("modify")?.size).toBe(1);
+
+        // Emitting a local modify now flushes targeted sync in upload_only
+        const modifiedFile: MockTFile = new MockTFile();
+        modifiedFile.name = "note.md";
+        modifiedFile.path = "note.md";
+        for (const handler of vaultHandlers.get("modify") ?? []) {
+            handler(modifiedFile);
+        }
+        await vi.advanceTimersByTimeAsync(1100);
+        expect(targetedSpy).toHaveBeenCalledTimes(1);
+
+        // Async eligibility probe rejects targeted sync if direction changes to download_only mid-probe
+        const batteryDeferred: {
+            resolve: ((b: BatteryManagerLike) => void) | null;
+        } = { resolve: null };
+        plugin.settings.pauseAutoSyncOnLowBattery = true;
+        const origNav = globalThis.navigator;
+        Object.defineProperty(globalThis, "navigator", {
+            configurable: true,
+            value: {
+                getBattery: (): Promise<BatteryManagerLike> =>
+                    new Promise<BatteryManagerLike>((resolve): void => {
+                        batteryDeferred.resolve = resolve;
+                    }),
+                onLine: true
+            }
+        });
+        try {
+            const pendingTargeted: Promise<SyncResult | null> =
+                plugin.triggerTargetedSync([
+                    { isDirectory: false, path: "note2.md", timestamp: Date.now(), type: "modify" }
+                ]);
+            plugin.settings.syncDirection = "download_only";
+            batteryDeferred.resolve?.({ charging: true, level: 0.9 });
+            expect(await pendingTargeted).toBeNull();
+            expect(targetedSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            Object.defineProperty(globalThis, "navigator", {
+                configurable: true,
+                value: origNav
+            });
+            plugin.onunload();
+            vi.useRealTimers();
+        }
     });
 });

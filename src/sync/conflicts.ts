@@ -1,5 +1,6 @@
 import type { ListedFiles, Stat } from "obsidian";
 import { log, redactSensitiveText } from "../log";
+import { sanitizeSyncDirection } from "../settings_schema";
 import {
     type CompiledIgnoreRule,
     type ConflictModalContext,
@@ -12,6 +13,7 @@ import {
     type RemoteItem,
     type SyncAction,
     SyncCancelledError,
+    type SyncDirection,
     type SyncLogEvent
 } from "../types";
 import { util } from "../utilities";
@@ -77,6 +79,7 @@ interface ConflictRunParams {
     remoteMap: ReadonlyMap<string, RemoteItem>;
     reservedConflictPaths: Set<string> | undefined;
     signal: AbortSignal | undefined;
+    syncDirection: SyncDirection;
     totalFiles: number;
 }
 
@@ -153,6 +156,29 @@ export async function executeConflict(
         throw new OversizedFileSkipError(normalizedPath, oversizedSize);
     }
 
+    const syncDirection: SyncDirection = sanitizeSyncDirection(
+        ctx.settings.syncDirection
+    );
+    if (syncDirection === "upload_only") {
+        const uploadedSize: number = await ctx.executeUpload(
+            normalizedPath,
+            localMap,
+            now,
+            fileIndex,
+            totalFiles,
+            remoteMap,
+            remoteDirCasingByLower,
+            signal,
+            customMatchers
+        );
+        return {
+            bytesDownloaded: 0,
+            bytesUploaded: uploadedSize,
+            resolution: "newest_wins_local",
+            size: uploadedSize
+        };
+    }
+
     const params: ConflictRunParams = {
         action,
         customMatchers,
@@ -160,9 +186,11 @@ export async function executeConflict(
         existingPaths,
         fileIndex,
         interactiveResolver:
-            ctx.settings.conflictStrategy === "interactive"
-                ? ctx.resolveConflictInteractive
-                : null,
+            syncDirection === "download_only"
+                ? null
+                : ctx.settings.conflictStrategy === "interactive"
+                  ? ctx.resolveConflictInteractive
+                  : null,
         local,
         localDirFsPathByLower,
         localMap,
@@ -176,10 +204,14 @@ export async function executeConflict(
             reservedConflictPaths ??
             RESERVED_CONFLICT_PATHS_BY_EXISTING_SET.get(existingPaths),
         signal,
+        syncDirection,
         totalFiles
     };
 
-    if (ctx.settings.conflictStrategy === "newest_wins") {
+    if (
+        syncDirection !== "download_only" &&
+        ctx.settings.conflictStrategy === "newest_wins"
+    ) {
         return await executeNewestWinsConflict(ctx, params);
     }
 
@@ -471,25 +503,27 @@ async function executeKeepBothConflict(
     );
 
     let conflictBytesUploaded: number = 0;
-    if (isConflictCopyCustomIgnored) {
-        const warningMsg: string = `Saved conflict copy locally without uploading because it matches ignore rules: ${redactSensitiveText(conflictPath)}`;
-        log.warn(warningMsg);
-        params.onWarning?.({
-            isDirectory: false,
-            kind: "warning",
-            message: warningMsg,
-            path: conflictPath
-        });
-    } else {
-        await uploadAndRecordConflictFile(
-            ctx,
-            params,
-            conflictPath,
-            buffers.localBuffer,
-            buffers.resolvedLocalMtime,
-            resolvedConflictMtime
-        );
-        conflictBytesUploaded = buffers.localBuffer.byteLength;
+    if (params.syncDirection !== "download_only") {
+        if (isConflictCopyCustomIgnored) {
+            const warningMsg: string = `Saved conflict copy locally without uploading because it matches ignore rules: ${redactSensitiveText(conflictPath)}`;
+            log.warn(warningMsg);
+            params.onWarning?.({
+                isDirectory: false,
+                kind: "warning",
+                message: warningMsg,
+                path: conflictPath
+            });
+        } else {
+            await uploadAndRecordConflictFile(
+                ctx,
+                params,
+                conflictPath,
+                buffers.localBuffer,
+                buffers.resolvedLocalMtime,
+                resolvedConflictMtime
+            );
+            conflictBytesUploaded = buffers.localBuffer.byteLength;
+        }
     }
 
     util.throwIfAborted(params.signal);

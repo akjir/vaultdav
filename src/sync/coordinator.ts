@@ -1,5 +1,6 @@
 import type { App, FileManager } from "obsidian";
 import { log } from "../log";
+import { sanitizeSyncDirection } from "../settings_schema";
 import type {
     ActiveCredentialsResult,
     AutoConfigFailureState
@@ -18,6 +19,7 @@ import {
     type RemoteQuotaInfo,
     type SyncLogEvent,
     type SyncResult,
+    type SyncRunOptions,
     type SyncRunRecord,
     type SyncRunStatus,
     type SyncRunSummary,
@@ -27,7 +29,10 @@ import {
 } from "../types";
 import { resolveConflictModal } from "../ui/conflict_modal";
 import { browseRemoteFolderModal } from "../ui/folder_browser_modal";
-import { confirmMassDeletionModal } from "../ui/safety_modal";
+import {
+    confirmMassDeletionModal,
+    confirmResetSyncIndexModal
+} from "../ui/safety_modal";
 import { util } from "../utilities";
 import { WebDavClient } from "../webdav/client";
 import { resolveClientCapabilities } from "../webdav/targets/registry";
@@ -85,9 +90,11 @@ interface SyncExecutionOptions {
 export class SyncCoordinator {
     private readonly activeConnectionProbes: Set<AbortController> =
         new Set<AbortController>();
+    private activeResetController: AbortController | null = null;
     private activeSyncAbortController: AbortController | null = null;
     private historyStore: SyncHistoryStore | null = null;
     private readonly host: SyncCoordinatorHost;
+    private isResettingSyncIndex: boolean = false;
     private lastAutoConfigFailureState: AutoConfigFailureState | null = null;
     private runIdSequence: number = 0;
     private stateStore: SyncStateStore | null = null;
@@ -104,6 +111,14 @@ export class SyncCoordinator {
                 controller.abort();
             }
         }
+        if (this.activeResetController !== null) {
+            const resetController: AbortController = this.activeResetController;
+            this.activeResetController = null;
+            if (!resetController.signal.aborted) {
+                resetController.abort();
+            }
+        }
+        this.isResettingSyncIndex = false;
         for (const probeController of [...this.activeConnectionProbes]) {
             this.activeConnectionProbes.delete(probeController);
             if (!probeController.signal.aborted) {
@@ -461,14 +476,18 @@ export class SyncCoordinator {
         syncVersion: number,
         requireRealtimeEnabled: boolean
     ): boolean {
+        const settings: VaultDavSettings = this.host.getSettings();
         return (
             allowed &&
             !this.isStale(syncVersion) &&
             !this.host.isSyncing() &&
             !this.host.isResolvingConflict() &&
+            !this.isResettingSyncIndex &&
             !this.host.isAutoSyncPaused() &&
             (!requireRealtimeEnabled ||
-                this.host.getSettings().enableRealtimeSync)
+                (settings.enableRealtimeSync &&
+                    sanitizeSyncDirection(settings.syncDirection) !==
+                        "download_only"))
         );
     }
 
@@ -589,6 +608,85 @@ export class SyncCoordinator {
         this.lastAutoConfigFailureState = null;
     }
 
+    public async resetSyncIndex(): Promise<boolean> {
+        if (this.host.isUnloaded()) {
+            return false;
+        }
+        if (this.host.isSyncing()) {
+            log.notify(
+                "Wait for synchronization to finish before resetting the local sync index."
+            );
+            return false;
+        }
+        if (this.host.isResolvingConflict()) {
+            log.notify(
+                "Finish resolving conflicts before resetting the local sync index."
+            );
+            return false;
+        }
+        if (this.activeResetController !== null || this.isResettingSyncIndex) {
+            return false;
+        }
+
+        const resetVersion: number = this.host.getLifecycleVersion();
+        const controller: AbortController = new AbortController();
+        this.activeResetController = controller;
+        let confirmed: boolean = false;
+        try {
+            confirmed = await confirmResetSyncIndexModal(
+                this.host.app,
+                controller.signal
+            );
+        } finally {
+            if (this.activeResetController === controller) {
+                this.activeResetController = null;
+            }
+        }
+        if (
+            !confirmed ||
+            this.isStale(resetVersion) ||
+            controller.signal.aborted
+        ) {
+            return false;
+        }
+        if (this.host.isSyncing()) {
+            log.notify(
+                "Wait for synchronization to finish before resetting the local sync index."
+            );
+            return false;
+        }
+        if (this.host.isResolvingConflict()) {
+            log.notify(
+                "Finish resolving conflicts before resetting the local sync index."
+            );
+            return false;
+        }
+        if (this.isResettingSyncIndex) {
+            return false;
+        }
+
+        this.isResettingSyncIndex = true;
+        try {
+            await this.getStateStore().clear();
+            if (this.isStale(resetVersion)) {
+                return false;
+            }
+            log.notify("Local sync index reset.");
+            return true;
+        } catch (err: unknown) {
+            if (this.isStale(resetVersion)) {
+                return false;
+            }
+            log.error("Failed to reset local sync index:", err);
+            log.notify("Failed to reset local sync index.");
+            return false;
+        } finally {
+            if (this.host.getLifecycleVersion() === resetVersion) {
+                this.isResettingSyncIndex = false;
+            }
+        }
+    }
+
     private shouldNotifyConfigFailure(
         trigger: SyncRunTrigger,
         state: AutoConfigFailureState,
@@ -673,7 +771,8 @@ export class SyncCoordinator {
     }
 
     public async triggerSync(
-        trigger: SyncRunTrigger = "manual"
+        trigger: SyncRunTrigger = "manual",
+        options?: SyncRunOptions
     ): Promise<SyncResult | null> {
         if (this.host.isUnloaded()) {
             return null;
@@ -697,6 +796,16 @@ export class SyncCoordinator {
                 return null;
             }
             log.notify("Finish resolving conflicts before syncing.");
+            return null;
+        }
+        if (this.isResettingSyncIndex) {
+            if (trigger === "auto") {
+                log.debug(
+                    "Skipping auto-sync: local sync index reset is in progress."
+                );
+                return null;
+            }
+            log.notify("Local sync index reset is in progress.");
             return null;
         }
         if (trigger === "auto") {
@@ -737,7 +846,7 @@ export class SyncCoordinator {
             execute: (
                 engine: SyncEngine,
                 signal: AbortSignal
-            ): Promise<SyncResult> => engine.runSync(signal),
+            ): Promise<SyncResult> => engine.runSync(signal, options),
             isTargeted: false,
             syncVersion,
             trigger
@@ -751,9 +860,11 @@ export class SyncCoordinator {
         if (
             this.host.isUnloaded() ||
             !settings.enableRealtimeSync ||
+            sanitizeSyncDirection(settings.syncDirection) === "download_only" ||
             events.length === 0 ||
             this.host.isSyncing() ||
-            this.host.isResolvingConflict()
+            this.host.isResolvingConflict() ||
+            this.isResettingSyncIndex
         ) {
             return null;
         }

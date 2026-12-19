@@ -1,5 +1,6 @@
 import type { Stat } from "obsidian";
 import { formatTransferProgress, redactSensitiveText } from "../log";
+import { sanitizeSyncDirection } from "../settings_schema";
 import {
     type CompiledIgnoreRule,
     type DownloadedFile,
@@ -348,6 +349,11 @@ export async function executeDownload(
     ) {
         throw new Error(`Download refused on invalid or excluded path: ${path}`);
     }
+    if (sanitizeSyncDirection(ctx.settings.syncDirection) === "upload_only") {
+        throw new Error(
+            `Download refused in upload-only mode: ${normalizedPath}`
+        );
+    }
     const remote: RemoteItem | undefined = remoteMap.get(normalizedPath);
     if (remote?.isDirectory === true) {
         throw new Error(`Download refused on directory path: ${normalizedPath}`);
@@ -451,6 +457,11 @@ export async function executeUpload(
         )
     ) {
         throw new Error(`Upload refused on invalid or excluded path: ${path}`);
+    }
+    if (sanitizeSyncDirection(ctx.settings.syncDirection) === "download_only") {
+        throw new Error(
+            `Upload refused in download-only mode: ${normalizedPath}`
+        );
     }
     const local: LocalItem | undefined = localMap.get(normalizedPath);
     if (local?.isDirectory === true) {

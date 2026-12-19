@@ -1,5 +1,6 @@
 import type {
     ConflictStrategy,
+    SyncDirection,
     VaultDavSettings,
     WebDavTargetId
 } from "./types";
@@ -38,6 +39,7 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
         resumeSyncCooldownSeconds: 60,
         serverTarget: DEFAULT_WEBDAV_TARGET_ID,
         startupSyncDelaySeconds: 5,
+        syncDirection: "bidirectional",
         syncInterval: 0,
         syncLogRetentionDays: 30,
         syncOnReconnect: false,
@@ -506,6 +508,9 @@ export function sanitizeSettings(
         startupSyncDelaySeconds: sanitizeStartupSyncDelaySeconds(
             readOwnProperty(record, "startupSyncDelaySeconds")
         ),
+        syncDirection: sanitizeSyncDirection(
+            readOwnProperty(record, "syncDirection")
+        ),
         syncInterval: sanitizeSyncInterval(
             readOwnProperty(record, "syncInterval")
         ),
@@ -542,6 +547,17 @@ export function sanitizeStartupSyncDelaySeconds(value: unknown): number {
         MAX_STARTUP_SYNC_DELAY_SECONDS,
         DEFAULT_SETTINGS.startupSyncDelaySeconds
     );
+}
+
+export function sanitizeSyncDirection(value: unknown): SyncDirection {
+    if (
+        value === "bidirectional" ||
+        value === "download_only" ||
+        value === "upload_only"
+    ) {
+        return value;
+    }
+    return DEFAULT_SETTINGS.syncDirection;
 }
 
 export function sanitizeSyncInterval(value: unknown): number {

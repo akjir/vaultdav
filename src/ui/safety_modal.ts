@@ -26,6 +26,25 @@ export function confirmMassDeletionModal(
     );
 }
 
+export function confirmResetSyncIndexModal(
+    app: App,
+    signal?: AbortSignal
+): Promise<boolean> {
+    if (signal?.aborted === true) {
+        return Promise.resolve(false);
+    }
+    return new Promise<boolean>(
+        (resolve: (confirmed: boolean) => void): void => {
+            const modal: ResetSyncIndexModal = new ResetSyncIndexModal(
+                app,
+                resolve,
+                signal
+            );
+            modal.open();
+        }
+    );
+}
+
 function buildSummaryText(summary: MassDeletionSummary): string {
     const safeTotal: number = sanitizeNonNegativeInt(summary.totalDeletions);
     const safeLocal: number = sanitizeNonNegativeInt(summary.deleteLocalCount);
@@ -137,6 +156,60 @@ export class MassDeletionModal extends AbortableModal<boolean> {
         actionsSetting.addButton((button) =>
             button
                 .setButtonText("Delete files")
+                .setDestructive()
+                .onClick((): void => {
+                    this.settleAndClose(true);
+                })
+        );
+
+        const cancelButtonEl: HTMLButtonElement | undefined = focusTargets[0];
+        if (
+            cancelButtonEl !== undefined &&
+            typeof cancelButtonEl.focus === "function"
+        ) {
+            cancelButtonEl.focus();
+        }
+    }
+}
+
+export class ResetSyncIndexModal extends AbortableModal<boolean> {
+    public constructor(
+        app: App,
+        onResolve: (confirmed: boolean) => void,
+        signal?: AbortSignal
+    ) {
+        super(app, false, onResolve, signal);
+    }
+
+    protected cleanupOnClose(): void {
+        this.contentEl.removeClass("vaultdav-safety-modal");
+    }
+
+    protected renderContent(): void {
+        this.setTitle("Reset local sync index");
+        this.contentEl.addClass("vaultdav-safety-modal");
+
+        this.contentEl.createEl("p", {
+            cls: "vaultdav-safety-summary",
+            text: "Resetting clears the local sync index (sync-state.json) on this device without deleting any vault or Nextcloud files."
+        });
+        this.contentEl.createEl("p", {
+            cls: "vaultdav-safety-summary",
+            text: "The next sync will run a full scan and reconcile existing files."
+        });
+
+        const focusTargets: HTMLButtonElement[] = [];
+        const actionsSetting: Setting = new Setting(this.contentEl);
+        actionsSetting.settingEl.classList.add("vaultdav-safety-actions");
+        actionsSetting.addButton((button) => {
+            focusTargets.push(button.buttonEl);
+            return button.setButtonText("Cancel").onClick((): void => {
+                this.settleAndClose(false);
+            });
+        });
+        actionsSetting.addButton((button) =>
+            button
+                .setButtonText("Reset index")
                 .setDestructive()
                 .onClick((): void => {
                     this.settleAndClose(true);

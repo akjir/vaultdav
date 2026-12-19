@@ -4,8 +4,10 @@ import { log } from "../src/log";
 import type { MassDeletionSummary } from "../src/types";
 import {
     confirmMassDeletionModal,
+    confirmResetSyncIndexModal,
     MassDeletionModal,
-    MAX_PREVIEW_PATHS
+    MAX_PREVIEW_PATHS,
+    ResetSyncIndexModal
 } from "../src/ui/safety_modal";
 import { Modal as MockModal, Setting as MockSetting } from "./obsidian_mock";
 
@@ -530,5 +532,146 @@ describe("MassDeletionModal and confirmMassDeletionModal", () => {
 
         controller.abort();
         expect(closeSpy).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe("ResetSyncIndexModal and confirmResetSyncIndexModal", () => {
+    beforeEach(() => {
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        vi.restoreAllMocks();
+    });
+
+    it("renders title via setTitle, both summary paragraphs, Cancel with default focus, and Reset index with mod-destructive without headings or inline styles", () => {
+        const app: App = createMockApp();
+        const onResolve = vi.fn();
+        const modal: ResetSyncIndexModal = new ResetSyncIndexModal(
+            app,
+            onResolve
+        );
+
+        const focusSpy = vi.spyOn(HTMLElement.prototype, "focus");
+        modal.open();
+
+        const mockModal: MockModal | undefined = MockModal.instances[0];
+        expect(mockModal?.isOpen).toBe(true);
+        expect(mockModal?.title).toBe("Reset local sync index");
+        expect(modal.titleEl.textContent).toBe("Reset local sync index");
+        expect(
+            modal.contentEl.querySelectorAll("h1, h2, h3, h4, h5, h6").length
+        ).toBe(0);
+        expect(
+            modal.contentEl.classList.contains("vaultdav-safety-modal")
+        ).toBe(true);
+
+        const summaryEls: NodeListOf<Element> =
+            modal.contentEl.querySelectorAll("p.vaultdav-safety-summary");
+        expect(summaryEls.length).toBe(2);
+        expect(summaryEls[0]?.textContent).toBe(
+            "Resetting clears the local sync index (sync-state.json) on this device without deleting any vault or Nextcloud files."
+        );
+        expect(summaryEls[1]?.textContent).toBe(
+            "The next sync will run a full scan and reconcile existing files."
+        );
+
+        const actionsSetting: MockSetting | undefined =
+            MockSetting.instances[0];
+        expect(actionsSetting).toBeDefined();
+        expect(
+            actionsSetting?.settingEl.classList.contains(
+                "vaultdav-safety-actions"
+            )
+        ).toBe(true);
+        expect(actionsSetting?.buttons.length).toBe(2);
+
+        const cancelBtn = actionsSetting?.buttons[0];
+        const resetBtn = actionsSetting?.buttons[1];
+        expect(cancelBtn?.buttonEl.textContent).toBe("Cancel");
+        expect(cancelBtn?.destructive).toBe(false);
+        expect(cancelBtn?.warning).toBe(false);
+        expect(cancelBtn?.buttonEl.classList.contains("mod-destructive")).toBe(
+            false
+        );
+        expect(resetBtn?.buttonEl.textContent).toBe("Reset index");
+        expect(resetBtn?.destructive).toBe(true);
+        expect(resetBtn?.warning).toBe(false);
+        expect(resetBtn?.buttonEl.classList.contains("mod-destructive")).toBe(
+            true
+        );
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+        expect(focusSpy.mock.instances[0]).toBe(cancelBtn?.buttonEl);
+
+        for (const el of Array.from(modal.contentEl.querySelectorAll("*"))) {
+            expect(el.getAttribute("style")).toBeNull();
+        }
+    });
+
+    it("settles once on confirm, cancel, and external close with clean DOM teardown", async () => {
+        const app: App = createMockApp();
+
+        // Confirm
+        const confirmPromise: Promise<boolean> =
+            confirmResetSyncIndexModal(app);
+        const confirmModal: MockModal | undefined = MockModal.instances[0];
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        confirmModal?.close();
+        confirmModal?.onClose();
+        await expect(confirmPromise).resolves.toBe(true);
+        expect(confirmModal?.isOpen).toBe(false);
+        expect(
+            confirmModal?.contentEl.classList.contains("vaultdav-safety-modal")
+        ).toBe(false);
+        expect(confirmModal?.contentEl.childElementCount).toBe(0);
+
+        // Cancel
+        const cancelPromise: Promise<boolean> = confirmResetSyncIndexModal(app);
+        const cancelModal: MockModal | undefined = MockModal.instances[1];
+        MockSetting.instances[1]?.buttons[0]?.buttonEl.click();
+        await expect(cancelPromise).resolves.toBe(false);
+        expect(cancelModal?.isOpen).toBe(false);
+
+        // External close (Escape / backdrop)
+        const closePromise: Promise<boolean> = confirmResetSyncIndexModal(app);
+        const closeModal: MockModal | undefined = MockModal.instances[2];
+        closeModal?.close();
+        await expect(closePromise).resolves.toBe(false);
+        expect(closeModal?.isOpen).toBe(false);
+    });
+
+    it("handles pre-aborted and mid-open AbortSignal with listener cleanup and DOM teardown", async () => {
+        const app: App = createMockApp();
+
+        // Pre-aborted
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        await expect(
+            confirmResetSyncIndexModal(app, preAborted.signal)
+        ).resolves.toBe(false);
+        expect(MockModal.instances.length).toBe(0);
+
+        // Mid-open abort
+        const controller: AbortController = new AbortController();
+        const removeListenerSpy = vi.spyOn(
+            controller.signal,
+            "removeEventListener"
+        );
+        const promise: Promise<boolean> = confirmResetSyncIndexModal(
+            app,
+            controller.signal
+        );
+        const modal: MockModal | undefined = MockModal.instances[0];
+        expect(modal?.isOpen).toBe(true);
+
+        controller.abort();
+        await expect(promise).resolves.toBe(false);
+        expect(modal?.isOpen).toBe(false);
+        expect(
+            modal?.contentEl.classList.contains("vaultdav-safety-modal")
+        ).toBe(false);
+        expect(modal?.contentEl.childElementCount).toBe(0);
+        expect(removeListenerSpy).toHaveBeenCalledWith(
+            "abort",
+            expect.any(Function)
+        );
     });
 });

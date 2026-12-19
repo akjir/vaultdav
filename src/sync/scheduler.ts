@@ -6,6 +6,7 @@ import {
     sanitizeRealtimeDebounceSeconds,
     sanitizeResumeSyncCooldownSeconds,
     sanitizeStartupSyncDelaySeconds,
+    sanitizeSyncDirection,
     sanitizeSyncOnReconnect,
     sanitizeSyncOnResume,
     sanitizeSyncOnStartup
@@ -280,7 +281,11 @@ export class SyncScheduler {
 
     public configureRealtimeSync(): void {
         const settings: VaultDavSettings = this.host.getSettings();
-        if (this.host.isUnloaded() || !settings.enableRealtimeSync) {
+        if (
+            this.host.isUnloaded() ||
+            !settings.enableRealtimeSync ||
+            sanitizeSyncDirection(settings.syncDirection) === "download_only"
+        ) {
             this.clearRealtimeSync();
             return;
         }
@@ -327,9 +332,13 @@ export class SyncScheduler {
                 void this.host.triggerTargetedSync(events);
             },
             onOverflow: (): void => {
+                const currentSettings: VaultDavSettings =
+                    this.host.getSettings();
                 if (
                     !this.host.isUnloaded() &&
-                    this.host.getSettings().enableRealtimeSync
+                    currentSettings.enableRealtimeSync &&
+                    sanitizeSyncDirection(currentSettings.syncDirection) !==
+                        "download_only"
                 ) {
                     void this.host.triggerSync("auto");
                 }

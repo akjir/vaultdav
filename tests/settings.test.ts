@@ -44,6 +44,7 @@ import {
     sanitizeServerUrl,
     sanitizeSettings,
     sanitizeStartupSyncDelaySeconds,
+    sanitizeSyncDirection,
     sanitizeSyncOnlyOnWifi,
     sanitizeSyncOnReconnect,
     sanitizeSyncOnResume,
@@ -167,6 +168,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             "resumeSyncCooldownSeconds",
             "serverTarget",
             "startupSyncDelaySeconds",
+            "syncDirection",
             "syncInterval",
             "syncLogRetentionDays",
             "syncOnReconnect",
@@ -192,6 +194,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -256,6 +259,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             {
                 heading: "Advanced sync",
                 names: [
+                    "Sync direction",
                     "Chunking threshold",
                     "Chunk size",
                     "Sync log retention",
@@ -557,6 +561,20 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         const advancedItems = groups[3]?.items ?? [];
         expect(advancedItems[0]).toEqual({
             control: {
+                defaultValue: "bidirectional",
+                key: "syncDirection",
+                options: {
+                    bidirectional: "Bidirectional (default)",
+                    download_only: "Download only (mirror remote)",
+                    upload_only: "Upload only (push local)"
+                },
+                type: "dropdown"
+            },
+            desc: "Choose whether this device syncs both ways, downloads remote changes only, or uploads local changes only.",
+            name: "Sync direction"
+        });
+        expect(advancedItems[1]).toEqual({
+            control: {
                 defaultValue: 90,
                 key: "chunkingThresholdMB",
                 max: MAX_CHUNKING_THRESHOLD_MB,
@@ -568,7 +586,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             desc: "Minimum file size in MB before switching to Nextcloud chunked uploads.",
             name: "Chunking threshold"
         });
-        expect(advancedItems[1]).toEqual({
+        expect(advancedItems[2]).toEqual({
             control: {
                 defaultValue: 10,
                 key: "chunkSizeMB",
@@ -581,7 +599,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             desc: "Target chunk size in MB for chunked uploads and parallel range downloads.",
             name: "Chunk size"
         });
-        expect(advancedItems[2]).toEqual({
+        expect(advancedItems[3]).toEqual({
             control: {
                 defaultValue: 30,
                 key: "syncLogRetentionDays",
@@ -594,7 +612,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             desc: "Days to retain local sync history (1 to 365).",
             name: "Sync log retention"
         });
-        expect(advancedItems[3]).toEqual({
+        expect(advancedItems[4]).toEqual({
             control: {
                 defaultValue: "",
                 key: "ignorePatterns",
@@ -605,7 +623,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             desc: "Newline-separated glob patterns or folder paths to exclude from synchronization (for example, assets/** or *.pdf).",
             name: "Ignore patterns"
         });
-        expect(advancedItems[4]).toEqual({
+        expect(advancedItems[5]).toEqual({
             control: {
                 defaultValue: 0,
                 key: "maxFileSizeMB",
@@ -618,7 +636,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             desc: "Skip syncing files larger than this size in MB on this device (0 for no limit).",
             name: "Maximum file size"
         });
-        expect(advancedItems[5]).toEqual({
+        expect(advancedItems[6]).toEqual({
             control: {
                 defaultValue: 50,
                 key: "massDeleteFileThreshold",
@@ -631,7 +649,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             desc: "Warn before deleting at least this many files in a single sync (0 to disable).",
             name: "Mass deletion file threshold"
         });
-        expect(advancedItems[6]).toEqual({
+        expect(advancedItems[7]).toEqual({
             control: {
                 defaultValue: 10,
                 key: "massDeletePercentThreshold",
@@ -1635,6 +1653,59 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(saveSpy).toHaveBeenCalledTimes(7);
     });
 
+    it("sanitizes syncDirection across valid and untrusted inputs and persists via getControlValue/setControlValue", async () => {
+        expect(sanitizeSyncDirection("bidirectional")).toBe("bidirectional");
+        expect(sanitizeSyncDirection("download_only")).toBe("download_only");
+        expect(sanitizeSyncDirection("upload_only")).toBe("upload_only");
+        for (const invalidDirection of [
+            "",
+            "   ",
+            "download",
+            "upload",
+            "DOWNLOAD_ONLY",
+            " download_only ",
+            "__proto__",
+            0,
+            1,
+            true,
+            false,
+            null,
+            undefined,
+            {},
+            ["download_only"]
+        ]) {
+            expect(
+                sanitizeSyncDirection(invalidDirection),
+                `expected invalid syncDirection ${String(invalidDirection)} to fall back to bidirectional`
+            ).toBe("bidirectional");
+        }
+
+        const { app, plugin } = createTestPlugin();
+        const saveSpy = vi
+            .spyOn(plugin, "saveSettings")
+            .mockResolvedValue(undefined);
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+
+        expect(tab.getControlValue("syncDirection")).toBe("bidirectional");
+
+        await tab.setControlValue("syncDirection", "download_only");
+        expect(plugin.settings.syncDirection).toBe("download_only");
+        expect(tab.getControlValue("syncDirection")).toBe("download_only");
+
+        await tab.setControlValue("syncDirection", "upload_only");
+        expect(plugin.settings.syncDirection).toBe("upload_only");
+        expect(tab.getControlValue("syncDirection")).toBe("upload_only");
+
+        await tab.setControlValue("syncDirection", "invalid_mode");
+        expect(plugin.settings.syncDirection).toBe("bidirectional");
+        expect(tab.getControlValue("syncDirection")).toBe("bidirectional");
+
+        await tab.setControlValue("syncDirection", null);
+        expect(plugin.settings.syncDirection).toBe("bidirectional");
+
+        expect(saveSpy).toHaveBeenCalledTimes(4);
+    });
+
     it("delegates sanitizeUsername() to util.normalizeUsername() and rejects WebDAV-invalid usernames", () => {
         for (const invalidUsername of [
             "",
@@ -1705,6 +1776,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             remoteBaseDir: "custom-cfg/subdir",
             resumeSyncCooldownSeconds: 5,
             startupSyncDelaySeconds: 400,
+            syncDirection: "download_only",
             syncInterval: 20000,
             syncLogRetentionDays: 999,
             syncOnReconnect: "yes",
@@ -1732,6 +1804,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                 DEFAULT_SETTINGS.resumeSyncCooldownSeconds,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: MAX_STARTUP_SYNC_DELAY_SECONDS,
+            syncDirection: "download_only",
             syncInterval: MAX_SYNC_INTERVAL_MINUTES,
             syncLogRetentionDays: MAX_SYNC_LOG_RETENTION_DAYS,
             syncOnReconnect: false,

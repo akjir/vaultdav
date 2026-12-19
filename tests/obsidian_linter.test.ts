@@ -1500,6 +1500,8 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         }
         expect(commandIds).toContain("toggle-pause-auto-sync");
         expect(commandIds).toContain("resolve-active-conflicts");
+        expect(commandIds).toContain("force-full-scan");
+        expect(commandIds).toContain("reset-sync-index");
     });
 
     it("prohibits explicit any types and suppression directives in src/", () => {
@@ -1868,6 +1870,39 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain("Retry");
         expect(isSentenceCase("Renamed locally")).toBe(true);
         expect(isSentenceCase("Renames")).toBe(true);
+        expect(extractedLiterals).toContain("Sync direction");
+        expect(extractedLiterals).toContain(
+            "Choose whether this device syncs both ways, downloads remote changes only, or uploads local changes only."
+        );
+        expect(extractedLiterals).toContain("Bidirectional (default)");
+        expect(extractedLiterals).toContain("Download only (mirror remote)");
+        expect(extractedLiterals).toContain("Upload only (push local)");
+        expect(extractedLiterals).toContain("Force full remote scan");
+        expect(extractedLiterals).toContain("Reset local sync index");
+        expect(extractedLiterals).toContain("Reset index");
+        expect(extractedLiterals).toContain(
+            "Wait for synchronization to finish before resetting the local sync index."
+        );
+        expect(extractedLiterals).toContain(
+            "Finish resolving conflicts before resetting the local sync index."
+        );
+        expect(extractedLiterals).toContain(
+            "Local sync index reset is in progress."
+        );
+        expect(extractedLiterals).toContain("Local sync index reset.");
+        expect(extractedLiterals).toContain(
+            "Failed to reset local sync index."
+        );
+        expect(
+            isSentenceCase(
+                "Resetting clears the local sync index (sync-state.json) on this device without deleting any vault or Nextcloud files."
+            )
+        ).toBe(true);
+        expect(
+            isSentenceCase(
+                "The next sync will run a full scan and reconcile existing files."
+            )
+        ).toBe(true);
         expect(extractedLiterals.length).toBeGreaterThanOrEqual(80);
     });
 });

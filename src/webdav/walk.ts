@@ -44,6 +44,16 @@ interface WalkLoopState {
 
 const WALK_CONCURRENCY: number = 4;
 
+function assertRootEntryIsDirectory(
+    entry: WalkDirectoryFetchResult | undefined
+): void {
+    if (entry !== undefined && entry.self !== null && !entry.self.isDirectory) {
+        throw new Error(
+            'WebDAV PROPFIND "" failed (remote path is not a directory)'
+        );
+    }
+}
+
 async function fetchWalkDirectory(
     ctx: WebDavWalkContext,
     dirPath: string,
@@ -355,6 +365,7 @@ export async function walkRemote(
                     signal
                 );
             util.throwIfAborted(signal);
+            assertRootEntryIsDirectory(rootFetch);
             if (
                 rootFetch.self === null ||
                 util.normalizeEtag(rootFetch.self.etag) === ""
@@ -381,6 +392,9 @@ export async function walkRemote(
                 WALK_CONCURRENCY,
                 signal
             );
+            if (isRootBatch) {
+                assertRootEntryIsDirectory(batchResults[0]);
+            }
         }
         isRootBatch = false;
 

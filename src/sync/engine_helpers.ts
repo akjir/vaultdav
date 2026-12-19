@@ -76,6 +76,8 @@ export interface SyncTransferExecutors extends SyncFileTransferExecutors {
 export const FULL_WALK_CADENCE: number = 10;
 export const MIN_TRACKED_FILES_FOR_PERCENT_GUARD: number = 10;
 export const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: number = 5 * 1024 * 1024;
+export const REMOTE_MODIFIED_DELETE_WARNING_MESSAGE: string =
+    "Skipped remote deletion because the remote file was modified.";
 export const STATE_CHECKPOINT_INTERVAL: number = 25;
 export const TRANSFER_CONCURRENCY: number = 4;
 export const WALK_STAT_CONCURRENCY: number = 5;
@@ -214,6 +216,22 @@ export function appendOversizedSummaryWarning(
         return false;
     }
     const summaryMsg: string = `Skipped ${tracker.omitted} additional file(s) exceeding maximum file size limit.`;
+    log.warn(summaryMsg);
+    warnings.push({
+        kind: "warning",
+        message: summaryMsg
+    });
+    return true;
+}
+
+export function appendRemoteModifiedDeleteSummaryWarning(
+    tracker: SkippedPathWarningTracker,
+    warnings: SyncLogEvent[]
+): boolean {
+    if (tracker.omitted <= 0) {
+        return false;
+    }
+    const summaryMsg: string = `Skipped ${tracker.omitted} additional remote deletion(s) because remote files were modified.`;
     log.warn(summaryMsg);
     warnings.push({
         kind: "warning",
@@ -681,6 +699,28 @@ export function recordOversizedFileWarning(
         message: OVERSIZED_FILE_WARNING_MESSAGE,
         path,
         size: safeSize
+    });
+    return true;
+}
+
+export function recordRemoteModifiedDeleteWarning(
+    path: string,
+    tracker: SkippedPathWarningTracker,
+    warnings: SyncLogEvent[]
+): boolean {
+    if (tracker.emitted >= tracker.maxWarnings) {
+        tracker.omitted += 1;
+        return false;
+    }
+    tracker.emitted += 1;
+    log.warn(
+        `Skipped remote deletion because the remote file was modified: ${redactSensitiveText(path)}`
+    );
+    warnings.push({
+        isDirectory: false,
+        kind: "warning",
+        message: REMOTE_MODIFIED_DELETE_WARNING_MESSAGE,
+        path
     });
     return true;
 }

@@ -1,4 +1,5 @@
 import { log } from "../log";
+import { sanitizeSyncDirection } from "../settings_schema";
 import {
     type CompiledIgnoreRule,
     isSyncCancelledError,
@@ -21,6 +22,7 @@ import {
 import {
     addTaintedDirectoryChain,
     appendOversizedSummaryWarning,
+    appendRemoteModifiedDeleteSummaryWarning,
     countTrackedFilesInStore,
     exceedsMaxFileSize,
     flushTaintedDirectoryEtags,
@@ -90,7 +92,11 @@ export async function runTargetedSync(
         uploaded: 0
     };
 
-    if (events.length === 0) {
+    if (
+        events.length === 0 ||
+        sanitizeSyncDirection(runtime.settings.syncDirection) ===
+            "download_only"
+    ) {
         return result;
     }
     if (isSignalAborted(signal)) {
@@ -294,6 +300,7 @@ export async function runTargetedSync(
         plannedFileDeletePathsLower,
         protectedDeleteDirsLower: new Set<string>(),
         remoteDirCasingByLower,
+        remoteModifiedDeleteTracker: util.createSkippedPathWarningTracker(),
         result,
         runtime,
         signal,
@@ -330,6 +337,14 @@ export async function runTargetedSync(
 
     if (
         appendOversizedSummaryWarning(ctx.oversizedTracker, ctx.result.events)
+    ) {
+        ctx.result.summary.warnings += 1;
+    }
+    if (
+        appendRemoteModifiedDeleteSummaryWarning(
+            ctx.remoteModifiedDeleteTracker,
+            ctx.result.events
+        )
     ) {
         ctx.result.summary.warnings += 1;
     }

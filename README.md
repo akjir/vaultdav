@@ -50,6 +50,7 @@ Use manual setup for reverse proxies or custom authentication setups:
 | Resume sync cooldown | Minimum seconds between the previous sync and a resume-triggered sync (`15` to `3600`, default `60`). |
 | Sync when back online | Run an automatic sync shortly after the device regains network connectivity (disabled by default). |
 | Conflict strategy | Concurrent edit handling: `Keep both (create conflict copy)` (default), `Newest wins`, or `Ask me (visual diff)`. |
+| Sync direction | Per-device sync mode: `Bidirectional (default)`, `Download only (mirror remote)`, or `Upload only (push local)`. |
 | Chunking threshold | File size in MB (`1` to `512`, default `90`) above which uploads use Nextcloud chunked transfer. |
 | Chunk size | Chunk size in MB (`1` to `512`, default `10`) for chunked uploads and parallel range downloads. |
 | Sync log retention | Days to keep local sync history (`1` to `365`, default `30`). |
@@ -68,6 +69,8 @@ Use manual setup for reverse proxies or custom authentication setups:
 - **Cancel synchronization**: Cancel an active sync gracefully (also available via the **Cancel sync** button in the sync log toolbar).
 - **Pause or resume automatic sync**: Pause or resume scheduled background, lifecycle, and real-time sync for the current session without changing saved settings (also available via the **Pause auto-sync** / **Resume auto-sync** button in the sync log toolbar).
 - **Resolve active conflicts**: Compare and resolve active `.conflict-*` copies sequentially using the visual diff and merge modal.
+- **Force full remote scan**: Run a manual sync that bypasses folder ETag pruning to inspect every remote directory without clearing the local sync index.
+- **Reset local sync index**: Clear the device-local sync index (`sync-state.json`) after confirmation without deleting vault or Nextcloud files so the next sync performs a full reconciliation.
 
 On desktop, the status bar displays live vault discovery and transfer progress, shows a clickable paused indicator while automatic sync is paused, and stays clickable when a sync finishes with errors or fails.
 
@@ -88,6 +91,8 @@ On desktop, the status bar displays live vault discovery and transfer progress, 
 - Runs scheduled background auto-syncs quietly when already syncing or when no files or conflicts change (still recording runs in sync history), avoids repeating identical configuration warnings until settings or the condition change, and notifies when files or conflicts change, a sync is cancelled, or errors occur.
 - Protects against accidental bulk deletions via configurable file-count and percentage thresholds (percentage checks require at least 10 tracked files). Automatic background and real-time syncs abort fail-closed without deleting files when a threshold is reached, while manual syncs pause before applying changes and prompt for confirmation.
 - Supports graceful cancellation mid-sync or on plugin unload, preserving completed transfers in sync state, cleaning up incomplete chunked upload staging folders, and recording a `Cancelled` run in sync history.
+- Supports per-device **Sync direction** modes: `Bidirectional (default)` syncs changes both ways, `Download only (mirror remote)` performs zero remote writes, suspends the real-time watcher without altering its saved setting, mirrors remote additions/edits/deletions/renames, and saves local-only `.conflict-*` copies on differing edits, and `Upload only (push local)` performs zero local writes, pushes local additions/edits/deletions (overwriting remote on conflict), and warns instead of deleting remotely modified files when a tracked file was deleted locally.
+- Supports explicit recovery commands: **Force full remote scan** bypasses folder ETag pruning on demand without resetting sync state, and **Reset local sync index** clears `sync-state.json` after confirmation (leaving sync history and vault/Nextcloud files intact) to recover from server restores or backup rollbacks.
 - Stores sync state and history per device under `<config-dir>/plugins/vaultdav/` (`sync-state.json` and `sync-history.json`). History is pruned automatically by age, run count, and a 1 MB size limit.
 
 ## Compatibility

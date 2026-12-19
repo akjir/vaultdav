@@ -1,5 +1,6 @@
 import type { ListedFiles, Stat, Vault } from "obsidian";
 import { log, redactSensitiveText } from "../log";
+import { sanitizeSyncDirection } from "../settings_schema";
 import {
     type CompiledIgnoreRule,
     type ConflictOutcome,
@@ -9,6 +10,7 @@ import {
     type SkippedPathWarningTracker,
     type SyncAction,
     SyncCancelledError,
+    type SyncDirection,
     type SyncLogEvent,
     type SyncResult,
     type SyncStateRecord,
@@ -31,6 +33,7 @@ import {
     isSignalAborted,
     recordConflictOutcome,
     recordOversizedFileWarning,
+    recordRemoteModifiedDeleteWarning,
     resolveRemotePathCasing,
     statLocalPathSafe,
     type SyncTransferExecutors
@@ -63,6 +66,7 @@ export interface TargetedSyncContext {
     plannedFileDeletePathsLower: Set<string>;
     protectedDeleteDirsLower: Set<string>;
     remoteDirCasingByLower: Map<string, string>;
+    remoteModifiedDeleteTracker: SkippedPathWarningTracker;
     result: SyncResult;
     runtime: TargetedSyncRuntime;
     signal?: AbortSignal;
@@ -389,6 +393,13 @@ export async function executeTargetedDelete(
             ctx.protectedDeleteDirsLower,
             ctx.taintedDirsLower
         );
+        if (
+            sanitizeSyncDirection(ctx.runtime.settings.syncDirection) ===
+            "upload_only"
+        ) {
+            recordTargetedRemoteModifiedDeleteSkip(normalizedPath, ctx);
+            return;
+        }
         const remoteMap: Map<string, RemoteItem> = new Map<string, RemoteItem>([
             [normalizedPath, remoteItem]
         ]);
@@ -712,54 +723,22 @@ async function executeTargetedFileTransfer(
     const remoteMap: Map<string, RemoteItem> = new Map<string, RemoteItem>();
     if (remoteItem !== null) {
         remoteMap.set(normalizedPath, remoteItem);
-        if (state === undefined) {
-            if (isMetadataEqual(localItem, remoteItem)) {
-                const remoteFileId: string | undefined =
-                    util.normalizeRemoteFileId(remoteItem.remoteFileId);
-                ctx.runtime.stateStore.upsertRecord({
-                    etag: util.normalizeEtag(remoteItem.etag),
-                    isDirectory: false,
-                    lastSyncTime: ctx.now,
-                    localMtime: util.toSecondPrecision(localItem.mtime),
-                    path: normalizedPath,
-                    ...(remoteFileId !== undefined ? { remoteFileId } : {}),
-                    remoteMtime: util.toSecondPrecision(remoteItem.mtime),
-                    size: remoteItem.size
-                });
-                return;
-            }
-            await executeTargetedConflict(
-                normalizedPath,
-                localMap,
-                remoteMap,
-                fileIndex,
-                ctx
-            );
-            return;
-        }
-        const localMod: boolean = isLocalModified(localItem, state);
-        const remoteMod: boolean = isRemoteModified(remoteItem, state);
-        if (!localMod && !remoteMod) {
-            return;
-        }
-        if (!localMod && remoteMod) {
-            await executeTargetedDownload(
-                normalizedPath,
-                remoteMap,
-                localMap,
-                fileIndex,
-                ctx
-            );
-            return;
-        }
-        if (localMod && remoteMod) {
-            await executeTargetedConflict(
-                normalizedPath,
-                localMap,
-                remoteMap,
-                fileIndex,
-                ctx
-            );
+        const syncDirection: SyncDirection = sanitizeSyncDirection(
+            ctx.runtime.settings.syncDirection
+        );
+        const handled: boolean = await resolveTargetedExistingRemoteFile(
+            normalizedPath,
+            localItem,
+            remoteItem,
+            state,
+            localMap,
+            remoteMap,
+            fileIndex,
+            syncDirection,
+            ctx
+        );
+        util.throwIfAborted(ctx.signal);
+        if (handled) {
             return;
         }
     }
@@ -821,6 +800,22 @@ function recordTargetedFileTransfer(
     ctx.result.events.push({ isDirectory: false, kind, path, size });
 }
 
+function recordTargetedRemoteModifiedDeleteSkip(
+    normalizedPath: string,
+    ctx: TargetedSyncContext
+): void {
+    ctx.runtime.stateStore.removeRecord(normalizedPath);
+    if (
+        recordRemoteModifiedDeleteWarning(
+            normalizedPath,
+            ctx.remoteModifiedDeleteTracker,
+            ctx.result.events
+        )
+    ) {
+        ctx.result.summary.warnings += 1;
+    }
+}
+
 function recordTargetedTypeConflict(
     normalizedPath: string,
     isDirectory: boolean,
@@ -844,6 +839,80 @@ function recordTargetedTypeConflict(
         ctx.taintedDirsLower
     );
     addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, isDirectory);
+}
+
+async function resolveTargetedExistingRemoteFile(
+    normalizedPath: string,
+    localItem: LocalItem,
+    remoteItem: RemoteItem,
+    state: SyncStateRecord | undefined,
+    localMap: ReadonlyMap<string, LocalItem>,
+    remoteMap: ReadonlyMap<string, RemoteItem>,
+    fileIndex: number,
+    syncDirection: SyncDirection,
+    ctx: TargetedSyncContext
+): Promise<boolean> {
+    if (state === undefined) {
+        if (isMetadataEqual(localItem, remoteItem)) {
+            const remoteFileId: string | undefined =
+                util.normalizeRemoteFileId(remoteItem.remoteFileId);
+            ctx.runtime.stateStore.upsertRecord({
+                etag: util.normalizeEtag(remoteItem.etag),
+                isDirectory: false,
+                lastSyncTime: ctx.now,
+                localMtime: util.toSecondPrecision(localItem.mtime),
+                path: normalizedPath,
+                ...(remoteFileId !== undefined ? { remoteFileId } : {}),
+                remoteMtime: util.toSecondPrecision(remoteItem.mtime),
+                size: remoteItem.size
+            });
+            return true;
+        }
+        if (syncDirection === "upload_only") {
+            return false;
+        }
+        await executeTargetedConflict(
+            normalizedPath,
+            localMap,
+            remoteMap,
+            fileIndex,
+            ctx
+        );
+        return true;
+    }
+    const localMod: boolean = isLocalModified(localItem, state);
+    const remoteMod: boolean = isRemoteModified(remoteItem, state);
+    if (!localMod && !remoteMod) {
+        return true;
+    }
+    if (!localMod && remoteMod) {
+        if (syncDirection === "upload_only") {
+            addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, false);
+            return true;
+        }
+        await executeTargetedDownload(
+            normalizedPath,
+            remoteMap,
+            localMap,
+            fileIndex,
+            ctx
+        );
+        return true;
+    }
+    if (localMod && remoteMod) {
+        if (syncDirection === "upload_only") {
+            return false;
+        }
+        await executeTargetedConflict(
+            normalizedPath,
+            localMap,
+            remoteMap,
+            fileIndex,
+            ctx
+        );
+        return true;
+    }
+    return false;
 }
 
 function shouldSkipTargetedPath(

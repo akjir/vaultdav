@@ -1,4 +1,5 @@
 import { log } from "../log";
+import { sanitizeSyncDirection } from "../settings_schema";
 import type {
     CompiledIgnoreRule,
     LocalItem,
@@ -6,6 +7,7 @@ import type {
     RemoteItem,
     SkippedPathWarningTracker,
     SyncAction,
+    SyncDirection,
     SyncLogEvent,
     SyncPlan,
     SyncStateRecord,
@@ -15,14 +17,32 @@ import { util } from "../utilities";
 import {
     appendBoundedWarning,
     appendOversizedSummaryWarning,
+    appendRemoteModifiedDeleteSummaryWarning,
     exceedsMassDeletionThresholds,
     getOversizedFileSize,
     isLocalModified,
     isMetadataEqual,
     isRemoteModified,
     normalizeConfigDirLower,
-    recordOversizedFileWarning
+    recordOversizedFileWarning,
+    recordRemoteModifiedDeleteWarning
 } from "./engine_helpers";
+
+interface PlanBuildContext {
+    actions: SyncAction[];
+    canonicalPathByLower: ReadonlyMap<string, string>;
+    directionProtectedLocalDirs: Set<string>;
+    directionProtectedRemoteDirs: Set<string>;
+    effectiveMaxFileSizeBytes: number;
+    effectiveSyncDirection: SyncDirection;
+    keptFolders: Set<string>;
+    oversizedTracker: SkippedPathWarningTracker;
+    remoteModifiedDeleteTracker: SkippedPathWarningTracker;
+    reserveConflictPath: (conflictTargetPath: string) => string;
+    sizeProtectedLocalDirs: Set<string>;
+    sizeProtectedRemoteDirs: Set<string>;
+    warnings: SyncLogEvent[];
+}
 
 interface PlanIndexState {
     allPathsSet: Set<string>;
@@ -46,7 +66,8 @@ export function buildSyncPlan(
     timestamp: number = Date.now(),
     configDir: string = "",
     customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
-    maxFileSizeBytes: number = 0
+    maxFileSizeBytes: number = 0,
+    syncDirection: SyncDirection = "bidirectional"
 ): SyncPlan {
     const safeTimestamp: number =
         Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0;
@@ -62,6 +83,8 @@ export function buildSyncPlan(
         Number.isFinite(maxFileSizeBytes) && maxFileSizeBytes > 0
             ? Math.floor(maxFileSizeBytes)
             : 0;
+    const effectiveSyncDirection: SyncDirection =
+        sanitizeSyncDirection(syncDirection);
     const state: PlanIndexState = {
         allPathsSet: new Set<string>(),
         canonicalPathByLower: new Map<string, string>(),
@@ -113,7 +136,11 @@ export function buildSyncPlan(
     const keptFolders: Set<string> = new Set<string>();
     const sizeProtectedLocalDirs: Set<string> = new Set<string>();
     const sizeProtectedRemoteDirs: Set<string> = new Set<string>();
+    const directionProtectedLocalDirs: Set<string> = new Set<string>();
+    const directionProtectedRemoteDirs: Set<string> = new Set<string>();
     const oversizedTracker: SkippedPathWarningTracker =
+        util.createSkippedPathWarningTracker();
+    const remoteModifiedDeleteTracker: SkippedPathWarningTracker =
         util.createSkippedPathWarningTracker();
     let existingPaths: Set<string> | null = null;
     let existingPathsLower: Set<string> | null = null;
@@ -136,6 +163,22 @@ export function buildSyncPlan(
         existingPaths.add(conflictCopyPath);
         existingPathsLower.add(conflictCopyPath.toLowerCase());
         return conflictCopyPath;
+    };
+
+    const planCtx: PlanBuildContext = {
+        actions,
+        canonicalPathByLower: state.canonicalPathByLower,
+        directionProtectedLocalDirs,
+        directionProtectedRemoteDirs,
+        effectiveMaxFileSizeBytes,
+        effectiveSyncDirection,
+        keptFolders,
+        oversizedTracker,
+        remoteModifiedDeleteTracker,
+        reserveConflictPath,
+        sizeProtectedLocalDirs,
+        sizeProtectedRemoteDirs,
+        warnings: state.warnings
     };
 
     for (const path of sortedPaths) {
@@ -192,45 +235,24 @@ export function buildSyncPlan(
                 Boolean(stateRec?.isDirectory));
 
         if (isDirectory) {
-            planDirectoryAction(
-                path,
-                depth,
-                local,
-                remote,
-                stateRec,
-                state.canonicalPathByLower,
-                keptFolders,
-                sizeProtectedLocalDirs,
-                sizeProtectedRemoteDirs,
-                actions
-            );
+            planDirectoryAction(path, depth, local, remote, stateRec, planCtx);
             continue;
         }
 
-        planFileAction(
-            path,
-            depth,
-            local,
-            remote,
-            stateRec,
-            effectiveMaxFileSizeBytes,
-            state.canonicalPathByLower,
-            keptFolders,
-            sizeProtectedLocalDirs,
-            sizeProtectedRemoteDirs,
-            oversizedTracker,
-            state.warnings,
-            reserveConflictPath,
-            actions
-        );
+        planFileAction(path, depth, local, remote, stateRec, planCtx);
     }
 
     const finalActions: SyncAction[] = applyRemoteFileRenameMatches(
         actions,
-        state
+        state,
+        effectiveSyncDirection
     );
 
     appendOversizedSummaryWarning(oversizedTracker, state.warnings);
+    appendRemoteModifiedDeleteSummaryWarning(
+        remoteModifiedDeleteTracker,
+        state.warnings
+    );
     if (state.conflictWarningTracker.omitted > 0) {
         const summaryMsg: string = `Skipped ${state.conflictWarningTracker.omitted} additional path collision or conflict warning(s).`;
         log.warn(summaryMsg);
@@ -349,9 +371,10 @@ function addAncestorsToPlanSets(
 
 function applyRemoteFileRenameMatches(
     actions: SyncAction[],
-    state: PlanIndexState
+    state: PlanIndexState,
+    effectiveSyncDirection: SyncDirection
 ): SyncAction[] {
-    if (actions.length < 2) {
+    if (effectiveSyncDirection === "upload_only" || actions.length < 2) {
         return actions;
     }
     const stateIdCounts: Map<string, number> = countStateRemoteFileIds(
@@ -736,7 +759,7 @@ function markParentKept(
     }
 }
 
-function markSizeProtectedAncestors(
+function markProtectedAncestors(
     targetPath: string,
     canonicalPathByLower: ReadonlyMap<string, string>,
     protectedDirs: Set<string>
@@ -753,93 +776,119 @@ function markSizeProtectedAncestors(
     }
 }
 
+function planBothPresentFileAction(
+    path: string,
+    depth: number,
+    local: LocalItem,
+    remote: RemoteItem,
+    stateRec: SyncStateRecord | undefined,
+    ctx: PlanBuildContext
+): void {
+    markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+    if (stateRec === undefined) {
+        if (isMetadataEqual(local, remote)) {
+            ctx.actions.push({ depth, isDirectory: false, path, type: "noop" });
+            return;
+        }
+        if (ctx.effectiveSyncDirection === "upload_only") {
+            ctx.actions.push({ depth, isDirectory: false, path, type: "upload" });
+            return;
+        }
+        ctx.actions.push({
+            conflictCopyPath: ctx.reserveConflictPath(path),
+            depth,
+            isDirectory: false,
+            path,
+            type: "conflict"
+        });
+        return;
+    }
+    const localMod: boolean = isLocalModified(local, stateRec);
+    const remoteMod: boolean = isRemoteModified(remote, stateRec);
+    if (!localMod && !remoteMod) {
+        ctx.actions.push({ depth, isDirectory: false, path, type: "noop" });
+        return;
+    }
+    if (localMod && !remoteMod) {
+        ctx.actions.push({
+            depth,
+            isDirectory: false,
+            path,
+            type:
+                ctx.effectiveSyncDirection === "download_only"
+                    ? "noop"
+                    : "upload"
+        });
+        return;
+    }
+    if (!localMod && remoteMod) {
+        ctx.actions.push({
+            depth,
+            isDirectory: false,
+            path,
+            type:
+                ctx.effectiveSyncDirection === "upload_only"
+                    ? "noop"
+                    : "download"
+        });
+        return;
+    }
+    if (ctx.effectiveSyncDirection === "upload_only") {
+        ctx.actions.push({ depth, isDirectory: false, path, type: "upload" });
+        return;
+    }
+    ctx.actions.push({
+        conflictCopyPath: ctx.reserveConflictPath(path),
+        depth,
+        isDirectory: false,
+        path,
+        type: "conflict"
+    });
+}
+
 function planDirectoryAction(
     path: string,
     depth: number,
     local: LocalItem | undefined,
     remote: RemoteItem | undefined,
     stateRec: SyncStateRecord | undefined,
-    canonicalPathByLower: ReadonlyMap<string, string>,
-    keptFolders: Set<string>,
-    sizeProtectedLocalDirs: ReadonlySet<string>,
-    sizeProtectedRemoteDirs: ReadonlySet<string>,
-    actions: SyncAction[]
+    ctx: PlanBuildContext
 ): void {
-    if (keptFolders.has(path)) {
-        markParentKept(path, canonicalPathByLower, keptFolders);
-        if (local !== undefined && remote !== undefined) {
-            actions.push({ depth, isDirectory: true, path, type: "noop" });
-        } else if (local !== undefined && remote === undefined) {
-            actions.push({
-                depth,
-                isDirectory: true,
-                path,
-                type: "create_remote_dir"
-            });
-        } else if (local === undefined && remote !== undefined) {
-            actions.push({
-                depth,
-                isDirectory: true,
-                path,
-                type: "create_local_dir"
-            });
-        } else {
-            actions.push(
-                { depth, isDirectory: true, path, type: "create_local_dir" },
-                { depth, isDirectory: true, path, type: "create_remote_dir" }
-            );
-        }
-        return;
-    }
     if (local !== undefined && remote !== undefined) {
-        markParentKept(path, canonicalPathByLower, keptFolders);
-        actions.push({ depth, isDirectory: true, path, type: "noop" });
+        markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+        ctx.actions.push({ depth, isDirectory: true, path, type: "noop" });
         return;
     }
     if (local !== undefined && remote === undefined) {
-        if (sizeProtectedLocalDirs.has(path)) {
-            actions.push({ depth, isDirectory: true, path, type: "noop" });
-        } else if (stateRec === undefined || !stateRec.isDirectory) {
-            markParentKept(path, canonicalPathByLower, keptFolders);
-            actions.push({
-                depth,
-                isDirectory: true,
-                path,
-                type: "create_remote_dir"
-            });
-        } else {
-            actions.push({
-                depth,
-                isDirectory: true,
-                path,
-                type: "delete_local"
-            });
-        }
+        planLocalOnlyDirectoryAction(path, depth, stateRec, ctx);
         return;
     }
     if (local === undefined && remote !== undefined) {
-        if (sizeProtectedRemoteDirs.has(path)) {
-            actions.push({ depth, isDirectory: true, path, type: "noop" });
-        } else if (stateRec === undefined || !stateRec.isDirectory) {
-            markParentKept(path, canonicalPathByLower, keptFolders);
-            actions.push({
+        planRemoteOnlyDirectoryAction(path, depth, stateRec, ctx);
+        return;
+    }
+    if (ctx.keptFolders.has(path)) {
+        markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+        if (ctx.effectiveSyncDirection !== "upload_only") {
+            ctx.actions.push({
                 depth,
                 isDirectory: true,
                 path,
                 type: "create_local_dir"
             });
-        } else {
-            actions.push({
+        }
+        if (ctx.effectiveSyncDirection !== "download_only") {
+            ctx.actions.push({
                 depth,
                 isDirectory: true,
                 path,
-                type: "delete_remote"
+                type: "create_remote_dir"
             });
         }
         return;
     }
     if (stateRec !== undefined) {
-        actions.push({ depth, isDirectory: true, path, type: "prune_state" });
+        ctx.actions.push({ depth, isDirectory: true, path, type: "prune_state" });
     }
 }
 
@@ -849,19 +898,11 @@ function planFileAction(
     local: LocalItem | undefined,
     remote: RemoteItem | undefined,
     stateRec: SyncStateRecord | undefined,
-    effectiveMaxFileSizeBytes: number,
-    canonicalPathByLower: ReadonlyMap<string, string>,
-    keptFolders: Set<string>,
-    sizeProtectedLocalDirs: Set<string>,
-    sizeProtectedRemoteDirs: Set<string>,
-    oversizedTracker: SkippedPathWarningTracker,
-    warnings: SyncLogEvent[],
-    reserveConflictPath: (conflictTargetPath: string) => string,
-    actions: SyncAction[]
+    ctx: PlanBuildContext
 ): void {
     if (local === undefined && remote === undefined) {
         if (stateRec !== undefined) {
-            actions.push({
+            ctx.actions.push({
                 depth,
                 isDirectory: false,
                 path,
@@ -874,11 +915,11 @@ function planFileAction(
     const oversizedSize: number | null = getOversizedFileSize(
         local,
         remote,
-        effectiveMaxFileSizeBytes
+        ctx.effectiveMaxFileSizeBytes
     );
     if (oversizedSize !== null) {
         if (stateRec !== undefined) {
-            actions.push({
+            ctx.actions.push({
                 depth,
                 isDirectory: false,
                 path,
@@ -886,98 +927,380 @@ function planFileAction(
             });
         }
         if (local !== undefined) {
-            markSizeProtectedAncestors(
+            markProtectedAncestors(
                 path,
-                canonicalPathByLower,
-                sizeProtectedLocalDirs
+                ctx.canonicalPathByLower,
+                ctx.sizeProtectedLocalDirs
             );
         }
         if (remote !== undefined) {
-            markSizeProtectedAncestors(
+            markProtectedAncestors(
                 path,
-                canonicalPathByLower,
-                sizeProtectedRemoteDirs
+                ctx.canonicalPathByLower,
+                ctx.sizeProtectedRemoteDirs
             );
         }
         recordOversizedFileWarning(
             path,
             oversizedSize,
-            oversizedTracker,
-            warnings
+            ctx.oversizedTracker,
+            ctx.warnings
         );
         return;
     }
 
     if (local !== undefined && remote !== undefined) {
-        markParentKept(path, canonicalPathByLower, keptFolders);
-        if (stateRec !== undefined) {
-            const localMod: boolean = isLocalModified(local, stateRec);
-            const remoteMod: boolean = isRemoteModified(remote, stateRec);
-            if (!localMod && !remoteMod) {
-                actions.push({ depth, isDirectory: false, path, type: "noop" });
-            } else if (localMod && !remoteMod) {
-                actions.push({
+        planBothPresentFileAction(path, depth, local, remote, stateRec, ctx);
+        return;
+    }
+    if (local !== undefined && remote === undefined) {
+        planLocalOnlyFileAction(path, depth, local, stateRec, ctx);
+        return;
+    }
+    if (local === undefined && remote !== undefined) {
+        planRemoteOnlyFileAction(path, depth, remote, stateRec, ctx);
+    }
+}
+
+function planLocalOnlyDirectoryAction(
+    path: string,
+    depth: number,
+    stateRec: SyncStateRecord | undefined,
+    ctx: PlanBuildContext
+): void {
+    const isKept: boolean = ctx.keptFolders.has(path);
+    switch (ctx.effectiveSyncDirection) {
+        case "download_only":
+            if (
+                isKept ||
+                ctx.sizeProtectedLocalDirs.has(path) ||
+                ctx.directionProtectedLocalDirs.has(path) ||
+                stateRec === undefined ||
+                !stateRec.isDirectory
+            ) {
+                markProtectedAncestors(
+                    path,
+                    ctx.canonicalPathByLower,
+                    ctx.directionProtectedLocalDirs
+                );
+                ctx.actions.push({
+                    depth,
+                    isDirectory: true,
+                    path,
+                    type: "noop"
+                });
+                return;
+            }
+            ctx.actions.push({
+                depth,
+                isDirectory: true,
+                path,
+                type: "delete_local"
+            });
+            return;
+        case "upload_only":
+            if (ctx.sizeProtectedLocalDirs.has(path) && !isKept) {
+                ctx.actions.push({
+                    depth,
+                    isDirectory: true,
+                    path,
+                    type: "noop"
+                });
+                return;
+            }
+            markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+            ctx.actions.push({
+                depth,
+                isDirectory: true,
+                path,
+                type: "create_remote_dir"
+            });
+            return;
+        case "bidirectional":
+            if (isKept) {
+                markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+                ctx.actions.push({
+                    depth,
+                    isDirectory: true,
+                    path,
+                    type: "create_remote_dir"
+                });
+                return;
+            }
+            if (ctx.sizeProtectedLocalDirs.has(path)) {
+                ctx.actions.push({
+                    depth,
+                    isDirectory: true,
+                    path,
+                    type: "noop"
+                });
+                return;
+            }
+            if (stateRec === undefined || !stateRec.isDirectory) {
+                markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+                ctx.actions.push({
+                    depth,
+                    isDirectory: true,
+                    path,
+                    type: "create_remote_dir"
+                });
+                return;
+            }
+            ctx.actions.push({
+                depth,
+                isDirectory: true,
+                path,
+                type: "delete_local"
+            });
+            return;
+        default: {
+            const exhaustive: never = ctx.effectiveSyncDirection;
+            throw new Error(`Unhandled sync direction: ${String(exhaustive)}`);
+        }
+    }
+}
+
+function planLocalOnlyFileAction(
+    path: string,
+    depth: number,
+    local: LocalItem,
+    stateRec: SyncStateRecord | undefined,
+    ctx: PlanBuildContext
+): void {
+    switch (ctx.effectiveSyncDirection) {
+        case "download_only":
+            if (stateRec !== undefined && !isLocalModified(local, stateRec)) {
+                ctx.actions.push({
+                    depth,
+                    isDirectory: false,
+                    path,
+                    type: "delete_local"
+                });
+                return;
+            }
+            markProtectedAncestors(
+                path,
+                ctx.canonicalPathByLower,
+                ctx.directionProtectedLocalDirs
+            );
+            ctx.actions.push({
+                depth,
+                isDirectory: false,
+                path,
+                type: stateRec !== undefined ? "prune_state" : "noop"
+            });
+            return;
+        case "upload_only":
+            markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+            ctx.actions.push({
+                depth,
+                isDirectory: false,
+                path,
+                type: "upload"
+            });
+            return;
+        case "bidirectional":
+            if (stateRec === undefined || isLocalModified(local, stateRec)) {
+                markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+                ctx.actions.push({
                     depth,
                     isDirectory: false,
                     path,
                     type: "upload"
                 });
-            } else if (!localMod && remoteMod) {
-                actions.push({
-                    depth,
-                    isDirectory: false,
-                    path,
-                    type: "download"
-                });
-            } else {
-                actions.push({
-                    conflictCopyPath: reserveConflictPath(path),
-                    depth,
-                    isDirectory: false,
-                    path,
-                    type: "conflict"
-                });
+                return;
             }
-        } else if (isMetadataEqual(local, remote)) {
-            actions.push({ depth, isDirectory: false, path, type: "noop" });
-        } else {
-            actions.push({
-                conflictCopyPath: reserveConflictPath(path),
-                depth,
-                isDirectory: false,
-                path,
-                type: "conflict"
-            });
-        }
-        return;
-    }
-
-    if (local !== undefined && remote === undefined) {
-        if (stateRec === undefined || isLocalModified(local, stateRec)) {
-            markParentKept(path, canonicalPathByLower, keptFolders);
-            actions.push({ depth, isDirectory: false, path, type: "upload" });
-        } else {
-            actions.push({
+            ctx.actions.push({
                 depth,
                 isDirectory: false,
                 path,
                 type: "delete_local"
             });
+            return;
+        default: {
+            const exhaustive: never = ctx.effectiveSyncDirection;
+            throw new Error(`Unhandled sync direction: ${String(exhaustive)}`);
         }
-        return;
     }
+}
 
-    if (local === undefined && remote !== undefined) {
-        if (stateRec === undefined || isRemoteModified(remote, stateRec)) {
-            markParentKept(path, canonicalPathByLower, keptFolders);
-            actions.push({ depth, isDirectory: false, path, type: "download" });
-        } else {
-            actions.push({
+function planRemoteOnlyDirectoryAction(
+    path: string,
+    depth: number,
+    stateRec: SyncStateRecord | undefined,
+    ctx: PlanBuildContext
+): void {
+    const isKept: boolean = ctx.keptFolders.has(path);
+    switch (ctx.effectiveSyncDirection) {
+        case "download_only":
+            if (ctx.sizeProtectedRemoteDirs.has(path) && !isKept) {
+                ctx.actions.push({
+                    depth,
+                    isDirectory: true,
+                    path,
+                    type: "noop"
+                });
+                return;
+            }
+            markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+            ctx.actions.push({
+                depth,
+                isDirectory: true,
+                path,
+                type: "create_local_dir"
+            });
+            return;
+        case "upload_only":
+            if (
+                isKept ||
+                ctx.sizeProtectedRemoteDirs.has(path) ||
+                ctx.directionProtectedRemoteDirs.has(path) ||
+                stateRec === undefined ||
+                !stateRec.isDirectory
+            ) {
+                markProtectedAncestors(
+                    path,
+                    ctx.canonicalPathByLower,
+                    ctx.directionProtectedRemoteDirs
+                );
+                ctx.actions.push({
+                    depth,
+                    isDirectory: true,
+                    path,
+                    type: "noop"
+                });
+                return;
+            }
+            ctx.actions.push({
+                depth,
+                isDirectory: true,
+                path,
+                type: "delete_remote"
+            });
+            return;
+        case "bidirectional":
+            if (isKept) {
+                markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+                ctx.actions.push({
+                    depth,
+                    isDirectory: true,
+                    path,
+                    type: "create_local_dir"
+                });
+                return;
+            }
+            if (ctx.sizeProtectedRemoteDirs.has(path)) {
+                ctx.actions.push({
+                    depth,
+                    isDirectory: true,
+                    path,
+                    type: "noop"
+                });
+                return;
+            }
+            if (stateRec === undefined || !stateRec.isDirectory) {
+                markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+                ctx.actions.push({
+                    depth,
+                    isDirectory: true,
+                    path,
+                    type: "create_local_dir"
+                });
+                return;
+            }
+            ctx.actions.push({
+                depth,
+                isDirectory: true,
+                path,
+                type: "delete_remote"
+            });
+            return;
+        default: {
+            const exhaustive: never = ctx.effectiveSyncDirection;
+            throw new Error(`Unhandled sync direction: ${String(exhaustive)}`);
+        }
+    }
+}
+
+function planRemoteOnlyFileAction(
+    path: string,
+    depth: number,
+    remote: RemoteItem,
+    stateRec: SyncStateRecord | undefined,
+    ctx: PlanBuildContext
+): void {
+    switch (ctx.effectiveSyncDirection) {
+        case "download_only":
+            markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+            ctx.actions.push({
+                depth,
+                isDirectory: false,
+                path,
+                type: "download"
+            });
+            return;
+        case "upload_only":
+            if (stateRec === undefined) {
+                markProtectedAncestors(
+                    path,
+                    ctx.canonicalPathByLower,
+                    ctx.directionProtectedRemoteDirs
+                );
+                ctx.actions.push({
+                    depth,
+                    isDirectory: false,
+                    path,
+                    type: "noop"
+                });
+                return;
+            }
+            if (isRemoteModified(remote, stateRec)) {
+                markProtectedAncestors(
+                    path,
+                    ctx.canonicalPathByLower,
+                    ctx.directionProtectedRemoteDirs
+                );
+                ctx.actions.push({
+                    depth,
+                    isDirectory: false,
+                    path,
+                    type: "prune_state"
+                });
+                recordRemoteModifiedDeleteWarning(
+                    path,
+                    ctx.remoteModifiedDeleteTracker,
+                    ctx.warnings
+                );
+                return;
+            }
+            ctx.actions.push({
                 depth,
                 isDirectory: false,
                 path,
                 type: "delete_remote"
             });
+            return;
+        case "bidirectional":
+            if (stateRec === undefined || isRemoteModified(remote, stateRec)) {
+                markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+                ctx.actions.push({
+                    depth,
+                    isDirectory: false,
+                    path,
+                    type: "download"
+                });
+                return;
+            }
+            ctx.actions.push({
+                depth,
+                isDirectory: false,
+                path,
+                type: "delete_remote"
+            });
+            return;
+        default: {
+            const exhaustive: never = ctx.effectiveSyncDirection;
+            throw new Error(`Unhandled sync direction: ${String(exhaustive)}`);
         }
     }
 }

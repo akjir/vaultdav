@@ -223,6 +223,8 @@ export type SyncActionType =
     | "rename_local"
     | "upload";
 
+export type SyncDirection = "bidirectional" | "download_only" | "upload_only";
+
 export type SyncEventKind =
     | "conflict"
     | "create_local_dir"
@@ -270,6 +272,10 @@ export interface SyncResult {
     summary: SyncRunSummary;
     timestamp: number;
     uploaded: number;
+}
+
+export interface SyncRunOptions {
+    forceFullWalk?: boolean;
 }
 
 export interface SyncRunRecord {
@@ -353,6 +359,7 @@ export interface VaultDavSettings {
     resumeSyncCooldownSeconds: number;
     serverTarget: WebDavTargetId;
     startupSyncDelaySeconds: number;
+    syncDirection: SyncDirection;
     syncInterval: number;
     syncLogRetentionDays: number;
     syncOnlyOnWifi: boolean;

@@ -22,6 +22,7 @@ import {
     extractHeaderEtagInfo
 } from "../src/webdav/http";
 import { STANDARD_WEBDAV_TARGET } from "../src/webdav/targets/webdav";
+import { walkRemote, type WebDavWalkContext } from "../src/webdav/walk";
 
 function createMockResponse(
     status: number,
@@ -7012,5 +7013,75 @@ ${childrenXml}
         requestSpy.mockReturnValueOnce(createMockResponse(207, davXml));
         const davStat: RemoteItem | null = await davClient.statRemote("readme.md");
         expect(davStat?.remoteFileId).toBeUndefined();
+    });
+
+    it("rejects walkRemote() with zero extra requests when the root PROPFIND returns a non-directory self entry", async () => {
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        const client: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                remoteBaseDir: "Vault/NotADir"
+            },
+            0
+        );
+        const fileRootXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/NotADir</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:getcontentlength>42</d:getcontentlength>
+                <d:getetag>"etag-file-root"</d:getetag>
+                <d:resourcetype/>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        // 1. End-to-end WebDavClient.walkRemote() rejects non-directory root XML after single PROPFIND
+        requestSpy.mockReturnValueOnce(createMockResponse(207, fileRootXml));
+        await expect(client.walkRemote()).rejects.toThrow(
+            "Invalid WebDAV XML response: queried path is not a directory"
+        );
+        expect(requestSpy).toHaveBeenCalledTimes(1);
+
+        // 2. Direct walkRemote() defense-in-depth rejects non-directory self on root batch (unpruned & pruned)
+        const listDirectoryWithSelf = vi.fn().mockResolvedValue({
+            items: [],
+            self: {
+                etag: "etag-file-root",
+                href: "https://cloud.example.com/remote.php/dav/files/alice/Vault/NotADir",
+                isDirectory: false,
+                mtime: 1000,
+                path: "",
+                size: 42
+            }
+        });
+        const walkCtx: WebDavWalkContext = {
+            buildResourceUrl: (path: string): string =>
+                `https://cloud.example.com/remote.php/dav/files/alice/Vault/NotADir/${path}`,
+            configDir: ".obsidian",
+            configDirLower: ".obsidian",
+            expectedOrigin: "https://cloud.example.com",
+            listDirectoryWithSelf
+        };
+
+        await expect(walkRemote(walkCtx)).rejects.toThrow(
+            'WebDAV PROPFIND "" failed (remote path is not a directory)'
+        );
+        expect(listDirectoryWithSelf).toHaveBeenCalledTimes(1);
+
+        const onFullWalkFallback = vi.fn();
+        await expect(
+            walkRemote(walkCtx, {
+                canPruneDirectory: (): RemoteItem[] | null => null,
+                onFullWalkFallback
+            })
+        ).rejects.toThrow(
+            'WebDAV PROPFIND "" failed (remote path is not a directory)'
+        );
+        expect(listDirectoryWithSelf).toHaveBeenCalledTimes(2);
+        expect(onFullWalkFallback).not.toHaveBeenCalled();
     });
 });

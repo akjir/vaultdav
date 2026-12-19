@@ -1,4 +1,5 @@
 import type { FileManager, Vault } from "obsidian";
+import { sanitizeSyncDirection } from "../settings_schema";
 import {
     type CompiledIgnoreRule,
     type ConflictOutcome,
@@ -12,9 +13,11 @@ import {
     type RemoteWalkOptions,
     type SyncAction,
     SyncCancelledError,
+    type SyncDirection,
     type SyncLogEvent,
     type SyncPlan,
     type SyncResult,
+    type SyncRunOptions,
     type SyncStateData,
     type SyncStateRecord,
     type VaultDavSettings,
@@ -407,14 +410,23 @@ export class SyncEngine {
         );
     }
 
-    public async runSync(signal?: AbortSignal): Promise<SyncResult> {
+    public async runSync(
+        signal?: AbortSignal,
+        options?: SyncRunOptions
+    ): Promise<SyncResult> {
         util.throwIfAborted(signal);
+        const syncDirection: SyncDirection = sanitizeSyncDirection(
+            this.settings.syncDirection
+        );
+        const forceFullWalk: boolean = options?.forceFullWalk === true;
         const walkWarnings: SyncLogEvent[] = [];
         const customMatchers: ReadonlyArray<CompiledIgnoreRule> =
             await this.loadCustomIgnoreMatchers(walkWarnings, signal);
         util.throwIfAborted(signal);
-        await this.client.ensureRemoteBaseDir(signal);
-        util.throwIfAborted(signal);
+        if (syncDirection !== "download_only") {
+            await this.client.ensureRemoteBaseDir(signal);
+            util.throwIfAborted(signal);
+        }
         const stateData: SyncStateData = await this.stateStore.load();
         util.throwIfAborted(signal);
 
@@ -456,6 +468,7 @@ export class SyncEngine {
         const hasMatchingMaxFileSize: boolean =
             previousMaxFileSizeMB === currentMaxFileSizeMB;
         const shouldAttemptPruning: boolean =
+            !forceFullWalk &&
             resolveClientCapabilities(this.client)
                 .supportsRecursiveCollectionEtag &&
             hasMatchingTarget &&
@@ -593,7 +606,8 @@ export class SyncEngine {
             Date.now(),
             this.configDir,
             customMatchers,
-            resolveMaxFileSizeBytes(this.settings.maxFileSizeMB)
+            resolveMaxFileSizeBytes(this.settings.maxFileSizeMB),
+            syncDirection
         );
         const result: SyncResult = await this.executePlan(
             plan,

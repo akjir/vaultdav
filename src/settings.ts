@@ -46,6 +46,7 @@ import {
     sanitizeServerUrl,
     sanitizeSettings,
     sanitizeStartupSyncDelaySeconds,
+    sanitizeSyncDirection,
     sanitizeSyncInterval,
     sanitizeSyncLogRetentionDays,
     sanitizeSyncOnlyOnWifi,
@@ -93,6 +94,7 @@ export {
     sanitizeServerUrl,
     sanitizeSettings,
     sanitizeStartupSyncDelaySeconds,
+    sanitizeSyncDirection,
     sanitizeSyncOnlyOnWifi,
     sanitizeSyncOnReconnect,
     sanitizeSyncOnResume,
@@ -678,6 +680,20 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 items: [
                     {
                         control: {
+                            defaultValue: DEFAULT_SETTINGS.syncDirection,
+                            key: "syncDirection",
+                            options: {
+                                bidirectional: "Bidirectional (default)",
+                                download_only: "Download only (mirror remote)",
+                                upload_only: "Upload only (push local)"
+                            },
+                            type: "dropdown"
+                        },
+                        desc: "Choose whether this device syncs both ways, downloads remote changes only, or uploads local changes only.",
+                        name: "Sync direction"
+                    },
+                    {
+                        control: {
                             defaultValue: DEFAULT_SETTINGS.chunkingThresholdMB,
                             key: "chunkingThresholdMB",
                             max: MAX_CHUNKING_THRESHOLD_MB,
@@ -930,6 +946,10 @@ export class VaultDavSettingTab extends PluginSettingTab {
             case "startupSyncDelaySeconds":
                 this.pluginInstance.settings.startupSyncDelaySeconds =
                     sanitizeStartupSyncDelaySeconds(parseNumericInput(value));
+                break;
+            case "syncDirection":
+                this.pluginInstance.settings.syncDirection =
+                    sanitizeSyncDirection(value);
                 break;
             case "syncInterval":
                 this.pluginInstance.settings.syncInterval =

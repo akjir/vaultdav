@@ -12,6 +12,7 @@ import type {
 import * as obsidian from "obsidian";
 import { describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
+import { DEFAULT_SETTINGS } from "../src/settings_schema";
 import {
     FULL_WALK_CADENCE,
     MIN_TRACKED_FILES_FOR_PERCENT_GUARD,
@@ -373,6 +374,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -541,6 +543,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -637,6 +640,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -732,6 +736,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -826,6 +831,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -895,6 +901,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -956,6 +963,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -1005,6 +1013,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -1070,6 +1079,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -1212,6 +1222,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -1372,6 +1383,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -1464,6 +1476,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -1671,6 +1684,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
                     syncOnReconnect: false,
@@ -1761,6 +1775,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -1926,6 +1941,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -2040,6 +2056,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -2215,6 +2232,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -2370,6 +2388,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -2583,6 +2602,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -2736,6 +2756,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -2879,6 +2900,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -3005,6 +3027,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -3215,6 +3238,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -3368,6 +3392,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -3466,6 +3491,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -3704,6 +3730,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
                     syncOnReconnect: false,
@@ -3757,6 +3784,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
                     syncOnReconnect: false,
@@ -3864,6 +3892,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -4278,6 +4307,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -4562,6 +4592,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
                     syncOnReconnect: false,
@@ -4671,6 +4702,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
                     syncOnReconnect: false,
@@ -4896,6 +4928,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -4969,6 +5002,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -5196,6 +5230,7 @@ describe("SyncEngine delta calculation and execution", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
                     syncOnReconnect: false,
@@ -5298,6 +5333,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -5377,6 +5413,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -5464,6 +5501,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -5710,6 +5748,7 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -6250,6 +6289,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -6893,6 +6933,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -7136,6 +7177,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -7300,6 +7342,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -7495,6 +7538,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -7791,6 +7835,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -8009,6 +8054,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -8205,6 +8251,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -8386,6 +8433,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -8550,6 +8598,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -8813,6 +8862,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -9056,6 +9106,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -9282,6 +9333,7 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -9362,6 +9414,7 @@ describe("Mass deletion safety guard (evaluateMassDeletionRisk, executePlan, run
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -10499,6 +10552,7 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -11015,6 +11069,7 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -11430,6 +11485,7 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -11912,6 +11968,7 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -12230,6 +12287,7 @@ describe("Per-device maximum file size filter (maxFileSizeMB)", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -14245,6 +14303,7 @@ describe("Wave 4 engine bug fixes, hardenings, and efficiency regressions", () =
         resumeSyncCooldownSeconds: 60,
         serverTarget: "nextcloud",
         startupSyncDelaySeconds: 5,
+        syncDirection: "bidirectional",
         syncInterval: 0,
         syncLogRetentionDays: 30,
         syncOnReconnect: false,
@@ -15450,6 +15509,7 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -17416,6 +17476,7 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
                     syncOnReconnect: false,
@@ -17984,6 +18045,7 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
             syncOnReconnect: false,
@@ -18954,6 +19016,7 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -19628,6 +19691,7 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
                 syncOnReconnect: false,
@@ -19658,5 +19722,1370 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
         ).rejects.toBeInstanceOf(SyncCancelledError);
 
         expect(existsCallsAfterRenameError).toEqual(["a.md", "notes/moved.md"]);
+    });
+
+    it("plans file, directory, rename_local, ancestor protection, and bounded remote-modified-delete warnings accurately in download_only and upload_only modes", () => {
+        const t0: number = 1728928000000;
+        const t1: number = 1728929000000;
+
+        // 1. Full file decision matrix (F1-F14)
+        const localItems: LocalItem[] = [
+            makeLocal("f2-unchanged.md", t0, 10),
+            makeLocal("f3-local-mod.md", t1, 12),
+            makeLocal("f4-remote-mod.md", t0, 10),
+            makeLocal("f6-both-mod-conflict.md", t1, 25),
+            makeLocal("f7-new-both-equal.md", t0, 30),
+            makeLocal("f8-new-both-conflict.md", t0, 31),
+            makeLocal("f9-local-new.md", t0, 40),
+            makeLocal("f10-remote-deleted.md", t0, 50),
+            makeLocal("f11-remote-del-local-mod.md", t1, 55)
+        ];
+        const remoteItems: RemoteItem[] = [
+            makeRemote("f2-unchanged.md", t0, 10, "e2"),
+            makeRemote("f3-local-mod.md", t0, 10, "e3"),
+            makeRemote("f4-remote-mod.md", t1, 15, "e4-new"),
+            makeRemote("f6-both-mod-conflict.md", t1, 28, "e6-new"),
+            makeRemote("f7-new-both-equal.md", t0, 30, "e7"),
+            makeRemote("f8-new-both-conflict.md", t1, 35, "e8"),
+            makeRemote("f12-remote-new.md", t0, 60, "e12"),
+            makeRemote("f13-local-deleted.md", t0, 70, "e13"),
+            makeRemote("f14-local-del-remote-mod.md", t1, 75, "e14-new")
+        ];
+        const stateRecords: Record<string, SyncStateRecord> = {
+            "f1-both-deleted.md": makeState("f1-both-deleted.md", t0, t0, 10, "e1"),
+            "f2-unchanged.md": makeState("f2-unchanged.md", t0, t0, 10, "e2"),
+            "f3-local-mod.md": makeState("f3-local-mod.md", t0, t0, 10, "e3"),
+            "f4-remote-mod.md": makeState("f4-remote-mod.md", t0, t0, 10, "e4"),
+            "f6-both-mod-conflict.md": makeState("f6-both-mod-conflict.md", t0, t0, 10, "e6"),
+            "f10-remote-deleted.md": makeState("f10-remote-deleted.md", t0, t0, 50, "e10"),
+            "f11-remote-del-local-mod.md": makeState("f11-remote-del-local-mod.md", t0, t0, 50, "e11"),
+            "f13-local-deleted.md": makeState("f13-local-deleted.md", t0, t0, 70, "e13"),
+            "f14-local-del-remote-mod.md": makeState("f14-local-del-remote-mod.md", t0, t0, 70, "e14")
+        };
+
+        const dlPlan: SyncPlan = buildSyncPlan(
+            localItems,
+            remoteItems,
+            stateRecords,
+            t1,
+            TEST_CONFIG_DIR,
+            undefined,
+            0,
+            "download_only"
+        );
+        const dlByPath: Map<string, SyncAction> = new Map<string, SyncAction>(
+            dlPlan.actions.map((a: SyncAction) => [a.path, a])
+        );
+        expect(dlByPath.get("f1-both-deleted.md")?.type).toBe("prune_state");
+        expect(dlByPath.get("f2-unchanged.md")?.type).toBe("noop");
+        expect(dlByPath.get("f3-local-mod.md")?.type).toBe("noop");
+        expect(dlByPath.get("f4-remote-mod.md")?.type).toBe("download");
+        expect(dlByPath.get("f6-both-mod-conflict.md")?.type).toBe("conflict");
+        expect(dlByPath.get("f6-both-mod-conflict.md")?.conflictCopyPath).toBeDefined();
+        expect(dlByPath.get("f7-new-both-equal.md")?.type).toBe("noop");
+        expect(dlByPath.get("f8-new-both-conflict.md")?.type).toBe("conflict");
+        expect(dlByPath.get("f9-local-new.md")?.type).toBe("noop");
+        expect(dlByPath.get("f10-remote-deleted.md")?.type).toBe("delete_local");
+        expect(dlByPath.get("f11-remote-del-local-mod.md")?.type).toBe("prune_state");
+        expect(dlByPath.get("f12-remote-new.md")?.type).toBe("download");
+        expect(dlByPath.get("f13-local-deleted.md")?.type).toBe("download");
+        expect(dlByPath.get("f14-local-del-remote-mod.md")?.type).toBe("download");
+
+        const ulPlan: SyncPlan = buildSyncPlan(
+            localItems,
+            remoteItems,
+            stateRecords,
+            t1,
+            TEST_CONFIG_DIR,
+            undefined,
+            0,
+            "upload_only"
+        );
+        const ulByPath: Map<string, SyncAction> = new Map<string, SyncAction>(
+            ulPlan.actions.map((a: SyncAction) => [a.path, a])
+        );
+        expect(ulByPath.get("f1-both-deleted.md")?.type).toBe("prune_state");
+        expect(ulByPath.get("f2-unchanged.md")?.type).toBe("noop");
+        expect(ulByPath.get("f3-local-mod.md")?.type).toBe("upload");
+        expect(ulByPath.get("f4-remote-mod.md")?.type).toBe("noop");
+        expect(ulByPath.get("f6-both-mod-conflict.md")?.type).toBe("upload");
+        expect(ulByPath.get("f7-new-both-equal.md")?.type).toBe("noop");
+        expect(ulByPath.get("f8-new-both-conflict.md")?.type).toBe("upload");
+        expect(ulByPath.get("f9-local-new.md")?.type).toBe("upload");
+        expect(ulByPath.get("f10-remote-deleted.md")?.type).toBe("upload");
+        expect(ulByPath.get("f11-remote-del-local-mod.md")?.type).toBe("upload");
+        expect(ulByPath.get("f12-remote-new.md")?.type).toBe("noop");
+        expect(ulByPath.get("f13-local-deleted.md")?.type).toBe("delete_remote");
+        expect(ulByPath.get("f14-local-del-remote-mod.md")?.type).toBe("prune_state");
+        expect(ulPlan.warnings).toContainEqual({
+            isDirectory: false,
+            kind: "warning",
+            message: "Skipped remote deletion because the remote file was modified.",
+            path: "f14-local-del-remote-mod.md"
+        });
+
+        // 2. Directory truth table and directionProtected*Dirs ancestor guards
+        const dirLocal: LocalItem[] = [
+            makeLocal("BothDir", t0, 0, true),
+            makeLocal("LocalUntrackedDir", t0, 0, true),
+            makeLocal("LocalTrackedEmptyDir", t0, 0, true),
+            makeLocal("LocalProtectedParent", t0, 0, true),
+            makeLocal("LocalProtectedParent/Child", t0, 0, true),
+            makeLocal("LocalProtectedParent/Child/draft.md", t0, 15, false),
+            makeLocal("LocalOversizedParent", t0, 0, true),
+            makeLocal("LocalOversizedParent/huge.bin", t0, 2 * 1024 * 1024, false)
+        ];
+        const dirRemote: RemoteItem[] = [
+            makeRemote("BothDir", t0, 0, "de-both", true),
+            makeRemote("RemoteUntrackedDir", t0, 0, "de-ru", true),
+            makeRemote("RemoteTrackedEmptyDir", t0, 0, "de-re", true),
+            makeRemote("RemoteProtectedParent", t0, 0, "de-rp", true),
+            makeRemote("RemoteProtectedParent/Child", t0, 0, "de-rc", true),
+            makeRemote("RemoteProtectedParent/Child/changed.md", t1, 30, "e-chg", false),
+            makeRemote("RemoteOversizedParent", t0, 0, "de-ro", true),
+            makeRemote("RemoteOversizedParent/huge.bin", t0, 2 * 1024 * 1024, "e-huge", false)
+        ];
+        const dirState: Record<string, SyncStateRecord> = {
+            BothDir: makeState("BothDir", t0, t0, 0, "de-both", true),
+            GhostDir: makeState("GhostDir", t0, t0, 0, "de-ghost", true),
+            LocalOversizedParent: makeState("LocalOversizedParent", t0, t0, 0, "de-lo", true),
+            LocalProtectedParent: makeState("LocalProtectedParent", t0, t0, 0, "de-lp", true),
+            "LocalProtectedParent/Child": makeState("LocalProtectedParent/Child", t0, t0, 0, "de-lpc", true),
+            LocalTrackedEmptyDir: makeState("LocalTrackedEmptyDir", t0, t0, 0, "de-lte", true),
+            RemoteOversizedParent: makeState("RemoteOversizedParent", t0, t0, 0, "de-ro", true),
+            RemoteProtectedParent: makeState("RemoteProtectedParent", t0, t0, 0, "de-rp", true),
+            "RemoteProtectedParent/Child": makeState("RemoteProtectedParent/Child", t0, t0, 0, "de-rc", true),
+            "RemoteProtectedParent/Child/changed.md": makeState("RemoteProtectedParent/Child/changed.md", t0, t0, 10, "e-old", false),
+            RemoteTrackedEmptyDir: makeState("RemoteTrackedEmptyDir", t0, t0, 0, "de-re", true)
+        };
+
+        const dlDirPlan: SyncPlan = buildSyncPlan(
+            dirLocal,
+            dirRemote,
+            dirState,
+            t1,
+            TEST_CONFIG_DIR,
+            undefined,
+            1024 * 1024,
+            "download_only"
+        );
+        const dlDirByPath: Map<string, SyncAction> = new Map<string, SyncAction>(
+            dlDirPlan.actions.map((a: SyncAction) => [a.path, a])
+        );
+        expect(dlDirByPath.get("BothDir")?.type).toBe("noop");
+        expect(dlDirByPath.get("GhostDir")?.type).toBe("prune_state");
+        expect(dlDirByPath.get("LocalUntrackedDir")?.type).toBe("noop");
+        expect(dlDirByPath.get("LocalTrackedEmptyDir")?.type).toBe("delete_local");
+        expect(dlDirByPath.get("LocalProtectedParent/Child")?.type).toBe("noop");
+        expect(dlDirByPath.get("LocalProtectedParent")?.type).toBe("noop");
+        expect(dlDirByPath.get("LocalOversizedParent")?.type).toBe("noop");
+        expect(dlDirByPath.get("RemoteUntrackedDir")?.type).toBe("create_local_dir");
+        expect(dlDirByPath.get("RemoteTrackedEmptyDir")?.type).toBe("create_local_dir");
+        expect(dlDirByPath.get("RemoteOversizedParent")?.type).toBe("noop");
+        expect(
+            dlDirPlan.actions.some(
+                (a: SyncAction) =>
+                    a.type === "create_remote_dir" ||
+                    a.type === "delete_remote" ||
+                    a.type === "upload"
+            )
+        ).toBe(false);
+
+        const ulDirPlan: SyncPlan = buildSyncPlan(
+            dirLocal,
+            dirRemote,
+            dirState,
+            t1,
+            TEST_CONFIG_DIR,
+            undefined,
+            1024 * 1024,
+            "upload_only"
+        );
+        const ulDirByPath: Map<string, SyncAction> = new Map<string, SyncAction>(
+            ulDirPlan.actions.map((a: SyncAction) => [a.path, a])
+        );
+        expect(ulDirByPath.get("BothDir")?.type).toBe("noop");
+        expect(ulDirByPath.get("GhostDir")?.type).toBe("prune_state");
+        expect(ulDirByPath.get("LocalUntrackedDir")?.type).toBe("create_remote_dir");
+        expect(ulDirByPath.get("LocalTrackedEmptyDir")?.type).toBe("create_remote_dir");
+        expect(ulDirByPath.get("LocalOversizedParent")?.type).toBe("noop");
+        expect(ulDirByPath.get("RemoteUntrackedDir")?.type).toBe("noop");
+        expect(ulDirByPath.get("RemoteTrackedEmptyDir")?.type).toBe("delete_remote");
+        expect(ulDirByPath.get("RemoteProtectedParent/Child")?.type).toBe("noop");
+        expect(ulDirByPath.get("RemoteProtectedParent")?.type).toBe("noop");
+        expect(ulDirByPath.get("RemoteOversizedParent")?.type).toBe("noop");
+        expect(
+            ulDirPlan.actions.some(
+                (a: SyncAction) =>
+                    a.type === "create_local_dir" ||
+                    a.type === "delete_local" ||
+                    a.type === "download" ||
+                    a.type === "conflict" ||
+                    a.type === "rename_local"
+            )
+        ).toBe(false);
+
+        // 3. Synthetic kept parent directory (neither local nor remote dir item explicitly listed)
+        const synthLocal: LocalItem[] = [makeLocal("NewParent/local.md", t0, 10)];
+        const synthRemote: RemoteItem[] = [makeRemote("NewRemoteParent/remote.md", t0, 10, "e-r")];
+        const dlSynth: SyncPlan = buildSyncPlan(
+            synthLocal,
+            synthRemote,
+            {},
+            t1,
+            TEST_CONFIG_DIR,
+            undefined,
+            0,
+            "download_only"
+        );
+        expect(
+            dlSynth.actions.filter((a: SyncAction) => a.path === "NewRemoteParent").map((a) => a.type)
+        ).toEqual(["create_local_dir"]);
+        const ulSynth: SyncPlan = buildSyncPlan(
+            synthLocal,
+            synthRemote,
+            {},
+            t1,
+            TEST_CONFIG_DIR,
+            undefined,
+            0,
+            "upload_only"
+        );
+        expect(
+            ulSynth.actions.filter((a: SyncAction) => a.path === "NewParent").map((a) => a.type)
+        ).toEqual(["create_remote_dir"]);
+
+        // 4. Remote file rename detection: enabled in download_only, disabled in upload_only
+        const renameLocal: LocalItem[] = [makeLocal("old.md", t0, 10)];
+        const renameRemote: RemoteItem[] = [
+            { ...makeRemote("moved.md", t0, 10, "e-same"), remoteFileId: "fid-42" }
+        ];
+        const renameState: Record<string, SyncStateRecord> = {
+            "old.md": { ...makeState("old.md", t0, t0, 10, "e-same"), remoteFileId: "fid-42" }
+        };
+        const dlRenamePlan: SyncPlan = buildSyncPlan(
+            renameLocal,
+            renameRemote,
+            renameState,
+            t1,
+            TEST_CONFIG_DIR,
+            undefined,
+            0,
+            "download_only"
+        );
+        expect(dlRenamePlan.actions).toContainEqual({
+            depth: 1,
+            isDirectory: false,
+            oldPath: "old.md",
+            path: "moved.md",
+            type: "rename_local"
+        });
+        const ulRenamePlan: SyncPlan = buildSyncPlan(
+            renameLocal,
+            renameRemote,
+            renameState,
+            t1,
+            TEST_CONFIG_DIR,
+            undefined,
+            0,
+            "upload_only"
+        );
+        expect(ulRenamePlan.actions.some((a: SyncAction) => a.type === "rename_local")).toBe(false);
+        expect(ulRenamePlan.actions.find((a: SyncAction) => a.path === "old.md")?.type).toBe("upload");
+        expect(ulRenamePlan.actions.find((a: SyncAction) => a.path === "moved.md")?.type).toBe("noop");
+
+        // 5. Bounded remote-modified-delete warnings cap at util.MAX_SKIPPED_PATH_WARNINGS + summary
+        const manyRemote: RemoteItem[] = [];
+        const manyState: Record<string, SyncStateRecord> = {};
+        const totalFiles: number = util.MAX_SKIPPED_PATH_WARNINGS + 3;
+        for (let i: number = 0; i < totalFiles; i += 1) {
+            const p: string = `bulk/file-${i}.md`;
+            manyRemote.push(makeRemote(p, t1, 20, `etag-new-${i}`));
+            manyState[p] = makeState(p, t0, t0, 10, `etag-old-${i}`);
+        }
+        const boundedPlan: SyncPlan = buildSyncPlan(
+            [],
+            manyRemote,
+            manyState,
+            t1,
+            TEST_CONFIG_DIR,
+            undefined,
+            0,
+            "upload_only"
+        );
+        const perFileWarnings: SyncLogEvent[] = boundedPlan.warnings.filter(
+            (w: SyncLogEvent) =>
+                w.message ===
+                "Skipped remote deletion because the remote file was modified."
+        );
+        expect(perFileWarnings.length).toBe(util.MAX_SKIPPED_PATH_WARNINGS);
+        expect(boundedPlan.warnings).toContainEqual({
+            kind: "warning",
+            message:
+                "Skipped 3 additional remote deletion(s) because remote files were modified."
+        });
+
+        // 6. Mass-deletion accounting counts permitted deletions in one-way modes
+        const dlRisk: MassDeletionSummary | null = evaluateMassDeletionRisk(
+            dlPlan,
+            10,
+            { massDeleteFileThreshold: 1, massDeletePercentThreshold: 0 },
+            TEST_CONFIG_DIR
+        );
+        expect(dlRisk?.deleteLocalCount).toBe(1);
+        expect(dlRisk?.deleteRemoteCount).toBe(0);
+        const ulRisk: MassDeletionSummary | null = evaluateMassDeletionRisk(
+            ulPlan,
+            10,
+            { massDeleteFileThreshold: 1, massDeletePercentThreshold: 0 },
+            TEST_CONFIG_DIR
+        );
+        expect(ulRisk?.deleteLocalCount).toBe(0);
+        expect(ulRisk?.deleteRemoteCount).toBe(1);
+    });
+
+    it("enforces read-only remote guarantees, local-only conflict copies, 404 handling, noop state integrity, and mass-deletion guard in download_only runSync()", async () => {
+        const t0: number = 1728928000000;
+        const t1: number = 1728929000000;
+        const enc = (s: string): ArrayBuffer => new TextEncoder().encode(s).buffer;
+        const dec = (b: ArrayBuffer): string => new TextDecoder().decode(b);
+
+        for (const strategy of ["keep_both", "newest_wins", "interactive"] as const) {
+            const localFiles: Map<string, { content: ArrayBuffer; mtime: number }> = new Map([
+                ["identical.md", { content: enc("same-bytes"), mtime: t1 }],
+                ["conflict.md", { content: enc("local-version"), mtime: t1 }],
+                ["local-edited.md", { content: enc("local-only-edit"), mtime: t1 }],
+                ["remote-deleted.md", { content: enc("gone-on-remote"), mtime: t0 }]
+            ]);
+            const removedLocal: string[] = [];
+            let stateJson: string = JSON.stringify({
+                records: {
+                    "conflict.md": makeState("conflict.md", t0, t0, 5, "e-c0"),
+                    "identical.md": makeState("identical.md", t0, t0, 5, "e-i0"),
+                    "local-edited.md": makeState("local-edited.md", t0, t0, 10, "e-le0"),
+                    "remote-deleted.md": makeState("remote-deleted.md", t0, t0, 14, "e-rd0")
+                },
+                remoteTarget: "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+                version: 1
+            });
+
+            const adapter: DataAdapter = {
+                exists: vi.fn(async (p: string): Promise<boolean> =>
+                    p === TEST_STATE_PATH || localFiles.has(p)
+                ),
+                list: vi.fn(async (dir: string): Promise<ListedFiles> => ({
+                    files: dir === "" ? Array.from(localFiles.keys()) : [],
+                    folders: []
+                })),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (p: string): Promise<string> =>
+                    p === TEST_STATE_PATH ? stateJson : ""
+                ),
+                readBinary: vi.fn(async (p: string): Promise<ArrayBuffer> => {
+                    const entry = localFiles.get(p);
+                    if (entry === undefined) {
+                        throw new Error(`Missing local file: ${p}`);
+                    }
+                    return entry.content;
+                }),
+                remove: vi.fn(async (p: string): Promise<void> => {
+                    removedLocal.push(p);
+                    localFiles.delete(p);
+                }),
+                rmdir: vi.fn(async (): Promise<void> => undefined),
+                stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                    if (p === TEST_STATE_PATH) {
+                        return { ctime: t0, mtime: t0, size: stateJson.length, type: "file" };
+                    }
+                    const entry = localFiles.get(p);
+                    if (entry === undefined) {
+                        return null;
+                    }
+                    return {
+                        ctime: entry.mtime,
+                        mtime: entry.mtime,
+                        size: entry.content.byteLength,
+                        type: "file"
+                    };
+                }),
+                trashLocal: vi.fn(async (p: string): Promise<void> => {
+                    removedLocal.push(p);
+                    localFiles.delete(p);
+                }),
+                write: vi.fn(async (p: string, data: string): Promise<void> => {
+                    if (p === TEST_STATE_PATH) {
+                        stateJson = data;
+                    }
+                }),
+                writeBinary: vi.fn(
+                    async (p: string, data: ArrayBuffer, opts?: { mtime?: number }): Promise<void> => {
+                        localFiles.set(p, { content: data, mtime: opts?.mtime ?? t1 });
+                    }
+                )
+            } as unknown as DataAdapter;
+
+            const vault: Vault = {
+                adapter,
+                configDir: TEST_CONFIG_DIR
+            } as unknown as Vault;
+            const stateStore: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const ensureRemoteBaseDir = vi.fn(async (): Promise<void> => undefined);
+            const uploadFile = vi.fn(async (): Promise<RemoteItem> => {
+                throw new Error("uploadFile must not be called in download_only");
+            });
+            const uploadFileChunked = vi.fn(async (): Promise<RemoteItem> => {
+                throw new Error("uploadFileChunked must not be called in download_only");
+            });
+            const createDirectory = vi.fn(async (): Promise<void> => {
+                throw new Error("createDirectory must not be called in download_only");
+            });
+            const deleteItem = vi.fn(async (): Promise<void> => {
+                throw new Error("deleteItem must not be called in download_only");
+            });
+            const moveItem = vi.fn(async (): Promise<void> => {
+                throw new Error("moveItem must not be called in download_only");
+            });
+            const remoteBytes: Map<string, { buf: ArrayBuffer; etag: string; mtime: number }> =
+                new Map([
+                    ["identical.md", { buf: enc("same-bytes"), etag: "e-i1", mtime: t1 }],
+                    ["conflict.md", { buf: enc("remote-version"), etag: "e-c1", mtime: t1 - 2000 }],
+                    ["local-edited.md", { buf: enc("orig-bytes"), etag: "e-le0", mtime: t0 }]
+                ]);
+            const client: WebDavClient = {
+                createDirectory,
+                deleteItem,
+                downloadFile: vi.fn(async (p: string): Promise<ArrayBuffer> => {
+                    const entry = remoteBytes.get(p);
+                    if (entry === undefined) {
+                        throw new Error(`Missing remote file: ${p}`);
+                    }
+                    return entry.buf;
+                }),
+                downloadFileWithMetadata: vi.fn(async (p: string): Promise<DownloadedFile> => {
+                    const entry = remoteBytes.get(p);
+                    if (entry === undefined) {
+                        throw new Error(`Missing remote file: ${p}`);
+                    }
+                    return { content: entry.buf, etag: entry.etag, mtime: entry.mtime };
+                }),
+                ensureRemoteBaseDir,
+                getRemoteTarget: (): string =>
+                    "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+                moveItem,
+                uploadFile,
+                uploadFileChunked,
+                walkRemote: vi.fn(async (): Promise<RemoteItem[]> => [
+                    makeRemote("identical.md", t1, 10, "e-i1"),
+                    makeRemote("conflict.md", t1 - 2000, 14, "e-c1"),
+                    makeRemote("local-edited.md", t0, 10, "e-le0")
+                ])
+            } as unknown as WebDavClient;
+
+            const interactiveSpy = vi.fn(async (): Promise<ConflictResolutionDecision> => ({
+                choice: "keep_local"
+            }));
+            const settings: VaultDavSettings = {
+                ...DEFAULT_SETTINGS,
+                conflictStrategy: strategy,
+                ignorePatterns: "*.conflict-*",
+                remoteBaseDir: "Vault",
+                syncDirection: "download_only",
+                url: "https://cloud.example.com",
+                username: "alice"
+            };
+            const engine: SyncEngine = new SyncEngine(
+                vault,
+                client,
+                stateStore,
+                settings,
+                null,
+                null,
+                null,
+                interactiveSpy
+            );
+
+            const result: SyncResult = await engine.runSync();
+            expect(result.errors, `strategy=${strategy}`).toEqual([]);
+            expect(ensureRemoteBaseDir, `strategy=${strategy}`).not.toHaveBeenCalled();
+            expect(uploadFile, `strategy=${strategy}`).not.toHaveBeenCalled();
+            expect(uploadFileChunked, `strategy=${strategy}`).not.toHaveBeenCalled();
+            expect(createDirectory, `strategy=${strategy}`).not.toHaveBeenCalled();
+            expect(deleteItem, `strategy=${strategy}`).not.toHaveBeenCalled();
+            expect(moveItem, `strategy=${strategy}`).not.toHaveBeenCalled();
+            expect(interactiveSpy, `strategy=${strategy}`).not.toHaveBeenCalled();
+
+            // Identical resolved without conflict copy; differing resolved with local-only untracked conflict copy
+            expect(result.summary.conflictsIdentical, `strategy=${strategy}`).toBe(1);
+            expect(result.summary.conflictsKeepBoth, `strategy=${strategy}`).toBe(1);
+            expect(result.summary.bytesUploaded, `strategy=${strategy}`).toBe(0);
+            expect(
+                result.events.some(
+                    (e: SyncLogEvent) =>
+                        e.kind === "warning" &&
+                        (e.message ?? "").includes("ignore rules")
+                ),
+                `strategy=${strategy} must emit no ignore-rule upload warning in download_only`
+            ).toBe(false);
+            expect(dec(localFiles.get("conflict.md")?.content ?? new ArrayBuffer(0))).toBe(
+                "remote-version"
+            );
+            const conflictCopyKey: string | undefined = Array.from(localFiles.keys()).find((k) =>
+                k.startsWith("conflict.conflict-")
+            );
+            expect(conflictCopyKey, `strategy=${strategy}`).toBeDefined();
+            expect(
+                dec(localFiles.get(conflictCopyKey ?? "")?.content ?? new ArrayBuffer(0))
+            ).toBe("local-version");
+            expect(stateStore.getRecord(conflictCopyKey ?? "")).toBeUndefined();
+            expect(stateStore.getRecord("conflict.md")?.etag).toBe("e-c1");
+
+            // Local-only edit is preserved untouched and its state record is NOT overwritten by refreshNoopStateRecord
+            expect(dec(localFiles.get("local-edited.md")?.content ?? new ArrayBuffer(0))).toBe(
+                "local-only-edit"
+            );
+            expect(stateStore.getRecord("local-edited.md")?.localMtime).toBe(t0);
+            expect(stateStore.getRecord("local-edited.md")?.size).toBe(10);
+
+            // Remotely deleted unchanged local file is removed
+            expect(removedLocal).toContain("remote-deleted.md");
+        }
+
+        // 2. 404 base directory during walkRemote throws without deleting local files or calling MKCOL
+        const localFiles404: Map<string, ArrayBuffer> = new Map([["keep.md", enc("precious")]]);
+        const removeSpy404 = vi.fn(async (): Promise<void> => undefined);
+        const adapter404: DataAdapter = {
+            exists: vi.fn(async (p: string): Promise<boolean> => localFiles404.has(p)),
+            list: vi.fn(async (): Promise<ListedFiles> => ({ files: ["keep.md"], folders: [] })),
+            read: vi.fn(async (): Promise<string> => "{}"),
+            remove: removeSpy404,
+            stat: vi.fn(async (): Promise<Stat | null> => ({
+                ctime: t0,
+                mtime: t0,
+                size: 8,
+                type: "file"
+            })),
+            trashLocal: removeSpy404,
+            write: vi.fn(async (): Promise<void> => undefined)
+        } as unknown as DataAdapter;
+        const ensure404 = vi.fn(async (): Promise<void> => undefined);
+        const engine404: SyncEngine = new SyncEngine(
+            { adapter: adapter404, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            {
+                ensureRemoteBaseDir: ensure404,
+                getRemoteTarget: (): string =>
+                    "https://cloud.example.com/remote.php/dav/files/alice/Missing",
+                walkRemote: vi.fn(async (): Promise<RemoteItem[]> => {
+                    throw new Error('WebDAV PROPFIND "" failed with HTTP 404');
+                })
+            } as unknown as WebDavClient,
+            new SyncStateStore(adapter404, TEST_STATE_PATH, TEST_CONFIG_DIR),
+            { ...DEFAULT_SETTINGS, syncDirection: "download_only" }
+        );
+        await expect(engine404.runSync()).rejects.toThrow("HTTP 404");
+        expect(ensure404).not.toHaveBeenCalled();
+        expect(removeSpy404).not.toHaveBeenCalled();
+
+        // 3. Mass-deletion threshold aborts download_only delete_local fail-closed
+        const massAdapter: DataAdapter = {
+            exists: vi.fn(async (p: string): Promise<boolean> =>
+                p === TEST_STATE_PATH || p === "a.md" || p === "b.md"
+            ),
+            list: vi.fn(async (): Promise<ListedFiles> => ({
+                files: ["a.md", "b.md"],
+                folders: []
+            })),
+            read: vi.fn(async (): Promise<string> =>
+                JSON.stringify({
+                    records: {
+                        "a.md": makeState("a.md", t0, t0, 4, "e-a"),
+                        "b.md": makeState("b.md", t0, t0, 4, "e-b")
+                    },
+                    remoteTarget: "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+                    version: 1
+                })
+            ),
+            remove: vi.fn(async (): Promise<void> => undefined),
+            stat: vi.fn(async (): Promise<Stat | null> => ({
+                ctime: t0,
+                mtime: t0,
+                size: 4,
+                type: "file"
+            })),
+            trashLocal: vi.fn(async (): Promise<void> => undefined),
+            write: vi.fn(async (): Promise<void> => undefined)
+        } as unknown as DataAdapter;
+        const massEngine: SyncEngine = new SyncEngine(
+            { adapter: massAdapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            {
+                ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+                getRemoteTarget: (): string =>
+                    "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+                walkRemote: vi.fn(async (): Promise<RemoteItem[]> => [])
+            } as unknown as WebDavClient,
+            new SyncStateStore(massAdapter, TEST_STATE_PATH, TEST_CONFIG_DIR),
+            {
+                ...DEFAULT_SETTINGS,
+                massDeleteFileThreshold: 2,
+                massDeletePercentThreshold: 0,
+                syncDirection: "download_only"
+            },
+            null,
+            null,
+            null
+        );
+        const massResult: SyncResult = await massEngine.runSync();
+        expect(massResult.aborted).toBe(true);
+        expect(massAdapter.remove).not.toHaveBeenCalled();
+        expect(massAdapter.trashLocal).not.toHaveBeenCalled();
+    });
+
+    it("enforces zero local mutations, conflict overwrite, remote-modified-delete warning, noop state integrity, and mass-deletion guard in upload_only runSync()", async () => {
+        const t0: number = 1728928000000;
+        const t1: number = 1728929000000;
+        const enc = (s: string): ArrayBuffer => new TextEncoder().encode(s).buffer;
+
+        const localFiles: Map<string, { content: ArrayBuffer; mtime: number }> = new Map([
+            ["Sub/conflict.md", { content: enc("local-wins"), mtime: t1 }],
+            ["Sub/remote-edited.md", { content: enc("local-stale"), mtime: t0 }]
+        ]);
+        let stateJson: string = JSON.stringify({
+            records: {
+                Sub: makeState("Sub", t0, t0, 0, "dir-etag-0", true),
+                "Sub/conflict.md": makeState("Sub/conflict.md", t0, t0, 4, "e-c0"),
+                "Sub/deleted-clean.md": makeState("Sub/deleted-clean.md", t0, t0, 4, "e-dc0"),
+                "Sub/deleted-modified.md": makeState("Sub/deleted-modified.md", t0, t0, 4, "e-dm0"),
+                "Sub/remote-edited.md": makeState("Sub/remote-edited.md", t0, t0, 11, "e-re0")
+            },
+            remoteTarget: "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+            version: 1
+        });
+        const writeBinary = vi.fn(async (): Promise<void> => {
+            throw new Error("writeBinary must not be called in upload_only");
+        });
+        const mkdir = vi.fn(async (p: string): Promise<void> => {
+            if (!p.startsWith(TEST_CONFIG_DIR)) {
+                throw new Error(`vault mkdir must not be called in upload_only: ${p}`);
+            }
+        });
+        const remove = vi.fn(async (): Promise<void> => {
+            throw new Error("remove must not be called in upload_only");
+        });
+        const rmdir = vi.fn(async (): Promise<void> => {
+            throw new Error("rmdir must not be called in upload_only");
+        });
+        const trashLocal = vi.fn(async (): Promise<void> => {
+            throw new Error("trashLocal must not be called in upload_only");
+        });
+        const rename = vi.fn(async (): Promise<void> => {
+            throw new Error("rename must not be called in upload_only");
+        });
+        const adapter: DataAdapter = {
+            exists: vi.fn(async (p: string): Promise<boolean> =>
+                p === TEST_STATE_PATH || p === "Sub" || localFiles.has(p)
+            ),
+            list: vi.fn(async (dir: string): Promise<ListedFiles> => {
+                if (dir === "") {
+                    return { files: [], folders: ["Sub"] };
+                }
+                if (dir === "Sub") {
+                    return {
+                        files: ["Sub/conflict.md", "Sub/remote-edited.md"],
+                        folders: []
+                    };
+                }
+                return { files: [], folders: [] };
+            }),
+            mkdir,
+            read: vi.fn(async (p: string): Promise<string> =>
+                p === TEST_STATE_PATH ? stateJson : ""
+            ),
+            readBinary: vi.fn(async (p: string): Promise<ArrayBuffer> => {
+                const entry = localFiles.get(p);
+                if (entry === undefined) {
+                    throw new Error(`Missing local file: ${p}`);
+                }
+                return entry.content;
+            }),
+            remove,
+            rename,
+            rmdir,
+            stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                if (p === TEST_STATE_PATH) {
+                    return { ctime: t0, mtime: t0, size: stateJson.length, type: "file" };
+                }
+                if (p === "Sub") {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                const entry = localFiles.get(p);
+                if (entry === undefined) {
+                    return null;
+                }
+                return {
+                    ctime: entry.mtime,
+                    mtime: entry.mtime,
+                    size: entry.content.byteLength,
+                    type: "file"
+                };
+            }),
+            trashLocal,
+            write: vi.fn(async (p: string, data: string): Promise<void> => {
+                if (p === TEST_STATE_PATH) {
+                    stateJson = data;
+                }
+            }),
+            writeBinary
+        } as unknown as DataAdapter;
+        const fileManager: FileManager = {
+            renameFile: vi.fn(async (): Promise<void> => {
+                throw new Error("renameFile must not be called in upload_only");
+            }),
+            trashFile: vi.fn(async (): Promise<void> => {
+                throw new Error("trashFile must not be called in upload_only");
+            })
+        } as unknown as FileManager;
+        const uploadedPaths: string[] = [];
+        const deletedRemotePaths: string[] = [];
+        const client: WebDavClient = {
+            createDirectory: vi.fn(async (): Promise<void> => undefined),
+            deleteItem: vi.fn(async (p: string): Promise<void> => {
+                deletedRemotePaths.push(p);
+            }),
+            downloadFile: vi.fn(async (): Promise<ArrayBuffer> => {
+                throw new Error("downloadFile must not be called in upload_only");
+            }),
+            downloadFileWithMetadata: vi.fn(async (): Promise<DownloadedFile> => {
+                throw new Error("downloadFileWithMetadata must not be called in upload_only");
+            }),
+            ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+            getRemoteTarget: (): string =>
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+            uploadFile: vi.fn(async (p: string, buf: ArrayBuffer): Promise<RemoteItem> => {
+                uploadedPaths.push(p);
+                return makeRemote(p, t1, buf.byteLength, "e-uploaded");
+            }),
+            walkRemote: vi.fn(async (): Promise<RemoteItem[]> => [
+                makeRemote("Sub", t1, 0, "dir-etag-1", true),
+                makeRemote("Sub/conflict.md", t1, 15, "e-c1"),
+                makeRemote("Sub/deleted-clean.md", t0, 4, "e-dc0"),
+                makeRemote("Sub/deleted-modified.md", t1, 18, "e-dm1"),
+                makeRemote("Sub/remote-edited.md", t1, 20, "e-re1")
+            ])
+        } as unknown as WebDavClient;
+
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const engine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            client,
+            stateStore,
+            {
+                ...DEFAULT_SETTINGS,
+                massDeleteFileThreshold: 50,
+                massDeletePercentThreshold: 0,
+                syncDirection: "upload_only"
+            },
+            null,
+            null,
+            null,
+            null,
+            fileManager
+        );
+        const result: SyncResult = await engine.runSync();
+        expect(result.errors).toEqual([]);
+        expect(writeBinary).not.toHaveBeenCalled();
+        expect(remove).not.toHaveBeenCalled();
+        expect(rmdir).not.toHaveBeenCalled();
+        expect(trashLocal).not.toHaveBeenCalled();
+        expect(rename).not.toHaveBeenCalled();
+        expect(fileManager.renameFile).not.toHaveBeenCalled();
+        expect(fileManager.trashFile).not.toHaveBeenCalled();
+
+        expect(uploadedPaths).toEqual(["Sub/conflict.md"]);
+        expect(deletedRemotePaths).toEqual(["Sub/deleted-clean.md"]);
+        expect(stateStore.getRecord("Sub/deleted-modified.md")).toBeUndefined();
+        expect(result.events).toContainEqual({
+            isDirectory: false,
+            kind: "warning",
+            message: "Skipped remote deletion because the remote file was modified.",
+            path: "Sub/deleted-modified.md"
+        });
+        // Ignored remote edit does not corrupt stateStore and taints parent directory ETag
+        expect(stateStore.getRecord("Sub/remote-edited.md")?.etag).toBe("e-re0");
+        expect(stateStore.getRecord("Sub")?.etag).toBe("");
+
+        // Mass-deletion threshold aborts upload_only delete_remote fail-closed
+        const massClient: WebDavClient = {
+            deleteItem: vi.fn(async (): Promise<void> => undefined),
+            ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+            getRemoteTarget: (): string =>
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+            walkRemote: vi.fn(async (): Promise<RemoteItem[]> => [
+                makeRemote("x.md", t0, 4, "e-x"),
+                makeRemote("y.md", t0, 4, "e-y")
+            ])
+        } as unknown as WebDavClient;
+        const massAdapter: DataAdapter = {
+            exists: vi.fn(async (p: string): Promise<boolean> => p === TEST_STATE_PATH),
+            list: vi.fn(async (): Promise<ListedFiles> => ({ files: [], folders: [] })),
+            read: vi.fn(async (): Promise<string> =>
+                JSON.stringify({
+                    records: {
+                        "x.md": makeState("x.md", t0, t0, 4, "e-x"),
+                        "y.md": makeState("y.md", t0, t0, 4, "e-y")
+                    },
+                    remoteTarget: "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+                    version: 1
+                })
+            ),
+            stat: vi.fn(async (): Promise<Stat | null> => null),
+            write: vi.fn(async (): Promise<void> => undefined)
+        } as unknown as DataAdapter;
+        const massEngine: SyncEngine = new SyncEngine(
+            { adapter: massAdapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            massClient,
+            new SyncStateStore(massAdapter, TEST_STATE_PATH, TEST_CONFIG_DIR),
+            {
+                ...DEFAULT_SETTINGS,
+                massDeleteFileThreshold: 2,
+                massDeletePercentThreshold: 0,
+                syncDirection: "upload_only"
+            }
+        );
+        const massRes: SyncResult = await massEngine.runSync();
+        expect(massRes.aborted).toBe(true);
+        expect(massClient.deleteItem).not.toHaveBeenCalled();
+    });
+
+    it("enforces defense-in-depth direction guards when executePlan(), executeConflict(), executeUpload(), and executeDownload() are invoked directly", async () => {
+        const t0: number = 1728928000000;
+        const t1: number = 1728929000000;
+        const enc = (s: string): ArrayBuffer => new TextEncoder().encode(s).buffer;
+
+        const createFixture = (direction: "download_only" | "upload_only") => {
+            const adapter: DataAdapter = {
+                exists: vi.fn(async (): Promise<boolean> => true),
+                list: vi.fn(async (): Promise<ListedFiles> => ({ files: [], folders: [] })),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (): Promise<string> => "{}"),
+                readBinary: vi.fn(async (): Promise<ArrayBuffer> => enc("payload")),
+                remove: vi.fn(async (): Promise<void> => undefined),
+                rename: vi.fn(async (): Promise<void> => undefined),
+                rmdir: vi.fn(async (): Promise<void> => undefined),
+                stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                    if (
+                        p === TEST_CONFIG_DIR ||
+                        (p.startsWith(`${TEST_CONFIG_DIR}/`) &&
+                            p !== TEST_STATE_PATH)
+                    ) {
+                        return { ctime: t1, mtime: t1, size: 0, type: "folder" };
+                    }
+                    return {
+                        ctime: t1,
+                        mtime: t1,
+                        size: 7,
+                        type: "file"
+                    };
+                }),
+                trashLocal: vi.fn(async (): Promise<void> => undefined),
+                write: vi.fn(async (): Promise<void> => undefined),
+                writeBinary: vi.fn(async (): Promise<void> => undefined)
+            } as unknown as DataAdapter;
+            const client: WebDavClient = {
+                createDirectory: vi.fn(async (): Promise<void> => undefined),
+                deleteItem: vi.fn(async (): Promise<void> => undefined),
+                downloadFile: vi.fn(async (): Promise<ArrayBuffer> => enc("remote")),
+                downloadFileWithMetadata: vi.fn(async (): Promise<DownloadedFile> => ({
+                    content: enc("remote"),
+                    etag: "e-rem",
+                    mtime: t1
+                })),
+                uploadFile: vi.fn(async (p: string, b: ArrayBuffer): Promise<RemoteItem> =>
+                    makeRemote(p, t1, b.byteLength, "e-up")
+                )
+            } as unknown as WebDavClient;
+            const stateStore: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const settings: VaultDavSettings = {
+                ...DEFAULT_SETTINGS,
+                massDeleteFileThreshold: 1,
+                massDeletePercentThreshold: 0,
+                maxFileSizeMB: 1,
+                syncDirection: direction
+            };
+            const engine: SyncEngine = new SyncEngine(
+                { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                client,
+                stateStore,
+                settings
+            );
+            return { adapter, client, engine, stateStore };
+        };
+
+        // 1. Direct executeUpload / executeDownload direction refusals
+        const dl = createFixture("download_only");
+        await expect(
+            dl.engine.executeUpload(
+                "note.md",
+                new Map([["note.md", makeLocal("note.md", t1, 7)]]),
+                t1
+            )
+        ).rejects.toThrow("Upload refused in download-only mode: note.md");
+        expect(dl.client.uploadFile).not.toHaveBeenCalled();
+
+        const ul = createFixture("upload_only");
+        await expect(
+            ul.engine.executeDownload(
+                "note.md",
+                new Map([["note.md", makeRemote("note.md", t1, 7, "e-1")]]),
+                t1
+            )
+        ).rejects.toThrow("Download refused in upload-only mode: note.md");
+        expect(ul.client.downloadFileWithMetadata).not.toHaveBeenCalled();
+
+        // 2. Direct executeConflict in upload_only: oversized rejected before upload, normal uploads directly
+        await expect(
+            ul.engine.executeConflict(
+                { depth: 1, isDirectory: false, path: "big.bin", type: "conflict" },
+                new Map([["big.bin", makeLocal("big.bin", t1, 2 * 1024 * 1024)]]),
+                new Map([["big.bin", makeRemote("big.bin", t1, 2 * 1024 * 1024, "e-big")]]),
+                new Set(["big.bin"]),
+                t1
+            )
+        ).rejects.toThrow("Skipped file exceeding maximum file size limit.");
+        expect(ul.client.uploadFile).not.toHaveBeenCalled();
+
+        const conflictOutcome = await ul.engine.executeConflict(
+            { depth: 1, isDirectory: false, path: "note.md", type: "conflict" },
+            new Map([["note.md", makeLocal("note.md", t1, 7)]]),
+            new Map([["note.md", makeRemote("note.md", t1, 5, "e-old")]]),
+            new Set(["note.md"]),
+            t1
+        );
+        expect(conflictOutcome).toEqual({
+            bytesDownloaded: 0,
+            bytesUploaded: 7,
+            resolution: "newest_wins_local",
+            size: 7
+        });
+        expect(ul.adapter.writeBinary).not.toHaveBeenCalled();
+        expect(ul.client.uploadFile).toHaveBeenCalledTimes(1);
+
+        // 3. Direct executePlan normalization in download_only preserves ancestor protection & skips dropped mass-deletes
+        const dlPlanRes: SyncResult = await dl.engine.executePlan(
+            {
+                actions: [
+                    { depth: 1, isDirectory: false, path: "gone.md", type: "delete_remote" },
+                    { depth: 1, isDirectory: true, path: "KeepParent", type: "delete_local" },
+                    { depth: 2, isDirectory: false, path: "KeepParent/local.md", type: "upload" },
+                    { depth: 2, isDirectory: true, path: "KeepParent/Sub", type: "create_remote_dir" }
+                ],
+                timestamp: t1,
+                warnings: []
+            },
+            [
+                makeLocal("KeepParent", t0, 0, true),
+                makeLocal("KeepParent/local.md", t1, 7)
+            ],
+            [makeRemote("gone.md", t0, 5, "e-g")]
+        );
+        expect(dlPlanRes.aborted).toBeUndefined();
+        expect(dlPlanRes.errors).toEqual([
+            "KeepParent: Directory deletion aborted because child item remains in KeepParent"
+        ]);
+        expect(dl.client.deleteItem).not.toHaveBeenCalled();
+        expect(dl.client.uploadFile).not.toHaveBeenCalled();
+        expect(dl.client.createDirectory).not.toHaveBeenCalled();
+        expect(dl.adapter.rmdir).not.toHaveBeenCalled();
+        expect(dl.adapter.trashLocal).not.toHaveBeenCalled();
+
+        // 4. Direct executePlan normalization in upload_only preserves ancestor protection, skips dropped mass-deletes, rewrites stray conflict to upload
+        const ul2 = createFixture("upload_only");
+        const ulPlanRes: SyncResult = await ul2.engine.executePlan(
+            {
+                actions: [
+                    { depth: 1, isDirectory: false, path: "gone.md", type: "delete_local" },
+                    { depth: 1, isDirectory: true, path: "KeepRemote", type: "delete_remote" },
+                    { depth: 2, isDirectory: false, path: "KeepRemote/rem.md", type: "download" },
+                    { depth: 2, isDirectory: true, path: "KeepRemote/Sub", type: "create_local_dir" },
+                    {
+                        depth: 2,
+                        isDirectory: false,
+                        oldPath: "KeepRemote/old.md",
+                        path: "KeepRemote/new.md",
+                        type: "rename_local"
+                    },
+                    {
+                        conflictCopyPath: "stray.conflict-1.md",
+                        depth: 1,
+                        isDirectory: false,
+                        path: "stray.md",
+                        type: "conflict"
+                    }
+                ],
+                timestamp: t1,
+                warnings: []
+            },
+            [makeLocal("stray.md", t1, 7)],
+            [
+                makeRemote("KeepRemote", t0, 0, "e-kr", true),
+                makeRemote("KeepRemote/rem.md", t1, 6, "e-rem"),
+                makeRemote("stray.md", t1, 6, "e-stray")
+            ]
+        );
+        expect(ulPlanRes.aborted).toBeUndefined();
+        expect(ulPlanRes.errors).toEqual([
+            "KeepRemote: Directory deletion aborted because child item remains in KeepRemote"
+        ]);
+        expect(ulPlanRes.uploaded).toBe(1);
+        expect(ul2.client.deleteItem).not.toHaveBeenCalled();
+        expect(ul2.client.downloadFileWithMetadata).not.toHaveBeenCalled();
+        expect(ul2.adapter.writeBinary).not.toHaveBeenCalled();
+        expect(ul2.adapter.mkdir).not.toHaveBeenCalledWith("KeepRemote/Sub");
+        expect(ul2.adapter.rename).not.toHaveBeenCalled();
+        expect(ul2.adapter.trashLocal).not.toHaveBeenCalled();
+    });
+
+    it("enforces download_only early return and upload_only conflict/ignore/remote-modified-delete semantics in runTargetedSync()", async () => {
+        const t0: number = 1728928000000;
+        const t1: number = 1728929000000;
+        const enc = (s: string): ArrayBuffer => new TextEncoder().encode(s).buffer;
+
+        // 1. download_only returns empty SyncResult with zero network or ignore-file I/O
+        const dlAdapter: DataAdapter = {
+            exists: vi.fn(async (): Promise<boolean> => {
+                throw new Error("exists must not be called in download_only runTargetedSync");
+            }),
+            read: vi.fn(async (): Promise<string> => {
+                throw new Error("read must not be called in download_only runTargetedSync");
+            }),
+            stat: vi.fn(async (): Promise<Stat | null> => {
+                throw new Error("stat must not be called in download_only runTargetedSync");
+            })
+        } as unknown as DataAdapter;
+        const dlClient: WebDavClient = {
+            ensureRemoteBaseDir: vi.fn(async (): Promise<void> => {
+                throw new Error("ensureRemoteBaseDir must not be called");
+            }),
+            statRemote: vi.fn(async (): Promise<RemoteItem | null> => {
+                throw new Error("statRemote must not be called");
+            })
+        } as unknown as WebDavClient;
+        const dlEngine: SyncEngine = new SyncEngine(
+            { adapter: dlAdapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            dlClient,
+            new SyncStateStore(dlAdapter, TEST_STATE_PATH, TEST_CONFIG_DIR),
+            { ...DEFAULT_SETTINGS, syncDirection: "download_only" }
+        );
+        const dlTargetedRes: SyncResult = await dlEngine.runTargetedSync([
+            { isDirectory: false, path: "note.md", timestamp: t1, type: "modify" }
+        ]);
+        expect(dlTargetedRes.errors).toEqual([]);
+        expect(dlTargetedRes.uploaded).toBe(0);
+        expect(dlTargetedRes.downloaded).toBe(0);
+        expect(dlAdapter.exists).not.toHaveBeenCalled();
+        expect(dlClient.ensureRemoteBaseDir).not.toHaveBeenCalled();
+
+        // 2. upload_only targeted sync: conflict overwrites remote, remote-only mod ignored & dir tainted, remote-modified delete skipped with bounded warnings + ancestor dir protected
+        const localFiles: Map<string, { content: ArrayBuffer; mtime: number }> = new Map([
+            ["Dir/conflict.md", { content: enc("local-conflict"), mtime: t1 }],
+            ["Dir/untracked-conflict.md", { content: enc("local-new"), mtime: t1 }],
+            ["Dir/remote-only-mod.md", { content: enc("unchanged-loc"), mtime: t0 }]
+        ]);
+        const initialRecords: Record<string, SyncStateRecord> = {
+            Dir: makeState("Dir", t0, t0, 0, "dir-etag-0", true),
+            "Dir/conflict.md": makeState("Dir/conflict.md", t0, t0, 5, "e-c0"),
+            "Dir/remote-only-mod.md": makeState("Dir/remote-only-mod.md", t0, t0, 13, "e-rm0"),
+            ProtectedDir: makeState("ProtectedDir", t0, t0, 0, "pdir-etag-0", true)
+        };
+        const remoteStatMap: Map<string, RemoteItem> = new Map([
+            ["Dir", makeRemote("Dir", t0, 0, "dir-etag-0", true)],
+            ["Dir/conflict.md", makeRemote("Dir/conflict.md", t1, 20, "e-c1")],
+            ["Dir/untracked-conflict.md", makeRemote("Dir/untracked-conflict.md", t1, 20, "e-uc1")],
+            ["Dir/remote-only-mod.md", makeRemote("Dir/remote-only-mod.md", t1, 30, "e-rm1")],
+            ["ProtectedDir", makeRemote("ProtectedDir", t0, 0, "pdir-etag-0", true)]
+        ]);
+        const deleteEvents: QueuedVaultEvent[] = [];
+        const totalModDeletes: number = util.MAX_SKIPPED_PATH_WARNINGS + 2;
+        for (let i: number = 0; i < totalModDeletes; i += 1) {
+            const p: string = `ProtectedDir/del-${i}.md`;
+            initialRecords[p] = makeState(p, t0, t0, 5, `e-d0-${i}`);
+            remoteStatMap.set(p, makeRemote(p, t1, 9, `e-d1-${i}`));
+            deleteEvents.push({
+                isDirectory: false,
+                path: p,
+                timestamp: t1,
+                type: "delete"
+            });
+        }
+        deleteEvents.push({
+            isDirectory: true,
+            path: "ProtectedDir",
+            timestamp: t1,
+            type: "delete"
+        });
+
+        let stateJson: string = JSON.stringify({
+            records: initialRecords,
+            remoteTarget: "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+            version: 1
+        });
+        const ulAdapter: DataAdapter = {
+            exists: vi.fn(async (p: string): Promise<boolean> =>
+                p === TEST_STATE_PATH || p === "Dir" || localFiles.has(p)
+            ),
+            mkdir: vi.fn(async (): Promise<void> => undefined),
+            read: vi.fn(async (p: string): Promise<string> =>
+                p === TEST_STATE_PATH ? stateJson : ""
+            ),
+            readBinary: vi.fn(async (p: string): Promise<ArrayBuffer> => {
+                const entry = localFiles.get(p);
+                if (entry === undefined) {
+                    throw new Error(`Missing local file: ${p}`);
+                }
+                return entry.content;
+            }),
+            stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                if (p === TEST_STATE_PATH) {
+                    return { ctime: t0, mtime: t0, size: stateJson.length, type: "file" };
+                }
+                const entry = localFiles.get(p);
+                if (entry === undefined) {
+                    return null;
+                }
+                return {
+                    ctime: entry.mtime,
+                    mtime: entry.mtime,
+                    size: entry.content.byteLength,
+                    type: "file"
+                };
+            }),
+            write: vi.fn(async (p: string, data: string): Promise<void> => {
+                if (p === TEST_STATE_PATH) {
+                    stateJson = data;
+                }
+            }),
+            writeBinary: vi.fn(async (): Promise<void> => {
+                throw new Error("writeBinary must not be called in upload_only targeted sync");
+            })
+        } as unknown as DataAdapter;
+        const uploadedPaths: string[] = [];
+        const deletedRemotePaths: string[] = [];
+        const ulClient: WebDavClient = {
+            createDirectory: vi.fn(async (): Promise<void> => undefined),
+            deleteItem: vi.fn(async (p: string): Promise<void> => {
+                deletedRemotePaths.push(p);
+            }),
+            downloadFileWithMetadata: vi.fn(async (): Promise<DownloadedFile> => {
+                throw new Error("download must not be called in upload_only targeted sync");
+            }),
+            ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+            getRemoteTarget: (): string =>
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+            statRemote: vi.fn(async (p: string): Promise<RemoteItem | null> =>
+                remoteStatMap.get(p) ?? null
+            ),
+            uploadFile: vi.fn(async (p: string, b: ArrayBuffer): Promise<RemoteItem> => {
+                uploadedPaths.push(p);
+                return makeRemote(p, t1, b.byteLength, "e-up");
+            })
+        } as unknown as WebDavClient;
+        const ulStateStore: SyncStateStore = new SyncStateStore(
+            ulAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const ulEngine: SyncEngine = new SyncEngine(
+            { adapter: ulAdapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            ulClient,
+            ulStateStore,
+            {
+                ...DEFAULT_SETTINGS,
+                massDeleteFileThreshold: 0,
+                massDeletePercentThreshold: 0,
+                syncDirection: "upload_only"
+            }
+        );
+
+        const ulTargetedRes: SyncResult = await ulEngine.runTargetedSync([
+            { isDirectory: false, path: "Dir/conflict.md", timestamp: t1, type: "modify" },
+            { isDirectory: false, path: "Dir/untracked-conflict.md", timestamp: t1, type: "create" },
+            { isDirectory: false, path: "Dir/remote-only-mod.md", timestamp: t1, type: "modify" },
+            ...deleteEvents
+        ]);
+        expect(ulTargetedRes.errors).toEqual([]);
+        expect(ulTargetedRes.downloaded).toBe(0);
+        expect(ulTargetedRes.deletedRemote).toBe(0);
+        expect(uploadedPaths.sort()).toEqual([
+            "Dir/conflict.md",
+            "Dir/untracked-conflict.md"
+        ]);
+        expect(deletedRemotePaths).toEqual([]);
+        expect(ulAdapter.writeBinary).not.toHaveBeenCalled();
+        // Remote-only mod left state intact and tainted Dir's ETag
+        expect(ulStateStore.getRecord("Dir/remote-only-mod.md")?.etag).toBe("e-rm0");
+        expect(ulStateStore.getRecord("Dir")?.etag).toBe("");
+        // Remote-modified deletes pruned state, protected ProtectedDir, tainted ProtectedDir, and emitted bounded warnings + summary
+        expect(ulStateStore.getRecord("ProtectedDir/del-0.md")).toBeUndefined();
+        expect(ulStateStore.getRecord("ProtectedDir")?.etag).toBe("");
+        const targetedModWarnings: SyncLogEvent[] = ulTargetedRes.events.filter(
+            (e: SyncLogEvent) =>
+                e.kind === "warning" &&
+                e.message ===
+                    "Skipped remote deletion because the remote file was modified."
+        );
+        expect(targetedModWarnings.length).toBe(util.MAX_SKIPPED_PATH_WARNINGS);
+        expect(ulTargetedRes.events).toContainEqual({
+            kind: "warning",
+            message:
+                "Skipped 2 additional remote deletion(s) because remote files were modified."
+        });
+        expect(ulTargetedRes.summary.warnings).toBe(util.MAX_SKIPPED_PATH_WARNINGS + 1);
+    });
+
+    it("bypasses directory ETag pruning on runSync(signal, { forceFullWalk: true }), avoids pre-walk state writes, resets syncsSinceFullWalk on clean run, and preserves it on error, abort, or cancel", async () => {
+        const t0: number = 1728928000000;
+        const target: string =
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault";
+        const emptyIgnoreSig: string = util.computeIgnoreRulesSignature([]);
+
+        const runScenario = async (mode: "abort" | "cancel" | "clean" | "error") => {
+            const callOrder: string[] = [];
+            let stateJson: string = JSON.stringify({
+                ignoreRulesSignature: emptyIgnoreSig,
+                maxFileSizeMB: 0,
+                records: {
+                    Notes: makeState("Notes", t0, t0, 0, "etag-dir-1", true),
+                    "Notes/a.md": makeState("Notes/a.md", t0, t0, 5, "etag-a")
+                },
+                remoteTarget: target,
+                syncsSinceFullWalk: 4,
+                version: 1
+            });
+            const adapter: DataAdapter = {
+                exists: vi.fn(async (p: string): Promise<boolean> =>
+                    p === TEST_STATE_PATH || p === "Notes" || (mode !== "abort" && p === "Notes/a.md")
+                ),
+                list: vi.fn(async (dir: string): Promise<ListedFiles> => {
+                    if (dir === "") {
+                        return { files: [], folders: ["Notes"] };
+                    }
+                    if (dir === "Notes") {
+                        return {
+                            files: mode === "abort" ? [] : ["Notes/a.md"],
+                            folders: []
+                        };
+                    }
+                    return { files: [], folders: [] };
+                }),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (p: string): Promise<string> =>
+                    p === TEST_STATE_PATH ? stateJson : ""
+                ),
+                readBinary: vi.fn(async (): Promise<ArrayBuffer> => new Uint8Array([1, 2, 3, 4, 5]).buffer),
+                stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                    if (p === TEST_STATE_PATH) {
+                        return { ctime: t0, mtime: t0, size: stateJson.length, type: "file" };
+                    }
+                    if (p === "Notes") {
+                        return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                    }
+                    if (p === "Notes/a.md" && mode !== "abort") {
+                        return {
+                            ctime: t0,
+                            mtime: mode === "error" || mode === "cancel" ? t0 + 5000 : t0,
+                            size: 5,
+                            type: "file"
+                        };
+                    }
+                    return null;
+                }),
+                write: vi.fn(async (p: string, data: string): Promise<void> => {
+                    if (p === TEST_STATE_PATH) {
+                        callOrder.push("saveState");
+                        stateJson = data;
+                    }
+                })
+            } as unknown as DataAdapter;
+
+            const controller: AbortController = new AbortController();
+            const walkOptionsSeen: Array<RemoteWalkOptions | undefined> = [];
+            const client: WebDavClient = {
+                ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+                getRemoteTarget: (): string => target,
+                uploadFile: vi.fn(async (): Promise<RemoteItem> => {
+                    if (mode === "cancel") {
+                        controller.abort();
+                        throw new SyncCancelledError();
+                    }
+                    if (mode === "error") {
+                        throw new Error("Simulated upload failure");
+                    }
+                    return makeRemote("Notes/a.md", t0, 5, "etag-a");
+                }),
+                walkRemote: vi.fn(async (opts?: RemoteWalkOptions): Promise<RemoteItem[]> => {
+                    callOrder.push("walkRemote");
+                    walkOptionsSeen.push(opts);
+                    return [
+                        makeRemote("Notes", t0, 0, "etag-dir-1", true),
+                        makeRemote("Notes/a.md", t0, 5, "etag-a")
+                    ];
+                })
+            } as unknown as WebDavClient;
+
+            const stateStore: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const engine: SyncEngine = new SyncEngine(
+                { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                client,
+                stateStore,
+                {
+                    ...DEFAULT_SETTINGS,
+                    massDeleteFileThreshold: mode === "abort" ? 1 : 50,
+                    massDeletePercentThreshold: 0
+                }
+            );
+            const result: SyncResult = await engine.runSync(controller.signal, {
+                forceFullWalk: true
+            });
+            return { callOrder, result, stateStore, walkOptionsSeen };
+        };
+
+        // 1. Clean run: bypasses pruning, zero pre-walk state writes, resets syncsSinceFullWalk to 0
+        const clean = await runScenario("clean");
+        expect(clean.result.errors).toEqual([]);
+        expect(clean.walkOptionsSeen[0]?.canPruneDirectory).toBeUndefined();
+        expect(clean.callOrder[0]).toBe("walkRemote");
+        expect(clean.stateStore.getSyncsSinceFullWalk()).toBe(0);
+
+        // 2. Error run: bypasses pruning and preserves syncsSinceFullWalk === 4
+        const errored = await runScenario("error");
+        expect(errored.result.errors.length).toBe(1);
+        expect(errored.walkOptionsSeen[0]?.canPruneDirectory).toBeUndefined();
+        expect(errored.stateStore.getSyncsSinceFullWalk()).toBe(4);
+
+        // 3. Mass-deletion abort: bypasses pruning and preserves syncsSinceFullWalk === 4
+        const aborted = await runScenario("abort");
+        expect(aborted.result.aborted).toBe(true);
+        expect(aborted.walkOptionsSeen[0]?.canPruneDirectory).toBeUndefined();
+        expect(aborted.stateStore.getSyncsSinceFullWalk()).toBe(4);
+
+        // 4. Cancelled run: bypasses pruning and preserves syncsSinceFullWalk === 4
+        const cancelled = await runScenario("cancel");
+        expect(cancelled.result.cancelled).toBe(true);
+        expect(cancelled.walkOptionsSeen[0]?.canPruneDirectory).toBeUndefined();
+        expect(cancelled.stateStore.getSyncsSinceFullWalk()).toBe(4);
     });
 });

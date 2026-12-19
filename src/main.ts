@@ -31,6 +31,7 @@ import {
     type ProgressReporter,
     type QueuedVaultEvent,
     type SyncResult,
+    type SyncRunOptions,
     type SyncRunRecord,
     type SyncRunTrigger,
     type VaultDavSettings,
@@ -502,6 +503,22 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             id: "resolve-active-conflicts",
             name: "Resolve active conflicts"
         });
+
+        this.addCommand({
+            callback: () => {
+                void this.triggerSync("manual", { forceFullWalk: true });
+            },
+            id: "force-full-scan",
+            name: "Force full remote scan"
+        });
+
+        this.addCommand({
+            callback: () => {
+                void this.resetSyncIndex();
+            },
+            id: "reset-sync-index",
+            name: "Reset local sync index"
+        });
     }
 
     public reportProgress(message: string): void {
@@ -525,6 +542,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.statusBarMode = "progress";
         }
         this.writeStatusBarText(safeText);
+    }
+
+    public async resetSyncIndex(): Promise<boolean> {
+        return await this.coordinator.resetSyncIndex();
     }
 
     private resetSyncLogViewsAfterClear(): void {
@@ -726,9 +747,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     }
 
     public async triggerSync(
-        trigger: SyncRunTrigger = "manual"
+        trigger: SyncRunTrigger = "manual",
+        options?: SyncRunOptions
     ): Promise<SyncResult | null> {
-        return await this.coordinator.triggerSync(trigger);
+        return await this.coordinator.triggerSync(trigger, options);
     }
 
     public async triggerTargetedSync(

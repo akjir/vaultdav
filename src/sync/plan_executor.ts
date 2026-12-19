@@ -1,4 +1,5 @@
 import { log } from "../log";
+import { sanitizeSyncDirection } from "../settings_schema";
 import {
     type CompiledIgnoreRule,
     isSyncCancelledError,
@@ -7,6 +8,7 @@ import {
     type RemoteItem,
     type RemoteQuotaInfo,
     type SyncAction,
+    type SyncDirection,
     type SyncLogEvent,
     type SyncPlan,
     type SyncResult,
@@ -68,8 +70,15 @@ export async function executePlan(
         Number.isFinite(plan.timestamp) && plan.timestamp > 0
             ? plan.timestamp
             : 0;
-    const indexes: PlanExecutionIndexes = buildPlanExecutionIndexes(
+    const syncDirection: SyncDirection = sanitizeSyncDirection(
+        runtime.settings.syncDirection
+    );
+    const effectivePlan: SyncPlan = normalizePlanForSyncDirection(
         plan,
+        syncDirection
+    );
+    const indexes: PlanExecutionIndexes = buildPlanExecutionIndexes(
+        effectivePlan,
         localItems,
         remoteItems,
         runtime.configDirLower,
@@ -86,8 +95,8 @@ export async function executePlan(
         events.push({ ...warning });
         summary.warnings += 1;
     }
-    if (Array.isArray(plan.warnings)) {
-        for (const warning of plan.warnings) {
+    if (Array.isArray(effectivePlan.warnings)) {
+        for (const warning of effectivePlan.warnings) {
             events.push({ ...warning });
             summary.warnings += 1;
         }
@@ -118,7 +127,7 @@ export async function executePlan(
     );
     const massDeletionRisk: MassDeletionSummary | null =
         evaluateMassDeletionRisk(
-            plan,
+            effectivePlan,
             totalTrackedFiles,
             runtime.settings,
             runtime.configDir,
@@ -148,7 +157,7 @@ export async function executePlan(
 
     const buckets: BucketedPlanActions = bucketAndPreparePlanActions(
         runtime,
-        plan,
+        effectivePlan,
         indexes.localMap,
         indexes.remoteMap,
         protectedDeleteDirsLower,
@@ -578,6 +587,67 @@ function computePlannedUploadBytes(
     return totalBytes;
 }
 
+function normalizePlanForSyncDirection(
+    plan: SyncPlan,
+    syncDirection: SyncDirection
+): SyncPlan {
+    if (syncDirection === "bidirectional") {
+        return plan;
+    }
+    const normalizedActions: SyncAction[] = [];
+    for (const action of plan.actions) {
+        if (syncDirection === "download_only") {
+            if (action.type === "delete_remote") {
+                continue;
+            }
+            if (
+                action.type === "create_remote_dir" ||
+                action.type === "upload"
+            ) {
+                normalizedActions.push({
+                    depth: action.depth,
+                    isDirectory: action.isDirectory,
+                    path: action.path,
+                    type: "noop"
+                });
+                continue;
+            }
+            normalizedActions.push(action);
+            continue;
+        }
+        if (action.type === "delete_local") {
+            continue;
+        }
+        if (
+            action.type === "create_local_dir" ||
+            action.type === "download" ||
+            action.type === "rename_local"
+        ) {
+            normalizedActions.push({
+                depth: action.depth,
+                isDirectory: action.isDirectory,
+                path: action.path,
+                type: "noop"
+            });
+            continue;
+        }
+        if (action.type === "conflict") {
+            normalizedActions.push({
+                depth: action.depth,
+                isDirectory: action.isDirectory,
+                path: action.path,
+                type: "upload"
+            });
+            continue;
+        }
+        normalizedActions.push(action);
+    }
+    return {
+        ...plan,
+        actions: normalizedActions
+    };
+}
+
 function refreshNoopStateRecord(
     stateStore: SyncStateStore,
     normActionPath: string,
@@ -595,6 +665,17 @@ function refreshNoopStateRecord(
     const existing: SyncStateRecord | undefined =
         stateStore.getRecord(normActionPath);
     const isDir: boolean = local.isDirectory;
+    if (!isDir) {
+        const isSynchronized: boolean =
+            existing === undefined
+                ? isMetadataEqual(local, remote)
+                : isMetadataEqual(local, remote) ||
+                  (!isLocalModified(local, existing) &&
+                      !isRemoteModified(remote, existing));
+        if (!isSynchronized) {
+            return false;
+        }
+    }
     const normalizedRemoteEtag: string = isDir
         ? ""
         : util.normalizeEtag(remote.etag);
