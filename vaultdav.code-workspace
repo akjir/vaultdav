@@ -1,12 +1,148 @@
 {
-	"folders": [
-		{
-			"path": "."
-		}
-	],
-	"settings": {
-		"editor.insertSpaces": true,
-		"editor.tabSize": 4,
-		"outline.collapseItems": "alwaysCollapse"
-	}
+    "folders": [
+        {
+            "name": "VaultDAV",
+            "path": "."
+        }
+    ],
+    "settings": {
+        "[yaml]": {
+            "editor.tabSize": 2
+        },
+        "editor.detectIndentation": false,
+        "editor.insertSpaces": true,
+        "editor.tabSize": 4,
+        "files.encoding": "utf8",
+        "files.eol": "\n",
+        "files.insertFinalNewline": true,
+        "files.readonlyInclude": {
+            "main.js": true,
+            "main.js.map": true
+        },
+        "files.trimFinalNewlines": true,
+        "files.trimTrailingWhitespace": true,
+        "files.watcherExclude": {
+            "**/.git/objects/**": true,
+            "**/coverage/**": true,
+            "**/node_modules/**": true
+        },
+        "outline.collapseItems": "alwaysCollapse",
+        "search.exclude": {
+            "**/coverage": true,
+            "**/data.json": true,
+            "**/main.js": true,
+            "**/main.js.map": true,
+            "**/node_modules": true,
+            "**/package-lock.json": true,
+            "**/release-notes.md": true,
+            "**/sync-history.json": true,
+            "**/sync-state.json": true
+        },
+        "typescript.enablePromptUseWorkspaceTsdk": true,
+        "typescript.preferences.importModuleSpecifier": "relative",
+        "typescript.preferences.preferTypeOnlyAutoImports": true,
+        "typescript.tsdk": "node_modules/typescript/lib"
+    },
+    "tasks": {
+        "version": "2.0.0",
+        "tasks": [
+            {
+                "label": "Build",
+                "type": "shell",
+                "command": "npm run build",
+                "group": {
+                    "kind": "build",
+                    "isDefault": true
+                },
+                "problemMatcher": []
+            },
+            {
+                "label": "Check rules",
+                "type": "shell",
+                "command": "node scripts/check-rules.mjs --show-advisories",
+                "problemMatcher": []
+            },
+            {
+                "label": "Dev (watch)",
+                "type": "shell",
+                "command": "npm run dev",
+                "isBackground": true,
+                "problemMatcher": []
+            },
+            {
+                "label": "Test",
+                "type": "shell",
+                "command": "npm test",
+                "group": "test",
+                "problemMatcher": []
+            },
+            {
+                "label": "Typecheck",
+                "type": "shell",
+                "command": "npm run typecheck",
+                "problemMatcher": [
+                    "$tsc"
+                ]
+            },
+            {
+                "label": "Verify (fast)",
+                "type": "shell",
+                "command": "bash scripts/verify.sh --fast",
+                "problemMatcher": []
+            },
+            {
+                "label": "Verify (full)",
+                "type": "shell",
+                "command": "bash scripts/verify.sh",
+                "group": {
+                    "kind": "test",
+                    "isDefault": true
+                },
+                "problemMatcher": []
+            },
+            {
+                "label": "Verify (with ESLint)",
+                "type": "shell",
+                "command": "bash scripts/verify.sh --eslint",
+                "problemMatcher": []
+            }
+        ]
+    },
+    "launch": {
+        "version": "0.2.0",
+        "configurations": [
+            {
+                "name": "Debug all tests (Vitest)",
+                "type": "node",
+                "request": "launch",
+                "program": "${workspaceFolder}/node_modules/vitest/vitest.mjs",
+                "args": [
+                    "run"
+                ],
+                "console": "integratedTerminal",
+                "skipFiles": [
+                    "<node_internals>/**"
+                ]
+            },
+            {
+                "name": "Debug current test file (Vitest)",
+                "type": "node",
+                "request": "launch",
+                "program": "${workspaceFolder}/node_modules/vitest/vitest.mjs",
+                "args": [
+                    "run",
+                    "${relativeFile}"
+                ],
+                "console": "integratedTerminal",
+                "skipFiles": [
+                    "<node_internals>/**"
+                ]
+            }
+        ]
+    },
+    "extensions": {
+        "recommendations": [
+            "vitest.explorer"
+        ]
+    }
 }

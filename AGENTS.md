@@ -8,7 +8,7 @@
 - **Core Rules:** Support Desktop and Mobile (`isDesktopOnly: false`). User-facing support remains Nextcloud WebDAV only; `src/webdav/targets/` isolates the internal standard RFC 4918 WebDAV target. Edit modular files in `src/`; NEVER edit bundled `main.js`.
 - **Version Control:** NEVER commit or push unless the user explicitly instructs you to do so.
 - **Language & Style:** Write all responses, code, comments, docs, tests, skills, and commits in concise English (ASD-STE100 80%, no emojis). Use 4-space indent, LF endings, single EOF newline, zero trailing spaces, alphabetical functions/methods, explicit initialization, zero `any`, and top-level `UPPER_SNAKE_CASE` static `Set`/`Map`/`RegExp` instances. Activate `typescript-standards` for `.ts`/`.mjs` and `css-standards` for `styles.css`/UI classes.
-- **Toolchain & Maintenance:** TypeScript 5.x (strict `tsconfig.json`), ESBuild, Obsidian API (`>=1.13.2`). Write TDD tests in `tests/` for every feature, branch, state transition, or bug fix. Keep `README.md`, `manifest.json`, `versions.json`, `CHANGELOG.md`, and `AGENTS.md` (< `24,000` bytes) aligned (`update-documentation`, `vaultdav-dev-workflow`).
+- **Toolchain & Maintenance:** TypeScript 5.x (strict `tsconfig.json`), ESBuild, Obsidian API (`>=1.13.2`). Write TDD tests in `tests/` for every feature, branch, state transition, or bug fix. Keep `README.md`, `manifest.json`, `versions.json`, `CHANGELOG.md`, `vaultdav.code-workspace`, and `AGENTS.md` (< `24,000` bytes) aligned (`update-documentation`, `vaultdav-dev-workflow`).
 
 ## Architecture & Naming
 - `src/main.ts`: Slim Obsidian `Plugin` facade (lifecycle, commands, ribbon, status bar, `SyncLogView`).
