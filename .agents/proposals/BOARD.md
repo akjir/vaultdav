@@ -11,7 +11,7 @@ This directory serves as the collaborative feature roadmap and specification hub
 | `007` | Client-Side End-to-End Encryption | `2026-10-15` | `Draft` | [007-client-side-e2ee.md](007-client-side-e2ee.md) |
 | `022` | Dry-Run Sync Preview Modal | `2026-12-13` | `Draft` | [022-dry-run-sync-preview.md](022-dry-run-sync-preview.md) |
 | `023` | Sync Direction Modes and State Recovery Commands | `2026-12-13` | `Draft` | [023-sync-direction-and-recovery-tools.md](023-sync-direction-and-recovery-tools.md) |
-| `026` | Remote Rename Detection via Nextcloud File IDs | `2026-12-13` | `Draft` | [026-remote-rename-detection-oc-fileid.md](026-remote-rename-detection-oc-fileid.md) |
+| `026` | Remote Rename Detection via Nextcloud File IDs | `2026-12-13` | `Approved` | [026-remote-rename-detection-oc-fileid.md](026-remote-rename-detection-oc-fileid.md) |
 | `027` | File Explorer Context Menu Actions | `2026-12-13` | `Draft` | [027-file-explorer-context-actions.md](027-file-explorer-context-actions.md) |
 | `028` | Opt-In Safe Obsidian Configuration Sync | `2026-12-13` | `Draft` | [028-opt-in-safe-config-sync.md](028-opt-in-safe-config-sync.md) |
 

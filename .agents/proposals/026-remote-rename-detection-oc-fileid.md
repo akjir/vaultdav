@@ -1,55 +1,136 @@
 # Proposal 026: Remote Rename Detection via Nextcloud File IDs
 
-- **Status:** Draft
+- **Status:** Approved
 - **Date:** 2026-12-13
-- **Scope:** `src/types.ts`, `src/webdav/targets/nextcloud.ts`, `src/webdav/targets/webdav.ts`, `src/webdav/xml_parser.ts`, `src/sync/state.ts`, `src/sync/engine.ts`, `tests/xml_parser.test.ts`, `tests/state.test.ts`, `tests/engine.test.ts`
+- **Scope:** `src/types.ts`, `src/utilities.ts`, `src/webdav/xml_parser.ts`, `src/webdav/targets/types.ts`, `src/webdav/targets/nextcloud.ts`, `src/webdav/targets/webdav.ts`, `src/webdav/client.ts`, `src/webdav/walk.ts`, `src/sync/state.ts`, `src/sync/etag_pruner.ts`, `src/sync/planner.ts`, `src/sync/local_fs.ts`, `src/sync/plan_phases.ts`, `src/sync/plan_executor.ts`, `src/sync/transfers.ts`, `src/sync/conflicts.ts`, `src/sync/engine.ts`, `src/sync/targeted_events.ts`, `src/sync/targeted_rename.ts`, `src/sync/history_sanitize.ts`, `src/sync/coordinator_results.ts`, `src/ui/sync_log_model.ts`, `src/ui/sync_log_details_panel.ts`, `src/ui/sync_log_markdown.ts`, `tests/utilities.test.ts`, `tests/targets.test.ts`, `tests/xml_parser.test.ts`, `tests/client.test.ts`, `tests/state.test.ts`, `tests/engine.test.ts`, `tests/history.test.ts`, `tests/sync_log_view.test.ts`, `tests/main.test.ts`, `tests/obsidian_linter.test.ts`
 
 ## 1. Objective
-While real-time sync preserves local renames remotely via WebDAV `MOVE`, renaming or moving files on another device or in the Nextcloud web UI currently causes full sync to delete the old local file and re-download the entire file at the new path. For large attachments this wastes mobile bandwidth, and for Markdown notes it breaks Obsidian's automatic internal wikilink updates. This proposal tracks Nextcloud's immutable `oc:fileid` WebDAV property so full sync detects unambiguous remote file renames and applies them locally via Obsidian's rename API.
+While real-time sync preserves local renames remotely via WebDAV `MOVE`, renaming or moving files on another device or in the Nextcloud web UI currently causes full sync to delete the old local file and re-download the entire file at the new path. For large attachments this wastes mobile bandwidth, and for Markdown notes it breaks Obsidian's automatic internal wikilink updates. This proposal tracks Nextcloud's immutable `oc:fileid` WebDAV property so full sync detects unambiguous remote file renames and applies them locally via Obsidian's `FileManager#renameFile` API.
 
 ## 2. Technical Design
 
-### 2.1. Parsing and Persisting `oc:fileid` (`src/types.ts`, `src/webdav/targets/`, `src/webdav/xml_parser.ts`, `src/sync/state.ts`)
-- Extend `RemoteItem` and `SyncStateRecord` in `src/types.ts` with optional `remoteFileId?: string` (alphabetical property order; omitted when empty for full backward compatibility with existing `sync-state.json` files).
-- Extend `SyncActionType` with `"rename_local"` and add optional `oldPath?: string` to `SyncAction`.
-- Extend `SyncEventKind` with `"rename_local"` (or reuse structured `SyncLogEvent` metadata with `oldPath`) and update `SyncRunSummary` / `SyncLogView` display badges if a dedicated event kind is added.
-- Extend `WebDavTargetCapabilities` in `src/types.ts` with `readonly supportsRemoteFileId: boolean` (`true` in `src/webdav/targets/nextcloud.ts`, `false` in `src/webdav/targets/webdav.ts`); any plugin-level UI or diagnostic hooks check `getWebDavTarget(this.getActiveTargetId()).capabilities.supportsRemoteFileId` via `VaultDavPlugin.getActiveTargetId()`.
-- Pass `{ oc: "http://owncloud.org/ns" }` and `["oc:fileid"]` to `buildPropfindBody()` strictly inside `src/webdav/targets/nextcloud.ts` (never mutating the standard `DAV:` baseline in `src/webdav/xml_parser.ts` or emitting `oc:` namespaces to standard WebDAV targets).
-- Add an optional target property extraction hook in `src/webdav/xml_parser.ts` used by `src/webdav/targets/nextcloud.ts` to parse `fileid` strictly (trimmed non-empty ASCII alphanumeric/numeric token matching a module-level `SAFE_FILE_ID_REGEX`, max 64 chars, zero control chars; treat missing or malformed values as `undefined`).
-- Persist and sanitize `remoteFileId` in `SyncStateStore` (`src/sync/state.ts`).
+### 2.1. Types, Sanitizer, and Target Property Extraction (`src/types.ts`, `src/utilities.ts`, `src/webdav/`)
+- **Type extensions (`src/types.ts`, strict alphabetical property and union order):**
+  - Add `ExtractedTargetRemoteProps` (`{ remoteFileId?: string }`) and `TargetRemotePropsExtractor = (propElements: ReadonlyArray<Element>) => ExtractedTargetRemoteProps | undefined`.
+  - Add optional `extractTargetProps?: TargetRemotePropsExtractor` to `MultiStatusParseOptions`.
+  - Add optional `remoteFileId?: string` to `RemoteItem` (between `path` and `size`) and `SyncStateRecord` (between `path` and `remoteMtime`); omit when empty or on directories for full backward compatibility with legacy `sync-state.json` files.
+  - Extend `SyncActionType` with `"rename_local"` (between `"prune_state"` and `"upload"`) and add optional `oldPath?: string` to `SyncAction` (between `isDirectory` and `path`).
+  - Extend `SyncEventKind` with `"rename_local"` (between `"error"` and `"upload"`), add optional `oldPath?: string` to `SyncLogEvent` (between `message` and `path`), add optional `renamedLocal?: number` to `SyncResult` (between `events` and `summary`), and add `renamedLocal: number` to `SyncRunSummary` (between `errors` and `uploaded`).
+  - Extend `WebDavTargetCapabilities` with `readonly supportsRemoteFileId: boolean` (after `supportsRecursiveCollectionEtag`).
+- **Shared acyclic sanitizer (`src/utilities.ts`):**
+  - Export `MAX_REMOTE_FILE_ID_LENGTH: number = 64` and `normalizeRemoteFileId(value: unknown): string | undefined` (also exposed on `util`), backed by a top-level `SAFE_FILE_ID_REGEX: RegExp = /^[A-Za-z0-9_-]{1,64}$/`. Return the trimmed token only when `typeof value === "string"`, trimmed length is `1..64`, `hasControlChars(trimmed)` is `false`, and `SAFE_FILE_ID_REGEX.test(trimmed)` matches; otherwise return `undefined`.
+- **Target contract and Nextcloud vs. Standard WebDAV isolation (`src/webdav/targets/`):**
+  - Extend `WebDavTarget` in `src/webdav/targets/types.ts` with optional `readonly extractRemoteProps?: TargetRemotePropsExtractor` (between `emptyPasswordError` and `id`).
+  - In `src/webdav/targets/nextcloud.ts`:
+    - Set `supportsRemoteFileId: true` in `NEXTCLOUD_CAPABILITIES`.
+    - Precompute a module-level constant `NEXTCLOUD_PROPFIND_XML_BODY: string = buildPropfindBody({ oc: "http://owncloud.org/ns" }, ["oc:fileid"])` and return it from `buildNextcloudPropfindBody()` (never mutating the standard `DAV:` baseline in `src/webdav/xml_parser.ts`).
+    - Implement `extractNextcloudRemoteProps(propElements: ReadonlyArray<Element>): ExtractedTargetRemoteProps | undefined` and attach it as `extractRemoteProps` on `NEXTCLOUD_TARGET`. Inspect direct child elements of HTTP `200 OK` `<prop>` containers; match only elements whose local name (case-insensitive, prefix stripped) is `"fileid"` AND whose `namespaceURI === "http://owncloud.org/ns"` (rejecting `<d:fileid>` or other namespaces). Return `{ remoteFileId }` on the first valid `util.normalizeRemoteFileId(child.textContent ?? "")` match, or `undefined` when missing or malformed.
+  - In `src/webdav/targets/webdav.ts`:
+    - Set `supportsRemoteFileId: false` in `STANDARD_WEBDAV_CAPABILITIES`, keep `buildStandardPropfindBody()` returning `buildPropfindBody()`, and leave `extractRemoteProps` omitted so standard RFC 4918 WebDAV targets never emit `oc:` XML namespaces or parse `oc:fileid`.
+- **XML parser and client wiring (`src/webdav/xml_parser.ts`, `src/webdav/client.ts`, `src/webdav/walk.ts`):**
+  - In `src/webdav/xml_parser.ts`, add optional trailing `extractTargetProps?: TargetRemotePropsExtractor` to `parseResponseElementDetailed()`, `parseResponseElementWithScope()`, `parseSingleStatDetailedWithScope()`, `parseSingleStatWithScope()`, `parseSingleStatDetailed()`, and `parseSingleStat()`. Inside `parseResponseElementDetailed()`, call `extractTargetProps(okPropEls)` only when `!props.isDirectory && extractTargetProps !== undefined`, re-sanitize via `util.normalizeRemoteFileId()`, and attach `remoteFileId` to `RemoteItem` only when defined. Forward `options?.extractTargetProps` from `parseMultiStatusWithSelfPrepared()`.
+  - In `src/webdav/client.ts`, forward `this.target.extractRemoteProps` in `listDirectoryWithSelf()` (via `mergedOptions`) and `statRemoteDetailed()` (as the trailing parser argument).
+  - In `src/webdav/walk.ts`, preserve sanitized `remoteFileId` on non-directory pruned items inside `ingestPrunedDescendants()` so ETag-pruned subtrees never drop file IDs.
 
-### 2.2. Conservative 1-to-1 Rename Matching (`src/sync/engine.ts`)
-- In `buildSyncPlan()`, after computing standard per-path decisions, run a deterministic post-pass to detect unambiguous remote file renames:
-  1. Collect candidate `delete_local` file actions whose `state.remoteFileId` is non-empty AND whose local file exists and has NOT been modified locally (`!isLocalModified(local, state)`).
-  2. Collect candidate `download` file actions whose `remote.remoteFileId` is non-empty AND where no local file exists at the destination path (case-insensitive check).
-  3. Match a `(oldPath, newPath)` pair ONLY when the `remoteFileId` appears **exactly once** among `state` records and **exactly once** among `remoteItems` (rejecting duplicates, copies, or ambiguous collisions).
-  4. Replace the matched `delete_local` + `download` pair with a single `rename_local` action (`oldPath`, `path: newPath`).
-  5. Note: if the remote file's content also changed (`remote.etag !== state.etag` or `remote.size !== state.size`), execute the local rename first and then download the updated remote content to `newPath` (or fall back to `delete_local` + `download` when bytes also changed, keeping initial scope strictly lossless).
-- **Local Rename Execution (`executeRenameLocal`):**
-  - Ensure destination parent directory exists locally.
-  - Suppress `VaultWatcher` echo for both `oldPath` and `newPath`.
-  - Prefer `app.fileManager.renameFile(abstractFile, newPath)` when the source resolves to an indexed `TFile` (allowing Obsidian to update internal links automatically), falling back to `vault.adapter.rename(oldPath, newPath)` when unindexed.
-  - Remove the old state record and upsert the new state record preserving `remoteFileId`, `etag`, `localMtime`, `remoteMtime`, and `size`.
-  - Count `rename_local` carefully outside `delete_local` so legitimate remote renames do not trigger false Mass Deletion Safety Guard alarms.
+### 2.2. State Persistence and `remoteFileId` Lifecycle (`src/sync/state.ts`, `etag_pruner.ts`, `plan_executor.ts`, `transfers.ts`, `conflicts.ts`, `targeted_*.ts`)
+- **`SyncStateStore` (`src/sync/state.ts`):**
+  - Add `sanitizeRecordRemoteFileId(value: unknown): string | undefined` rejecting non-strings, strings exceeding `util.MAX_REMOTE_FILE_ID_LENGTH`, strings failing `util.hasControlChars(value)`, or values failing `util.normalizeRemoteFileId(value)`.
+  - In `buildSanitizedRecord()` and `cloneRecord()`, persist `remoteFileId` only on non-directory records (`!isDirectory`) and omit the property when `undefined` so legacy `v1` `sync-state.json` files remain compatible.
+- **Pruned walk and `noop` backfill (`src/sync/etag_pruner.ts`, `src/sync/plan_executor.ts`):**
+  - In `collectPrunedDescendants()` (`src/sync/etag_pruner.ts`), carry sanitized `rec.remoteFileId` onto non-directory synthetic `RemoteItem` objects.
+  - In `refreshNoopStateRecord()` (`src/sync/plan_executor.ts`), treat a non-empty sanitized `remote.remoteFileId` that differs from `existing.remoteFileId` on a non-directory item as a refresh trigger, and persist `normalizedRemoteFileId ?? existing?.remoteFileId` on file upserts so legacy vaults backfill `remoteFileId` automatically on their next full walk.
+- **Transfers, conflicts, and targeted sync (`src/sync/transfers.ts`, `src/sync/conflicts.ts`, `src/sync/targeted_events.ts`, `src/sync/targeted_rename.ts`):**
+  - Keep `isRemoteModified()` unchanged so server-side reindex operations (`occ files:scan`) that change `oc:fileid` without modifying content never trigger false downloads or conflicts.
+  - In `executeDownload()` (`src/sync/transfers.ts`), persist `util.normalizeRemoteFileId(remote?.remoteFileId)`.
+  - In `executeUpload()` (`src/sync/transfers.ts`), persist `util.normalizeRemoteFileId(remoteItem.remoteFileId) ?? util.normalizeRemoteFileId(remoteMap?.get(normalizedPath)?.remoteFileId)`. Do NOT parse Nextcloud's HTTP `OC-FileId` response header into `remoteFileId`: Nextcloud's `OC-FileId` header uses the composite `oc:id` format (`<paddedId><instanceId>`), which does not match `<oc:fileid>` numeric values returned by `PROPFIND`; newly uploaded files whose `PUT` response includes `ETag` (skipping fallback `statRemote()`) backfill `remoteFileId` cleanly on the next full sync `noop` refresh with zero extra HTTP calls.
+  - In `src/sync/conflicts.ts`, thread optional `remoteFileId?: string` into `upsertConflictFileState()`: pass `util.normalizeRemoteFileId(uploaded.remoteFileId) ?? (targetPath === params.normalizedPath ? util.normalizeRemoteFileId(params.remote.remoteFileId) : undefined)` for uploaded conflict resolutions and `util.normalizeRemoteFileId(params.remote.remoteFileId)` for `"identical"`, `"keep_remote"`, and the main file in `"keep_both"`.
+  - In `src/sync/targeted_events.ts` (`isMetadataEqual` branch), persist `util.normalizeRemoteFileId(remoteItem.remoteFileId)`.
+  - In `src/sync/targeted_rename.ts` (`tryAtomicTargetedMove`), persist `util.normalizeRemoteFileId(freshRemote?.remoteFileId) ?? util.normalizeRemoteFileId(oldRemote.remoteFileId) ?? util.normalizeRemoteFileId(oldState.remoteFileId)` (descendant folder migration already spreads `...item.record`, preserving `remoteFileId`).
 
-### 2.3. Compatibility Constraints
+### 2.3. Conservative 1-to-1 Rename Matching (`src/sync/planner.ts`)
+- In `buildSyncPlan()` (signature unchanged for full backward compatibility), after standard per-path planning completes, run a deterministic post-pass `applyRemoteFileRenameMatches(actions, state)`:
+  1. Count sanitized non-empty `remoteFileId` occurrences across ALL entries in `state.stateMap` (`stateIdCounts`) and ALL entries in `state.remoteMap` (`remoteIdCounts`).
+  2. Collect candidate `delete_local` actions where `!action.isDirectory`, `local !== undefined && !local.isDirectory`, `stateRec !== undefined && !stateRec.isDirectory`, `!isLocalModified(local, stateRec)`, and `stateId = util.normalizeRemoteFileId(stateRec.remoteFileId)` satisfies `stateId !== undefined && stateIdCounts.get(stateId) === 1 && remoteIdCounts.get(stateId) === 1`.
+  3. Collect candidate `download` actions where `!action.isDirectory`, `remote !== undefined && !remote.isDirectory`, `!state.localLowerMap.has(action.path.toLowerCase())`, `!state.directoryPaths.has(action.path)`, and `remoteId = util.normalizeRemoteFileId(remote.remoteFileId)` satisfies `remoteId !== undefined && stateIdCounts.get(remoteId) === 1 && remoteIdCounts.get(remoteId) === 1`.
+  4. Match a `(deleteAction, downloadAction)` pair ONLY when `stateId === remoteId` AND `deleteAction.path.toLowerCase() !== downloadAction.path.toLowerCase()`.
+  5. Rewrite matched actions deterministically:
+     - Remove `deleteAction` (`oldPath`).
+     - When `!isRemoteModified(remote, stateRec)` (pure rename), replace `downloadAction` (`newPath`) with `{ depth: downloadAction.depth, isDirectory: false, oldPath: deleteAction.path, path: downloadAction.path, type: "rename_local" }`.
+     - When `isRemoteModified(remote, stateRec)` (remote rename plus content modification), insert `{ depth: downloadAction.depth, isDirectory: false, oldPath: deleteAction.path, path: downloadAction.path, type: "rename_local" }` AND retain `downloadAction` (`newPath`) so Phase 2 renames locally first (preserving Obsidian wikilinks) and Phase 5 downloads the updated remote bytes onto `newPath`.
+- `evaluateMassDeletionRisk()` already counts only `delete_local` and `delete_remote` file actions, so matched `rename_local` actions are excluded from mass deletion guard thresholds automatically.
+
+### 2.4. Phased Execution and Safe Local Rename (`src/sync/local_fs.ts`, `plan_phases.ts`, `plan_executor.ts`, `engine.ts`)
+- **Local rename primitive (`renameLocalFile` in `src/sync/local_fs.ts`, delegated via `SyncEngine.renameLocalFile()` and `PlanExecutorRuntime.renameLocalFile`):**
+  - Note: `app.fileManager` is already wired from `src/main.ts` -> `src/sync/coordinator.ts` -> `SyncEngine` (`this.localFsContext.fileManager`); no `src/main.ts` or `src/sync/coordinator.ts` constructor changes are needed.
+  - Normalize `oldPath` and `newPath` via `util.normalizeVaultPath()`; reject empty, excluded (`configDir` or `customMatchers`), or case-insensitively equal paths. Check `util.throwIfAborted(signal)` before each async operation.
+  - Resolve `actualOldPath` (checking `adapter.exists(normOld)` first, falling back to `resolveLocalFsPath(normOld, oldLocalItem)` if distinct); throw if missing or if `sourceStat.type === "folder"`.
+  - **TOCTOU modification guard:** When `expectedLocalSize` / `expectedLocalMtime` (from `oldState` or `oldLocalItem`) are provided and `sourceStat !== null`, throw `"Local file rename aborted because source file changed on disk: <normOld>"` if `sourceStat.size !== expectedLocalSize` or `util.toSecondPrecision(sourceStat.mtime) !== util.toSecondPrecision(expectedLocalMtime)`.
+  - Resolve `destWritePath = resolveLocalWritePath(normNew, localMap, localDirFsPathByLower)`. Refuse if `adapter.exists(destWritePath)` (or `normNew` when distinct) is `true` or `vault.getAbstractFileByPath(destWritePath)` / `getAbstractFileByPath(normNew)` is non-null (never silently overwrite an existing file or folder).
+  - Ensure destination parent directory exists via `createLocalDirectory(ctx, parentDir, util.getParentPathNormalized(destWritePath), signal, customMatchers)` when `parentDir !== ""`.
+  - Suppress `VaultWatcher` echo BEFORE and AFTER rename by calling `ctx.notifyLocalMutation()` for `actualOldPath`, `normOld`, `destWritePath`, and `normNew` (satisfying `VaultWatcher`'s dual-path suppression check).
+  - Prefer `ctx.fileManager.renameFile(abstractFile, destWritePath)` when `typeof ctx.vault.getAbstractFileByPath === "function"` and `typeof ctx.fileManager?.renameFile === "function"`, the resolved `abstractFile` classifies as `"file"` (`classifyAbstractFile(abstractFile) === "file"`), and its normalized path is non-excluded and matches `actualOldPath` or `normOld`. If `fileManager.renameFile()` throws a non-cancellation error, verify whether `adapter.exists(actualOldPath)` is still `true` AND `adapter.exists(destWritePath)` is still `false`; ONLY in that clean unmutated state (for example when Obsidian's file index has not yet indexed a newly `mkdir`'d destination folder) fall back to `ctx.vault.adapter.rename(actualOldPath, destWritePath)`; otherwise rethrow. When `fileManager?.renameFile` is unavailable or the source is unindexed, call `ctx.vault.adapter.rename(actualOldPath, destWritePath)`.
+  - Stat `destWritePath` after rename and return `{ fsPath: destWritePath, localMtime }` (second precision, falling back to `expectedLocalMtime`).
+- **Execution phase order (`src/sync/plan_executor.ts`, `src/sync/plan_phases.ts`):**
+  - Run phases in strict order so newly created destination directories exist before renames and emptied source directories are cleaned up without `ENOTEMPTY`:
+    1. `executeDirCreationPhase`
+    2. **`executeLocalRenamePhase`** (runs matched `rename_local` actions **sequentially** to prevent concurrent `fileManager.renameFile()` wikilink rewrites from racing on shared referencing notes, checkpointing state every `STATE_CHECKPOINT_INTERVAL` and at phase completion)
+    3. `executeFileDeletionPhase`
+    4. `executeDirDeletionPhase`
+    5. `executeTransferPhase` (runs `upload`, `download` including any follow-up `download` for rename+edit pairs, and `conflict`)
+  - In `bucketAndPreparePlanActions()`, bucket valid non-directory `rename_local` actions with `oldPath` into `localRenames` and add `normActionPath` (destination) to `protectedDeleteDirsLower` via `addProtectedAncestors()`. In `buildPlanExecutionIndexes()`, also backfill `localMap` from `localLowerMap` for each `rename_local` action's `oldPath`.
+  - Inside `executeLocalRenamePhase()`:
+    - Return `true` immediately when `initialCancelled || isSignalAborted(signal)`; check `isSignalAborted(signal)` before each sequential action and return `true` on `SyncCancelledError` so `executePlan()` checkpoints state and marks `result.cancelled = true`.
+    - Precompute a `Set<string>` of normalized destination paths present in `buckets.transfers` with `type === "download"` (`followUpDownloadPaths`).
+    - Require valid non-excluded `normOld`, `normNew`, `normOld.toLowerCase() !== normNew.toLowerCase()`, and a non-directory `remote = indexes.remoteMap.get(normNew)`.
+    - On rename success: remove `normOld` from `stateStore`; if `followUpDownloadPaths.has(normNew)`, upsert the **pre-download** content metadata (`etag: oldState.etag`, `remoteMtime: oldState.remoteMtime`, `size: oldState.size`, `localMtime: renamed.localMtime`, `remoteFileId`) when `oldState !== undefined` (or leave `normNew` unset for Phase 5's `download` to populate when `oldState === undefined`), so any Phase 5 download failure or cancellation retries cleanly on the next sync with zero conflict or data loss; otherwise (pure rename) upsert `remote`'s metadata (`etag`, `remoteMtime`, `size`, `localMtime: renamed.localMtime`, `remoteFileId: util.normalizeRemoteFileId(remote.remoteFileId) ?? oldState?.remoteFileId`). Update `indexes.localMap` and `indexes.localLowerMap` (removing `normOld` and inserting the moved `LocalItem` at `normNew` with `fsPath: renamed.fsPath` and `mtime: renamed.localMtime`) so follow-up downloads and `reconcileDirectoryEtags()` observe consistent disk paths. Initialize `renamedLocal: 0` on `result` in `executePlan()`, increment both `result.renamedLocal` and `result.summary.renamedLocal`, and push `{ isDirectory: false, kind: "rename_local", oldPath: normOld, path: normNew, size: oldState?.size ?? remote.size }` to `result.events`.
+    - On non-cancellation error: call `addProtectedAncestors(protectedDeleteDirsLower, normOld)` so Phase 4 does not attempt to delete a non-empty source directory, taint both `normOld` and `normNew` in `taintedDirsLower`, and record the error via `recordPlanError("Local rename failed", action.path, normNew || action.path, false, err, result)`.
+
+### 2.5. Sync History, Notifications, and Sync Log View (`history_sanitize.ts`, `coordinator_results.ts`, `src/ui/sync_log_*.ts`)
+- **`src/sync/history_sanitize.ts`:**
+  - Add `"rename_local"` to `VALID_EVENT_KINDS` and `EVENT_PRIORITIES` (`rename_local: 4`, matching `download`/`upload`).
+  - Preserve and sanitize optional `oldPath` via `util.normalizeVaultPath()` in `cloneLogEvent()` and `sanitizeLogEventFromRecord()`.
+  - Add `renamedLocal: 0` to `createEmptyRunSummary()`, copy it in `cloneRunSummary()`, sanitize it with `sanitizeNonNegativeInt()` in `sanitizeRunSummary()` (hydrating legacy `sync-history.json` files cleanly to `0`), and require `summary.renamedLocal === 0` in `isNoopRun()` so rename-only runs are never collapsed as `"No changes"`.
+- **`src/sync/coordinator_results.ts`:**
+  - Copy `result.renamedLocal` in `createFallbackSummary()` and count `renamedLocal > 0` (from `result.renamedLocal` or `result.summary?.renamedLocal`) in `hasVisibleSyncChanges()`.
+  - Keep existing zero-rename toast wording unchanged (`Sync complete (up: ..., down: ..., conflicts: ..., del: ...).`), and append `, renamed: <N>` before `).` only when `renamedLocal > 0` (same for `notifyCancelledSyncResult()`).
+- **Sync Log View (`src/ui/sync_log_model.ts`, `sync_log_details_panel.ts`, `sync_log_markdown.ts`):**
+  - Add `rename_local` to `EVENT_KIND_BADGE_CLASSES` (`"vaultdav-log-badge-info"`, reusing existing CSS with zero changes to `styles.css`) and `EVENT_KIND_LABELS` (`"Renamed locally"`, strict Sentence case).
+  - Add `"renames"` (`{ id: "renames", label: "Renames" }`) to `SyncLogFilter`, `FILTER_CHIPS`, `EventFilterCounts`, `computeRunEventStats()`, and `matchesEventFilter()` (chips with count `0` remain hidden automatically).
+  - Include `event.oldPath` in `buildRunSearchHaystack()` and `matchesEventFilter()` search matching.
+  - Surface `renamedLocal` in `NormalizedRunSummaryMetrics`, `buildSummaryPills()` (`"${n} renamed"`, badge `"vaultdav-log-badge-info"`), and `getCompactRunSummaryText()` (`"${n} renamed"`).
+  - In `renderEventRow()` (`src/ui/sync_log_details_panel.ts`), keep `event.path` clickable to open the renamed note and render `From: <redacted oldPath>` inside an existing `.vaultdav-log-event-detail` div when `event.kind === "rename_local"` and `event.oldPath` is non-empty.
+  - In `src/ui/sync_log_markdown.ts`, emit `- Renamed locally: ${metrics.renamedLocal}` in `appendRunMarkdownSection()` only when `metrics.renamedLocal > 0` (matching the conditional no-op checks line and preserving zero-rename Markdown output), and format `rename_local` event lines in `formatEventMarkdownLine()` as `- [Renamed locally] <path> (from <oldPath>) [<size>]` (omitting `(from ...)` or `[<size>]` when absent, applying `sanitizeMarkdownPath()` to both `path` and `oldPath`).
+
+### 2.6. Compatibility and Policy Constraints
 - Gracefully degrades on WebDAV servers or mocks that omit `oc:fileid` (falls back seamlessly to standard `delete_local` + `download`).
-- Zero external dependencies; `FileManager#renameFile` is available across Desktop, Android, and iOS (`minAppVersion >= 1.13.2`, `isDesktopOnly: false`).
+- Zero external dependencies; `FileManager#renameFile` (`@since 0.11.0`) and `DataAdapter#rename` work across Desktop, Android, and iOS (`minAppVersion: "1.13.2"`, `isDesktopOnly: false`).
+- Strictly preserves `AGENTS.md` constraints: zero Node built-ins in `src/`, zero `any`, zero regex lookbehinds, dynamic `Vault#configDir`, Obsidian DOM helpers only, strict Sentence case on all UI strings, and acyclic module imports.
 
 ## 3. Verification Plan
+- `tests/utilities.test.ts`:
+  - Verify `normalizeRemoteFileId()` accepts trimmed `[A-Za-z0-9_-]{1,64}` tokens and rejects empty, `> 64`-char, control-char, whitespace-containing, dot/slash, or non-string values.
+- `tests/targets.test.ts`:
+  - Update `NEXTCLOUD_TARGET` and `STANDARD_WEBDAV_TARGET` capability assertions for `supportsRemoteFileId` (`true` vs. `false`), update `NEXTCLOUD_TARGET.buildPropfindBody()` expectation to include `xmlns:oc="http://owncloud.org/ns"` and `<oc:fileid/>`, verify `STANDARD_WEBDAV_TARGET.buildPropfindBody()` omits `oc:`, and verify `NEXTCLOUD_TARGET.extractRemoteProps` vs. `STANDARD_WEBDAV_TARGET.extractRemoteProps === undefined`.
 - `tests/xml_parser.test.ts`:
-  - Verify `NEXTCLOUD_TARGET.buildPropfindBody()` includes `xmlns:oc="http://owncloud.org/ns"` and `<oc:fileid/>`, while `STANDARD_WEBDAV_TARGET.buildPropfindBody()` omits `oc:` declarations and properties.
-  - Verify valid `oc:fileid` values parse into `RemoteItem.remoteFileId`, while missing, empty, or invalid values are omitted cleanly.
+  - Verify `parseMultiStatus*` and `parseSingleStat*` populate `RemoteItem.remoteFileId` for files when `extractTargetProps` (`NEXTCLOUD_TARGET.extractRemoteProps`) is passed, enforce `namespaceURI === "http://owncloud.org/ns"` (rejecting `<d:fileid>` or other namespaces and ignoring non-200 `<propstat>` entries), omit `remoteFileId` on directories and on missing/empty/malformed values, and omit `remoteFileId` when no extractor hook is passed.
+- `tests/client.test.ts`:
+  - Verify Nextcloud `WebDavClient` sends `<oc:fileid/>` in `PROPFIND` and populates `RemoteItem.remoteFileId` on `listDirectory()`, `walkRemote()` (including pruned descendants in `ingestPrunedDescendants()`), and `statRemote()`, while Standard WebDAV `WebDavClient` (`target: "webdav"`) omits `oc:` from `PROPFIND` and never populates `remoteFileId`.
 - `tests/state.test.ts`:
-  - Verify `remoteFileId` persists and reloads safely in `SyncStateStore` and legacy state files without `remoteFileId` load unchanged.
+  - Verify `SyncStateStore` persists, clones, and reloads valid `remoteFileId` on file records, omits `remoteFileId` when empty/invalid/control-char/oversized or on directory records, and loads legacy `sync-state.json` files without `remoteFileId` unchanged.
 - `tests/engine.test.ts`:
-  - Verify an unmodified local file moved remotely produces a `rename_local` action, executes without downloading bytes, updates `SyncStateStore`, and does not trigger mass deletion warnings.
-  - Verify local modifications, duplicate `remoteFileId`s, existing destination files, excluded destinations, or missing `remoteFileId`s fall back safely to normal sync actions.
-  - Verify `rename_local` works with `fileManager.renameFile()` and falls back safely to `adapter.rename()`.
+  - Verify an unmodified local file moved remotely (same folder and across folders `OldDir/a.md` -> `NewDir/b.md`) produces `rename_local`, runs Phase 1 `create_local_dir` -> Phase 2 `rename_local` -> Phase 4 `delete_local` on empty `OldDir` without `ENOTEMPTY`, transfers zero bytes, updates `SyncStateStore`, suppresses dual-path `VaultWatcher` echoes, and does not trigger mass deletion warnings.
+  - Verify remote rename + simultaneous remote content change emits `rename_local` followed by `download`, preserves Obsidian rename execution before download, and leaves pre-download state at `newPath` if download fails or cancels so the next sync retries download without conflict.
+  - Verify local modifications, duplicate `remoteFileId`s across `state` or `remoteItems` (including untouched files in pruned subtrees), existing destination files or directories (case-insensitive), excluded/oversized paths, or missing `remoteFileId`s fall back safely to normal sync actions.
+  - Verify `renameLocalFile()` prefers `fileManager.renameFile()`, falls back to `adapter.rename()` when unindexed or when `fileManager.renameFile()` throws cleanly without mutating disk, rethrows without masking when disk state changed, aborts on TOCTOU local edits, refuses overwriting existing destinations, and protects `OldDir` from deletion if rename fails.
+  - Verify `remoteFileId` backfills on `noop` refresh, preserves through ETag-pruned walks, persists across downloads, uploads (without using HTTP `OC-FileId` header), conflicts, and targeted `MOVE` renames, and does not trigger false re-downloads when only `remoteFileId` changes (`files:scan`).
+- `tests/history.test.ts`, `tests/sync_log_view.test.ts`, `tests/main.test.ts`, and `tests/obsidian_linter.test.ts`:
+  - Update existing literal `SyncRunSummary` fixtures in `tests/engine.test.ts`, `tests/history.test.ts`, and `tests/sync_log_view.test.ts` to include `renamedLocal: 0`.
+  - Verify `"rename_local"` event sanitization (`oldPath` normalization/redaction, priority `4`), `SyncRunSummary.renamedLocal` hydration from legacy history JSON, `isNoopRun()` returning `false` for rename-only runs, `SyncLogView` `"Renamed locally"` badge / `"Renames"` filter chip / `From:` detail / search / Markdown export (including conditional `- Renamed locally:` line), conditional `, renamed: N` sync toast (leaving zero-rename toasts unchanged), and `tests/obsidian_linter.test.ts` + `scripts/verify.sh --eslint` compliance.
 
 ## 4. Implementation Steps
-1. Extend `RemoteItem`, `SyncStateRecord`, `SyncAction`, `SyncActionType`, and `WebDavTargetCapabilities.supportsRemoteFileId` in `src/types.ts` (set `true` in `src/webdav/targets/nextcloud.ts`, `false` in `src/webdav/targets/webdav.ts`).
-2. Request `oc:fileid` strictly in `src/webdav/targets/nextcloud.ts` via `buildPropfindBody()` and extract it through an optional target property hook in `src/webdav/xml_parser.ts`.
-3. Persist and sanitize `remoteFileId` in `SyncStateStore` (`src/sync/state.ts`).
-4. Implement the conservative 1-to-1 rename matcher and `executeRenameLocal()` in `src/sync/engine.ts` (wiring `app.fileManager` from `src/main.ts`).
-5. Add unit tests across `tests/xml_parser.test.ts`, `tests/state.test.ts`, and `tests/engine.test.ts`, then run `scripts/verify.sh`.
+1. Extend `src/types.ts` (`ExtractedTargetRemoteProps`, `TargetRemotePropsExtractor`, `MultiStatusParseOptions.extractTargetProps`, `RemoteItem.remoteFileId`, `SyncStateRecord.remoteFileId`, `SyncAction.oldPath`, `SyncActionType` `"rename_local"`, `SyncEventKind` `"rename_local"`, `SyncLogEvent.oldPath`, `SyncResult.renamedLocal`, `SyncRunSummary.renamedLocal`, `WebDavTargetCapabilities.supportsRemoteFileId`) and add `MAX_REMOTE_FILE_ID_LENGTH` + `normalizeRemoteFileId()` to `src/utilities.ts`.
+2. Add `extractRemoteProps?` to `WebDavTarget` (`src/webdav/targets/types.ts`), implement `NEXTCLOUD_PROPFIND_XML_BODY`, `extractNextcloudRemoteProps()`, and `supportsRemoteFileId: true` in `src/webdav/targets/nextcloud.ts`, set `supportsRemoteFileId: false` in `src/webdav/targets/webdav.ts`, wire the optional extractor hook into `src/webdav/xml_parser.ts` and `src/webdav/client.ts`, and preserve `remoteFileId` in `src/webdav/walk.ts`.
+3. Persist and sanitize `remoteFileId` in `src/sync/state.ts`, preserve it in `src/sync/etag_pruner.ts` (`collectPrunedDescendants`), backfill it in `src/sync/plan_executor.ts` (`refreshNoopStateRecord`), and propagate it through `src/sync/transfers.ts`, `src/sync/conflicts.ts`, `src/sync/targeted_events.ts`, and `src/sync/targeted_rename.ts`.
+4. Implement conservative 1-to-1 rename matching (`applyRemoteFileRenameMatches()`) in `src/sync/planner.ts`, implement `renameLocalFile()` in `src/sync/local_fs.ts` (delegated from `src/sync/engine.ts`), and wire Phase 2 `executeLocalRenamePhase()` into `src/sync/plan_phases.ts` and `src/sync/plan_executor.ts`.
+5. Wire `"rename_local"`, `oldPath`, and `renamedLocal` into `src/sync/history_sanitize.ts`, `src/sync/coordinator_results.ts`, `src/ui/sync_log_model.ts`, `src/ui/sync_log_details_panel.ts`, and `src/ui/sync_log_markdown.ts`.
+6. Add and update unit tests across `tests/utilities.test.ts`, `tests/targets.test.ts`, `tests/xml_parser.test.ts`, `tests/client.test.ts`, `tests/state.test.ts`, `tests/engine.test.ts`, `tests/history.test.ts`, `tests/sync_log_view.test.ts`, `tests/main.test.ts`, and `tests/obsidian_linter.test.ts`, then run `scripts/verify.sh --eslint`.
