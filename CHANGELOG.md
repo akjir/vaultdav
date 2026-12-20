@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.7.0] - 2026-12-20
 
 ### Added
 - Add a read-only dry-run sync preview command, sync log toolbar action, and interactive modal to review planned uploads, downloads, renames, conflicts, deletions, folder creations, transfer size estimates, and warnings before optionally applying changes.
