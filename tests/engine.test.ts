@@ -22058,4 +22058,264 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
         expect(clientMoveSpy).not.toHaveBeenCalled();
         expect(removeSpy).not.toHaveBeenCalled();
     });
+
+    it("refuses file-typed operations against protected <configDir> roots across planner, local_fs, plan_phases, transfers, conflicts, and targeted sync", async () => {
+        const t0: number = 1_700_000_000_000;
+        const appearanceOpts: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        };
+
+        // 1. Planner: malicious non-directory remote entry for <configDir> (including fileId rename hijack) must emit noop + warning, never download/delete/rename
+        const remoteFileSpoof: RemoteItem = {
+            ...makeRemote(".obsidian", t0, 16, "etag-spoof", false),
+            remoteFileId: "file-id-hijack"
+        };
+        const spoofPlan: SyncPlan = buildSyncPlan(
+            [makeLocal("Notes/a.md", t0, 16)],
+            [remoteFileSpoof],
+            {
+                "Notes/a.md": {
+                    ...makeState("Notes/a.md", t0, t0, 16, "etag-spoof", false),
+                    remoteFileId: "file-id-hijack"
+                }
+            },
+            t0,
+            ".obsidian",
+            undefined,
+            0,
+            "bidirectional",
+            appearanceOpts
+        );
+        expect(
+            spoofPlan.actions.some(
+                (a: SyncAction) =>
+                    a.path === ".obsidian" && a.type !== "noop"
+            )
+        ).toBe(false);
+        expect(
+            spoofPlan.actions.some(
+                (a: SyncAction) => a.type === "rename_local"
+            )
+        ).toBe(false);
+        expect(
+            spoofPlan.warnings.some((w: SyncLogEvent) =>
+                w.message?.includes(".obsidian")
+            )
+        ).toBe(true);
+
+        // Nested configDir ancestor spoofed as file in upload_only must never emit delete_remote
+        const nestedSpoofPlan: SyncPlan = buildSyncPlan(
+            [],
+            [makeRemote("configs", t0, 16, "etag-nested", false)],
+            {
+                configs: makeState("configs", t0, t0, 16, "etag-nested", false)
+            },
+            t0,
+            "configs/obsidian",
+            undefined,
+            0,
+            "upload_only",
+            appearanceOpts
+        );
+        expect(
+            nestedSpoofPlan.actions.some(
+                (a: SyncAction) =>
+                    a.type === "delete_remote" || a.type === "delete_local"
+            )
+        ).toBe(false);
+
+        // 2. Defense-in-depth refusals on file-typed local_fs, transfers, conflicts, plan phases, and targeted sync
+        const removeSpy = vi.fn(async (): Promise<void> => undefined);
+        const renameSpy = vi.fn(async (): Promise<void> => undefined);
+        const writeBinarySpy = vi.fn(async (): Promise<void> => undefined);
+        const clientDeleteSpy = vi.fn(async (): Promise<void> => undefined);
+        const clientMoveSpy = vi.fn(async (): Promise<boolean> => true);
+        const clientUploadSpy = vi.fn(
+            async (): Promise<RemoteItem> =>
+                makeRemote(".obsidian", t0, 1, "e-up", false)
+        );
+        const clientDownloadSpy = vi.fn(
+            async (): Promise<DownloadedFile> => ({
+                content: new ArrayBuffer(1),
+                etag: "e-dl",
+                mtime: t0
+            })
+        );
+        const adapter: DataAdapter = {
+            exists: vi.fn(
+                async (p: string): Promise<boolean> => p === "Notes/a.md"
+            ),
+            list: vi.fn(
+                async (): Promise<ListedFiles> => ({ files: [], folders: [] })
+            ),
+            mkdir: vi.fn(async (): Promise<void> => undefined),
+            read: vi.fn(async (): Promise<string> => "{}"),
+            readBinary: vi.fn(
+                async (): Promise<ArrayBuffer> => new ArrayBuffer(1)
+            ),
+            remove: removeSpy,
+            rename: renameSpy,
+            rmdir: vi.fn(async (): Promise<void> => undefined),
+            stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                if (p === ".obsidian") {
+                    return { ctime: t0, mtime: t0, size: 1, type: "file" };
+                }
+                if (p === "Notes/a.md") {
+                    return { ctime: t0, mtime: t0, size: 1, type: "file" };
+                }
+                return null;
+            }),
+            write: vi.fn(async (): Promise<void> => undefined),
+            writeBinary: writeBinarySpy
+        } as unknown as DataAdapter;
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            ".obsidian",
+            appearanceOpts
+        );
+        stateStore.upsertRecord(
+            makeState(".obsidian", t0, t0, 1, "etag-cfg", false)
+        );
+        const client: WebDavClient = {
+            deleteItem: clientDeleteSpy,
+            downloadFileWithMetadata: clientDownloadSpy,
+            ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+            getCapabilities: vi.fn(
+                (): Readonly<WebDavTargetCapabilities> =>
+                    NEXTCLOUD_TARGET.capabilities
+            ),
+            getRemoteTarget: vi.fn(
+                (): string =>
+                    "https://cloud.example.com/remote.php/dav/files/alice/Vault"
+            ),
+            getTargetId: vi.fn((): WebDavTargetId => "nextcloud"),
+            moveItem: clientMoveSpy,
+            statRemote: vi.fn(
+                async (p: string): Promise<RemoteItem | null> =>
+                    p === ".obsidian"
+                        ? makeRemote(".obsidian", t0, 1, "etag-cfg", false)
+                        : null
+            ),
+            uploadFile: clientUploadSpy
+        } as unknown as WebDavClient;
+        const engine: SyncEngine = new SyncEngine(
+            { adapter, configDir: ".obsidian" } as unknown as Vault,
+            client,
+            stateStore,
+            {
+                ...DEFAULT_SETTINGS,
+                syncConfigAppearance: true
+            }
+        );
+
+        await expect(
+            engine.deleteLocalItem(".obsidian", false)
+        ).rejects.toThrow("protected configuration directory");
+        await expect(
+            engine.renameLocalFile("Notes/a.md", ".obsidian")
+        ).rejects.toThrow("protected configuration directory");
+        await expect(
+            engine.renameLocalFile(".obsidian", "Notes/b.md")
+        ).rejects.toThrow("protected configuration directory");
+        await expect(
+            engine.executeDownload(
+                ".obsidian",
+                new Map([[".obsidian", makeRemote(".obsidian", t0, 1, "e", false)]]),
+                t0
+            )
+        ).rejects.toThrow("protected configuration directory");
+        await expect(
+            engine.executeUpload(
+                ".obsidian",
+                new Map([[".obsidian", makeLocal(".obsidian", t0, 1, false)]]),
+                t0
+            )
+        ).rejects.toThrow("protected configuration directory");
+        await expect(
+            engine.executeConflict(
+                {
+                    depth: 1,
+                    isDirectory: false,
+                    path: ".obsidian",
+                    type: "conflict"
+                },
+                new Map([[".obsidian", makeLocal(".obsidian", t0, 1, false)]]),
+                new Map([[".obsidian", makeRemote(".obsidian", t0, 1, "e", false)]]),
+                new Set<string>([".obsidian"]),
+                t0
+            )
+        ).rejects.toThrow("protected configuration directory");
+
+        // Forced file-typed delete_remote and rename_local actions in executePlan must be refused
+        const forcedFilePlanRes: SyncResult = await engine.executePlan(
+            {
+                actions: [
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: ".obsidian",
+                        type: "delete_remote"
+                    },
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        oldPath: "Notes/a.md",
+                        path: ".obsidian",
+                        type: "rename_local"
+                    }
+                ],
+                timestamp: t0,
+                warnings: []
+            },
+            [makeLocal("Notes/a.md", t0, 1)],
+            [makeRemote(".obsidian", t0, 1, "etag-cfg", false)]
+        );
+        expect(forcedFilePlanRes.errors).toHaveLength(2);
+        expect(
+            forcedFilePlanRes.errors.every((msg: string) =>
+                msg.includes("protected configuration directory")
+            )
+        ).toBe(true);
+
+        // Targeted sync with file-typed delete, rename, rename-to-excluded, and modify on .obsidian never triggers remote DELETE/MOVE/PUT
+        const targetedFileRes: SyncResult = await engine.runTargetedSync([
+            {
+                isDirectory: false,
+                path: ".obsidian",
+                timestamp: t0,
+                type: "delete"
+            },
+            {
+                isDirectory: false,
+                oldPath: ".obsidian",
+                path: ".obsidian-backup",
+                timestamp: t0 + 1,
+                type: "rename"
+            },
+            {
+                isDirectory: false,
+                oldPath: ".obsidian",
+                path: "MovedConfig",
+                timestamp: t0 + 2,
+                type: "rename"
+            },
+            {
+                isDirectory: false,
+                path: ".obsidian",
+                timestamp: t0 + 3,
+                type: "modify"
+            }
+        ]);
+        expect(targetedFileRes.errors).toEqual([]);
+        expect(clientDeleteSpy).not.toHaveBeenCalled();
+        expect(clientMoveSpy).not.toHaveBeenCalled();
+        expect(clientUploadSpy).not.toHaveBeenCalled();
+        expect(clientDownloadSpy).not.toHaveBeenCalled();
+        expect(removeSpy).not.toHaveBeenCalled();
+        expect(renameSpy).not.toHaveBeenCalled();
+        expect(writeBinarySpy).not.toHaveBeenCalled();
+    });
 });

@@ -7338,4 +7338,68 @@ ${childrenXml}
             ".obsidian/snippets/bad:file.css"
         );
     });
+
+    it("refuses file-typed DELETE, MOVE, PUT, and GET against protected <configDir> roots and nested ancestors", async () => {
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        const appearanceOnly: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        };
+        const payload: ArrayBuffer = new TextEncoder().encode("x").buffer;
+        const client: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                remoteBaseDir: "Vault"
+            },
+            0,
+            ".obsidian",
+            appearanceOnly
+        );
+        const nestedClient: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                remoteBaseDir: "Vault"
+            },
+            0,
+            "configs/obsidian",
+            appearanceOnly
+        );
+
+        await expect(
+            client.deleteItem(".obsidian", false, undefined, "etag-cfg")
+        ).rejects.toThrow("protected configuration directory");
+        await expect(
+            client.moveItem(".obsidian", "MovedConfig", false)
+        ).rejects.toThrow("protected configuration directory");
+        await expect(
+            client.moveItem("Notes/a.md", ".obsidian", false)
+        ).rejects.toThrow("protected configuration directory");
+        await expect(
+            client.uploadFile(".obsidian", payload, 1_700_000_000_000)
+        ).rejects.toThrow("protected configuration directory");
+        await expect(
+            client.uploadFileChunked(".obsidian", payload, 1_700_000_000_000)
+        ).rejects.toThrow("protected configuration directory");
+        await expect(client.downloadFile(".obsidian")).rejects.toThrow(
+            "protected configuration directory"
+        );
+        await expect(
+            client.downloadFileChunked(".obsidian", 16)
+        ).rejects.toThrow("protected configuration directory");
+
+        await expect(
+            nestedClient.deleteItem("configs", false, undefined, "etag-root")
+        ).rejects.toThrow("protected configuration directory");
+        await expect(
+            nestedClient.moveItem("configs", "configs-new", false)
+        ).rejects.toThrow("protected configuration directory");
+        await expect(
+            nestedClient.uploadFile("configs", payload, 1_700_000_000_000)
+        ).rejects.toThrow("protected configuration directory");
+        await expect(nestedClient.downloadFile("configs")).rejects.toThrow(
+            "protected configuration directory"
+        );
+        expect(requestSpy).not.toHaveBeenCalled();
+    });
 });

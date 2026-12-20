@@ -128,7 +128,6 @@ export async function deleteLocalItem(
         );
     }
     if (
-        isDirectory &&
         util.isConfigDirProtectedRootPath(
             normalizedPath,
             ctx.configDirLower,
@@ -266,6 +265,22 @@ export async function renameLocalFile(
     ) {
         throw new Error(
             `Local file rename refused on invalid or excluded path: ${oldPath} -> ${newPath}`
+        );
+    }
+    if (
+        util.isConfigDirProtectedRootPath(
+            normOld,
+            ctx.configDirLower,
+            ctx.configSyncOptions
+        ) ||
+        util.isConfigDirProtectedRootPath(
+            normNew,
+            ctx.configDirLower,
+            ctx.configSyncOptions
+        )
+    ) {
+        throw new Error(
+            `Local file rename refused on protected configuration directory: ${normOld} -> ${normNew}`
         );
     }
     if (normOld.toLowerCase() === normNew.toLowerCase()) {

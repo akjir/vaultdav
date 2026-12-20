@@ -350,6 +350,17 @@ export async function executeDownload(
     ) {
         throw new Error(`Download refused on invalid or excluded path: ${path}`);
     }
+    if (
+        util.isConfigDirProtectedRootPath(
+            normalizedPath,
+            ctx.configDirLower,
+            ctx.configSyncOptions
+        )
+    ) {
+        throw new Error(
+            `Download refused on protected configuration directory: ${normalizedPath}`
+        );
+    }
     if (sanitizeSyncDirection(ctx.settings.syncDirection) === "upload_only") {
         throw new Error(
             `Download refused in upload-only mode: ${normalizedPath}`
@@ -459,6 +470,17 @@ export async function executeUpload(
         )
     ) {
         throw new Error(`Upload refused on invalid or excluded path: ${path}`);
+    }
+    if (
+        util.isConfigDirProtectedRootPath(
+            normalizedPath,
+            ctx.configDirLower,
+            ctx.configSyncOptions
+        )
+    ) {
+        throw new Error(
+            `Upload refused on protected configuration directory: ${normalizedPath}`
+        );
     }
     if (sanitizeSyncDirection(ctx.settings.syncDirection) === "download_only") {
         throw new Error(

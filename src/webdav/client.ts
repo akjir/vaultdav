@@ -264,7 +264,6 @@ export class WebDavClient {
             "DELETE"
         );
         if (
-            isDirectory &&
             util.isConfigDirProtectedRootPath(
                 normalizedPath,
                 this.configDirLower,
@@ -601,17 +600,16 @@ export class WebDavClient {
             "MOVE"
         );
         if (
-            isDirectory &&
-            (util.isConfigDirProtectedRootPath(
+            util.isConfigDirProtectedRootPath(
                 normalizedSource,
                 this.configDirLower,
                 this.configSyncOptions
             ) ||
-                util.isConfigDirProtectedRootPath(
-                    normalizedDest,
-                    this.configDirLower,
-                    this.configSyncOptions
-                ))
+            util.isConfigDirProtectedRootPath(
+                normalizedDest,
+                this.configDirLower,
+                this.configSyncOptions
+            )
         ) {
             throw new Error(
                 `WebDAV MOVE refused on protected configuration directory: ${normalizedSource} -> ${normalizedDest}`
@@ -832,16 +830,30 @@ export class WebDavClient {
             }
             throw new Error(`WebDAV ${method} refused on empty root path`);
         }
+        const effectiveConfigSyncOptions: ConfigSyncOptions =
+            configSyncOptionsOverride ?? this.configSyncOptions;
         if (
             util.isExcludedNormalizedPath(
                 normalizedPath,
                 this.configDirLower,
                 undefined,
-                configSyncOptionsOverride ?? this.configSyncOptions
+                effectiveConfigSyncOptions
             )
         ) {
             throw new Error(
                 `WebDAV ${method} refused on excluded path: ${normalizedPath}`
+            );
+        }
+        if (
+            (method === "GET" || method === "PUT") &&
+            util.isConfigDirProtectedRootPath(
+                normalizedPath,
+                this.configDirLower,
+                effectiveConfigSyncOptions
+            )
+        ) {
+            throw new Error(
+                `WebDAV ${method} refused on protected configuration directory: ${normalizedPath}`
             );
         }
         return normalizedPath;

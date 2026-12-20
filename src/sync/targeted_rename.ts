@@ -60,22 +60,21 @@ export async function dispatchRemappedTargetedRename(
         ctx.movedDirPrefixes
     );
     if (
-        event.isDirectory &&
-        (util.isConfigDirProtectedRootPath(
+        util.isConfigDirProtectedRootPath(
             event.oldPath,
             ctx.runtime.configDirLower,
             ctx.runtime.configSyncOptions
         ) ||
-            util.isConfigDirProtectedRootPath(
-                resolvedOld.path,
-                ctx.runtime.configDirLower,
-                ctx.runtime.configSyncOptions
-            ) ||
-            util.isConfigDirProtectedRootPath(
-                event.path,
-                ctx.runtime.configDirLower,
-                ctx.runtime.configSyncOptions
-            ))
+        util.isConfigDirProtectedRootPath(
+            resolvedOld.path,
+            ctx.runtime.configDirLower,
+            ctx.runtime.configSyncOptions
+        ) ||
+        util.isConfigDirProtectedRootPath(
+            event.path,
+            ctx.runtime.configDirLower,
+            ctx.runtime.configSyncOptions
+        )
     ) {
         addProtectedAndTaintedAncestors(
             resolvedOld.path,

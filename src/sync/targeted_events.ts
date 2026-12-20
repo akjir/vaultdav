@@ -216,6 +216,17 @@ export async function executeTargetedCreateOrModify(
         return false;
     }
     const isDir: boolean = localStat.type === "folder";
+    if (
+        !isDir &&
+        util.isConfigDirProtectedRootPath(
+            normalizedPath,
+            ctx.runtime.configDirLower,
+            ctx.runtime.configSyncOptions
+        )
+    ) {
+        addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, true);
+        return false;
+    }
     if (!isDir && exceedsMaxFileSize(localStat.size, ctx.maxFileSizeBytes)) {
         skipTargetedOversizedFile(normalizedPath, localStat.size, ctx);
         return false;
@@ -325,7 +336,6 @@ export async function executeTargetedDelete(
         return;
     }
     if (
-        isDirectory &&
         util.isConfigDirProtectedRootPath(
             normalizedPath,
             ctx.runtime.configDirLower,

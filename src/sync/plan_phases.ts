@@ -387,6 +387,17 @@ export async function executeFileDeletionPhase(
                         `File deletion refused on invalid or excluded path: ${action.path}`
                     );
                 }
+                if (
+                    util.isConfigDirProtectedRootPath(
+                        normalizedPath,
+                        runtime.configDirLower,
+                        runtime.configSyncOptions
+                    )
+                ) {
+                    throw new Error(
+                        `File deletion refused on protected configuration directory: ${normalizedPath}`
+                    );
+                }
                 if (action.type === "delete_local") {
                     await runtime.deleteLocalItem(
                         normalizedPath,
@@ -551,6 +562,22 @@ export async function executeLocalRenamePhase(
             ) {
                 throw new Error(
                     `Local rename refused on invalid or excluded path: ${action.oldPath ?? ""} -> ${action.path}`
+                );
+            }
+            if (
+                util.isConfigDirProtectedRootPath(
+                    normOld,
+                    runtime.configDirLower,
+                    runtime.configSyncOptions
+                ) ||
+                util.isConfigDirProtectedRootPath(
+                    normNew,
+                    runtime.configDirLower,
+                    runtime.configSyncOptions
+                )
+            ) {
+                throw new Error(
+                    `Local rename refused on protected configuration directory: ${normOld} -> ${normNew}`
                 );
             }
             const remote: RemoteItem | undefined =

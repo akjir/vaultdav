@@ -142,6 +142,17 @@ export async function executeConflict(
             `Conflict resolution refused on invalid or excluded path: ${action.path}`
         );
     }
+    if (
+        util.isConfigDirProtectedRootPath(
+            normalizedPath,
+            ctx.configDirLower,
+            ctx.configSyncOptions
+        )
+    ) {
+        throw new Error(
+            `Conflict resolution refused on protected configuration directory: ${normalizedPath}`
+        );
+    }
     const local: LocalItem | undefined = localMap.get(normalizedPath);
     const remote: RemoteItem | undefined = remoteMap.get(normalizedPath);
     if (local === undefined || remote === undefined) {

@@ -248,6 +248,33 @@ export function buildSyncPlan(
             planDirectoryAction(path, depth, local, remote, stateRec, planCtx);
             continue;
         }
+        if (
+            util.isConfigDirProtectedRootPath(
+                path,
+                configDirLower,
+                safeConfigSyncOptions
+            )
+        ) {
+            if (local !== undefined || remote !== undefined) {
+                appendBoundedWarning(
+                    state.conflictWarningTracker,
+                    state.warnings,
+                    false,
+                    `Skipping protected configuration directory path with non-directory metadata: ${path}`,
+                    path
+                );
+                markParentKept(path, state.canonicalPathByLower, keptFolders);
+                actions.push({ depth, isDirectory: false, path, type: "noop" });
+            } else if (stateRec !== undefined) {
+                actions.push({
+                    depth,
+                    isDirectory: false,
+                    path,
+                    type: "prune_state"
+                });
+            }
+            continue;
+        }
 
         planFileAction(path, depth, local, remote, stateRec, planCtx);
     }
