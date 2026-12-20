@@ -672,6 +672,12 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(
             sourceFiles.some(
                 (file: SourceFileEntry): boolean =>
+                    file.relativePath === "src/sync/preview.ts"
+            )
+        ).toBe(true);
+        expect(
+            sourceFiles.some(
+                (file: SourceFileEntry): boolean =>
                     file.relativePath === "src/sync/storage.ts"
             )
         ).toBe(true);
@@ -691,6 +697,12 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             sourceFiles.some(
                 (file: SourceFileEntry): boolean =>
                     file.relativePath === "src/ui/folder_browser_modal.ts"
+            )
+        ).toBe(true);
+        expect(
+            sourceFiles.some(
+                (file: SourceFileEntry): boolean =>
+                    file.relativePath === "src/ui/preview_modal.ts"
             )
         ).toBe(true);
         expect(
@@ -845,6 +857,28 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(cssClasses.has("vaultdav-folder-browser-retry")).toBe(true);
         expect(cssClasses.has("vaultdav-folder-browser-more")).toBe(true);
         expect(cssClasses.has("vaultdav-folder-browser-actions")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-modal-shell")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-modal")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-notice")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-notice-warning")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-summary")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-badge")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-badge-success")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-badge-info")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-badge-warning")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-badge-danger")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-badge-muted")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-empty")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-filters")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-chip")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-list")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-row")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-path")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-meta")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-pagination")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-pagination-count")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-more-btn")).toBe(true);
+        expect(cssClasses.has("vaultdav-preview-actions")).toBe(true);
         const deadClasses: string[] = findDeadCssClasses(
             stylesCssContent,
             sourceFiles.map((file: SourceFileEntry): string => file.content),
@@ -992,6 +1026,24 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             hasDeclaration(".vaultdav-log-conflict-item", /\bflex-shrink\s*:\s*0\b/),
             ".vaultdav-log-conflict-item must set flex-shrink: 0"
         ).toBe(true);
+        expect(
+            hasDeclaration(".vaultdav-preview-row", /\bflex-shrink\s*:\s*0\b/),
+            ".vaultdav-preview-row must set flex-shrink: 0"
+        ).toBe(true);
+        expect(
+            hasDeclaration(
+                '.vaultdav-preview-chip[type="button"]',
+                /\bheight\s*:\s*auto\b/
+            ),
+            '.vaultdav-preview-chip[type="button"] must set height: auto at >= (0,2,0) specificity'
+        ).toBe(true);
+        expect(
+            hasDeclaration(
+                '.vaultdav-preview-more-btn[type="button"]',
+                /\bheight\s*:\s*auto\b/
+            ),
+            '.vaultdav-preview-more-btn[type="button"] must set height: auto at >= (0,2,0) specificity'
+        ).toBe(true);
 
         expect(
             hasDeclaration(".vaultdav-log-workspace", /\bflex\s*:\s*1\s+1\s+0\b/),
@@ -1057,6 +1109,11 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(coarseMediaCss).toContain('.vaultdav-log-chip[type="button"]');
         expect(coarseMediaCss).toContain('.vaultdav-log-mini-btn[type="button"]');
         expect(coarseMediaCss).toContain('.vaultdav-log-path-link[type="button"]');
+        expect(coarseMediaCss).toContain('.vaultdav-preview-chip[type="button"]');
+        expect(coarseMediaCss).toContain(
+            '.vaultdav-preview-more-btn[type="button"]'
+        );
+        expect(coarseMediaCss).toContain(".vaultdav-preview-actions button");
     });
 
     it("enforces accessible labels on UI inputs and native button click handlers in src/ui/", () => {
@@ -1504,6 +1561,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(commandIds).toContain("resolve-active-conflicts");
         expect(commandIds).toContain("force-full-scan");
         expect(commandIds).toContain("reset-sync-index");
+        expect(commandIds).toContain("preview-sync");
     });
 
     it("prohibits explicit any types and suppression directives in src/", () => {
@@ -1935,6 +1993,32 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain(
             "Could not open the Nextcloud page in your browser."
         );
+        expect(extractedLiterals).toContain("Preview sync changes");
+        expect(extractedLiterals).toContain("Sync preview");
+        expect(extractedLiterals).toContain("Close");
+        expect(extractedLiterals).toContain("Apply changes");
+        expect(extractedLiterals).toContain("Preview");
+        expect(extractedLiterals).toContain("Previewing sync changes...");
+        expect(extractedLiterals).toContain(
+            "Wait for synchronization to finish before previewing changes."
+        );
+        expect(extractedLiterals).toContain(
+            "Finish resolving conflicts before previewing changes."
+        );
+        expect(extractedLiterals).toContain(
+            "Sync preview is already in progress."
+        );
+        expect(extractedLiterals).toContain(
+            "Finish or close the sync preview before syncing."
+        );
+        expect(extractedLiterals).toContain(
+            "Close the sync preview before resetting the local sync index."
+        );
+        expect(extractedLiterals).toContain(
+            "Close the sync preview before resolving conflicts."
+        );
+        expect(extractedLiterals).toContain("Sync preview failed.");
+        expect(isSentenceCase("Previewing...")).toBe(true);
         expect(extractedLiterals.length).toBeGreaterThanOrEqual(80);
     });
 });

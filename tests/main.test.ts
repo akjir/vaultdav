@@ -21,6 +21,8 @@ import {
     VaultDavSettingTab
 } from "../src/settings";
 import { SettingsStore } from "../src/settings_store";
+import { ActiveConflictResolver } from "../src/sync/active_conflicts";
+import { SyncCoordinator } from "../src/sync/coordinator";
 import { notifyTestConnectionResult } from "../src/sync/coordinator_results";
 import { MAX_DIFF_TEXT_BYTES } from "../src/sync/diff";
 import { SyncEngine } from "../src/sync/engine";
@@ -36,6 +38,7 @@ import {
     type RemoteItem,
     type RemoteQuotaInfo,
     SyncCancelledError,
+    type SyncPreviewSummary,
     type SyncResult,
     type SyncRunRecord,
     type VaultDavSettings,
@@ -395,6 +398,9 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         const resetSyncIndexSpy = vi
             .spyOn(plugin, "resetSyncIndex")
             .mockResolvedValue(true);
+        const previewSyncSpy = vi
+            .spyOn(plugin, "previewSync")
+            .mockResolvedValue(null);
         const notifySpy = vi
             .spyOn(log, "notify")
             .mockImplementation((): void => undefined);
@@ -426,7 +432,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(statusBarEl.getAttribute("title")).toBe("Open sync log");
         plugin.reportProgress("");
         expect(statusBarEl.getAttribute("title")).toBeNull();
-        expect(commandSpy).toHaveBeenCalledTimes(8);
+        expect(commandSpy).toHaveBeenCalledTimes(9);
         expect(registeredCommands.map((cmd: Command) => cmd.id)).toEqual([
             "sync-now",
             "test-connection",
@@ -435,7 +441,8 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             "toggle-pause-auto-sync",
             "resolve-active-conflicts",
             "force-full-scan",
-            "reset-sync-index"
+            "reset-sync-index",
+            "preview-sync"
         ]);
         expect(registeredCommands.map((cmd: Command) => cmd.name)).toEqual([
             "Synchronize now",
@@ -445,7 +452,8 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             "Pause or resume automatic sync",
             "Resolve active conflicts",
             "Force full remote scan",
-            "Reset local sync index"
+            "Reset local sync index",
+            "Preview sync changes"
         ]);
         expect(settingTabSpy).toHaveBeenCalledTimes(1);
         expect(settingTabSpy.mock.calls[0]?.[0]).toBeInstanceOf(VaultDavSettingTab);
@@ -515,6 +523,9 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
 
         registeredCommands[7]?.callback?.();
         expect(resetSyncIndexSpy).toHaveBeenCalledTimes(1);
+
+        registeredCommands[8]?.callback?.();
+        expect(previewSyncSpy).toHaveBeenCalledTimes(1);
 
         statusBarEl.dispatchEvent(new MouseEvent("click"));
         expect(openSyncLogSpy).toHaveBeenCalledTimes(3);
@@ -11482,5 +11493,453 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(unloadOpenSpy).not.toHaveBeenCalled();
 
         existsSpy.mockRestore();
+    });
+
+    it("orchestrates dry-run previewSync() with credential/concurrency guards, desktop status bar progress, zero state/history writes, Apply vs Close, unload abort, and redacted error notices", async () => {
+        const { app, plugin, secretStorage } = createTestPlugin();
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+        const statusBarEl: HTMLElement = document.createElement("div");
+        statusBarEl.setText = (val: string): void => {
+            statusBarEl.textContent = val;
+        };
+        vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+        const writeSpy = vi
+            .spyOn(app.vault.adapter, "write")
+            .mockResolvedValue(undefined);
+        vi.spyOn(plugin, "loadData").mockResolvedValue({});
+        await plugin.onload();
+
+        // 1. Unconfigured notifies and skips
+        expect(await plugin.previewSync()).toBeNull();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Configure Nextcloud WebDAV settings before syncing."
+        );
+
+        // Configure credentials
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pass");
+        plugin.settings = createConfiguredSettings();
+
+        // 2. Entry concurrency guard: syncing blocks preview
+        plugin.isSyncing = true;
+        expect(await plugin.previewSync()).toBeNull();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Wait for synchronization to finish before previewing changes."
+        );
+        plugin.isSyncing = false;
+
+        // 3. Happy path with Close: updates status bar, clears before modal, writes zero state/history, does not trigger sync
+        const sampleSummary: SyncPreviewSummary = {
+            conflicts: [],
+            deleteLocal: [],
+            deleteRemote: [],
+            downloads: [],
+            estimatedDownloadBytes: 0,
+            estimatedUploadBytes: 512,
+            foldersToCreate: [],
+            massDeletionRisk: null,
+            remoteBaseDirExists: true,
+            renames: [],
+            syncDirection: "bidirectional",
+            uploads: [
+                { isDirectory: false, path: "new.md", size: 512, type: "upload" }
+            ],
+            warnings: []
+        };
+        const refreshViewsSpy = vi.spyOn(plugin, "refreshSyncLogViews");
+        const coordinatorTriggerSpy = vi.spyOn(
+            SyncCoordinator.prototype,
+            "triggerSync"
+        );
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+
+        const scanControl: {
+            resolve: ((summary: SyncPreviewSummary) => void) | null;
+        } = { resolve: null };
+        const scanStarted: Promise<void> = new Promise<void>((resolve) => {
+            vi.spyOn(SyncEngine.prototype, "previewSync").mockImplementationOnce(
+                () =>
+                    new Promise<SyncPreviewSummary>((res) => {
+                        scanControl.resolve = res;
+                        resolve();
+                    })
+            );
+        });
+
+        const closePreviewPromise: Promise<SyncPreviewSummary | null> =
+            plugin.previewSync();
+        await scanStarted;
+        expect(plugin.isPreviewingSyncState()).toBe(true);
+        expect(statusBarEl.textContent).toBe("Previewing sync changes...");
+        expect(refreshViewsSpy).toHaveBeenCalledWith(true);
+
+        // Re-entrant previewSync while already previewing
+        expect(await plugin.previewSync()).toBeNull();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Sync preview is already in progress."
+        );
+
+        scanControl.resolve?.(sampleSummary);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Status bar cleared before modal opens, preview lock still held while modal is open
+        expect(statusBarEl.textContent).toBe("");
+        expect(plugin.isPreviewingSyncState()).toBe(true);
+        expect(MockModal.instances.length).toBe(1);
+        MockSetting.instances[0]?.buttons[0]?.buttonEl.click(); // Close
+        const closedResult: SyncPreviewSummary | null = await closePreviewPromise;
+        expect(closedResult).toEqual(sampleSummary);
+        expect(plugin.isPreviewingSyncState()).toBe(false);
+        expect(coordinatorTriggerSpy).not.toHaveBeenCalled();
+        expect(runSyncSpy).not.toHaveBeenCalled();
+        expect(writeSpy).not.toHaveBeenCalled();
+
+        // 4. Happy path with Apply changes: releases preview lock before calling real triggerSync("manual") -> runSync()
+        vi.spyOn(SyncEngine.prototype, "previewSync").mockResolvedValueOnce(
+            sampleSummary
+        );
+        let sawPreviewLockedDuringApplySync: boolean = true;
+        let sawSyncingDuringApplySync: boolean = false;
+        runSyncSpy.mockImplementationOnce(async () => {
+            sawPreviewLockedDuringApplySync = plugin.isPreviewingSyncState();
+            sawSyncingDuringApplySync = plugin.isSyncing;
+            return {
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            };
+        });
+        const applyPromise: Promise<SyncPreviewSummary | null> =
+            plugin.previewSync();
+        await Promise.resolve();
+        await Promise.resolve();
+        const applySetting = MockSetting.instances[MockSetting.instances.length - 1];
+        applySetting?.buttons[1]?.buttonEl.click(); // Apply changes
+        const appliedResult: SyncPreviewSummary | null = await applyPromise;
+        expect(appliedResult).toEqual(sampleSummary);
+        expect(sawPreviewLockedDuringApplySync).toBe(false);
+        expect(sawSyncingDuringApplySync).toBe(true);
+        expect(coordinatorTriggerSpy).toHaveBeenCalledWith("manual");
+        expect(runSyncSpy).toHaveBeenCalledTimes(1);
+
+        // 5. Preview failure redacts credentials in error notice and restores state
+        vi.spyOn(SyncEngine.prototype, "previewSync").mockRejectedValueOnce(
+            new Error("Failed against https://alice:supersecret@cloud.example.com/")
+        );
+        expect(await plugin.previewSync()).toBeNull();
+        expect(plugin.isPreviewingSyncState()).toBe(false);
+        expect(statusBarEl.textContent).toBe("");
+        expect(errorSpy).toHaveBeenCalledWith(
+            "Sync preview failed:",
+            expect.any(Error)
+        );
+        const lastNotice: string = String(
+            notifySpy.mock.calls[notifySpy.mock.calls.length - 1]?.[0] ?? ""
+        );
+        expect(lastNotice).toContain("Sync preview failed:");
+        expect(lastNotice).not.toContain("supersecret");
+
+        // Blank error falls back to generic notice
+        vi.spyOn(SyncEngine.prototype, "previewSync").mockRejectedValueOnce(
+            new Error("   ")
+        );
+        expect(await plugin.previewSync()).toBeNull();
+        expect(notifySpy).toHaveBeenLastCalledWith("Sync preview failed.");
+
+        // 6. Conflict resolution and resetSyncIndex entry guards block previewSync()
+        vi.spyOn(
+            ActiveConflictResolver.prototype,
+            "isResolvingConflictState"
+        ).mockReturnValueOnce(true);
+        expect(await plugin.previewSync()).toBeNull();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Finish resolving conflicts before previewing changes."
+        );
+
+        const clearControl: {
+            resolve: (() => void) | null;
+            started: (() => void) | null;
+        } = { resolve: null, started: null };
+        const clearStarted: Promise<void> = new Promise<void>((resolve) => {
+            clearControl.started = resolve;
+        });
+        vi.spyOn(SyncStateStore.prototype, "clear").mockImplementationOnce(
+            () =>
+                new Promise<void>((resolve) => {
+                    clearControl.resolve = resolve;
+                    clearControl.started?.();
+                })
+        );
+        const pendingReset: Promise<boolean> = plugin.resetSyncIndex();
+        await Promise.resolve();
+        const resetModalSetting =
+            MockSetting.instances[MockSetting.instances.length - 1];
+        resetModalSetting?.buttons[1]?.buttonEl.click(); // Reset index
+        await clearStarted;
+        expect(await plugin.previewSync()).toBeNull();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Local sync index reset is in progress."
+        );
+        clearControl.resolve?.();
+        expect(await pendingReset).toBe(true);
+
+        // 7. Plugin unload during in-flight scan returns null without opening modal or calling triggerSync
+        coordinatorTriggerSpy.mockClear();
+        const staleControl: {
+            resolve: ((summary: SyncPreviewSummary) => void) | null;
+        } = { resolve: null };
+        const staleScanStarted: Promise<void> = new Promise<void>((resolve) => {
+            vi.spyOn(SyncEngine.prototype, "previewSync").mockImplementationOnce(
+                () =>
+                    new Promise<SyncPreviewSummary>((res) => {
+                        staleControl.resolve = res;
+                        resolve();
+                    })
+            );
+        });
+        const modalCountBeforeStale: number = MockModal.instances.length;
+        const stalePreviewPromise: Promise<SyncPreviewSummary | null> =
+            plugin.previewSync();
+        await staleScanStarted;
+        plugin.onunload();
+        staleControl.resolve?.(sampleSummary);
+        expect(await stalePreviewPromise).toBeNull();
+        expect(MockModal.instances.length).toBe(modalCountBeforeStale);
+        expect(coordinatorTriggerSpy).not.toHaveBeenCalled();
+
+        // Reload and verify unload while modal is open aborts cleanly
+        await plugin.onload();
+        plugin.settings = createConfiguredSettings();
+        vi.spyOn(SyncEngine.prototype, "previewSync").mockResolvedValueOnce(
+            sampleSummary
+        );
+        const unloadPreviewPromise: Promise<SyncPreviewSummary | null> =
+            plugin.previewSync();
+        await Promise.resolve();
+        await Promise.resolve();
+        const openModal = MockModal.instances[MockModal.instances.length - 1];
+        expect(openModal?.isOpen).toBe(true);
+        plugin.onunload();
+        expect(await unloadPreviewPromise).toBeNull();
+        expect(openModal?.isOpen).toBe(false);
+        expect(plugin.isPreviewingSyncState()).toBe(false);
+        expect(coordinatorTriggerSpy).not.toHaveBeenCalled();
+    });
+
+    it("enforces bidirectional mutual exclusion during previewSync across sync, reset, conflicts, file-menu, scheduler, and cold-start metadata load", async () => {
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pass");
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const callbacks: {
+            fileMenu: ((menu: Menu, file: TAbstractFile) => void) | null;
+            layoutReady: (() => void) | null;
+        } = {
+            fileMenu: null,
+            layoutReady: null
+        };
+        (app as unknown as { workspace: unknown }).workspace = {
+            on: vi.fn((event: string, cb: (menu: Menu, file: TAbstractFile) => void) => {
+                if (event === "file-menu") {
+                    callbacks.fileMenu = cb;
+                }
+                return { off: vi.fn() } as unknown as EventRef;
+            }),
+            onLayoutReady: vi.fn((cb: () => void) => {
+                callbacks.layoutReady = cb;
+            })
+        };
+        vi.spyOn(plugin, "loadData").mockResolvedValue(
+            createConfiguredSettings({
+                enableRealtimeSync: true,
+                resumeSyncCooldownSeconds: 60,
+                syncOnResume: true
+            })
+        );
+        const readSpy = vi.spyOn(app.vault.adapter, "read");
+        const existsSpy = vi
+            .spyOn(app.vault.adapter, "exists")
+            .mockResolvedValue(true);
+        await plugin.onload();
+        callbacks.layoutReady?.();
+
+        const sampleSummary: SyncPreviewSummary = {
+            conflicts: [],
+            deleteLocal: [],
+            deleteRemote: [],
+            downloads: [],
+            estimatedDownloadBytes: 0,
+            estimatedUploadBytes: 100,
+            foldersToCreate: [],
+            massDeletionRisk: null,
+            remoteBaseDirExists: true,
+            renames: [],
+            syncDirection: "bidirectional",
+            uploads: [{ isDirectory: false, path: "a.md", size: 100, type: "upload" }],
+            warnings: []
+        };
+        vi.spyOn(SyncEngine.prototype, "previewSync").mockResolvedValueOnce(
+            sampleSummary
+        );
+        const previewPromise: Promise<SyncPreviewSummary | null> =
+            plugin.previewSync();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(plugin.isPreviewingSyncState()).toBe(true);
+
+        // 1. Manual & auto triggerSync, manual & auto targeted sync blocked
+        expect(await plugin.triggerSync("manual")).toBeNull();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Finish or close the sync preview before syncing."
+        );
+        notifySpy.mockClear();
+        expect(await plugin.triggerSync("auto")).toBeNull();
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        expect(
+            await plugin.triggerTargetedSync([
+                { isDirectory: false, path: "a.md", timestamp: Date.now(), type: "modify" }
+            ])
+        ).toBeNull();
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        expect(await plugin.syncSinglePath("a.md", false)).toBeNull();
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Finish or close the sync preview before syncing."
+        );
+
+        // 2. resetSyncIndex blocked
+        expect(await plugin.resetSyncIndex()).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Close the sync preview before resetting the local sync index."
+        );
+
+        // 3. Conflict resolution blocked
+        const conflictItem: ActiveConflictItem = {
+            conflictPath: "a.conflict-20261201-120000.md",
+            mtime: 1000,
+            originalPath: "a.md",
+            size: 10,
+            timestampUtc: "2026-12-01 12:00:00 UTC"
+        };
+        expect(await plugin.resolveActiveConflict(conflictItem)).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Close the sync preview before resolving conflicts."
+        );
+
+        // 4. File Explorer context menu hides "Sync with Nextcloud" while previewing
+        const menuTitles: string[] = [];
+        const mockMenu: Menu = {
+            addItem: (cb: (item: MenuItem) => void): void => {
+                const item: MenuItem = {
+                    onClick: (): MenuItem => item,
+                    setIcon: (): MenuItem => item,
+                    setTitle: (title: string): MenuItem => {
+                        menuTitles.push(title);
+                        return item;
+                    }
+                } as unknown as MenuItem;
+                cb(item);
+            }
+        } as unknown as Menu;
+        const noteFile: MockTFile = new MockTFile();
+        noteFile.path = "a.md";
+        callbacks.fileMenu?.(mockMenu, noteFile as unknown as TAbstractFile);
+        expect(menuTitles).not.toContain("Sync with Nextcloud");
+        expect(menuTitles).toContain("Exclude from sync");
+        expect(menuTitles).toContain("Open in Nextcloud");
+
+        // 5. Cold-start getCachedRemoteFileId skips disk reload while previewing
+        readSpy.mockClear();
+        const openSpy = vi.fn();
+        vi.stubGlobal("window", {
+            addEventListener: globalThis.window.addEventListener.bind(globalThis.window),
+            clearInterval: globalThis.clearInterval,
+            clearTimeout: globalThis.clearTimeout,
+            dispatchEvent: globalThis.window.dispatchEvent.bind(globalThis.window),
+            open: openSpy,
+            removeEventListener: globalThis.window.removeEventListener.bind(globalThis.window),
+            setInterval: globalThis.setInterval,
+            setTimeout: globalThis.setTimeout
+        });
+        await plugin.openPathInNextcloud("a.md", false);
+        expect(readSpy).not.toHaveBeenCalled();
+
+        // 6. Real-time watcher defers flush while previewing; resume event does NOT trigger sync or consume cooldown
+        const triggerAfterCloseSpy = vi
+            .spyOn(plugin, "triggerSync")
+            .mockResolvedValue(null);
+        window.dispatchEvent(new Event("focus"));
+        expect(triggerAfterCloseSpy).not.toHaveBeenCalled();
+
+        // Close preview modal -> subsequent focus immediately triggers resume sync (cooldown unconsumed)
+        const openSetting = MockSetting.instances[MockSetting.instances.length - 1];
+        openSetting?.buttons[0]?.buttonEl.click();
+        await previewPromise;
+        expect(plugin.isPreviewingSyncState()).toBe(false);
+
+        window.dispatchEvent(new Event("focus"));
+        expect(triggerAfterCloseSpy).toHaveBeenCalledWith("auto");
+        triggerAfterCloseSpy.mockRestore();
+
+        // 7. In-flight async eligibility probe returns false when preview starts before probe resolves
+        plugin.settings.pauseAutoSyncOnLowBattery = true;
+        const probeControl: {
+            resolve: ((val: { allowed: boolean; reason: string }) => void) | null;
+        } = { resolve: null };
+        vi.spyOn(util, "checkAutoSyncEligibilitySync").mockReturnValueOnce(null);
+        vi.spyOn(util, "checkAutoSyncEligibility").mockImplementationOnce(
+            () =>
+                new Promise<{ allowed: boolean; reason: string }>((resolve) => {
+                    probeControl.resolve = resolve;
+                })
+        );
+        const autoSyncDuringProbe: Promise<SyncResult | null> =
+            plugin.triggerSync("auto");
+        vi.spyOn(SyncEngine.prototype, "previewSync").mockResolvedValueOnce(
+            sampleSummary
+        );
+        const previewDuringProbe: Promise<SyncPreviewSummary | null> =
+            plugin.previewSync();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(plugin.isPreviewingSyncState()).toBe(true);
+        probeControl.resolve?.({ allowed: true, reason: "" });
+        expect(await autoSyncDuringProbe).toBeNull();
+        MockSetting.instances[MockSetting.instances.length - 1]?.buttons[0]?.buttonEl.click();
+        await previewDuringProbe;
+        plugin.settings.pauseAutoSyncOnLowBattery = false;
+
+        // Verify File Explorer shows "Sync with Nextcloud" again once idle
+        menuTitles.length = 0;
+        callbacks.fileMenu?.(mockMenu, noteFile as unknown as TAbstractFile);
+        expect(menuTitles).toContain("Sync with Nextcloud");
+
+        existsSpy.mockRestore();
+        plugin.onunload();
     });
 });

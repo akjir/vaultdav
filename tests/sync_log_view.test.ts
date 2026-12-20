@@ -2075,17 +2075,18 @@ describe("SyncLogView and formatting helpers", () => {
         );
         await view.onOpen();
 
-        // 1. Idle state: Pause auto-sync sits between Synchronize now and Refresh as a secondary button
+        // 1. Idle state: Pause auto-sync sits between Preview and Refresh as a secondary button
         const idleButtons: HTMLButtonElement[] = Array.from(
             view.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
         );
         expect(idleButtons.map((btn: HTMLButtonElement) => btn.textContent)).toEqual([
             "Synchronize now",
+            "Preview",
             "Pause auto-sync",
             "Refresh",
             "Clear history"
         ]);
-        const idlePauseBtn: HTMLButtonElement | undefined = idleButtons[1];
+        const idlePauseBtn: HTMLButtonElement | undefined = idleButtons[2];
         expect(idlePauseBtn?.type).toBe("button");
         expect(idlePauseBtn?.disabled).toBe(false);
         expect(idlePauseBtn?.classList.contains("mod-cta")).toBe(false);
@@ -2112,12 +2113,13 @@ describe("SyncLogView and formatting helpers", () => {
             pausedIdleButtons.map((btn: HTMLButtonElement) => btn.textContent)
         ).toEqual([
             "Synchronize now",
+            "Preview",
             "Resume auto-sync",
             "Refresh",
             "Clear history"
         ]);
 
-        // 3. Syncing state: Cancel sync remains at index 1; Resume auto-sync sits at index 2 before Refresh and stays enabled
+        // 3. Syncing state: Cancel sync remains at index 1; Preview at index 2; Resume auto-sync at index 3 before Refresh and stays enabled
         syncing = true;
         view.refreshSyncStatus();
         const syncingButtons: HTMLButtonElement[] = Array.from(
@@ -2128,11 +2130,12 @@ describe("SyncLogView and formatting helpers", () => {
         ).toEqual([
             "Syncing...",
             "Cancel sync",
+            "Preview",
             "Resume auto-sync",
             "Refresh",
             "Clear history"
         ]);
-        const syncingPauseBtn: HTMLButtonElement | undefined = syncingButtons[2];
+        const syncingPauseBtn: HTMLButtonElement | undefined = syncingButtons[3];
         expect(syncingPauseBtn?.type).toBe("button");
         expect(syncingPauseBtn?.disabled).toBe(false);
         expect(syncingPauseBtn?.classList.contains("mod-cta")).toBe(false);
@@ -2147,8 +2150,9 @@ describe("SyncLogView and formatting helpers", () => {
             view.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
         );
         expect(resumedSyncingButtons[1]?.textContent).toBe("Cancel sync");
-        expect(resumedSyncingButtons[2]?.textContent).toBe("Pause auto-sync");
-        expect(resumedSyncingButtons[2]?.disabled).toBe(false);
+        expect(resumedSyncingButtons[2]?.textContent).toBe("Preview");
+        expect(resumedSyncingButtons[3]?.textContent).toBe("Pause auto-sync");
+        expect(resumedSyncingButtons[3]?.disabled).toBe(false);
 
         // 4. Partial plugin mock omitting isAutoSyncPausedState and setAutoSyncPaused renders safely and ignores clicks
         const partialPlugin: VaultDavPlugin = {
@@ -2169,10 +2173,11 @@ describe("SyncLogView and formatting helpers", () => {
         const partialButtons: HTMLButtonElement[] = Array.from(
             partialView.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
         );
-        expect(partialButtons[1]?.textContent).toBe("Pause auto-sync");
-        expect(partialButtons[1]?.type).toBe("button");
-        expect(partialButtons[1]?.disabled).toBe(false);
-        expect(() => partialButtons[1]?.click()).not.toThrow();
+        expect(partialButtons[1]?.textContent).toBe("Preview");
+        expect(partialButtons[2]?.textContent).toBe("Pause auto-sync");
+        expect(partialButtons[2]?.type).toBe("button");
+        expect(partialButtons[2]?.disabled).toBe(false);
+        expect(() => partialButtons[2]?.click()).not.toThrow();
     });
 
     it("renders Compare and resolve before Open copy/Open original, invokes resolveActiveConflict, and disables controls live via refreshSyncStatus()", async () => {
@@ -3814,5 +3819,158 @@ describe("SyncLogView and formatting helpers", () => {
                 value: origClipboard
             });
         }
+    });
+
+    it("renders Preview toolbar button in idle and syncing order, updates Previewing... and disabled states live, delegates clicks, and tolerates partial mocks", async () => {
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        const sampleRun: SyncRunRecord = createSampleRun({ id: "run-preview-btn" });
+        const conflictFiles: TFile[] = [
+            createMockTFile("Notes/A.md", 1000, 100),
+            createMockTFile("Notes/A.conflict-20261201-100000.md", 2000, 120)
+        ];
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getAbstractFileByPath: (): TFile | null => null,
+                getFiles: (): TFile[] => conflictFiles
+            },
+            workspace: {
+                openLinkText: vi.fn().mockResolvedValue(undefined)
+            }
+        } as unknown as App;
+
+        let syncing: boolean = false;
+        let previewing: boolean = false;
+        let resolving: boolean = false;
+        const previewSyncSpy = vi.fn().mockResolvedValue(null);
+        const mockPlugin: VaultDavPlugin = {
+            cancelActiveSync: vi.fn(),
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [sampleRun],
+            isAutoSyncPausedState: (): boolean => false,
+            isCancellingSync: (): boolean => false,
+            isPreviewingSyncState: (): boolean => previewing,
+            isResolvingConflictState: (): boolean => resolving,
+            get isSyncing(): boolean {
+                return syncing;
+            },
+            loadSyncHistory: vi.fn().mockResolvedValue([sampleRun]),
+            previewSync: previewSyncSpy,
+            resolveActiveConflict: vi.fn().mockResolvedValue(true),
+            setAutoSyncPaused: vi.fn(),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            mockPlugin
+        );
+        await view.onOpen();
+
+        // 1. Idle state: secondary Preview button sits right after Synchronize now
+        const idleButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
+        );
+        expect(idleButtons.map((btn: HTMLButtonElement) => btn.textContent)).toEqual([
+            "Synchronize now",
+            "Preview",
+            "Pause auto-sync",
+            "Refresh",
+            "Clear history"
+        ]);
+        const previewBtn: HTMLButtonElement | undefined = idleButtons[1];
+        expect(previewBtn?.type).toBe("button");
+        expect(previewBtn?.disabled).toBe(false);
+        expect(previewBtn?.classList.contains("mod-cta")).toBe(false);
+        expect(previewBtn?.classList.contains("mod-warning")).toBe(false);
+
+        // Clicking Preview delegates to plugin.previewSync()
+        previewBtn?.click();
+        expect(previewSyncSpy).toHaveBeenCalledTimes(1);
+
+        // 2. Previewing state: shows "Previewing...", disables Sync, Preview, and Compare and resolve in place
+        const searchBefore: HTMLInputElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-run-search-input"
+        );
+        previewing = true;
+        view.refreshSyncStatus();
+        expect(
+            view.contentEl.querySelector(".vaultdav-log-run-search-input")
+        ).toBe(searchBefore);
+        const previewingButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
+        );
+        expect(previewingButtons[0]?.textContent).toBe("Synchronize now");
+        expect(previewingButtons[0]?.disabled).toBe(true);
+        expect(previewingButtons[1]?.textContent).toBe("Previewing...");
+        expect(previewingButtons[1]?.disabled).toBe(true);
+        expect(previewingButtons[2]?.disabled).toBe(false);
+        const resolveBtn: HTMLButtonElement | undefined = Array.from(
+            view.contentEl.querySelectorAll<HTMLButtonElement>("button")
+        ).find((btn: HTMLButtonElement) => btn.textContent === "Compare and resolve");
+        expect(resolveBtn?.disabled).toBe(true);
+
+        // 3. Resolving conflict state: Preview stays "Preview" and disabled
+        previewing = false;
+        resolving = true;
+        view.refreshSyncStatus();
+        expect(previewBtn?.textContent).toBe("Preview");
+        expect(previewBtn?.disabled).toBe(true);
+
+        // 4. Syncing state: Cancel sync attaches before Preview; Preview is disabled
+        resolving = false;
+        syncing = true;
+        view.refreshSyncStatus();
+        const syncingButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll(".vaultdav-log-toolbar button")
+        );
+        expect(syncingButtons.map((btn: HTMLButtonElement) => btn.textContent)).toEqual([
+            "Syncing...",
+            "Cancel sync",
+            "Preview",
+            "Pause auto-sync",
+            "Refresh",
+            "Clear history"
+        ]);
+        expect(syncingButtons[2]?.disabled).toBe(true);
+
+        // 5. Back to idle and rejection logging via log.warn
+        syncing = false;
+        view.refreshSyncStatus();
+        expect(previewBtn?.disabled).toBe(false);
+        previewSyncSpy.mockRejectedValueOnce(new Error("preview exploded"));
+        previewBtn?.click();
+        await Promise.resolve();
+        expect(warnSpy).toHaveBeenCalledWith(
+            "Failed to preview sync changes:",
+            expect.any(Error)
+        );
+
+        // 6. Partial plugin mock without previewSync / isPreviewingSyncState renders safely
+        const partialPlugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [sampleRun],
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue([sampleRun]),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+        const partialView: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            partialPlugin
+        );
+        await partialView.onOpen();
+        const partialPreviewBtn: HTMLButtonElement | undefined = Array.from(
+            partialView.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-toolbar button"
+            )
+        )[1];
+        expect(partialPreviewBtn?.textContent).toBe("Preview");
+        expect(partialPreviewBtn?.disabled).toBe(false);
+        expect(() => partialPreviewBtn?.click()).not.toThrow();
+
+        await view.onClose();
+        await partialView.onClose();
     });
 });

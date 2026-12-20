@@ -68,12 +68,13 @@ Use manual setup for reverse proxies or custom authentication setups:
 
 - **Synchronize now**: Run a sync immediately (also available via the **Synchronize with Nextcloud** ribbon icon).
 - **Test Nextcloud WebDAV connection**: Verify credentials, remote folder access, and available Nextcloud storage space when advertised by the server.
-- **Open sync log**: Open the sync log pane with run history, transfer byte totals, file events, active conflict copies (with direct compare and resolve actions), and Markdown export (also available via the ribbon icon).
+- **Open sync log**: Open the sync log pane with run history, transfer byte totals, file events, active conflict copies (with direct compare and resolve actions), dry-run preview trigger (**Preview**), and Markdown export (also available via the ribbon icon).
 - **Cancel synchronization**: Cancel an active sync gracefully (also available via the **Cancel sync** button in the sync log toolbar).
 - **Pause or resume automatic sync**: Pause or resume scheduled background, lifecycle, and real-time sync for the current session without changing saved settings (also available via the **Pause auto-sync** / **Resume auto-sync** button in the sync log toolbar).
 - **Resolve active conflicts**: Compare and resolve active `.conflict-*` copies sequentially using the visual diff and merge modal.
 - **Force full remote scan**: Run a manual sync that bypasses folder ETag pruning to inspect every remote directory without clearing the local sync index.
 - **Reset local sync index**: Clear the device-local sync index (`sync-state.json`) after confirmation without deleting vault or Nextcloud files so the next sync performs a full reconciliation.
+- **Preview sync changes**: Run a read-only dry-run scan to inspect planned uploads, downloads, local renames, conflicts, deletions, folder creations, estimated transfer sizes, and warnings before optionally applying changes (also available via the **Preview** button in the sync log toolbar).
 
 On desktop, the status bar displays live vault discovery and transfer progress, shows a clickable paused indicator while automatic sync is paused, and stays clickable when a sync finishes with errors or fails.
 
@@ -105,6 +106,7 @@ Right-clicking or long-pressing a non-excluded file or folder in Obsidian's File
 - Supports graceful cancellation mid-sync or on plugin unload, preserving completed transfers in sync state, cleaning up incomplete chunked upload staging folders, and recording a `Cancelled` run in sync history.
 - Supports per-device **Sync direction** modes: `Bidirectional (default)` syncs changes both ways, `Download only (mirror remote)` performs zero remote writes, suspends the real-time watcher without altering its saved setting, mirrors remote additions/edits/deletions/renames, and saves local-only `.conflict-*` copies on differing edits, and `Upload only (push local)` performs zero local writes, pushes local additions/edits/deletions (overwriting remote on conflict), and warns instead of deleting remotely modified files when a tracked file was deleted locally.
 - Supports explicit recovery commands: **Force full remote scan** bypasses folder ETag pruning on demand without resetting sync state, and **Reset local sync index** clears `sync-state.json` after confirmation (leaving sync history and vault/Nextcloud files intact) to recover from server restores or backup rollbacks.
+- Supports a strictly read-only dry-run preview (**Preview sync changes** command or the **Preview** button in the sync log toolbar) that probes the remote target and computes the sync plan in memory without modifying local files, remote Nextcloud data, sync state, or sync history, displaying category filters, estimated transfer sizes, target-drift or low-space quota warnings, and mass deletion notices before optionally triggering a manual sync.
 - Stores sync state and history per device under `<config-dir>/plugins/vaultdav/` (`sync-state.json` and `sync-history.json`). History is pruned automatically by age, run count, and a 1 MB size limit.
 
 ## Compatibility

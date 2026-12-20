@@ -29,6 +29,7 @@ export interface SyncSchedulerHost {
     getSettings: () => VaultDavSettings;
     getVault: () => Vault;
     isAutoSyncPaused: () => boolean;
+    isPreviewingSync?: () => boolean;
     isResolvingConflict: () => boolean;
     isSyncing: () => boolean;
     isUnloaded: () => boolean;
@@ -118,6 +119,7 @@ export class SyncScheduler {
             this.host.isUnloaded() ||
             this.host.isSyncing() ||
             this.host.isResolvingConflict() ||
+            this.host.isPreviewingSync?.() === true ||
             this.host.getLifecycleVersion() !== probeVersion
         ) {
             return false;
@@ -349,7 +351,9 @@ export class SyncScheduler {
             customIgnoreMatchers,
             debounceSeconds: sanitizedDebounce,
             isFlushDeferred: (): boolean =>
-                this.host.isResolvingConflict() || this.isCheckingEligibility(),
+                this.host.isResolvingConflict() ||
+                this.host.isPreviewingSync?.() === true ||
+                this.isCheckingEligibility(),
             isSyncing: (): boolean => this.host.isSyncing(),
             onFlush: (events: QueuedVaultEvent[]): void => {
                 void this.host.triggerTargetedSync(events);
@@ -472,6 +476,7 @@ export class SyncScheduler {
             !sanitizeSyncOnResume(settings.syncOnResume) ||
             this.host.isSyncing() ||
             this.host.isResolvingConflict() ||
+            this.host.isPreviewingSync?.() === true ||
             this.isCheckingEligibility()
         ) {
             return;

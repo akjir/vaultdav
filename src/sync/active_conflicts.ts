@@ -173,6 +173,10 @@ export class ActiveConflictResolver {
             );
             return false;
         }
+        if (this.host.isPreviewingSync?.() === true) {
+            log.notify("Close the sync preview before resolving conflicts.");
+            return false;
+        }
         if (this.resolvingConflict) {
             log.notify("Conflict resolution is already in progress.");
             return false;
@@ -279,6 +283,10 @@ export class ActiveConflictResolver {
             log.notify(
                 "Wait for synchronization to finish before resolving conflicts."
             );
+            return { needsRefresh: false, outcome: "skipped" };
+        }
+        if (this.host.isPreviewingSync?.() === true) {
+            log.notify("Close the sync preview before resolving conflicts.");
             return { needsRefresh: false, outcome: "skipped" };
         }
 
@@ -414,6 +422,7 @@ export class ActiveConflictResolver {
                     if (
                         this.host.isUnloaded() ||
                         this.host.isSyncing() ||
+                        this.host.isPreviewingSync?.() === true ||
                         this.host.getLifecycleVersion() !== sessionVersion
                     ) {
                         break;

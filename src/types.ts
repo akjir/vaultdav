@@ -268,6 +268,35 @@ export interface SyncPlan {
     warnings: SyncLogEvent[];
 }
 
+export type SyncPreviewActionType = Exclude<
+    SyncActionType,
+    "noop" | "prune_state"
+>;
+
+export interface SyncPreviewItem {
+    isDirectory: boolean;
+    oldPath?: string;
+    path: string;
+    size: number;
+    type: SyncPreviewActionType;
+}
+
+export interface SyncPreviewSummary {
+    conflicts: SyncPreviewItem[];
+    deleteLocal: SyncPreviewItem[];
+    deleteRemote: SyncPreviewItem[];
+    downloads: SyncPreviewItem[];
+    estimatedDownloadBytes: number;
+    estimatedUploadBytes: number;
+    foldersToCreate: SyncPreviewItem[];
+    massDeletionRisk: MassDeletionSummary | null;
+    remoteBaseDirExists: boolean;
+    renames: SyncPreviewItem[];
+    syncDirection: SyncDirection;
+    uploads: SyncPreviewItem[];
+    warnings: SyncLogEvent[];
+}
+
 export interface SyncResult {
     aborted?: boolean;
     cancelled?: boolean;

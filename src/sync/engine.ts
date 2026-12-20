@@ -17,6 +17,7 @@ import {
     type SyncDirection,
     type SyncLogEvent,
     type SyncPlan,
+    type SyncPreviewSummary,
     type SyncResult,
     type SyncRunOptions,
     type SyncStateData,
@@ -65,6 +66,11 @@ import {
     type PlanExecutorRuntime
 } from "./plan_executor";
 import { buildSyncPlan, evaluateMassDeletionRisk } from "./planner";
+import {
+    buildSyncPreviewSummary,
+    runSyncPreview,
+    type SyncPreviewRuntime
+} from "./preview";
 import type { SyncStateStore } from "./state";
 import {
     runTargetedSync as executeTargetedSync,
@@ -79,6 +85,7 @@ import {
 
 export {
     buildSyncPlan,
+    buildSyncPreviewSummary,
     createDirectoryPruner,
     evaluateMassDeletionRisk,
     FULL_WALK_CADENCE,
@@ -103,6 +110,7 @@ export class SyncEngine {
     private readonly localFsContext: LocalFsContext;
     private readonly onLocalMutation: ((path: string) => void) | null;
     private readonly planExecutorRuntime: PlanExecutorRuntime;
+    private readonly previewRuntime: SyncPreviewRuntime;
     private readonly progressReporter: ProgressReporter | null;
     private readonly resolveConflictInteractive: ConflictResolutionHandler | null;
     private readonly settings: VaultDavSettings;
@@ -213,6 +221,22 @@ export class SyncEngine {
             settings: this.settings,
             stateStore: this.stateStore
         };
+        const loadCustomIgnoreMatchersDelegate = (
+            ...args: Parameters<SyncEngine["loadCustomIgnoreMatchers"]>
+        ): Promise<ReadonlyArray<CompiledIgnoreRule>> =>
+            this.loadCustomIgnoreMatchers(...args);
+        this.previewRuntime = {
+            client: this.client,
+            configDir: this.configDir,
+            configDirLower: this.configDirLower,
+            configSyncOptions: this.configSyncOptions,
+            loadCustomIgnoreMatchers: loadCustomIgnoreMatchersDelegate,
+            settings: this.settings,
+            stateStore: this.stateStore,
+            walkLocal: (
+                ...args: Parameters<SyncEngine["walkLocal"]>
+            ): Promise<LocalItem[]> => this.walkLocal(...args)
+        };
         this.targetedRuntime = {
             ...transferExecutors,
             client: this.client,
@@ -220,10 +244,7 @@ export class SyncEngine {
             configDirLower: this.configDirLower,
             configSyncOptions: this.configSyncOptions,
             confirmMassDeletion: this.confirmMassDeletion,
-            loadCustomIgnoreMatchers: (
-                ...args: Parameters<SyncEngine["loadCustomIgnoreMatchers"]>
-            ): Promise<ReadonlyArray<CompiledIgnoreRule>> =>
-                this.loadCustomIgnoreMatchers(...args),
+            loadCustomIgnoreMatchers: loadCustomIgnoreMatchersDelegate,
             settings: this.settings,
             stateStore: this.stateStore,
             vault: this.vault
@@ -389,6 +410,10 @@ export class SyncEngine {
         if (normalized !== "") {
             this.onLocalMutation(normalized);
         }
+    }
+
+    public previewSync(signal?: AbortSignal): Promise<SyncPreviewSummary> {
+        return runSyncPreview(this.previewRuntime, signal);
     }
 
     /**

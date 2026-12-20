@@ -20,6 +20,7 @@ export interface ActiveConflictHost {
     app: App;
     getFileManager: () => FileManager | null;
     getLifecycleVersion: () => number;
+    isPreviewingSync?: () => boolean;
     isSyncing: () => boolean;
     isUnloaded: () => boolean;
     refreshSyncLogViews: (toolbarOnly: boolean) => void;

@@ -68,6 +68,7 @@ export interface ToolbarCallbacks {
     onCancelClear: () => void;
     onCancelSync: () => void;
     onConfirmClear: () => void;
+    onPreviewSync: () => void;
     onRefresh: () => void;
     onStartClear: () => void;
     onTogglePause: () => void;
@@ -83,6 +84,7 @@ export interface ToolbarRefs {
     confirmClearBtn: HTMLButtonElement;
     containerEl: HTMLElement;
     pauseToggleBtn: HTMLButtonElement;
+    previewBtn: HTMLButtonElement;
     refreshBtn: HTMLButtonElement;
     syncBtn: HTMLButtonElement;
 }
@@ -93,6 +95,7 @@ export interface ToolbarState {
     isCancellingSync: boolean;
     isClearingHistory: boolean;
     isPaused: boolean;
+    isPreviewing: boolean;
     isSyncDisabled: boolean;
     isSyncing: boolean;
 }
@@ -178,6 +181,12 @@ export function createToolbar(
     cancelSyncBtn.addEventListener("click", callbacks.onCancelSync);
     cancelSyncBtn.remove();
 
+    const previewBtn: HTMLButtonElement = containerEl.createEl("button", {
+        text: "Preview"
+    });
+    previewBtn.type = "button";
+    previewBtn.addEventListener("click", callbacks.onPreviewSync);
+
     const pauseToggleBtn: HTMLButtonElement = containerEl.createEl("button", {
         text: "Pause auto-sync"
     });
@@ -219,6 +228,7 @@ export function createToolbar(
         confirmClearBtn,
         containerEl,
         pauseToggleBtn,
+        previewBtn,
         refreshBtn,
         syncBtn
     };
@@ -437,7 +447,10 @@ export function updateToolbar(
         refs.cancelSyncBtn.textContent = state.isCancellingSync ? "Cancelling..." : "Cancel sync";
         refs.cancelSyncBtn.disabled = state.isCancellingSync;
     }
-    setChildAttachment(refs.containerEl, refs.cancelSyncBtn, state.isSyncing, refs.pauseToggleBtn);
+    setChildAttachment(refs.containerEl, refs.cancelSyncBtn, state.isSyncing, refs.previewBtn);
+
+    refs.previewBtn.textContent = state.isPreviewing ? "Previewing..." : "Preview";
+    refs.previewBtn.disabled = state.isSyncDisabled;
 
     refs.pauseToggleBtn.textContent = state.isPaused ? "Resume auto-sync" : "Pause auto-sync";
 

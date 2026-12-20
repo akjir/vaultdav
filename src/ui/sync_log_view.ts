@@ -242,6 +242,7 @@ export class SyncLogView extends ItemView {
             isPaused:
                 typeof this.plugin.isAutoSyncPausedState === "function" &&
                 this.plugin.isAutoSyncPausedState(),
+            isPreviewing: this.isPreviewingSync(),
             isSyncDisabled: this.isConflictResolutionDisabled(),
             isSyncing: this.plugin.isSyncing
         };
@@ -339,6 +340,17 @@ export class SyncLogView extends ItemView {
         }
     }
 
+    private async handlePreviewSync(): Promise<void> {
+        if (typeof this.plugin.previewSync !== "function") {
+            return;
+        }
+        try {
+            await this.plugin.previewSync();
+        } catch (err: unknown) {
+            log.warn("Failed to preview sync changes:", err);
+        }
+    }
+
     private async handleResolveConflict(item: ActiveConflictItem): Promise<void> {
         if (typeof this.plugin.resolveActiveConflict !== "function") {
             return;
@@ -394,6 +406,7 @@ export class SyncLogView extends ItemView {
     private isConflictResolutionDisabled(): boolean {
         return (
             this.plugin.isSyncing ||
+            this.isPreviewingSync() ||
             (typeof this.plugin.isResolvingConflictState === "function" &&
                 this.plugin.isResolvingConflictState())
         );
@@ -401,6 +414,13 @@ export class SyncLogView extends ItemView {
 
     private isOpenableVaultPath(path: string): boolean {
         return normalizeVisibleVaultPath(path, this.getConfigDir()) !== null;
+    }
+
+    private isPreviewingSync(): boolean {
+        return (
+            typeof this.plugin.isPreviewingSyncState === "function" &&
+            this.plugin.isPreviewingSyncState()
+        );
     }
 
     private isTrackedConflictPath(candidatePath: unknown): boolean {
@@ -719,6 +739,9 @@ export class SyncLogView extends ItemView {
             },
             onConfirmClear: (): void => {
                 void this.handleClearHistory();
+            },
+            onPreviewSync: (): void => {
+                void this.handlePreviewSync();
             },
             onRefresh: (): void => {
                 this.render();

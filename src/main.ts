@@ -39,6 +39,7 @@ import {
     type NextcloudLoginFlowInit,
     type ProgressReporter,
     type QueuedVaultEvent,
+    type SyncPreviewSummary,
     type SyncResult,
     type SyncRunOptions,
     type SyncRunRecord,
@@ -94,6 +95,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             getFileManager: (): FileManager | null =>
                 this.app.fileManager ?? null,
             getLifecycleVersion: (): number => this.lifecycleVersion,
+            isPreviewingSync: (): boolean => this.isPreviewingSyncState(),
             isSyncing: (): boolean => this.isSyncing,
             isUnloaded: (): boolean => this.isUnloaded,
             refreshSyncLogViews: (toolbarOnly: boolean): void => {
@@ -107,6 +109,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             getSettings: (): VaultDavSettings => this.settings,
             getVault: (): Vault => this.app.vault,
             isAutoSyncPaused: (): boolean => this.isAutoSyncPaused,
+            isPreviewingSync: (): boolean => this.isPreviewingSyncState(),
             isResolvingConflict: (): boolean =>
                 this.activeConflicts.isResolvingConflictState(),
             isSyncing: (): boolean => this.isSyncing,
@@ -377,6 +380,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             !isCustomIgnored &&
             this.isConfigured() &&
             !this.isSyncing &&
+            !this.isPreviewingSyncState() &&
             !this.isResolvingConflictState() &&
             !this.coordinator.isResettingSyncIndexState()
         ) {
@@ -445,6 +449,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             this.lifecycleVersion !== flowVersion ||
             signal?.aborted === true
         );
+    }
+
+    public isPreviewingSyncState(): boolean {
+        return this.coordinator.isPreviewingSyncState();
     }
 
     public isResolvingConflictState(): boolean {
@@ -669,6 +677,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         }
     }
 
+    public async previewSync(): Promise<SyncPreviewSummary | null> {
+        return await this.coordinator.previewSync();
+    }
+
     public refreshSyncLogViews(toolbarOnly: boolean = false): void {
         this.forEachSyncLogView((view: SyncLogView): void => {
             if (toolbarOnly) {
@@ -771,6 +783,14 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             },
             id: "reset-sync-index",
             name: "Reset local sync index"
+        });
+
+        this.addCommand({
+            callback: () => {
+                void this.previewSync();
+            },
+            id: "preview-sync",
+            name: "Preview sync changes"
         });
     }
 

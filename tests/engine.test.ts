@@ -18,6 +18,7 @@ import {
     MIN_TRACKED_FILES_FOR_PERCENT_GUARD,
     SyncEngine,
     buildSyncPlan,
+    buildSyncPreviewSummary,
     createDirectoryPruner,
     evaluateMassDeletionRisk,
     isLocalModified,
@@ -43,6 +44,7 @@ import {
     type ConflictModalContext,
     type ConflictResolutionDecision,
     type ConflictResolutionHandler,
+    type ConnectionCheckResult,
     type DownloadedFile,
     type LocalItem,
     type MassDeletionSummary,
@@ -55,6 +57,7 @@ import {
     SyncCancelledError,
     type SyncLogEvent,
     type SyncPlan,
+    type SyncPreviewSummary,
     type SyncResult,
     type SyncStateRecord,
     type VaultDavSettings,
@@ -22317,5 +22320,735 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
         expect(removeSpy).not.toHaveBeenCalled();
         expect(renameSpy).not.toHaveBeenCalled();
         expect(writeBinarySpy).not.toHaveBeenCalled();
+    });
+});
+
+describe("SyncEngine dry-run preview (buildSyncPreviewSummary and previewSync)", () => {
+    it("groups all actionable SyncAction types, omits noop/prune_state, sorts deterministically, computes safe byte estimates, and resolves rename_local size via nullish lookup", () => {
+        const t0: number = 1728928000000;
+        const plan: SyncPlan = {
+            actions: [
+                { depth: 1, isDirectory: false, path: "noop.md", type: "noop" },
+                { depth: 1, isDirectory: false, path: "stale.md", type: "prune_state" },
+                { depth: 1, isDirectory: false, path: "z-upload.md", type: "upload" },
+                { depth: 1, isDirectory: false, path: "a-upload.md", type: "upload" },
+                { depth: 1, isDirectory: false, path: "z-down.md", type: "download" },
+                { depth: 1, isDirectory: false, path: "a-down.md", type: "download" },
+                {
+                    depth: 1,
+                    isDirectory: false,
+                    oldPath: "old-zero.md",
+                    path: "renamed-zero.md",
+                    type: "rename_local"
+                },
+                {
+                    depth: 1,
+                    isDirectory: false,
+                    oldPath: "missing-local.md",
+                    path: "renamed-fallback.md",
+                    type: "rename_local"
+                },
+                {
+                    depth: 1,
+                    isDirectory: false,
+                    oldPath: "old-a.md",
+                    path: "renamed-a.md",
+                    type: "rename_local"
+                },
+                { depth: 1, isDirectory: false, path: "conflict-b.md", type: "conflict" },
+                { depth: 1, isDirectory: false, path: "conflict-a.md", type: "conflict" },
+                { depth: 1, isDirectory: false, path: "del-local-file.md", type: "delete_local" },
+                { depth: 1, isDirectory: true, path: "del-local-dir", type: "delete_local" },
+                { depth: 1, isDirectory: false, path: "del-remote-file.md", type: "delete_remote" },
+                { depth: 1, isDirectory: true, path: "del-remote-dir", type: "delete_remote" },
+                { depth: 1, isDirectory: true, path: "FolderB", type: "create_remote_dir" },
+                { depth: 1, isDirectory: true, path: "FolderA", type: "create_local_dir" },
+                { depth: 1, isDirectory: true, path: "FolderA", type: "create_remote_dir" }
+            ],
+            timestamp: t0,
+            warnings: [{ kind: "warning", message: "Plan warning", path: "big.bin" }]
+        };
+        const localItems: LocalItem[] = [
+            makeLocal("a-upload.md", t0, 120.9),
+            makeLocal("Z-UPLOAD.MD", t0, 300),
+            makeLocal("old-zero.md", t0, 0),
+            makeLocal("old-a.md", t0, 450),
+            makeLocal("conflict-a.md", t0, 800),
+            makeLocal("conflict-b.md", t0, Number.NaN),
+            makeLocal("del-local-file.md", t0, 512),
+            makeLocal("del-local-dir", t0, 999, true)
+        ];
+        const remoteItems: RemoteItem[] = [
+            makeRemote("a-down.md", t0, 1024, "e1"),
+            makeRemote("z-down.md", t0, Number.POSITIVE_INFINITY, "e2"),
+            makeRemote("renamed-zero.md", t0, 777, "e3"),
+            makeRemote("renamed-fallback.md", t0, 640, "e4"),
+            makeRemote("renamed-a.md", t0, 200, "e5"),
+            makeRemote("conflict-a.md", t0, 1500, "e6"),
+            makeRemote("conflict-b.md", t0, 320, "e7"),
+            makeRemote("del-remote-file.md", t0, 256, "e8"),
+            makeRemote("del-remote-dir", t0, 999, "e9", true)
+        ];
+        const walkWarnings: SyncLogEvent[] = [
+            { kind: "warning", message: "Walk warning", path: "bad:name.md" }
+        ];
+        const risk: MassDeletionSummary = {
+            affectedPaths: ["del-local-file.md", "del-remote-file.md"],
+            deleteLocalCount: 1,
+            deleteRemoteCount: 1,
+            deletionPercentage: 25,
+            totalDeletions: 2,
+            totalTrackedFiles: 8
+        };
+
+        const summary: SyncPreviewSummary = buildSyncPreviewSummary(
+            plan,
+            localItems,
+            remoteItems,
+            walkWarnings,
+            false,
+            "bidirectional",
+            risk
+        );
+
+        expect(summary.remoteBaseDirExists).toBe(false);
+        expect(summary.syncDirection).toBe("bidirectional");
+        expect(summary.massDeletionRisk).toEqual(risk);
+        expect(summary.uploads).toEqual([
+            { isDirectory: false, path: "a-upload.md", size: 120, type: "upload" },
+            { isDirectory: false, path: "z-upload.md", size: 300, type: "upload" }
+        ]);
+        expect(summary.estimatedUploadBytes).toBe(420);
+        expect(summary.downloads).toEqual([
+            { isDirectory: false, path: "a-down.md", size: 1024, type: "download" },
+            { isDirectory: false, path: "z-down.md", size: 0, type: "download" }
+        ]);
+        expect(summary.estimatedDownloadBytes).toBe(1024);
+        // old-zero.md has local size 0 (non-nullish), so nullish lookup keeps 0 instead of falling back to remote 777
+        expect(summary.renames).toEqual([
+            {
+                isDirectory: false,
+                oldPath: "old-a.md",
+                path: "renamed-a.md",
+                size: 450,
+                type: "rename_local"
+            },
+            {
+                isDirectory: false,
+                oldPath: "missing-local.md",
+                path: "renamed-fallback.md",
+                size: 640,
+                type: "rename_local"
+            },
+            {
+                isDirectory: false,
+                oldPath: "old-zero.md",
+                path: "renamed-zero.md",
+                size: 0,
+                type: "rename_local"
+            }
+        ]);
+        expect(summary.conflicts).toEqual([
+            { isDirectory: false, path: "conflict-a.md", size: 1500, type: "conflict" },
+            { isDirectory: false, path: "conflict-b.md", size: 320, type: "conflict" }
+        ]);
+        expect(summary.deleteLocal).toEqual([
+            { isDirectory: true, path: "del-local-dir", size: 0, type: "delete_local" },
+            { isDirectory: false, path: "del-local-file.md", size: 512, type: "delete_local" }
+        ]);
+        expect(summary.deleteRemote).toEqual([
+            { isDirectory: true, path: "del-remote-dir", size: 0, type: "delete_remote" },
+            { isDirectory: false, path: "del-remote-file.md", size: 256, type: "delete_remote" }
+        ]);
+        expect(summary.foldersToCreate).toEqual([
+            { isDirectory: true, path: "FolderA", size: 0, type: "create_local_dir" },
+            { isDirectory: true, path: "FolderA", size: 0, type: "create_remote_dir" },
+            { isDirectory: true, path: "FolderB", size: 0, type: "create_remote_dir" }
+        ]);
+        expect(summary.warnings).toEqual([
+            { kind: "warning", message: "Walk warning", path: "bad:name.md" },
+            { kind: "warning", message: "Plan warning", path: "big.bin" }
+        ]);
+
+        // Overflow saturation check on byte sums
+        const hugeSummary: SyncPreviewSummary = buildSyncPreviewSummary(
+            {
+                actions: [
+                    { depth: 1, isDirectory: false, path: "h1.bin", type: "upload" },
+                    { depth: 1, isDirectory: false, path: "h2.bin", type: "upload" }
+                ],
+                timestamp: t0,
+                warnings: []
+            },
+            [
+                makeLocal("h1.bin", t0, Number.MAX_SAFE_INTEGER),
+                makeLocal("h2.bin", t0, 1024)
+            ],
+            []
+        );
+        expect(hugeSummary.estimatedUploadBytes).toBe(Number.MAX_SAFE_INTEGER);
+    });
+
+    it("executes previewSync() strictly read-only, computes massDeletionRisk, respects maxFileSizeMB and configSyncOptions, and appends non-blocking quota warning", async () => {
+        const t0: number = 1728928000000;
+        const filesMap: Map<string, { mtime: number; size: number }> = new Map([
+            ["local-new.md", { mtime: t0, size: 4096 }],
+            ["huge.bin", { mtime: t0, size: 5 * 1024 * 1024 }],
+            [".obsidian/appearance.json", { mtime: t0, size: 128 }]
+        ]);
+        const writeSpy = vi.fn(async (): Promise<void> => undefined);
+        const writeBinarySpy = vi.fn(async (): Promise<void> => undefined);
+        const mkdirSpy = vi.fn(async (): Promise<void> => undefined);
+        const removeSpy = vi.fn(async (): Promise<void> => undefined);
+        const renameSpy = vi.fn(async (): Promise<void> => undefined);
+        const trashLocalSpy = vi.fn(async (): Promise<void> => undefined);
+
+        const initialStateJson: string = JSON.stringify({
+            maxFileSizeMB: 2,
+            records: {
+                "deleted-a.md": makeState("deleted-a.md", t0, t0, 100, "e-a"),
+                "deleted-b.md": makeState("deleted-b.md", t0, t0, 100, "e-b")
+            },
+            remoteTarget: "https://cloud.example.com/remote.php/dav/files/alice/Vault/",
+            remoteTargetId: "nextcloud",
+            syncsSinceFullWalk: 3,
+            version: 1
+        });
+
+        const adapter: DataAdapter = {
+            exists: vi.fn(async (p: string): Promise<boolean> => p === TEST_STATE_PATH),
+            list: vi.fn(async (dir: string): Promise<ListedFiles> => {
+                if (dir === "" || dir === "/") {
+                    return {
+                        files: ["local-new.md", "huge.bin"],
+                        folders: [".obsidian"]
+                    };
+                }
+                if (dir === ".obsidian") {
+                    return {
+                        files: [".obsidian/appearance.json"],
+                        folders: []
+                    };
+                }
+                return { files: [], folders: [] };
+            }),
+            mkdir: mkdirSpy,
+            read: vi.fn(async (p: string): Promise<string> =>
+                p === TEST_STATE_PATH ? initialStateJson : ""
+            ),
+            readBinary: vi.fn(async (): Promise<ArrayBuffer> => new ArrayBuffer(0)),
+            remove: removeSpy,
+            rename: renameSpy,
+            rmdir: vi.fn(async (): Promise<void> => undefined),
+            stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                if (p === TEST_STATE_PATH) {
+                    return { ctime: t0, mtime: t0, size: initialStateJson.length, type: "file" };
+                }
+                const entry = filesMap.get(p);
+                if (entry !== undefined) {
+                    return { ctime: entry.mtime, mtime: entry.mtime, size: entry.size, type: "file" };
+                }
+                if (p === ".obsidian") {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                return null;
+            }),
+            trashLocal: trashLocalSpy,
+            write: writeSpy,
+            writeBinary: writeBinarySpy
+        } as unknown as DataAdapter;
+
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const stateSaveSpy = vi.spyOn(stateStore, "save");
+        const stateResetSpy = vi.spyOn(stateStore, "resetForRemoteTarget");
+        const stateUpsertSpy = vi.spyOn(stateStore, "upsertRecord");
+        const stateRemoveSpy = vi.spyOn(stateStore, "removeRecord");
+        const stateSetCountSpy = vi.spyOn(stateStore, "setSyncsSinceFullWalk");
+
+        const ensureBaseDirSpy = vi.fn(async (): Promise<void> => undefined);
+        const createDirSpy = vi.fn(async (): Promise<void> => undefined);
+        const uploadSpy = vi.fn();
+        const downloadSpy = vi.fn();
+        const deleteSpy = vi.fn();
+        const moveSpy = vi.fn();
+        const probeSpy = vi.fn(async () => ({ baseDirExists: true, ok: true }));
+        const getQuotaSpy = vi.fn(
+            async (): Promise<RemoteQuotaInfo | null> => ({
+                availableBytes: 1024,
+                usedBytes: 9999
+            })
+        );
+        const walkRemoteSpy = vi.fn(
+            async (): Promise<RemoteItem[]> => [
+                makeRemote("deleted-a.md", t0, 100, "e-a"),
+                makeRemote("deleted-b.md", t0, 100, "e-b"),
+                makeRemote("remote-new.md", t0, 2048, "e-new")
+            ]
+        );
+
+        const client: WebDavClient = {
+            createDirectory: createDirSpy,
+            deleteItem: deleteSpy,
+            downloadFile: downloadSpy,
+            ensureRemoteBaseDir: ensureBaseDirSpy,
+            getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+            getQuota: getQuotaSpy,
+            getRemoteTarget: (): string =>
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault/",
+            getTargetId: (): WebDavTargetId => "nextcloud",
+            moveItem: moveSpy,
+            probeConnection: probeSpy,
+            uploadFile: uploadSpy,
+            walkRemote: walkRemoteSpy
+        } as unknown as WebDavClient;
+
+        const engine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            client,
+            stateStore,
+            {
+                ...DEFAULT_SETTINGS,
+                massDeleteFileThreshold: 2,
+                maxFileSizeMB: 2,
+                syncConfigAppearance: true
+            }
+        );
+
+        const summary: SyncPreviewSummary = await engine.previewSync();
+
+        expect(probeSpy).toHaveBeenCalledTimes(1);
+        expect(walkRemoteSpy).toHaveBeenCalledTimes(1);
+        expect(getQuotaSpy).toHaveBeenCalledTimes(1);
+        expect(ensureBaseDirSpy).not.toHaveBeenCalled();
+        expect(createDirSpy).not.toHaveBeenCalled();
+        expect(uploadSpy).not.toHaveBeenCalled();
+        expect(downloadSpy).not.toHaveBeenCalled();
+        expect(deleteSpy).not.toHaveBeenCalled();
+        expect(moveSpy).not.toHaveBeenCalled();
+        expect(writeSpy).not.toHaveBeenCalled();
+        expect(writeBinarySpy).not.toHaveBeenCalled();
+        expect(mkdirSpy).not.toHaveBeenCalled();
+        expect(removeSpy).not.toHaveBeenCalled();
+        expect(renameSpy).not.toHaveBeenCalled();
+        expect(trashLocalSpy).not.toHaveBeenCalled();
+        expect(stateSaveSpy).not.toHaveBeenCalled();
+        expect(stateResetSpy).not.toHaveBeenCalled();
+        expect(stateUpsertSpy).not.toHaveBeenCalled();
+        expect(stateRemoveSpy).not.toHaveBeenCalled();
+        expect(stateSetCountSpy).not.toHaveBeenCalled();
+        expect(stateStore.getSyncsSinceFullWalk()).toBe(3);
+
+        expect(summary.remoteBaseDirExists).toBe(true);
+        expect(summary.uploads.map((item) => item.path)).toEqual([
+            ".obsidian/appearance.json",
+            "local-new.md"
+        ]);
+        expect(summary.estimatedUploadBytes).toBe(4224);
+        expect(summary.downloads.map((item) => item.path)).toEqual(["remote-new.md"]);
+        expect(summary.estimatedDownloadBytes).toBe(2048);
+        expect(summary.deleteRemote.map((item) => item.path)).toEqual([
+            "deleted-a.md",
+            "deleted-b.md"
+        ]);
+        expect(summary.massDeletionRisk).toEqual({
+            affectedPaths: ["deleted-a.md", "deleted-b.md"],
+            deleteLocalCount: 0,
+            deleteRemoteCount: 2,
+            deletionPercentage: 100,
+            totalDeletions: 2,
+            totalTrackedFiles: 2
+        });
+        expect(
+            summary.warnings.some((w: SyncLogEvent) =>
+                (w.message ?? "").includes("exceeding maximum file size limit")
+            )
+        ).toBe(true);
+        expect(
+            summary.warnings.some((w: SyncLogEvent) =>
+                (w.message ?? "").includes(
+                    "Planned upload size exceeds reported Nextcloud available quota"
+                )
+            )
+        ).toBe(true);
+
+        // Non-abort quota error is silently ignored (non-blocking)
+        getQuotaSpy.mockRejectedValueOnce(new Error("HTTP 503"));
+        const summaryAfterQuotaErr: SyncPreviewSummary = await engine.previewSync();
+        expect(summaryAfterQuotaErr.uploads.length).toBe(2);
+        expect(
+            summaryAfterQuotaErr.warnings.some((w: SyncLogEvent) =>
+                (w.message ?? "").includes("available quota")
+            )
+        ).toBe(false);
+    });
+
+    it("handles missing remote base directory read-only in bidirectional/upload_only, fails closed in download_only, and throws when probeConnection fails", async () => {
+        const t0: number = 1728928000000;
+        const adapter: DataAdapter = {
+            exists: vi.fn(async (): Promise<boolean> => false),
+            list: vi.fn(async (): Promise<ListedFiles> => ({
+                files: ["note.md"],
+                folders: []
+            })),
+            read: vi.fn(async (): Promise<string> => "{}"),
+            stat: vi.fn(async (p: string): Promise<Stat | null> =>
+                p === "note.md"
+                    ? { ctime: t0, mtime: t0, size: 50, type: "file" }
+                    : null
+            )
+        } as unknown as DataAdapter;
+        const walkRemoteSpy = vi.fn(async (): Promise<RemoteItem[]> => []);
+        const ensureBaseDirSpy = vi.fn(async (): Promise<void> => undefined);
+        const probeSpy = vi.fn(
+            async (): Promise<ConnectionCheckResult> => ({
+                baseDirExists: false,
+                ok: true
+            })
+        );
+        const client: WebDavClient = {
+            ensureRemoteBaseDir: ensureBaseDirSpy,
+            getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+            getRemoteTarget: (): string =>
+                "https://cloud.example.com/remote.php/dav/files/alice/NewVault/",
+            getTargetId: (): WebDavTargetId => "nextcloud",
+            probeConnection: probeSpy,
+            walkRemote: walkRemoteSpy
+        } as unknown as WebDavClient;
+
+        const biEngine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            client,
+            new SyncStateStore(adapter, TEST_STATE_PATH, TEST_CONFIG_DIR),
+            { ...DEFAULT_SETTINGS, syncDirection: "bidirectional" }
+        );
+        const biSummary: SyncPreviewSummary = await biEngine.previewSync();
+        expect(biSummary.remoteBaseDirExists).toBe(false);
+        expect(biSummary.syncDirection).toBe("bidirectional");
+        expect(biSummary.uploads).toEqual([
+            { isDirectory: false, path: "note.md", size: 50, type: "upload" }
+        ]);
+        expect(walkRemoteSpy).not.toHaveBeenCalled();
+        expect(ensureBaseDirSpy).not.toHaveBeenCalled();
+
+        const uploadOnlyEngine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            client,
+            new SyncStateStore(adapter, TEST_STATE_PATH, TEST_CONFIG_DIR),
+            { ...DEFAULT_SETTINGS, syncDirection: "upload_only" }
+        );
+        const uploadSummary: SyncPreviewSummary = await uploadOnlyEngine.previewSync();
+        expect(uploadSummary.remoteBaseDirExists).toBe(false);
+        expect(uploadSummary.syncDirection).toBe("upload_only");
+        expect(uploadSummary.uploads.length).toBe(1);
+
+        const downloadOnlyEngine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            client,
+            new SyncStateStore(adapter, TEST_STATE_PATH, TEST_CONFIG_DIR),
+            { ...DEFAULT_SETTINGS, syncDirection: "download_only" }
+        );
+        await expect(downloadOnlyEngine.previewSync()).rejects.toThrow(
+            "Remote base directory does not exist (cannot preview download-only sync)."
+        );
+
+        probeSpy.mockResolvedValueOnce({
+            baseDirExists: false,
+            ok: false,
+            reason: "  Authentication failed (HTTP 401)  "
+        });
+        await expect(biEngine.previewSync()).rejects.toThrow(
+            "Authentication failed (HTTP 401)"
+        );
+
+        probeSpy.mockResolvedValueOnce({
+            baseDirExists: false,
+            ok: false,
+            reason: "   "
+        });
+        await expect(biEngine.previewSync()).rejects.toThrow(
+            "Remote folder could not be verified."
+        );
+    });
+
+    it("detects remote target drift (URL and target ID) purely in memory without mutating stateStore, reuses read-only ETag pruner, and honors AbortSignal cancellation", async () => {
+        const t0: number = 1728928000000;
+        const storedStateJson: string = JSON.stringify({
+            ignoreRulesSignature: util.computeIgnoreRulesSignature([], undefined),
+            maxFileSizeMB: 0,
+            records: {
+                Sub: makeState("Sub", t0, t0, 0, "etag-dir", true),
+                "Sub/child.md": makeState("Sub/child.md", t0, t0, 300, "etag-child"),
+                "only-in-old-target.md": makeState(
+                    "only-in-old-target.md",
+                    t0,
+                    t0,
+                    120,
+                    "etag-old"
+                )
+            },
+            remoteTarget: "https://cloud.example.com/remote.php/dav/files/alice/VaultA/",
+            remoteTargetId: "nextcloud",
+            syncsSinceFullWalk: 2,
+            version: 1
+        });
+        const writeSpy = vi.fn(async (): Promise<void> => undefined);
+        const adapter: DataAdapter = {
+            exists: vi.fn(async (p: string): Promise<boolean> => p === TEST_STATE_PATH),
+            list: vi.fn(async (dir: string): Promise<ListedFiles> => {
+                if (dir === "" || dir === "/") {
+                    return { files: [], folders: ["Sub"] };
+                }
+                if (dir === "Sub") {
+                    return { files: ["Sub/child.md"], folders: [] };
+                }
+                return { files: [], folders: [] };
+            }),
+            read: vi.fn(async (): Promise<string> => storedStateJson),
+            stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                if (p === TEST_STATE_PATH) {
+                    return {
+                        ctime: t0,
+                        mtime: t0,
+                        size: storedStateJson.length,
+                        type: "file"
+                    };
+                }
+                if (p === "Sub/child.md") {
+                    return { ctime: t0, mtime: t0, size: 300, type: "file" };
+                }
+                if (p === "Sub") {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                return null;
+            }),
+            write: writeSpy
+        } as unknown as DataAdapter;
+
+        // 1. Target URL drift: evaluates against empty records (no deletions) and leaves stateStore intact
+        const driftStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const driftResetSpy = vi.spyOn(driftStore, "resetForRemoteTarget");
+        let observedPruner: ((dir: RemoteItem) => RemoteItem[] | null) | undefined =
+            undefined;
+        const driftClient: WebDavClient = {
+            getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+            getRemoteTarget: (): string =>
+                "https://cloud.example.com/remote.php/dav/files/alice/VaultB/",
+            getTargetId: (): WebDavTargetId => "nextcloud",
+            probeConnection: vi.fn(async () => ({ baseDirExists: true, ok: true })),
+            walkRemote: vi.fn(async (opts?: RemoteWalkOptions): Promise<RemoteItem[]> => {
+                observedPruner = opts?.canPruneDirectory;
+                return [];
+            })
+        } as unknown as WebDavClient;
+        const driftEngine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            driftClient,
+            driftStore,
+            { ...DEFAULT_SETTINGS, massDeleteFileThreshold: 1 }
+        );
+        const driftSummary: SyncPreviewSummary = await driftEngine.previewSync();
+        expect(observedPruner).toBeUndefined();
+        expect(driftSummary.deleteLocal).toEqual([]);
+        expect(driftSummary.deleteRemote).toEqual([]);
+        expect(driftSummary.massDeletionRisk).toBeNull();
+        expect(driftSummary.uploads.map((item) => item.path)).toEqual(["Sub/child.md"]);
+        expect(
+            driftSummary.warnings.some((w: SyncLogEvent) =>
+                (w.message ?? "").includes(
+                    "Remote WebDAV target changed; previewing against an empty sync index to prevent unintended deletions."
+                )
+            )
+        ).toBe(true);
+        expect(driftResetSpy).not.toHaveBeenCalled();
+        expect(writeSpy).not.toHaveBeenCalled();
+        expect(driftStore.getRecord("only-in-old-target.md")).toBeDefined();
+
+        // 2. Target ID drift (same URL, different remoteTargetId: nextcloud -> webdav)
+        const idDriftStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const idDriftClient: WebDavClient = {
+            getCapabilities: (): WebDavTargetCapabilities => STANDARD_WEBDAV_TARGET.capabilities,
+            getRemoteTarget: (): string =>
+                "https://cloud.example.com/remote.php/dav/files/alice/VaultA/",
+            getTargetId: (): WebDavTargetId => "webdav",
+            probeConnection: vi.fn(async () => ({ baseDirExists: true, ok: true })),
+            walkRemote: vi.fn(async (): Promise<RemoteItem[]> => [])
+        } as unknown as WebDavClient;
+        const idDriftEngine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            idDriftClient,
+            idDriftStore,
+            { ...DEFAULT_SETTINGS }
+        );
+        const idDriftSummary: SyncPreviewSummary = await idDriftEngine.previewSync();
+        expect(
+            idDriftSummary.warnings.some((w: SyncLogEvent) =>
+                (w.message ?? "").includes("Remote WebDAV target changed")
+            )
+        ).toBe(true);
+        expect(idDriftStore.getRecord("only-in-old-target.md")).toBeDefined();
+
+        // 3. Matching target reuses read-only directory ETag pruner and keeps syncsSinceFullWalk unchanged
+        const pruneStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        let prunedChildResult: RemoteItem[] | null = null;
+        const pruneClient: WebDavClient = {
+            getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+            getRemoteTarget: (): string =>
+                "https://cloud.example.com/remote.php/dav/files/alice/VaultA/",
+            getTargetId: (): WebDavTargetId => "nextcloud",
+            probeConnection: vi.fn(async () => ({ baseDirExists: true, ok: true })),
+            walkRemote: vi.fn(async (opts?: RemoteWalkOptions): Promise<RemoteItem[]> => {
+                const subDir: RemoteItem = makeRemote("Sub", t0, 0, "etag-dir", true);
+                prunedChildResult = opts?.canPruneDirectory?.(subDir) ?? null;
+                return [subDir, ...(prunedChildResult ?? [])];
+            })
+        } as unknown as WebDavClient;
+        const pruneEngine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            pruneClient,
+            pruneStore,
+            { ...DEFAULT_SETTINGS }
+        );
+        const pruneSummary: SyncPreviewSummary = await pruneEngine.previewSync();
+        expect(prunedChildResult).not.toBeNull();
+        expect(pruneSummary.uploads).toEqual([]);
+        expect(pruneSummary.downloads).toEqual([]);
+        expect(pruneStore.getSyncsSinceFullWalk()).toBe(2);
+
+        // 4. Pre-aborted AbortSignal throws SyncCancelledError before touching remote
+        const abortedController: AbortController = new AbortController();
+        abortedController.abort();
+        await expect(
+            pruneEngine.previewSync(abortedController.signal)
+        ).rejects.toThrow(SyncCancelledError);
+
+        // 5. Sibling walk error aborts local walk signal and surfaces remote error
+        const midAbortController: AbortController = new AbortController();
+        let sawSiblingAbort: boolean = false;
+        const failWalkClient: WebDavClient = {
+            getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+            getRemoteTarget: (): string =>
+                "https://cloud.example.com/remote.php/dav/files/alice/VaultA/",
+            getTargetId: (): WebDavTargetId => "nextcloud",
+            probeConnection: vi.fn(async () => ({ baseDirExists: true, ok: true })),
+            walkRemote: vi.fn(async (): Promise<RemoteItem[]> => {
+                throw new Error("Remote walk boom");
+            })
+        } as unknown as WebDavClient;
+        const slowEngine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            failWalkClient,
+            new SyncStateStore(adapter, TEST_STATE_PATH, TEST_CONFIG_DIR),
+            { ...DEFAULT_SETTINGS }
+        );
+        vi.spyOn(slowEngine, "walkLocal").mockImplementation(
+            async (_w, sig?: AbortSignal): Promise<LocalItem[]> =>
+                await new Promise<LocalItem[]>((_resolve, reject) => {
+                    if (sig?.aborted === true) {
+                        sawSiblingAbort = true;
+                        reject(new SyncCancelledError());
+                        return;
+                    }
+                    sig?.addEventListener(
+                        "abort",
+                        (): void => {
+                            sawSiblingAbort = true;
+                            reject(new SyncCancelledError());
+                        },
+                        { once: true }
+                    );
+                })
+        );
+        await expect(
+            slowEngine.previewSync(midAbortController.signal)
+        ).rejects.toThrow("Remote walk boom");
+        expect(sawSiblingAbort).toBe(true);
+
+        // 6. Quota probe cancellation rethrows SyncCancelledError, and download_only skips uploads/quota
+        const emptyStateAdapter: DataAdapter = {
+            ...adapter,
+            exists: vi.fn(async (): Promise<boolean> => false)
+        } as unknown as DataAdapter;
+        const quotaAbortController: AbortController = new AbortController();
+        const quotaAbortClient: WebDavClient = {
+            getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+            getQuota: vi.fn(async (): Promise<RemoteQuotaInfo | null> => {
+                quotaAbortController.abort();
+                throw new Error("aborted during quota");
+            }),
+            getRemoteTarget: (): string =>
+                "https://cloud.example.com/remote.php/dav/files/alice/VaultA/",
+            getTargetId: (): WebDavTargetId => "nextcloud",
+            probeConnection: vi.fn(
+                async (): Promise<ConnectionCheckResult> => ({
+                    baseDirExists: true,
+                    ok: true
+                })
+            ),
+            walkRemote: vi.fn(async (): Promise<RemoteItem[]> => [])
+        } as unknown as WebDavClient;
+        const quotaAbortEngine: SyncEngine = new SyncEngine(
+            { adapter: emptyStateAdapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            quotaAbortClient,
+            new SyncStateStore(emptyStateAdapter, TEST_STATE_PATH, TEST_CONFIG_DIR),
+            { ...DEFAULT_SETTINGS }
+        );
+        await expect(
+            quotaAbortEngine.previewSync(quotaAbortController.signal)
+        ).rejects.toThrow(SyncCancelledError);
+
+        const downloadOnlyQuotaSpy = vi.fn(
+            async (): Promise<RemoteQuotaInfo | null> => ({
+                availableBytes: 1,
+                usedBytes: 10
+            })
+        );
+        const downloadOnlyClient: WebDavClient = {
+            getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+            getQuota: downloadOnlyQuotaSpy,
+            getRemoteTarget: (): string =>
+                "https://cloud.example.com/remote.php/dav/files/alice/VaultA/",
+            getTargetId: (): WebDavTargetId => "nextcloud",
+            probeConnection: vi.fn(
+                async (): Promise<ConnectionCheckResult> => ({
+                    baseDirExists: true,
+                    ok: true
+                })
+            ),
+            walkRemote: vi.fn(async (): Promise<RemoteItem[]> => [
+                makeRemote("from-remote.md", t0, 512, "e-r")
+            ])
+        } as unknown as WebDavClient;
+        const downloadOnlyPresentEngine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            downloadOnlyClient,
+            new SyncStateStore(adapter, TEST_STATE_PATH, TEST_CONFIG_DIR),
+            { ...DEFAULT_SETTINGS, syncDirection: "download_only" }
+        );
+        const dlSummary: SyncPreviewSummary =
+            await downloadOnlyPresentEngine.previewSync();
+        expect(dlSummary.syncDirection).toBe("download_only");
+        expect(dlSummary.uploads).toEqual([]);
+        expect(dlSummary.downloads.map((item) => item.path)).toEqual([
+            "from-remote.md"
+        ]);
+        expect(dlSummary.estimatedDownloadBytes).toBe(512);
+        expect(dlSummary.estimatedUploadBytes).toBe(0);
+        expect(downloadOnlyQuotaSpy).not.toHaveBeenCalled();
     });
 });

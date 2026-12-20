@@ -25,7 +25,9 @@
 
 .vaultdav-log-chip:focus-visible,
 .vaultdav-log-path-link:focus-visible,
-.vaultdav-folder-browser-crumb:focus-visible {
+.vaultdav-folder-browser-crumb:focus-visible,
+.vaultdav-preview-chip:focus-visible,
+.vaultdav-preview-more-btn:focus-visible {
     outline: 2px solid var(--background-modifier-border-focus);
     outline-offset: 2px;
 }
@@ -34,7 +36,8 @@
 .vaultdav-conflict-diff:focus-visible,
 .vaultdav-safety-list:focus-visible,
 .vaultdav-folder-browser-list:focus-visible,
-.vaultdav-folder-browser-item:focus-visible {
+.vaultdav-folder-browser-item:focus-visible,
+.vaultdav-preview-list:focus-visible {
     outline: 2px solid var(--background-modifier-border-focus);
     outline-offset: -2px;
 }
@@ -869,9 +872,205 @@
     font-size: var(--font-ui-smaller);
 }
 
+.vaultdav-preview-modal-shell {
+    width: min(92vw, 720px);
+    max-width: 92vw;
+}
+
+.vaultdav-preview-modal {
+    container-type: inline-size;
+    display: flex;
+    flex-direction: column;
+    gap: var(--size-4-2);
+    min-width: 0;
+}
+
+.vaultdav-preview-notice {
+    margin: 0;
+    padding: var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-secondary);
+    font-size: var(--font-ui-smaller);
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+    text-align: start;
+    overflow-wrap: break-word;
+}
+
+.vaultdav-preview-notice-warning {
+    border-inline-start: 3px solid var(--text-warning);
+    color: var(--text-normal);
+}
+
+.vaultdav-preview-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--size-4-1);
+    align-items: center;
+    font-variant-numeric: tabular-nums;
+}
+
+.vaultdav-preview-badge {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    padding: var(--size-2-1) var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-primary);
+    font-size: var(--font-ui-smaller);
+    font-weight: var(--font-medium);
+    line-height: 1.3;
+    white-space: nowrap;
+}
+
+.vaultdav-preview-badge-success {
+    color: var(--text-success);
+}
+
+.vaultdav-preview-badge-info {
+    color: var(--text-accent);
+}
+
+.vaultdav-preview-badge-warning {
+    color: var(--text-warning);
+}
+
+.vaultdav-preview-badge-danger {
+    color: var(--text-error);
+}
+
+.vaultdav-preview-badge-muted {
+    color: var(--text-muted);
+}
+
+.vaultdav-preview-empty {
+    font-size: var(--font-ui-small);
+    color: var(--text-muted);
+    text-align: start;
+    overflow-wrap: break-word;
+}
+
+.vaultdav-preview-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--size-4-1);
+}
+
+.vaultdav-preview-chip[type="button"] {
+    font-size: var(--font-ui-smaller);
+    padding: var(--size-2-1) var(--size-4-2);
+    height: auto;
+    min-height: 24px;
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-primary);
+    color: var(--text-muted);
+    box-shadow: none;
+    cursor: pointer;
+}
+
+.vaultdav-preview-chip[type="button"]:hover {
+    border-color: var(--background-modifier-border-hover);
+    background-color: var(--background-modifier-hover);
+    color: var(--text-normal);
+}
+
+.vaultdav-preview-chip[type="button"].is-active {
+    border-color: var(--interactive-accent);
+    background-color: var(--interactive-accent);
+    color: var(--text-on-accent);
+}
+
+.vaultdav-preview-chip[type="button"].is-active:hover {
+    border-color: var(--interactive-accent-hover);
+    background-color: var(--interactive-accent-hover);
+    color: var(--text-on-accent);
+}
+
+.vaultdav-preview-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--size-4-1);
+    max-height: 320px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    min-width: 0;
+    padding: var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-primary);
+}
+
+.vaultdav-preview-row {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    flex-shrink: 0;
+    gap: var(--size-4-1);
+    min-width: 0;
+    padding: var(--size-4-1) var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-secondary);
+}
+
+.vaultdav-preview-path {
+    min-width: 0;
+    font-family: var(--font-monospace);
+    font-size: var(--font-ui-smaller);
+    color: var(--text-normal);
+    text-align: start;
+    word-break: break-all;
+}
+
+.vaultdav-preview-meta {
+    min-width: 0;
+    font-size: var(--font-ui-smaller);
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+    text-align: start;
+    overflow-wrap: break-word;
+}
+
+.vaultdav-preview-pagination {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: var(--size-4-2);
+    padding-top: var(--size-4-1);
+}
+
+.vaultdav-preview-pagination-count {
+    font-size: var(--font-ui-smaller);
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+}
+
+.vaultdav-preview-more-btn[type="button"] {
+    height: auto;
+    min-height: 28px;
+    padding: var(--size-2-1) var(--size-4-2);
+    border: var(--border-width) solid var(--background-modifier-border);
+    border-radius: var(--radius-s);
+    background-color: var(--background-primary);
+    color: var(--text-normal);
+    font-size: var(--font-ui-smaller);
+    box-shadow: none;
+    cursor: pointer;
+}
+
+.vaultdav-preview-more-btn[type="button"]:hover {
+    border-color: var(--background-modifier-border-hover);
+    background-color: var(--background-modifier-hover);
+}
+
 .vaultdav-safety-actions,
 .vaultdav-conflict-actions,
-.vaultdav-folder-browser-actions {
+.vaultdav-folder-browser-actions,
+.vaultdav-preview-actions {
     border-top: var(--border-width) solid var(--background-modifier-border);
     padding-top: var(--size-4-3);
     margin-top: var(--size-4-1);
@@ -879,13 +1078,15 @@
 
 .vaultdav-safety-actions .setting-item-info,
 .vaultdav-conflict-actions .setting-item-info,
-.vaultdav-folder-browser-actions .setting-item-info {
+.vaultdav-folder-browser-actions .setting-item-info,
+.vaultdav-preview-actions .setting-item-info {
     display: none;
 }
 
 .vaultdav-safety-actions .setting-item-control,
 .vaultdav-conflict-actions .setting-item-control,
-.vaultdav-folder-browser-actions .setting-item-control {
+.vaultdav-folder-browser-actions .setting-item-control,
+.vaultdav-preview-actions .setting-item-control {
     flex-wrap: wrap;
     gap: var(--size-4-2);
 }
@@ -893,6 +1094,23 @@
 @container (min-width: 480px) {
     .vaultdav-conflict-meta-grid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@container (min-width: 520px) {
+    .vaultdav-preview-row {
+        flex-direction: row;
+        align-items: baseline;
+        gap: var(--size-4-2);
+    }
+
+    .vaultdav-preview-path {
+        flex: 1 1 auto;
+    }
+
+    .vaultdav-preview-meta {
+        margin-inline-start: auto;
+        text-align: end;
     }
 }
 
@@ -942,7 +1160,9 @@
 @media (pointer: coarse) {
     .vaultdav-log-toolbar button,
     .vaultdav-log-mini-btn[type="button"],
-    .vaultdav-log-chip[type="button"] {
+    .vaultdav-log-chip[type="button"],
+    .vaultdav-preview-chip[type="button"],
+    .vaultdav-preview-more-btn[type="button"] {
         min-height: 36px;
         padding: var(--size-4-1) var(--size-4-3);
     }
@@ -962,6 +1182,7 @@
     .vaultdav-safety-actions button,
     .vaultdav-conflict-actions button,
     .vaultdav-folder-browser-actions button,
+    .vaultdav-preview-actions button,
     .vaultdav-folder-browser-crumb[type="button"],
     .vaultdav-folder-browser-retry[type="button"] {
         min-height: 36px;

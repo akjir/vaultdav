@@ -1,5 +1,5 @@
 import type { App, FileManager } from "obsidian";
-import { log } from "../log";
+import { log, redactSensitiveText } from "../log";
 import { sanitizeSyncDirection } from "../settings_schema";
 import type {
     ActiveCredentialsResult,
@@ -19,6 +19,7 @@ import {
     type QueuedVaultEvent,
     type RemoteQuotaInfo,
     type SyncLogEvent,
+    type SyncPreviewSummary,
     type SyncResult,
     type SyncRunOptions,
     type SyncRunRecord,
@@ -32,6 +33,7 @@ import {
 } from "../types";
 import { resolveConflictModal } from "../ui/conflict_modal";
 import { browseRemoteFolderModal } from "../ui/folder_browser_modal";
+import { openSyncPreviewModal } from "../ui/preview_modal";
 import {
     confirmMassDeletionModal,
     confirmResetSyncIndexModal
@@ -97,11 +99,13 @@ interface SyncExecutionOptions {
 export class SyncCoordinator {
     private readonly activeConnectionProbes: Set<AbortController> =
         new Set<AbortController>();
+    private activePreviewController: AbortController | null = null;
     private activeResetController: AbortController | null = null;
     private activeSyncAbortController: AbortController | null = null;
     private hasLoadedStateStore: boolean = false;
     private historyStore: SyncHistoryStore | null = null;
     private readonly host: SyncCoordinatorHost;
+    private isPreviewingSync: boolean = false;
     private isResettingSyncIndex: boolean = false;
     private lastAutoConfigFailureState: AutoConfigFailureState | null = null;
     private runIdSequence: number = 0;
@@ -127,6 +131,15 @@ export class SyncCoordinator {
             }
         }
         this.isResettingSyncIndex = false;
+        if (this.activePreviewController !== null) {
+            const previewController: AbortController =
+                this.activePreviewController;
+            this.activePreviewController = null;
+            if (!previewController.signal.aborted) {
+                previewController.abort();
+            }
+        }
+        this.isPreviewingSync = false;
         for (const probeController of [...this.activeConnectionProbes]) {
             this.activeConnectionProbes.delete(probeController);
             if (!probeController.signal.aborted) {
@@ -245,7 +258,7 @@ export class SyncCoordinator {
         if (this.isStale(clearVersion)) {
             return;
         }
-        if (!this.host.isSyncing()) {
+        if (!this.host.isSyncing() && !this.isPreviewingSync) {
             this.host.reportProgress("");
         }
         this.host.resetSyncLogViewsAfterClear();
@@ -452,7 +465,8 @@ export class SyncCoordinator {
             !this.hasLoadedStateStore &&
             store.getRemoteTarget() === "" &&
             !this.host.isSyncing() &&
-            !this.isResettingSyncIndex
+            !this.isResettingSyncIndex &&
+            !this.isPreviewingSync
         ) {
             try {
                 await store.loadMetadata();
@@ -546,12 +560,17 @@ export class SyncCoordinator {
             !this.host.isSyncing() &&
             !this.host.isResolvingConflict() &&
             !this.isResettingSyncIndex &&
+            !this.isPreviewingSync &&
             !this.host.isAutoSyncPaused() &&
             (!requireRealtimeEnabled ||
                 (settings.enableRealtimeSync &&
                     sanitizeSyncDirection(settings.syncDirection) !==
                         "download_only"))
         );
+    }
+
+    public isPreviewingSyncState(): boolean {
+        return this.isPreviewingSync;
     }
 
     public isResettingSyncIndexState(): boolean {
@@ -629,6 +648,105 @@ export class SyncCoordinator {
         }
     }
 
+    public async previewSync(): Promise<SyncPreviewSummary | null> {
+        if (this.host.isUnloaded()) {
+            return null;
+        }
+        if (this.host.isSyncing()) {
+            log.notify(
+                "Wait for synchronization to finish before previewing changes."
+            );
+            return null;
+        }
+        if (this.host.isResolvingConflict()) {
+            log.notify(
+                "Finish resolving conflicts before previewing changes."
+            );
+            return null;
+        }
+        if (this.isResettingSyncIndex) {
+            log.notify("Local sync index reset is in progress.");
+            return null;
+        }
+        if (this.isPreviewingSync || this.activePreviewController !== null) {
+            log.notify("Sync preview is already in progress.");
+            return null;
+        }
+        const creds: ActiveCredentialsResult =
+            this.host.resolveActiveCredentials();
+        if (creds.failureState !== null) {
+            this.notifyConfigFailure("manual", creds.failureState);
+            return null;
+        }
+
+        const previewVersion: number = this.host.getLifecycleVersion();
+        const controller: AbortController = new AbortController();
+        this.activePreviewController = controller;
+        this.isPreviewingSync = true;
+        this.host.reportProgress("Previewing sync changes...");
+        this.host.refreshSyncLogViews(true);
+
+        let summary: SyncPreviewSummary | null = null;
+        let shouldApply: boolean = false;
+        try {
+            const engine: SyncEngine = this.createSyncEngine(
+                creds.appPassword,
+                false
+            );
+            summary = await engine.previewSync(controller.signal);
+            if (this.isStale(previewVersion) || controller.signal.aborted) {
+                return null;
+            }
+            this.host.reportProgress("");
+            shouldApply = await openSyncPreviewModal(
+                this.host.app,
+                summary,
+                controller.signal
+            );
+        } catch (err: unknown) {
+            if (
+                this.isStale(previewVersion) ||
+                controller.signal.aborted ||
+                isSyncCancelledError(err)
+            ) {
+                return null;
+            }
+            const rawMsg: string =
+                err instanceof Error ? err.message.trim() : String(err).trim();
+            const safeMsg: string =
+                rawMsg !== "" ? redactSensitiveText(rawMsg) : "";
+            log.error("Sync preview failed:", err);
+            if (safeMsg !== "") {
+                log.notify(`Sync preview failed: ${safeMsg}`);
+            } else {
+                log.notify("Sync preview failed.");
+            }
+            return null;
+        } finally {
+            if (this.activePreviewController === controller) {
+                this.activePreviewController = null;
+            }
+            if (this.host.getLifecycleVersion() === previewVersion) {
+                this.isPreviewingSync = false;
+                if (!this.host.isUnloaded()) {
+                    this.host.reportProgress("");
+                    this.host.refreshSyncLogViews(true);
+                }
+            }
+        }
+        if (
+            summary === null ||
+            this.isStale(previewVersion) ||
+            controller.signal.aborted
+        ) {
+            return null;
+        }
+        if (shouldApply) {
+            await this.triggerSync("manual");
+        }
+        return summary;
+    }
+
     private async probeOptionalQuota(
         client: WebDavClient,
         controller: AbortController,
@@ -691,6 +809,12 @@ export class SyncCoordinator {
             );
             return false;
         }
+        if (this.isPreviewingSync) {
+            log.notify(
+                "Close the sync preview before resetting the local sync index."
+            );
+            return false;
+        }
         if (this.activeResetController !== null || this.isResettingSyncIndex) {
             return false;
         }
@@ -725,6 +849,12 @@ export class SyncCoordinator {
         if (this.host.isResolvingConflict()) {
             log.notify(
                 "Finish resolving conflicts before resetting the local sync index."
+            );
+            return false;
+        }
+        if (this.isPreviewingSync) {
+            log.notify(
+                "Close the sync preview before resetting the local sync index."
             );
             return false;
         }
@@ -856,6 +986,10 @@ export class SyncCoordinator {
             log.notify("Local sync index reset is in progress.");
             return null;
         }
+        if (this.isPreviewingSync) {
+            log.notify("Finish or close the sync preview before syncing.");
+            return null;
+        }
         if (
             sanitizeSyncDirection(this.host.getSettings().syncDirection) ===
             "download_only"
@@ -920,6 +1054,16 @@ export class SyncCoordinator {
             log.notify("Local sync index reset is in progress.");
             return null;
         }
+        if (this.isPreviewingSync) {
+            if (trigger === "auto") {
+                log.debug(
+                    "Skipping auto-sync: sync preview is in progress."
+                );
+                return null;
+            }
+            log.notify("Finish or close the sync preview before syncing.");
+            return null;
+        }
         if (trigger === "auto") {
             const gate: AutoSyncGateDecision = this.checkAutoSyncGateSync(
                 this.host.getSettings(),
@@ -978,6 +1122,10 @@ export class SyncCoordinator {
             this.host.isResolvingConflict() ||
             this.isResettingSyncIndex
         ) {
+            return null;
+        }
+        if (this.isPreviewingSync) {
+            log.debug("Skipping real-time sync: sync preview is in progress.");
             return null;
         }
         const syncVersion: number = this.host.getLifecycleVersion();
