@@ -1,6 +1,6 @@
 # Proposal 022: Dry-Run Sync Preview Modal
 
-- **Status:** Approved
+- **Status:** Implemented
 - **Date:** 2026-12-13
 - **Scope:** `src/types.ts`, `src/sync/preview.ts`, `src/sync/engine.ts`, `src/sync/coordinator.ts`, `src/sync/scheduler.ts`, `src/sync/active_conflict_io.ts`, `src/sync/active_conflicts.ts`, `src/ui/preview_modal.ts`, `src/ui/sync_log_panels.ts`, `src/ui/sync_log_view.ts`, `src/main.ts`, `styles.css`, `tests/engine.test.ts`, `tests/preview_modal.test.ts`, `tests/main.test.ts`, `tests/sync_log_view.test.ts`, `tests/obsidian_linter.test.ts`, `AGENTS.md`, `README.md`, `CHANGELOG.md`
 

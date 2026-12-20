@@ -422,7 +422,7 @@ describe("SyncPreviewModal and openSyncPreviewModal", () => {
     it("paginates rows in PREVIEW_PAGE_SIZE batches, preserves focus on exhaustion only when moreBtn was focused, and resets window on filter switch", () => {
         const app: App = createMockApp();
         const uploads: SyncPreviewItem[] = Array.from(
-            { length: PREVIEW_PAGE_SIZE + 12 },
+            { length: PREVIEW_PAGE_SIZE * 2 + 12 },
             (_unused: unknown, idx: number): SyncPreviewItem => ({
                 isDirectory: false,
                 path: `notes/file-${String(idx + 1).padStart(3, "0")}.md`,
@@ -449,20 +449,20 @@ describe("SyncPreviewModal and openSyncPreviewModal", () => {
         );
         modal.open();
 
-        // Total is 63 items -> first page renders 50, pagination shows 13 remaining
+        // Total is 113 items (112 uploads + 1 download) -> first page renders 50, pagination shows 63 remaining
         expect(
             modal.contentEl.querySelectorAll(".vaultdav-preview-row").length
         ).toBe(PREVIEW_PAGE_SIZE);
         expect(
             modal.contentEl.querySelector(".vaultdav-preview-pagination-count")
                 ?.textContent
-        ).toBe(`Showing ${PREVIEW_PAGE_SIZE} of ${PREVIEW_PAGE_SIZE + 13} items`);
+        ).toBe(`Showing ${PREVIEW_PAGE_SIZE} of ${PREVIEW_PAGE_SIZE * 2 + 13} items`);
         const moreBtn: HTMLButtonElement | null = modal.contentEl.querySelector(
             ".vaultdav-preview-more-btn"
         );
-        expect(moreBtn?.textContent).toBe("Show more (13 remaining)");
+        expect(moreBtn?.textContent).toBe(`Show more (${PREVIEW_PAGE_SIZE + 13} remaining)`);
 
-        // Focus moreBtn and click to exhaust pagination -> focus moves to listEl
+        // First click advances to second page without exhausting pagination
         const listEl: HTMLElement | null = modal.contentEl.querySelector(
             ".vaultdav-preview-list"
         );
@@ -475,32 +475,60 @@ describe("SyncPreviewModal and openSyncPreviewModal", () => {
 
         expect(
             modal.contentEl.querySelectorAll(".vaultdav-preview-row").length
-        ).toBe(PREVIEW_PAGE_SIZE + 13);
+        ).toBe(PREVIEW_PAGE_SIZE * 2);
+        expect(
+            modal.contentEl.querySelector(".vaultdav-preview-pagination-count")
+                ?.textContent
+        ).toBe(
+            `Showing ${PREVIEW_PAGE_SIZE * 2} of ${PREVIEW_PAGE_SIZE * 2 + 13} items`
+        );
+        expect(moreBtn?.textContent).toBe("Show more (13 remaining)");
+        expect(listFocusSpy).not.toHaveBeenCalled();
+
+        // Second click exhausts pagination while moreBtn is focused -> focus moves to listEl
+        moreBtn?.focus();
+        expect(activeDocument.activeElement).toBe(moreBtn);
+        moreBtn?.click();
+
+        expect(
+            modal.contentEl.querySelectorAll(".vaultdav-preview-row").length
+        ).toBe(PREVIEW_PAGE_SIZE * 2 + 13);
         expect(
             modal.contentEl.querySelector(".vaultdav-preview-pagination")
         ).toBeNull();
         expect(listFocusSpy).toHaveBeenCalledTimes(1);
 
-        // Switching filter resets visible window back to PREVIEW_PAGE_SIZE
+        // Switching filter resets visible window back to PREVIEW_PAGE_SIZE and keeps pagination before actions
         const chips: HTMLButtonElement[] = Array.from(
             modal.contentEl.querySelectorAll(".vaultdav-preview-chip")
         );
-        chips[1]?.click(); // Uploads (62)
+        chips[1]?.click(); // Uploads (112)
         expect(
             modal.contentEl.querySelectorAll(".vaultdav-preview-row").length
         ).toBe(PREVIEW_PAGE_SIZE);
+        const paginationAfterSwitch: HTMLElement | null =
+            modal.contentEl.querySelector(".vaultdav-preview-pagination");
+        const actionsEl: HTMLElement | null = modal.contentEl.querySelector(
+            ".vaultdav-preview-actions"
+        );
+        expect(paginationAfterSwitch).not.toBeNull();
+        expect(actionsEl).not.toBeNull();
+        expect(paginationAfterSwitch?.nextElementSibling).toBe(actionsEl);
         const uploadsMoreBtn: HTMLButtonElement | null =
             modal.contentEl.querySelector(".vaultdav-preview-more-btn");
-        expect(uploadsMoreBtn?.textContent).toBe("Show more (12 remaining)");
+        expect(uploadsMoreBtn?.textContent).toBe(
+            `Show more (${PREVIEW_PAGE_SIZE + 12} remaining)`
+        );
 
-        // Clicking moreBtn when NOT focused does not steal focus to listEl
+        // Clicking moreBtn when NOT focused does not steal focus to listEl upon exhaustion
         listFocusSpy.mockClear();
         chips[1]?.focus();
         expect(activeDocument.activeElement).toBe(chips[1]);
         uploadsMoreBtn?.click();
+        uploadsMoreBtn?.click();
         expect(
             modal.contentEl.querySelectorAll(".vaultdav-preview-row").length
-        ).toBe(PREVIEW_PAGE_SIZE + 12);
+        ).toBe(PREVIEW_PAGE_SIZE * 2 + 12);
         expect(listFocusSpy).not.toHaveBeenCalled();
 
         modal.containerEl.remove();

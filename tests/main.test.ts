@@ -11942,4 +11942,126 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         existsSpy.mockRestore();
         plugin.onunload();
     });
+
+    it("preserves desktop preview scan progress when toggling auto-sync pause and defers real-time watcher flushes until preview closes", async () => {
+        vi.useFakeTimers();
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pass");
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        const statusBarEl: HTMLElement = document.createElement("div");
+        statusBarEl.setText = (val: string): void => {
+            statusBarEl.textContent = val;
+        };
+        vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+
+        const vaultListeners: Map<string, Set<(...args: unknown[]) => void>> =
+            new Map<string, Set<(...args: unknown[]) => void>>();
+        const layoutHolder: { cb: (() => void) | null } = { cb: null };
+        (app as unknown as { vault: { on: unknown } }).vault.on = vi.fn(
+            (event: string, cb: (...args: unknown[]) => void): EventRef => {
+                let set: Set<(...args: unknown[]) => void> | undefined =
+                    vaultListeners.get(event);
+                if (set === undefined) {
+                    set = new Set<(...args: unknown[]) => void>();
+                    vaultListeners.set(event, set);
+                }
+                set.add(cb);
+                return {
+                    off: (): void => {
+                        set?.delete(cb);
+                    }
+                } as unknown as EventRef;
+            }
+        );
+        (app as unknown as { workspace: unknown }).workspace = {
+            on: vi.fn(() => ({ off: vi.fn() }) as unknown as EventRef),
+            onLayoutReady: vi.fn((cb: () => void): void => {
+                layoutHolder.cb = cb;
+            })
+        };
+        vi.spyOn(plugin, "loadData").mockResolvedValue(
+            createConfiguredSettings({
+                enableRealtimeSync: true,
+                realtimeDebounceSeconds: 5
+            })
+        );
+        await plugin.onload();
+        layoutHolder.cb?.();
+
+        const sampleSummary: SyncPreviewSummary = {
+            conflicts: [],
+            deleteLocal: [],
+            deleteRemote: [],
+            downloads: [],
+            estimatedDownloadBytes: 0,
+            estimatedUploadBytes: 100,
+            foldersToCreate: [],
+            massDeletionRisk: null,
+            remoteBaseDirExists: true,
+            renames: [],
+            syncDirection: "bidirectional",
+            uploads: [{ isDirectory: false, path: "edit.md", size: 100, type: "upload" }],
+            warnings: []
+        };
+        const scanControl: {
+            resolve: ((summary: SyncPreviewSummary) => void) | null;
+        } = { resolve: null };
+        const scanStarted: Promise<void> = new Promise<void>((resolve) => {
+            vi.spyOn(SyncEngine.prototype, "previewSync").mockImplementationOnce(
+                () =>
+                    new Promise<SyncPreviewSummary>((res) => {
+                        scanControl.resolve = res;
+                        resolve();
+                    })
+            );
+        });
+        const targetedSpy = vi
+            .spyOn(plugin, "triggerTargetedSync")
+            .mockResolvedValue(null);
+
+        const previewPromise: Promise<SyncPreviewSummary | null> =
+            plugin.previewSync();
+        await scanStarted;
+        expect(statusBarEl.textContent).toBe("Previewing sync changes...");
+
+        // Toggling pause during in-flight preview scan must NOT overwrite active progress text
+        plugin.setAutoSyncPaused(true);
+        expect(statusBarEl.textContent).toBe("Previewing sync changes...");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(false);
+
+        // Once scan completes and clears progress before opening modal, paused indicator appears
+        scanControl.resolve?.(sampleSummary);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(statusBarEl.textContent).toBe("VaultDAV: paused");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(true);
+
+        // Resuming while preview modal is open updates status bar immediately (no longer in progress mode)
+        plugin.setAutoSyncPaused(false);
+        expect(statusBarEl.textContent).toBe("");
+        expect(statusBarEl.classList.contains("vaultdav-status-paused")).toBe(false);
+
+        // Vault edit while preview modal is open is queued and deferred past debounce window
+        const editedFile: MockTFile = new MockTFile();
+        editedFile.path = "edit.md";
+        for (const cb of vaultListeners.get("modify") ?? []) {
+            cb(editedFile);
+        }
+        vi.advanceTimersByTime(10_000);
+        expect(targetedSpy).not.toHaveBeenCalled();
+
+        // Closing preview modal allows the deferred watcher batch to flush on next debounce tick
+        const openSetting = MockSetting.instances[MockSetting.instances.length - 1];
+        openSetting?.buttons[0]?.buttonEl.click();
+        await previewPromise;
+        expect(plugin.isPreviewingSyncState()).toBe(false);
+
+        vi.advanceTimersByTime(5_000);
+        expect(targetedSpy).toHaveBeenCalledTimes(1);
+        expect(targetedSpy).toHaveBeenCalledWith([
+            expect.objectContaining({ path: "edit.md", type: "modify" })
+        ]);
+
+        plugin.onunload();
+    });
 });

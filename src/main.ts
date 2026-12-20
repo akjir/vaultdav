@@ -860,7 +860,11 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             return;
         }
         this.isAutoSyncPaused = nextPaused;
-        if (!this.isSyncing && !this.hasStatusBarError()) {
+        if (
+            !this.isSyncing &&
+            this.statusBarMode !== "progress" &&
+            !this.hasStatusBarError()
+        ) {
             if (nextPaused) {
                 this.setStatusBarPaused();
             } else {
