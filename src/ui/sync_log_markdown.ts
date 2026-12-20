@@ -1,6 +1,11 @@
 import { redactSensitiveText } from "../log";
 import { addSafeNonNegativeInt } from "../sync/storage";
-import type { ActiveConflictItem, SyncLogEvent, SyncRunRecord } from "../types";
+import type {
+    ActiveConflictItem,
+    ConfigSyncOptions,
+    SyncLogEvent,
+    SyncRunRecord
+} from "../types";
 import { util } from "../utilities";
 import {
     computeRunEventStats,
@@ -10,7 +15,6 @@ import {
     getRunStatusMeta,
     type NormalizedRunSummaryMetrics,
     normalizeRunSummaryMetrics,
-    normalizeVisibleVaultPath,
     toSafeCount
 } from "./sync_log_model";
 import { formatTimestamp } from "./ui_utils";
@@ -36,13 +40,14 @@ const WHITESPACE_RUN_REGEX: RegExp = /\s+/g;
 export function formatRunSummaryMarkdown(
     run: SyncRunRecord | null,
     activeConflicts: ReadonlyArray<ActiveConflictItem>,
-    configDir: string = ""
+    configDir: string = "",
+    configSyncOptions?: ConfigSyncOptions
 ): string {
     const lines: string[] = ["# VaultDAV sync summary"];
     if (run === null) {
         lines.push("", "No sync runs recorded yet.");
     } else {
-        appendRunMarkdownSection(lines, run, configDir);
+        appendRunMarkdownSection(lines, run, configDir, configSyncOptions);
     }
     appendActiveConflictsMarkdownSection(lines, activeConflicts, configDir);
     return lines.join("\n");
@@ -94,7 +99,8 @@ function appendActiveConflictsMarkdownSection(
 function appendRunMarkdownSection(
     lines: string[],
     run: SyncRunRecord,
-    configDir: string
+    configDir: string,
+    configSyncOptions?: ConfigSyncOptions
 ): void {
     const metrics: NormalizedRunSummaryMetrics = normalizeRunSummaryMetrics(run);
     const statusLabel: string = getRunStatusMeta(run).label;
@@ -132,7 +138,9 @@ function appendRunMarkdownSection(
         for (let i: number = 0; i < visibleEvents; i += 1) {
             const event: SyncLogEvent | undefined = run.events[i];
             if (event !== undefined) {
-                lines.push(formatEventMarkdownLine(event, configDir));
+                lines.push(
+                    formatEventMarkdownLine(event, configDir, configSyncOptions)
+                );
             }
         }
     }
@@ -160,19 +168,24 @@ function escapeMarkdownInlineToken(token: string): string {
 
 function formatEventMarkdownLine(
     event: SyncLogEvent,
-    configDir: string
+    configDir: string,
+    configSyncOptions?: ConfigSyncOptions
 ): string {
     const label: string = getEventKindLabel(event.kind);
     const parts: string[] = [`- [${label}]`];
     if (event.path !== undefined && event.path !== "") {
-        parts.push(sanitizeMarkdownPath(event.path, configDir));
+        parts.push(
+            sanitizeMarkdownPath(event.path, configDir, configSyncOptions)
+        );
     }
     if (
         event.kind === "rename_local" &&
         event.oldPath !== undefined &&
         event.oldPath !== ""
     ) {
-        parts.push(`(from ${sanitizeMarkdownPath(event.oldPath, configDir)})`);
+        parts.push(
+            `(from ${sanitizeMarkdownPath(event.oldPath, configDir, configSyncOptions)})`
+        );
     }
     if (event.resolution !== undefined) {
         const resText: string | null = getConflictResolutionLabel(
@@ -184,7 +197,7 @@ function formatEventMarkdownLine(
     }
     if (event.conflictCopyPath !== undefined && event.conflictCopyPath !== "") {
         parts.push(
-            `-> ${sanitizeMarkdownPath(event.conflictCopyPath, configDir)}`
+            `-> ${sanitizeMarkdownPath(event.conflictCopyPath, configDir, configSyncOptions)}`
         );
     }
     if (event.size !== undefined) {
@@ -210,12 +223,16 @@ function sanitizeMarkdownInline(value: string): string {
     );
 }
 
-function sanitizeMarkdownPath(path: string, configDir: string): string {
-    const normalized: string | null = normalizeVisibleVaultPath(
-        path,
-        configDir
-    );
-    if (normalized === null) {
+function sanitizeMarkdownPath(
+    path: string,
+    configDir: string,
+    configSyncOptions?: ConfigSyncOptions
+): string {
+    const normalized: string = util.normalizeVaultPath(path);
+    if (
+        normalized === "" ||
+        util.isExcludedPath(normalized, configDir, undefined, configSyncOptions)
+    ) {
         return "(excluded path)";
     }
     return sanitizeMarkdownInline(normalized);

@@ -1,6 +1,7 @@
 import { log, redactSensitiveText } from "../log";
 import type {
     CompiledIgnoreRule,
+    ConfigSyncOptions,
     MultiStatusParseOptions,
     MultiStatusResult,
     RemoteItem,
@@ -14,6 +15,7 @@ export interface WebDavWalkContext {
     readonly buildResourceUrl: (path: string, isDirectory: boolean) => string;
     readonly configDir: string;
     readonly configDirLower: string;
+    readonly configSyncOptions?: Readonly<ConfigSyncOptions>;
     readonly expectedOrigin: string;
     readonly listDirectoryWithSelf: (
         dirPath: string,
@@ -31,6 +33,7 @@ interface WalkDirectoryFetchResult {
 
 interface WalkLoopState {
     activePruneFn: ((dir: RemoteItem) => RemoteItem[] | null) | undefined;
+    readonly configSyncOptions: Readonly<ConfigSyncOptions>;
     readonly customIgnoreMatchers:
         | ReadonlyArray<CompiledIgnoreRule>
         | undefined;
@@ -58,7 +61,8 @@ async function fetchWalkDirectory(
     ctx: WebDavWalkContext,
     dirPath: string,
     walkTracker: SkippedPathWarningTracker,
-    customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    customIgnoreMatchers: ReadonlyArray<CompiledIgnoreRule> | undefined,
+    configSyncOptions: Readonly<ConfigSyncOptions>,
     signal?: AbortSignal
 ): Promise<WalkDirectoryFetchResult> {
     const dirTracker: SkippedPathWarningTracker =
@@ -77,6 +81,7 @@ async function fetchWalkDirectory(
         signal,
         {
             configDir: ctx.configDir,
+            configSyncOptions,
             customIgnoreMatchers,
             emitSummary: false,
             expectedOrigin: ctx.expectedOrigin,
@@ -114,7 +119,8 @@ function ingestPrunedDescendants(
             util.isExcludedNormalizedPath(
                 normDescPath,
                 ctx.configDirLower,
-                state.customIgnoreMatchers
+                state.customIgnoreMatchers,
+                state.configSyncOptions
             )
         ) {
             continue;
@@ -213,7 +219,8 @@ function processWalkDirectoryChildren(
             util.isExcludedNormalizedPath(
                 item.path,
                 ctx.configDirLower,
-                state.customIgnoreMatchers
+                state.customIgnoreMatchers,
+                state.configSyncOptions
             )
         ) {
             continue;
@@ -336,8 +343,13 @@ export async function walkRemote(
 ): Promise<RemoteItem[]> {
     const signal: AbortSignal | undefined = options?.signal;
     util.throwIfAborted(signal);
+    const effectiveConfigSyncOptions: Readonly<ConfigSyncOptions> =
+        util.sanitizeConfigSyncOptions(
+            options?.configSyncOptions ?? ctx.configSyncOptions
+        );
     const state: WalkLoopState = {
         activePruneFn: options?.canPruneDirectory,
+        configSyncOptions: effectiveConfigSyncOptions,
         customIgnoreMatchers: options?.customIgnoreMatchers,
         discovered: [],
         maxItems: resolveMaxWalkItems(options?.maxItems),
@@ -362,6 +374,7 @@ export async function walkRemote(
                     "",
                     state.walkTracker,
                     state.customIgnoreMatchers,
+                    state.configSyncOptions,
                     signal
                 );
             util.throwIfAborted(signal);
@@ -384,6 +397,7 @@ export async function walkRemote(
                                 dirPath,
                                 state.walkTracker,
                                 state.customIgnoreMatchers,
+                                state.configSyncOptions,
                                 signal
                             )
                 );

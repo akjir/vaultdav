@@ -59,6 +59,33 @@ export async function dispatchRemappedTargetedRename(
         event.oldPath,
         ctx.movedDirPrefixes
     );
+    if (
+        event.isDirectory &&
+        (util.isConfigDirProtectedRootPath(
+            event.oldPath,
+            ctx.runtime.configDirLower,
+            ctx.runtime.configSyncOptions
+        ) ||
+            util.isConfigDirProtectedRootPath(
+                resolvedOld.path,
+                ctx.runtime.configDirLower,
+                ctx.runtime.configSyncOptions
+            ) ||
+            util.isConfigDirProtectedRootPath(
+                event.path,
+                ctx.runtime.configDirLower,
+                ctx.runtime.configSyncOptions
+            ))
+    ) {
+        addProtectedAndTaintedAncestors(
+            resolvedOld.path,
+            ctx.protectedDeleteDirsLower,
+            ctx.taintedDirsLower
+        );
+        addTaintedDirectoryChain(ctx.taintedDirsLower, resolvedOld.path, true);
+        addTaintedDirectoryChain(ctx.taintedDirsLower, event.path, true);
+        return;
+    }
     if (resolvedOld.matched && resolvedOld.path === event.path) {
         const existingRecord: SyncStateRecord | undefined =
             ctx.runtime.stateStore.getRecord(event.path);
@@ -659,7 +686,8 @@ function migrateMovedDirectoryState(
             util.isExcludedNormalizedPath(
                 item.migratedPath,
                 ctx.runtime.configDirLower,
-                ctx.customMatchers
+                ctx.customMatchers,
+                ctx.runtime.configSyncOptions
             ) ||
             (!item.record.isDirectory &&
                 exceedsMaxFileSize(item.record.size, ctx.maxFileSizeBytes))

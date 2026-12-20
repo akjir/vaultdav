@@ -131,7 +131,12 @@ export async function executeConflict(
     const normalizedPath: string = util.normalizeVaultPath(action.path);
     if (
         normalizedPath === "" ||
-        util.isExcludedNormalizedPath(normalizedPath, ctx.configDirLower, customMatchers)
+        util.isExcludedNormalizedPath(
+            normalizedPath,
+            ctx.configDirLower,
+            customMatchers,
+            ctx.configSyncOptions
+        )
     ) {
         throw new Error(
             `Conflict resolution refused on invalid or excluded path: ${action.path}`
@@ -764,13 +769,25 @@ async function resolveAvailableConflictCopyPath(
     const canUsePlanned: boolean =
         normalizedPlanned !== "" &&
         plannedLower !== normalizedPath.toLowerCase() &&
-        !util.isExcludedNormalizedPath(normalizedPlanned, ctx.configDirLower, customMatchers) &&
+        !util.isExcludedNormalizedPath(
+            normalizedPlanned,
+            ctx.configDirLower,
+            customMatchers,
+            ctx.configSyncOptions
+        ) &&
         ((reservedConflictPaths?.delete(normalizedPlanned) ?? false) || !isPlannedTaken);
 
     const nextConflictPath = (): string =>
         util.getConflictPath(normalizedPath, now, existingPaths, existingLowerPaths);
     const reserveCandidate = (candidate: string): ResolvedConflictCopyPath => {
-        if (util.isExcludedNormalizedPath(candidate, ctx.configDirLower)) {
+        if (
+            util.isExcludedNormalizedPath(
+                candidate,
+                ctx.configDirLower,
+                undefined,
+                ctx.configSyncOptions
+            )
+        ) {
             throw new Error(`Conflict copy refused on excluded path: ${candidate}`);
         }
         existingPaths.add(candidate);
@@ -780,7 +797,8 @@ async function resolveAvailableConflictCopyPath(
             isConflictCopyCustomIgnored: util.isExcludedNormalizedPath(
                 candidate,
                 ctx.configDirLower,
-                customMatchers
+                customMatchers,
+                ctx.configSyncOptions
             ),
             localConflictWritePath: resolveLocalWritePath(candidate, localMap, localDirFsPathByLower)
         };

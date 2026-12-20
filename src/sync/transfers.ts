@@ -344,7 +344,8 @@ export async function executeDownload(
         util.isExcludedNormalizedPath(
             normalizedPath,
             ctx.configDirLower,
-            customMatchers
+            customMatchers,
+            ctx.configSyncOptions
         )
     ) {
         throw new Error(`Download refused on invalid or excluded path: ${path}`);
@@ -453,7 +454,8 @@ export async function executeUpload(
         util.isExcludedNormalizedPath(
             normalizedPath,
             ctx.configDirLower,
-            customMatchers
+            customMatchers,
+            ctx.configSyncOptions
         )
     ) {
         throw new Error(`Upload refused on invalid or excluded path: ${path}`);

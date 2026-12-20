@@ -5,6 +5,7 @@ import type VaultDavPlugin from "../src/main";
 import { createEmptyRunSummary } from "../src/sync/history";
 import type {
     ActiveConflictItem,
+    ConfigSyncOptions,
     ConflictResolutionMode,
     SyncEventKind,
     SyncLogEvent,
@@ -3593,5 +3594,225 @@ describe("SyncLogView and formatting helpers", () => {
         await mixedView.onClose();
 
         await view.onClose();
+    });
+
+    it("renders allowlisted <configDir> paths as non-clickable text in SyncLogView and exports only enabled allowlisted config event paths in Markdown", async () => {
+        const appearanceOnly: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        };
+        const run: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "upload",
+                    path: "Notes/public.md",
+                    size: 64
+                },
+                {
+                    conflictCopyPath:
+                        ".obsidian/appearance.conflict-20261219-120000.json",
+                    isDirectory: false,
+                    kind: "conflict",
+                    path: ".obsidian/appearance.json",
+                    resolution: "keep_both",
+                    size: 32
+                },
+                {
+                    isDirectory: false,
+                    kind: "download",
+                    path: ".obsidian/snippets/custom.css",
+                    size: 48
+                },
+                {
+                    isDirectory: false,
+                    kind: "upload",
+                    path: ".obsidian/hotkeys.json",
+                    size: 16
+                },
+                {
+                    isDirectory: false,
+                    kind: "upload",
+                    path: ".obsidian/plugins/vaultdav/data.json",
+                    size: 99
+                },
+                {
+                    isDirectory: false,
+                    kind: "upload",
+                    path: ".obsidian/workspace.json",
+                    size: 99
+                }
+            ],
+            id: "run-config-sync",
+            summary: {
+                ...createEmptyRunSummary(),
+                conflictsKeepBoth: 1,
+                conflictsResolved: 1,
+                downloaded: 1,
+                uploaded: 4
+            }
+        });
+        const activeConflicts: ActiveConflictItem[] = [
+            {
+                conflictPath:
+                    ".obsidian/appearance.conflict-20261219-120000.json",
+                mtime: 1000,
+                originalPath: ".obsidian/appearance.json",
+                size: 32,
+                timestampUtc: "2026-12-19 12:00:00 UTC"
+            },
+            {
+                conflictPath: "Notes/public.conflict-20261219-120000.md",
+                mtime: 1000,
+                originalPath: "Notes/public.md",
+                size: 64,
+                timestampUtc: "2026-12-19 12:00:00 UTC"
+            }
+        ];
+
+        // 1. Default formatRunSummaryMarkdown (omitted configSyncOptions) redacts all <configDir> paths
+        const defaultMd: string = formatRunSummaryMarkdown(
+            run,
+            activeConflicts,
+            ".obsidian"
+        );
+        expect(defaultMd).toContain("Notes/public.md");
+        expect(defaultMd).not.toContain(".obsidian/appearance.json");
+        expect(defaultMd).not.toContain(".obsidian/snippets/custom.css");
+        expect(defaultMd).not.toContain(".obsidian/plugins/vaultdav/data.json");
+        expect(defaultMd).toContain("(excluded path)");
+
+        // 2. Enabled appearanceOnly exports allowlisted event paths while keeping active conflicts and hard-denied/disabled paths excluded
+        const appearanceMd: string = formatRunSummaryMarkdown(
+            run,
+            activeConflicts,
+            ".obsidian",
+            appearanceOnly
+        );
+        expect(appearanceMd).toContain(".obsidian/appearance.json");
+        expect(appearanceMd).toContain(
+            "-> .obsidian/appearance.conflict-20261219-120000.json"
+        );
+        expect(appearanceMd).toContain(".obsidian/snippets/custom.css");
+        expect(appearanceMd).not.toContain(".obsidian/hotkeys.json");
+        expect(appearanceMd).not.toContain(
+            ".obsidian/plugins/vaultdav/data.json"
+        );
+        expect(appearanceMd).not.toContain(".obsidian/workspace.json");
+        // Active conflict section strictly excludes <configDir> conflicts
+        const activeSectionIdx: number = appearanceMd.indexOf(
+            "## Active conflict copies"
+        );
+        expect(activeSectionIdx).toBeGreaterThan(-1);
+        const activeSection: string = appearanceMd.slice(activeSectionIdx);
+        expect(activeSection).toContain("## Active conflict copies (1)");
+        expect(activeSection).toContain("Notes/public.conflict-20261219-120000.md");
+        expect(activeSection).not.toContain(".obsidian/appearance.conflict");
+
+        // 3. SyncLogView renders <configDir> event paths as non-clickable text and copies Markdown with plugin.settings configSyncOptions
+        const openLinkTextMock = vi.fn().mockResolvedValue(undefined);
+        const publicFile: TFile = createMockTFile("Notes/public.md", 1000, 64);
+        const appearanceFile: TFile = createMockTFile(
+            ".obsidian/appearance.json",
+            1000,
+            32
+        );
+        const conflictFile: TFile = createMockTFile(
+            ".obsidian/appearance.conflict-20261219-120000.json",
+            1000,
+            32
+        );
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFileByPath: (p: string): TFile | null => {
+                    if (p === "Notes/public.md") {
+                        return publicFile;
+                    }
+                    if (p === ".obsidian/appearance.json") {
+                        return appearanceFile;
+                    }
+                    return null;
+                },
+                getFiles: (): TFile[] => [
+                    publicFile,
+                    appearanceFile,
+                    conflictFile
+                ]
+            },
+            workspace: {
+                openLinkText: openLinkTextMock
+            }
+        } as unknown as App;
+        const plugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [run],
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue([run]),
+            settings: {
+                syncConfigAppearance: true,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false
+            },
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const copiedTexts: string[] = [];
+        const origClipboard = navigator.clipboard;
+        Object.defineProperty(navigator, "clipboard", {
+            configurable: true,
+            value: {
+                writeText: vi.fn(async (text: string): Promise<void> => {
+                    copiedTexts.push(text);
+                })
+            }
+        });
+        const leaf: MockWorkspaceLeaf = new MockWorkspaceLeaf(mockApp);
+        const view: SyncLogView = new SyncLogView(
+            leaf as unknown as WorkspaceLeaf,
+            plugin
+        );
+        try {
+            await view.onOpen();
+            // Only Notes/public.md should render as a clickable link button; <configDir> paths must never be clickable
+            const linkTexts: string[] = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>(
+                    "button.vaultdav-log-path-link"
+                )
+            ).map((btn: HTMLButtonElement) => btn.textContent ?? "");
+            expect(linkTexts).toEqual(["Notes/public.md"]);
+            expect(
+                view.contentEl.textContent?.includes(
+                    ".obsidian/appearance.json"
+                )
+            ).toBe(true);
+            // Active conflicts list ignores .obsidian/appearance.conflict-*
+            expect(
+                view.contentEl.querySelectorAll(".vaultdav-log-conflict-item")
+                    .length
+            ).toBe(0);
+
+            // Clicking Copy summary passes plugin.settings configSyncOptions into formatRunSummaryMarkdown
+            const copyBtn: HTMLButtonElement | undefined = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>("button")
+            ).find((btn: HTMLButtonElement) => btn.textContent === "Copy summary");
+            expect(copyBtn).toBeDefined();
+            copyBtn?.click();
+            await Promise.resolve();
+            expect(copiedTexts).toHaveLength(1);
+            expect(copiedTexts[0]).toContain(".obsidian/appearance.json");
+            expect(copiedTexts[0]).toContain(".obsidian/snippets/custom.css");
+            expect(copiedTexts[0]).not.toContain(
+                ".obsidian/plugins/vaultdav/data.json"
+            );
+            expect(copiedTexts[0]).not.toContain(".obsidian/hotkeys.json");
+        } finally {
+            await view.onClose();
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: origClipboard
+            });
+        }
     });
 });

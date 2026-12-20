@@ -2,6 +2,7 @@ import type { FileManager, Vault } from "obsidian";
 import { sanitizeSyncDirection } from "../settings_schema";
 import {
     type CompiledIgnoreRule,
+    type ConfigSyncOptions,
     type ConflictOutcome,
     type ConflictResolutionHandler,
     isSyncCancelledError,
@@ -91,6 +92,7 @@ export class SyncEngine {
     private readonly client: WebDavClient;
     private readonly configDir: string;
     private readonly configDirLower: string;
+    private readonly configSyncOptions: Readonly<ConfigSyncOptions>;
     private readonly confirmMassDeletion: MassDeletionConfirmHandler | null;
     private readonly conflictContext: ConflictContext;
     private readonly conflictPromptQueue: ConflictPromptQueue =
@@ -140,6 +142,10 @@ export class SyncEngine {
         this.client = client;
         this.stateStore = stateStore;
         this.settings = settings;
+        this.configSyncOptions = util.sanitizeConfigSyncOptions(settings);
+        if (typeof this.stateStore.setConfigSyncOptions === "function") {
+            this.stateStore.setConfigSyncOptions(this.configSyncOptions);
+        }
         this.progressReporter = progressReporter;
         this.onLocalMutation = onLocalMutation;
         this.confirmMassDeletion = confirmMassDeletion;
@@ -170,6 +176,7 @@ export class SyncEngine {
         this.localFsContext = {
             configDir: this.configDir,
             configDirLower: this.configDirLower,
+            configSyncOptions: this.configSyncOptions,
             fileManager: this.fileManager,
             notifyLocalMutation: (path: string): void => {
                 this.notifyLocalMutation(path);
@@ -198,6 +205,7 @@ export class SyncEngine {
             client: this.client,
             configDir: this.configDir,
             configDirLower: this.configDirLower,
+            configSyncOptions: this.configSyncOptions,
             confirmMassDeletion: this.confirmMassDeletion,
             createLocalDirectory: createLocalDirectoryDelegate,
             deleteLocalItem: deleteLocalItemDelegate,
@@ -210,6 +218,7 @@ export class SyncEngine {
             client: this.client,
             configDir: this.configDir,
             configDirLower: this.configDirLower,
+            configSyncOptions: this.configSyncOptions,
             confirmMassDeletion: this.confirmMassDeletion,
             loadCustomIgnoreMatchers: (
                 ...args: Parameters<SyncEngine["loadCustomIgnoreMatchers"]>
@@ -427,6 +436,9 @@ export class SyncEngine {
             await this.client.ensureRemoteBaseDir(signal);
             util.throwIfAborted(signal);
         }
+        if (typeof this.stateStore.setConfigSyncOptions === "function") {
+            this.stateStore.setConfigSyncOptions(this.configSyncOptions);
+        }
         const stateData: SyncStateData = await this.stateStore.load();
         util.throwIfAborted(signal);
 
@@ -450,8 +462,10 @@ export class SyncEngine {
             previousTargetId === currentTargetId &&
             normalizeRemoteTargetKey(previousTarget) ===
                 normalizeRemoteTargetKey(currentTarget);
-        const currentIgnoreSig: string =
-            util.computeIgnoreRulesSignature(customMatchers);
+        const currentIgnoreSig: string = util.computeIgnoreRulesSignature(
+            customMatchers,
+            this.configSyncOptions
+        );
         const previousIgnoreSig: string =
             typeof stateData.ignoreRulesSignature === "string"
                 ? stateData.ignoreRulesSignature
@@ -498,8 +512,10 @@ export class SyncEngine {
                   canPruneDirectory: createDirectoryPruner(
                       stateData.records,
                       this.configDir,
-                      customMatchers
+                      customMatchers,
+                      this.configSyncOptions
                   ),
+                  configSyncOptions: this.configSyncOptions,
                   ...(customMatchers.length > 0
                       ? { customIgnoreMatchers: customMatchers }
                       : {}),
@@ -510,6 +526,7 @@ export class SyncEngine {
                   warnings: remoteWalkWarnings
               }
             : {
+                  configSyncOptions: this.configSyncOptions,
                   ...(customMatchers.length > 0
                       ? { customIgnoreMatchers: customMatchers }
                       : {}),
@@ -607,7 +624,8 @@ export class SyncEngine {
             this.configDir,
             customMatchers,
             resolveMaxFileSizeBytes(this.settings.maxFileSizeMB),
-            syncDirection
+            syncDirection,
+            this.configSyncOptions
         );
         const result: SyncResult = await this.executePlan(
             plan,

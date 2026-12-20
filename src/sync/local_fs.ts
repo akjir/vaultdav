@@ -11,6 +11,7 @@ import {
 import { log, redactSensitiveText } from "../log";
 import {
     type CompiledIgnoreRule,
+    type ConfigSyncOptions,
     isSyncCancelledError,
     type LocalItem,
     type SkippedPathWarningTracker,
@@ -34,6 +35,7 @@ import {
 export interface LocalFsContext {
     readonly configDir: string;
     readonly configDirLower: string;
+    readonly configSyncOptions?: Readonly<ConfigSyncOptions>;
     readonly fileManager: FileManager | null;
     readonly notifyLocalMutation: (path: string) => void;
     readonly vault: Vault;
@@ -74,7 +76,8 @@ export async function createLocalDirectory(
         util.isExcludedNormalizedPath(
             normalizedPath,
             ctx.configDirLower,
-            customMatchers
+            customMatchers,
+            ctx.configSyncOptions
         )
     ) {
         throw new Error(
@@ -116,11 +119,24 @@ export async function deleteLocalItem(
         util.isExcludedNormalizedPath(
             normalizedPath,
             ctx.configDirLower,
-            customMatchers
+            customMatchers,
+            ctx.configSyncOptions
         )
     ) {
         throw new Error(
             `Local delete refused on invalid or excluded path: ${path}`
+        );
+    }
+    if (
+        isDirectory &&
+        util.isConfigDirProtectedRootPath(
+            normalizedPath,
+            ctx.configDirLower,
+            ctx.configSyncOptions
+        )
+    ) {
+        throw new Error(
+            `Local delete refused on protected configuration directory: ${normalizedPath}`
         );
     }
     const safeFsPath: string = resolveLocalFsPath(
@@ -238,12 +254,14 @@ export async function renameLocalFile(
         util.isExcludedNormalizedPath(
             normOld,
             ctx.configDirLower,
-            customMatchers
+            customMatchers,
+            ctx.configSyncOptions
         ) ||
         util.isExcludedNormalizedPath(
             normNew,
             ctx.configDirLower,
-            customMatchers
+            customMatchers,
+            ctx.configSyncOptions
         )
     ) {
         throw new Error(
@@ -984,7 +1002,8 @@ async function tryNativeRenameLocalFile(
         !util.isExcludedNormalizedPath(
             abstractNormPath,
             ctx.configDirLower,
-            customMatchers
+            customMatchers,
+            ctx.configSyncOptions
         ) &&
         (abstractFile.path === actualOldPath || abstractNormPath === normOld);
     if (!isSafeIdentity) {
@@ -1071,7 +1090,8 @@ async function tryNativeTrashLocalItem(
         !util.isExcludedNormalizedPath(
             abstractNormPath,
             ctx.configDirLower,
-            customMatchers
+            customMatchers,
+            ctx.configSyncOptions
         ) &&
         (abstractFile.path === targetPath ||
             abstractNormPath === normalizedPath);
@@ -1094,7 +1114,14 @@ function validateLocalWalkEntry(
 ): { depth: number; normalizedPath: string } | null {
     const entryKind: "file" | "folder" = isDirectory ? "folder" : "file";
     if (rawPath.trim() !== rawPath) {
-        if (!util.isRawPathExcluded(rawPath, ctx.configDir, customMatchers)) {
+        if (
+            !util.isRawPathExcluded(
+                rawPath,
+                ctx.configDir,
+                customMatchers,
+                ctx.configSyncOptions
+            )
+        ) {
             const safeDisplay: string = redactSensitiveText(
                 util.formatSkippedPathForLog(rawPath)
             );
@@ -1107,7 +1134,14 @@ function validateLocalWalkEntry(
     }
     const normalizedPath: string = util.normalizeVaultPath(rawPath);
     if (normalizedPath === "") {
-        if (!util.isRawPathExcluded(rawPath, ctx.configDir, customMatchers)) {
+        if (
+            !util.isRawPathExcluded(
+                rawPath,
+                ctx.configDir,
+                customMatchers,
+                ctx.configSyncOptions
+            )
+        ) {
             const safeDisplay: string = redactSensitiveText(
                 util.formatSkippedPathForLog(rawPath)
             );
@@ -1122,7 +1156,8 @@ function validateLocalWalkEntry(
         util.isExcludedNormalizedPath(
             normalizedPath,
             ctx.configDirLower,
-            customMatchers
+            customMatchers,
+            ctx.configSyncOptions
         )
     ) {
         return null;

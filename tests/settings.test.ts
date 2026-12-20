@@ -44,6 +44,9 @@ import {
     sanitizeServerUrl,
     sanitizeSettings,
     sanitizeStartupSyncDelaySeconds,
+    sanitizeSyncConfigAppearance,
+    sanitizeSyncConfigCoreSettings,
+    sanitizeSyncConfigPluginList,
     sanitizeSyncDirection,
     sanitizeSyncOnlyOnWifi,
     sanitizeSyncOnReconnect,
@@ -54,7 +57,8 @@ import {
 } from "../src/settings";
 import {
     MAX_CHUNK_SIZE_MB as SCHEMA_MAX_CHUNK_SIZE_MB,
-    MAX_CHUNKING_THRESHOLD_MB as SCHEMA_MAX_CHUNKING_THRESHOLD_MB
+    MAX_CHUNKING_THRESHOLD_MB as SCHEMA_MAX_CHUNKING_THRESHOLD_MB,
+    sanitizeRemoteBaseDir
 } from "../src/settings_schema";
 import { MAX_IGNORE_FILE_BYTES } from "../src/utilities";
 import {
@@ -168,6 +172,9 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             "resumeSyncCooldownSeconds",
             "serverTarget",
             "startupSyncDelaySeconds",
+            "syncConfigAppearance",
+            "syncConfigCoreSettings",
+            "syncConfigPluginList",
             "syncDirection",
             "syncInterval",
             "syncLogRetentionDays",
@@ -194,6 +201,9 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -216,7 +226,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
 
         const { cleanups, groups } = renderDeclarativeTab(tab);
-        expect(groups.length).toBe(5);
+        expect(groups.length).toBe(6);
         expect(
             groups.map((group: SettingDefinitionGroup) => ({
                 heading: group.heading ?? "",
@@ -275,6 +285,15 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                 names: [
                     "Pause auto-sync on cellular or metered networks",
                     "Pause auto-sync on low battery"
+                ],
+                type: "group"
+            },
+            {
+                heading: "Configuration sync",
+                names: [
+                    "Sync appearance and snippets",
+                    "Sync core settings and hotkeys",
+                    "Sync community plugin list"
                 ],
                 type: "group"
             }
@@ -1776,6 +1795,9 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             remoteBaseDir: "custom-cfg/subdir",
             resumeSyncCooldownSeconds: 5,
             startupSyncDelaySeconds: 400,
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: "yes",
+            syncConfigPluginList: 1,
             syncDirection: "download_only",
             syncInterval: 20000,
             syncLogRetentionDays: 999,
@@ -1804,6 +1826,9 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                 DEFAULT_SETTINGS.resumeSyncCooldownSeconds,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: MAX_STARTUP_SYNC_DELAY_SECONDS,
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "download_only",
             syncInterval: MAX_SYNC_INTERVAL_MINUTES,
             syncLogRetentionDays: MAX_SYNC_LOG_RETENTION_DAYS,
@@ -2162,7 +2187,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         // 1. Omitted when serverTarget is "webdav"
         plugin.settings.serverTarget = "webdav";
         const webdavDefs = tab.getSettingDefinitions() as SettingDefinitionGroup[];
-        expect(webdavDefs).toHaveLength(5);
+        expect(webdavDefs).toHaveLength(6);
         expect((webdavDefs[0]?.items ?? []).map((item) => item.name)).toEqual([
             "Server URL",
             "Username",
@@ -2489,5 +2514,112 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         await hideClick;
         expect(plugin.settings.remoteBaseDir).toBe("NextFolder");
         expect(saveSettingsSpy).not.toHaveBeenCalled();
+    });
+
+    it("sanitizes opt-in configuration sync toggles strictly, exposes declarative controls, and keeps remoteBaseDir excluding configDir", async () => {
+        for (const sanitizer of [
+            sanitizeSyncConfigAppearance,
+            sanitizeSyncConfigCoreSettings,
+            sanitizeSyncConfigPluginList
+        ]) {
+            expect(sanitizer(true)).toBe(true);
+            expect(sanitizer(false)).toBe(false);
+            expect(sanitizer("true")).toBe(false);
+            expect(sanitizer(1)).toBe(false);
+            expect(sanitizer(null)).toBe(false);
+            expect(sanitizer(undefined)).toBe(false);
+        }
+
+        // Prototype-inherited config sync flags must be ignored
+        const inherited: Record<string, unknown> = Object.create({
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: true,
+            syncConfigPluginList: true
+        }) as Record<string, unknown>;
+        const sanitizedInherited = sanitizeSettings(inherited, ".obsidian");
+        expect(sanitizedInherited.syncConfigAppearance).toBe(false);
+        expect(sanitizedInherited.syncConfigCoreSettings).toBe(false);
+        expect(sanitizedInherited.syncConfigPluginList).toBe(false);
+
+        // sanitizeRemoteBaseDir must always reject <configDir> even when all config sync flags are true
+        expect(sanitizeRemoteBaseDir(".obsidian", ".obsidian")).toBe("");
+        expect(
+            sanitizeRemoteBaseDir(".obsidian/snippets", ".obsidian")
+        ).toBe("");
+        expect(
+            sanitizeSettings(
+                {
+                    remoteBaseDir: "custom-cfg/appearance.json",
+                    syncConfigAppearance: true,
+                    syncConfigCoreSettings: true,
+                    syncConfigPluginList: true
+                },
+                "custom-cfg"
+            )
+        ).toMatchObject({
+            remoteBaseDir: "",
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: true,
+            syncConfigPluginList: true
+        });
+
+        const { app, plugin } = createTestPlugin(".obsidian");
+        const saveSettingsSpy = vi
+            .spyOn(plugin, "saveSettings")
+            .mockResolvedValue(undefined);
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+        const { groups } = renderDeclarativeTab(tab);
+        const configSyncGroup: SettingDefinitionGroup | undefined = groups[5];
+        expect(configSyncGroup?.heading).toBe("Configuration sync");
+        expect(configSyncGroup?.items).toEqual([
+            {
+                control: {
+                    defaultValue: false,
+                    key: "syncConfigAppearance",
+                    type: "toggle"
+                },
+                desc: "Sync appearance.json, themes, and snippets across devices (disabled by default; credentials, workspaces, and plugin data remain permanently excluded).",
+                name: "Sync appearance and snippets"
+            },
+            {
+                control: {
+                    defaultValue: false,
+                    key: "syncConfigCoreSettings",
+                    type: "toggle"
+                },
+                desc: "Sync app.json, core-plugins.json, and hotkeys.json across devices (disabled by default; credentials, workspaces, and plugin data remain permanently excluded).",
+                name: "Sync core settings and hotkeys"
+            },
+            {
+                control: {
+                    defaultValue: false,
+                    key: "syncConfigPluginList",
+                    type: "toggle"
+                },
+                desc: "Sync community-plugins.json (enabled plugin list only; disabled by default; plugin files, plugin data, credentials, and workspaces remain permanently excluded).",
+                name: "Sync community plugin list"
+            }
+        ]);
+
+        // setControlValue enforces strict booleans and persists changes
+        expect(tab.getControlValue("syncConfigAppearance")).toBe(false);
+        expect(tab.getControlValue("syncConfigCoreSettings")).toBe(false);
+        expect(tab.getControlValue("syncConfigPluginList")).toBe(false);
+
+        await tab.setControlValue("syncConfigAppearance", true);
+        await tab.setControlValue("syncConfigCoreSettings", "true");
+        await tab.setControlValue("syncConfigPluginList", true);
+        expect(plugin.settings.syncConfigAppearance).toBe(true);
+        expect(plugin.settings.syncConfigCoreSettings).toBe(false);
+        expect(plugin.settings.syncConfigPluginList).toBe(true);
+        expect(tab.getControlValue("syncConfigAppearance")).toBe(true);
+        expect(tab.getControlValue("syncConfigCoreSettings")).toBe(false);
+        expect(tab.getControlValue("syncConfigPluginList")).toBe(true);
+
+        await tab.setControlValue("syncConfigCoreSettings", true);
+        await tab.setControlValue("syncConfigAppearance", false);
+        expect(plugin.settings.syncConfigAppearance).toBe(false);
+        expect(plugin.settings.syncConfigCoreSettings).toBe(true);
+        expect(saveSettingsSpy).toHaveBeenCalledTimes(5);
     });
 });

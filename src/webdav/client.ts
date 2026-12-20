@@ -1,5 +1,6 @@
 import type { RequestUrlResponse } from "obsidian";
 import type {
+    ConfigSyncOptions,
     ConnectionCheckResult,
     DownloadedFile,
     MultiStatusParseOptions,
@@ -78,6 +79,7 @@ export class WebDavClient {
     private readonly authHeader: string;
     private readonly configDir: string;
     private readonly configDirLower: string;
+    private readonly configSyncOptions: Readonly<ConfigSyncOptions>;
     private readonly endpoint: ResolvedWebDavEndpoint;
     private readonly httpContext: HttpRetryContext;
     private readonly retryBaseMs: number;
@@ -89,7 +91,8 @@ export class WebDavClient {
     public constructor(
         config: WebDavClientConfig,
         retryBaseMs: number = DEFAULT_RETRY_BASE_MS,
-        configDir: string = ""
+        configDir: string = "",
+        configSyncOptions?: ConfigSyncOptions
     ) {
         this.target = getWebDavTarget(config.target);
         if (
@@ -125,6 +128,8 @@ export class WebDavClient {
             this.configDir = "";
             this.configDirLower = "";
         }
+        this.configSyncOptions =
+            util.sanitizeConfigSyncOptions(configSyncOptions);
         this.retryBaseMs =
             Number.isFinite(retryBaseMs) && retryBaseMs >= 0
                 ? retryBaseMs
@@ -175,6 +180,7 @@ export class WebDavClient {
             buildResourceUrl,
             configDir: this.configDir,
             configDirLower: this.configDirLower,
+            configSyncOptions: this.configSyncOptions,
             expectedOrigin: this.endpoint.expectedOrigin,
             listDirectoryWithSelf: (dirPath, signal, parseOptions) =>
                 this.listDirectoryWithSelf(dirPath, signal, parseOptions)
@@ -257,6 +263,18 @@ export class WebDavClient {
             false,
             "DELETE"
         );
+        if (
+            isDirectory &&
+            util.isConfigDirProtectedRootPath(
+                normalizedPath,
+                this.configDirLower,
+                this.configSyncOptions
+            )
+        ) {
+            throw new Error(
+                `WebDAV DELETE refused on protected configuration directory: ${normalizedPath}`
+            );
+        }
         const precondition: { ifMatchEtag: string; missing: boolean } =
             isDirectory
                 ? await this.resolveDirectoryDeleteIfMatch(
@@ -517,10 +535,15 @@ export class WebDavClient {
         signal?: AbortSignal,
         parseOptions?: MultiStatusParseOptions
     ): Promise<MultiStatusResult> {
+        const effectiveConfigSyncOptions: Readonly<ConfigSyncOptions> =
+            util.sanitizeConfigSyncOptions(
+                parseOptions?.configSyncOptions ?? this.configSyncOptions
+            );
         const normalizedDir: string = this.resolveScopedPath(
             dirPath,
             true,
-            "PROPFIND"
+            "PROPFIND",
+            effectiveConfigSyncOptions
         );
         const response: RequestUrlResponse = await this.sendPropfind(
             normalizedDir,
@@ -543,9 +566,11 @@ export class WebDavClient {
                 ? {
                       expectedOrigin: this.endpoint.expectedOrigin,
                       ...targetExtractProps,
-                      ...parseOptions
+                      ...parseOptions,
+                      configSyncOptions: effectiveConfigSyncOptions
                   }
                 : {
+                      configSyncOptions: effectiveConfigSyncOptions,
                       expectedOrigin: this.endpoint.expectedOrigin,
                       ...targetExtractProps
                   };
@@ -575,6 +600,23 @@ export class WebDavClient {
             false,
             "MOVE"
         );
+        if (
+            isDirectory &&
+            (util.isConfigDirProtectedRootPath(
+                normalizedSource,
+                this.configDirLower,
+                this.configSyncOptions
+            ) ||
+                util.isConfigDirProtectedRootPath(
+                    normalizedDest,
+                    this.configDirLower,
+                    this.configSyncOptions
+                ))
+        ) {
+            throw new Error(
+                `WebDAV MOVE refused on protected configuration directory: ${normalizedSource} -> ${normalizedDest}`
+            );
+        }
         if (normalizedSource === normalizedDest) {
             throw new Error(
                 `WebDAV MOVE refused on identical paths: ${normalizedSource}`
@@ -778,7 +820,8 @@ export class WebDavClient {
     private resolveScopedPath(
         path: string,
         allowRoot: boolean,
-        method: string
+        method: string,
+        configSyncOptionsOverride?: ConfigSyncOptions
     ): string {
         this.assertValidRemoteBaseDir();
         const isExplicitRoot: boolean = util.isExplicitRootPath(path);
@@ -790,7 +833,12 @@ export class WebDavClient {
             throw new Error(`WebDAV ${method} refused on empty root path`);
         }
         if (
-            util.isExcludedNormalizedPath(normalizedPath, this.configDirLower)
+            util.isExcludedNormalizedPath(
+                normalizedPath,
+                this.configDirLower,
+                undefined,
+                configSyncOptionsOverride ?? this.configSyncOptions
+            )
         ) {
             throw new Error(
                 `WebDAV ${method} refused on excluded path: ${normalizedPath}`

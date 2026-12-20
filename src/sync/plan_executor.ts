@@ -2,6 +2,7 @@ import { log } from "../log";
 import { sanitizeSyncDirection } from "../settings_schema";
 import {
     type CompiledIgnoreRule,
+    type ConfigSyncOptions,
     isSyncCancelledError,
     type LocalItem,
     type MassDeletionSummary,
@@ -82,7 +83,8 @@ export async function executePlan(
         localItems,
         remoteItems,
         runtime.configDirLower,
-        customMatchers
+        customMatchers,
+        runtime.configSyncOptions
     );
     bindPlanReservedConflictPaths(
         indexes.existingPaths,
@@ -123,7 +125,8 @@ export async function executePlan(
         runtime.stateStore,
         runtime.configDirLower,
         customMatchers,
-        resolveMaxFileSizeBytes(runtime.settings.maxFileSizeMB)
+        resolveMaxFileSizeBytes(runtime.settings.maxFileSizeMB),
+        runtime.configSyncOptions
     );
     const massDeletionRisk: MassDeletionSummary | null =
         evaluateMassDeletionRisk(
@@ -131,7 +134,8 @@ export async function executePlan(
             totalTrackedFiles,
             runtime.settings,
             runtime.configDir,
-            customMatchers
+            customMatchers,
+            runtime.configSyncOptions
         );
     if (massDeletionRisk !== null) {
         const guardOutcome: "aborted" | "allow" | "cancelled" =
@@ -227,7 +231,8 @@ export async function executePlan(
             indexes.localMap,
             runtime.configDirLower,
             resolveMaxFileSizeBytes(runtime.settings.maxFileSizeMB),
-            customMatchers
+            customMatchers,
+            runtime.configSyncOptions
         );
         cancelled = await warnIfUploadExceedsQuota(
             runtime,
@@ -267,7 +272,8 @@ export async function executePlan(
             deletedRemotePathsLower,
             taintedDirsLower,
             now,
-            customMatchers
+            customMatchers,
+            runtime.configSyncOptions
         );
     }
 
@@ -308,7 +314,10 @@ function bucketAndPreparePlanActions(
     const localRenames: SyncAction[] = [];
     const transfers: SyncAction[] = [];
     let stateDirty: boolean =
-        runtime.stateStore.pruneExcludedRecords(customMatchers) > 0;
+        runtime.stateStore.pruneExcludedRecords(
+            customMatchers,
+            runtime.configSyncOptions
+        ) > 0;
 
     for (const action of plan.actions) {
         if (
@@ -346,7 +355,8 @@ function bucketAndPreparePlanActions(
             util.isExcludedNormalizedPath(
                 normActionPath,
                 runtime.configDirLower,
-                customMatchers
+                customMatchers,
+                runtime.configSyncOptions
             )
         ) {
             continue;
@@ -395,7 +405,8 @@ function buildPlanExecutionIndexes(
     localItems: ReadonlyArray<LocalItem>,
     remoteItems: ReadonlyArray<RemoteItem>,
     configDirLower: string,
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    configSyncOptions?: ConfigSyncOptions
 ): PlanExecutionIndexes {
     const localMap: Map<string, LocalItem> = new Map<string, LocalItem>();
     const localLowerMap: Map<string, LocalItem> = new Map<string, LocalItem>();
@@ -527,7 +538,8 @@ function buildPlanExecutionIndexes(
             !util.isExcludedNormalizedPath(
                 normalizedConflict,
                 configDirLower,
-                customMatchers
+                customMatchers,
+                configSyncOptions
             ) &&
             !existingPathsLower.has(lowerConflict)
         ) {
@@ -554,7 +566,8 @@ function computePlannedUploadBytes(
     localMap: ReadonlyMap<string, LocalItem>,
     configDirLower: string,
     maxFileSizeBytes: number,
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    configSyncOptions?: ConfigSyncOptions
 ): number {
     let totalBytes: number = 0;
     for (const action of transfers) {
@@ -567,7 +580,8 @@ function computePlannedUploadBytes(
             util.isExcludedNormalizedPath(
                 normalizedPath,
                 configDirLower,
-                customMatchers
+                customMatchers,
+                configSyncOptions
             )
         ) {
             continue;

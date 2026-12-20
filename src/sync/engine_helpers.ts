@@ -9,6 +9,7 @@ import {
 } from "../settings_schema";
 import type {
     CompiledIgnoreRule,
+    ConfigSyncOptions,
     ConflictOutcome,
     LocalItem,
     RemoteItem,
@@ -301,7 +302,8 @@ export function countTrackedFilesInStore(
     stateStore: SyncStateStore,
     configDirLower: string,
     customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
-    maxFileSizeBytes: number = 0
+    maxFileSizeBytes: number = 0,
+    configSyncOptions?: ConfigSyncOptions
 ): number {
     const effectiveMaxFileSizeBytes: number =
         Number.isFinite(maxFileSizeBytes) && maxFileSizeBytes > 0
@@ -314,7 +316,8 @@ export function countTrackedFilesInStore(
                 record,
                 configDirLower,
                 customMatchers,
-                effectiveMaxFileSizeBytes
+                effectiveMaxFileSizeBytes,
+                configSyncOptions
             )
         ) {
             count += 1;
@@ -898,7 +901,8 @@ function isCountableTrackedFile(
     record: Readonly<SyncStateRecord> | null | undefined,
     configDirLower: string,
     customMatchers: ReadonlyArray<CompiledIgnoreRule> | undefined,
-    effectiveMaxFileSizeBytes: number
+    effectiveMaxFileSizeBytes: number,
+    configSyncOptions?: ConfigSyncOptions
 ): boolean {
     if (typeof record !== "object" || record === null || record.isDirectory) {
         return false;
@@ -912,7 +916,8 @@ function isCountableTrackedFile(
         !util.isExcludedNormalizedPath(
             normalizedPath,
             configDirLower,
-            customMatchers
+            customMatchers,
+            configSyncOptions
         )
     );
 }

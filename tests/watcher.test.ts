@@ -6,7 +6,11 @@ import {
     MAX_PENDING_WATCHER_EVENTS,
     VaultWatcher
 } from "../src/sync/watcher";
-import type { CompiledIgnoreRule, QueuedVaultEvent } from "../src/types";
+import type {
+    CompiledIgnoreRule,
+    ConfigSyncOptions,
+    QueuedVaultEvent
+} from "../src/types";
 import { util } from "../src/utilities";
 
 describe("VaultWatcher event coalescing, suppression, and debounce", () => {
@@ -1117,6 +1121,98 @@ describe("VaultWatcher event coalescing, suppression, and debounce", () => {
         // newer.md expiry = t1 + 2000 > t1 + 1500 -> purged, event accepted
         watcher.enqueueEvent("modify", "Notes/newer.md", false, undefined, t1 - 500);
         expect(watcher.getPendingCount()).toBe(3);
+
+        watcher.dispose();
+    });
+
+    it("respects opt-in configSyncOptions and drops newly excluded queued events on live setConfigSyncOptions()", () => {
+        const flushed: QueuedVaultEvent[][] = [];
+        const appearanceOnly: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        };
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            configSyncOptions: appearanceOnly,
+            debounceSeconds: 2,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushed.push(events);
+            }
+        });
+        const t0: number = 1_700_000_000_000;
+
+        // Allowlisted config paths enqueue, while hard-denied and disabled categories are ignored
+        watcher.enqueueEvent(
+            "modify",
+            ".obsidian/appearance.json",
+            false,
+            undefined,
+            t0
+        );
+        watcher.enqueueEvent(
+            "create",
+            ".obsidian/snippets/theme.css",
+            false,
+            undefined,
+            t0 + 10
+        );
+        watcher.enqueueEvent(
+            "modify",
+            ".obsidian/plugins/vaultdav/data.json",
+            false,
+            undefined,
+            t0 + 20
+        );
+        watcher.enqueueEvent(
+            "modify",
+            ".obsidian/workspace.json",
+            false,
+            undefined,
+            t0 + 30
+        );
+        watcher.enqueueEvent(
+            "modify",
+            ".obsidian/hotkeys.json",
+            false,
+            undefined,
+            t0 + 40
+        );
+        expect(watcher.getPendingCount()).toBe(2);
+
+        // Disabling appearance live immediately drops pending config events and cancels timer
+        watcher.setConfigSyncOptions(util.DEFAULT_CONFIG_SYNC_OPTIONS);
+        expect(watcher.getPendingCount()).toBe(0);
+        vi.advanceTimersByTime(5000);
+        expect(flushed).toHaveLength(0);
+
+        // Enabling core settings live allows hotkeys.json while keeping appearance.json excluded
+        watcher.setConfigSyncOptions({
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: true,
+            syncConfigPluginList: false
+        });
+        watcher.enqueueEvent(
+            "modify",
+            ".obsidian/appearance.json",
+            false,
+            undefined,
+            t0 + 6000
+        );
+        watcher.enqueueEvent(
+            "modify",
+            ".obsidian/hotkeys.json",
+            false,
+            undefined,
+            t0 + 6010
+        );
+        expect(watcher.getPendingCount()).toBe(1);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(1);
+        expect(flushed[0]?.map((evt: QueuedVaultEvent) => evt.path)).toEqual([
+            ".obsidian/hotkeys.json"
+        ]);
 
         watcher.dispose();
     });

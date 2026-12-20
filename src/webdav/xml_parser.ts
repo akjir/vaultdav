@@ -960,7 +960,8 @@ function recordInvalidResponseWarning(
         util.isRawPathExcluded(
             rawRelPath,
             options?.configDir,
-            options?.customIgnoreMatchers
+            options?.customIgnoreMatchers,
+            options?.configSyncOptions
         ) ||
         seenSkippedLower.has(lowerSkipped)
     ) {

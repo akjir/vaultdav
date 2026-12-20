@@ -2,6 +2,7 @@ import { log } from "../log";
 import { sanitizeSyncDirection } from "../settings_schema";
 import type {
     CompiledIgnoreRule,
+    ConfigSyncOptions,
     LocalItem,
     MassDeletionSummary,
     RemoteItem,
@@ -31,6 +32,8 @@ import {
 interface PlanBuildContext {
     actions: SyncAction[];
     canonicalPathByLower: ReadonlyMap<string, string>;
+    configDirLower: string;
+    configSyncOptions: Readonly<ConfigSyncOptions>;
     directionProtectedLocalDirs: Set<string>;
     directionProtectedRemoteDirs: Set<string>;
     effectiveMaxFileSizeBytes: number;
@@ -48,6 +51,7 @@ interface PlanIndexState {
     allPathsSet: Set<string>;
     canonicalPathByLower: Map<string, string>;
     configDirLower: string;
+    configSyncOptions: Readonly<ConfigSyncOptions>;
     conflictWarningTracker: SkippedPathWarningTracker;
     customMatchers?: ReadonlyArray<CompiledIgnoreRule>;
     directoryPaths: Set<string>;
@@ -67,7 +71,8 @@ export function buildSyncPlan(
     configDir: string = "",
     customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
     maxFileSizeBytes: number = 0,
-    syncDirection: SyncDirection = "bidirectional"
+    syncDirection: SyncDirection = "bidirectional",
+    configSyncOptions?: ConfigSyncOptions
 ): SyncPlan {
     const safeTimestamp: number =
         Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0;
@@ -79,6 +84,8 @@ export function buildSyncPlan(
             warnings: []
         };
     }
+    const safeConfigSyncOptions: Readonly<ConfigSyncOptions> =
+        util.sanitizeConfigSyncOptions(configSyncOptions);
     const effectiveMaxFileSizeBytes: number =
         Number.isFinite(maxFileSizeBytes) && maxFileSizeBytes > 0
             ? Math.floor(maxFileSizeBytes)
@@ -89,6 +96,7 @@ export function buildSyncPlan(
         allPathsSet: new Set<string>(),
         canonicalPathByLower: new Map<string, string>(),
         configDirLower,
+        configSyncOptions: safeConfigSyncOptions,
         conflictWarningTracker: util.createSkippedPathWarningTracker(),
         customMatchers,
         directoryPaths: new Set<string>(),
@@ -168,6 +176,8 @@ export function buildSyncPlan(
     const planCtx: PlanBuildContext = {
         actions,
         canonicalPathByLower: state.canonicalPathByLower,
+        configDirLower,
+        configSyncOptions: safeConfigSyncOptions,
         directionProtectedLocalDirs,
         directionProtectedRemoteDirs,
         effectiveMaxFileSizeBytes,
@@ -277,12 +287,15 @@ export function evaluateMassDeletionRisk(
         "massDeleteFileThreshold" | "massDeletePercentThreshold"
     >,
     configDir: string = "",
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    configSyncOptions?: ConfigSyncOptions
 ): MassDeletionSummary | null {
     const configDirLower: string = normalizeConfigDirLower(configDir);
     if (configDir !== "" && configDirLower === "") {
         throw new Error(`Invalid Obsidian configDir: ${configDir}`);
     }
+    const safeConfigSyncOptions: Readonly<ConfigSyncOptions> =
+        util.sanitizeConfigSyncOptions(configSyncOptions);
     const safeTrackedFiles: number =
         Number.isFinite(totalTrackedFiles) && totalTrackedFiles > 0
             ? Math.floor(totalTrackedFiles)
@@ -306,7 +319,8 @@ export function evaluateMassDeletionRisk(
             util.isExcludedNormalizedPath(
                 normalizedPath,
                 configDirLower,
-                customMatchers
+                customMatchers,
+                safeConfigSyncOptions
             )
         ) {
             continue;
@@ -608,7 +622,8 @@ function indexLocalItemsForPlan(
             util.isExcludedNormalizedPath(
                 norm,
                 state.configDirLower,
-                state.customMatchers
+                state.customMatchers,
+                state.configSyncOptions
             )
         ) {
             continue;
@@ -661,7 +676,8 @@ function indexRemoteItemsForPlan(
             util.isExcludedNormalizedPath(
                 norm,
                 state.configDirLower,
-                state.customMatchers
+                state.customMatchers,
+                state.configSyncOptions
             )
         ) {
             continue;
@@ -728,7 +744,8 @@ function indexStateRecordsForPlan(
             util.isExcludedNormalizedPath(
                 norm,
                 state.configDirLower,
-                state.customMatchers
+                state.customMatchers,
+                state.configSyncOptions
             )
         ) {
             continue;
@@ -969,6 +986,23 @@ function planLocalOnlyDirectoryAction(
     ctx: PlanBuildContext
 ): void {
     const isKept: boolean = ctx.keptFolders.has(path);
+    if (
+        util.isConfigDirProtectedRootPath(
+            path,
+            ctx.configDirLower,
+            ctx.configSyncOptions
+        )
+    ) {
+        planProtectedConfigRootAction(
+            path,
+            depth,
+            stateRec,
+            isKept,
+            "local_only",
+            ctx
+        );
+        return;
+    }
     switch (ctx.effectiveSyncDirection) {
         case "download_only":
             if (
@@ -1124,6 +1158,60 @@ function planLocalOnlyFileAction(
     }
 }
 
+function planProtectedConfigRootAction(
+    path: string,
+    depth: number,
+    stateRec: SyncStateRecord | undefined,
+    isKept: boolean,
+    side: "local_only" | "remote_only",
+    ctx: PlanBuildContext
+): void {
+    if (!isKept) {
+        ctx.actions.push({
+            depth,
+            isDirectory: true,
+            path,
+            type: stateRec !== undefined ? "prune_state" : "noop"
+        });
+        return;
+    }
+    if (side === "local_only") {
+        if (ctx.effectiveSyncDirection === "download_only") {
+            markProtectedAncestors(
+                path,
+                ctx.canonicalPathByLower,
+                ctx.directionProtectedLocalDirs
+            );
+            ctx.actions.push({ depth, isDirectory: true, path, type: "noop" });
+            return;
+        }
+        markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+        ctx.actions.push({
+            depth,
+            isDirectory: true,
+            path,
+            type: "create_remote_dir"
+        });
+        return;
+    }
+    if (ctx.effectiveSyncDirection === "upload_only") {
+        markProtectedAncestors(
+            path,
+            ctx.canonicalPathByLower,
+            ctx.directionProtectedRemoteDirs
+        );
+        ctx.actions.push({ depth, isDirectory: true, path, type: "noop" });
+        return;
+    }
+    markParentKept(path, ctx.canonicalPathByLower, ctx.keptFolders);
+    ctx.actions.push({
+        depth,
+        isDirectory: true,
+        path,
+        type: "create_local_dir"
+    });
+}
+
 function planRemoteOnlyDirectoryAction(
     path: string,
     depth: number,
@@ -1131,6 +1219,23 @@ function planRemoteOnlyDirectoryAction(
     ctx: PlanBuildContext
 ): void {
     const isKept: boolean = ctx.keptFolders.has(path);
+    if (
+        util.isConfigDirProtectedRootPath(
+            path,
+            ctx.configDirLower,
+            ctx.configSyncOptions
+        )
+    ) {
+        planProtectedConfigRootAction(
+            path,
+            depth,
+            stateRec,
+            isKept,
+            "remote_only",
+            ctx
+        );
+        return;
+    }
     switch (ctx.effectiveSyncDirection) {
         case "download_only":
             if (ctx.sizeProtectedRemoteDirs.has(path) && !isKept) {

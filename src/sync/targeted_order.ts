@@ -1,4 +1,8 @@
-import type { CompiledIgnoreRule, QueuedVaultEvent } from "../types";
+import type {
+    CompiledIgnoreRule,
+    ConfigSyncOptions,
+    QueuedVaultEvent
+} from "../types";
 import { util } from "../utilities";
 import { extractDescendantSuffix, resolveLocalFsPath } from "./engine_helpers";
 
@@ -42,7 +46,8 @@ const FORBIDDEN_PATH_SEGMENTS: ReadonlySet<string> = new Set<string>([
 export function filterTargetedEvents(
     events: ReadonlyArray<QueuedVaultEvent>,
     configDirLower: string,
-    customMatchers: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers: ReadonlyArray<CompiledIgnoreRule>,
+    configSyncOptions?: ConfigSyncOptions
 ): FilteredTargetedEvents {
     const batchPaths: Set<string> = new Set<string>();
     const phase1DirEvents: TargetedSyncEvent[] = [];
@@ -96,14 +101,16 @@ export function filterTargetedEvents(
                 util.isExcludedNormalizedPath(
                     candidateOld,
                     configDirLower,
-                    customMatchers
+                    customMatchers,
+                    configSyncOptions
                 );
             const newExcluded: boolean =
                 normalizedPath === "" ||
                 util.isExcludedNormalizedPath(
                     normalizedPath,
                     configDirLower,
-                    customMatchers
+                    customMatchers,
+                    configSyncOptions
                 );
             if (oldExcluded && newExcluded) {
                 continue;
@@ -185,7 +192,8 @@ export function filterTargetedEvents(
             util.isExcludedNormalizedPath(
                 normalizedPath,
                 configDirLower,
-                customMatchers
+                customMatchers,
+                configSyncOptions
             )
         ) {
             continue;

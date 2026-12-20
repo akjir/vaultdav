@@ -39,6 +39,9 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
         resumeSyncCooldownSeconds: 60,
         serverTarget: DEFAULT_WEBDAV_TARGET_ID,
         startupSyncDelaySeconds: 5,
+        syncConfigAppearance: false,
+        syncConfigCoreSettings: false,
+        syncConfigPluginList: false,
         syncDirection: "bidirectional",
         syncInterval: 0,
         syncLogRetentionDays: 30,
@@ -508,6 +511,15 @@ export function sanitizeSettings(
         startupSyncDelaySeconds: sanitizeStartupSyncDelaySeconds(
             readOwnProperty(record, "startupSyncDelaySeconds")
         ),
+        syncConfigAppearance: sanitizeSyncConfigAppearance(
+            readOwnProperty(record, "syncConfigAppearance")
+        ),
+        syncConfigCoreSettings: sanitizeSyncConfigCoreSettings(
+            readOwnProperty(record, "syncConfigCoreSettings")
+        ),
+        syncConfigPluginList: sanitizeSyncConfigPluginList(
+            readOwnProperty(record, "syncConfigPluginList")
+        ),
         syncDirection: sanitizeSyncDirection(
             readOwnProperty(record, "syncDirection")
         ),
@@ -547,6 +559,18 @@ export function sanitizeStartupSyncDelaySeconds(value: unknown): number {
         MAX_STARTUP_SYNC_DELAY_SECONDS,
         DEFAULT_SETTINGS.startupSyncDelaySeconds
     );
+}
+
+export function sanitizeSyncConfigAppearance(value: unknown): boolean {
+    return sanitizeBoolean(value);
+}
+
+export function sanitizeSyncConfigCoreSettings(value: unknown): boolean {
+    return sanitizeBoolean(value);
+}
+
+export function sanitizeSyncConfigPluginList(value: unknown): boolean {
+    return sanitizeBoolean(value);
 }
 
 export function sanitizeSyncDirection(value: unknown): SyncDirection {

@@ -1,6 +1,7 @@
 import { log, redactSensitiveText } from "../log";
 import {
     type CompiledIgnoreRule,
+    type ConfigSyncOptions,
     type ConflictOutcome,
     isSyncCancelledError,
     type LocalItem,
@@ -50,6 +51,7 @@ export interface PlanExecutorRuntime extends SyncTransferExecutors {
     readonly client: WebDavClient;
     readonly configDir: string;
     readonly configDirLower: string;
+    readonly configSyncOptions?: Readonly<ConfigSyncOptions>;
     readonly confirmMassDeletion: MassDeletionConfirmHandler | null;
     readonly createLocalDirectory: (
         path: string,
@@ -113,7 +115,8 @@ export async function executeDirCreationPhase(
                         util.isExcludedNormalizedPath(
                             normalizedDir,
                             runtime.configDirLower,
-                            customMatchers
+                            customMatchers,
+                            runtime.configSyncOptions
                         )
                     ) {
                         throw new Error(
@@ -240,11 +243,23 @@ export async function executeDirDeletionPhase(
                         util.isExcludedNormalizedPath(
                             normalizedDir,
                             runtime.configDirLower,
-                            customMatchers
+                            customMatchers,
+                            runtime.configSyncOptions
                         )
                     ) {
                         throw new Error(
                             `Directory deletion refused on invalid or excluded path: ${action.path}`
+                        );
+                    }
+                    if (
+                        util.isConfigDirProtectedRootPath(
+                            normalizedDir,
+                            runtime.configDirLower,
+                            runtime.configSyncOptions
+                        )
+                    ) {
+                        throw new Error(
+                            `Directory deletion refused on protected configuration directory: ${normalizedDir}`
                         );
                     }
                     if (
@@ -364,7 +379,8 @@ export async function executeFileDeletionPhase(
                     util.isExcludedNormalizedPath(
                         normalizedPath,
                         runtime.configDirLower,
-                        customMatchers
+                        customMatchers,
+                        runtime.configSyncOptions
                     )
                 ) {
                     throw new Error(
@@ -522,12 +538,14 @@ export async function executeLocalRenamePhase(
                 util.isExcludedNormalizedPath(
                     normOld,
                     runtime.configDirLower,
-                    customMatchers
+                    customMatchers,
+                    runtime.configSyncOptions
                 ) ||
                 util.isExcludedNormalizedPath(
                     normNew,
                     runtime.configDirLower,
-                    customMatchers
+                    customMatchers,
+                    runtime.configSyncOptions
                 ) ||
                 normOld.toLowerCase() === normNew.toLowerCase()
             ) {

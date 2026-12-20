@@ -3,6 +3,7 @@ import { log, redactSensitiveText } from "../log";
 import { sanitizeSyncDirection } from "../settings_schema";
 import {
     type CompiledIgnoreRule,
+    type ConfigSyncOptions,
     type ConflictOutcome,
     isSyncCancelledError,
     type LocalItem,
@@ -82,6 +83,7 @@ export interface TargetedSyncContext {
 export interface TargetedSyncRuntime extends SyncTransferExecutors {
     readonly client: WebDavClient;
     readonly configDirLower: string;
+    readonly configSyncOptions?: Readonly<ConfigSyncOptions>;
     readonly settings: VaultDavSettings;
     readonly stateStore: SyncStateStore;
     readonly vault: Vault;
@@ -173,6 +175,16 @@ export async function executeTargetedCaseOnlyDirDelete(
 ): Promise<void> {
     util.throwIfAborted(ctx.signal);
     if (shouldSkipTargetedPath(remoteDirPath, ctx)) {
+        return;
+    }
+    if (
+        util.isConfigDirProtectedRootPath(
+            remoteDirPath,
+            ctx.runtime.configDirLower,
+            ctx.runtime.configSyncOptions
+        )
+    ) {
+        addTaintedDirectoryChain(ctx.taintedDirsLower, remoteDirPath, true);
         return;
     }
     if (ctx.protectedDeleteDirsLower.has(remoteDirPath.toLowerCase())) {
@@ -310,6 +322,17 @@ export async function executeTargetedDelete(
 ): Promise<void> {
     util.throwIfAborted(ctx.signal);
     if (shouldSkipTargetedPath(normalizedPath, ctx)) {
+        return;
+    }
+    if (
+        isDirectory &&
+        util.isConfigDirProtectedRootPath(
+            normalizedPath,
+            ctx.runtime.configDirLower,
+            ctx.runtime.configSyncOptions
+        )
+    ) {
+        addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, true);
         return;
     }
     let existsLocally: boolean =
@@ -924,7 +947,8 @@ function shouldSkipTargetedPath(
         util.isExcludedNormalizedPath(
             normalizedPath,
             ctx.runtime.configDirLower,
-            ctx.customMatchers
+            ctx.customMatchers,
+            ctx.runtime.configSyncOptions
         )
     );
 }

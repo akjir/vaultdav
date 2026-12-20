@@ -29,6 +29,13 @@ export interface CompiledIgnoreRule {
     readonly segments: ReadonlyArray<string>;
 }
 
+export type ConfigSyncOptions = Pick<
+    VaultDavSettings,
+    | "syncConfigAppearance"
+    | "syncConfigCoreSettings"
+    | "syncConfigPluginList"
+>;
+
 export interface ConflictModalContext {
     keepBothLabel?: string;
     keepLocalLabel?: string;
@@ -122,6 +129,7 @@ export interface MassDeletionSummary {
 
 export interface MultiStatusParseOptions {
     configDir?: string;
+    configSyncOptions?: ConfigSyncOptions;
     customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>;
     emitSummary?: boolean;
     expectedOrigin?: string;
@@ -189,6 +197,7 @@ export interface RemoteQuotaInfo {
 
 export interface RemoteWalkOptions {
     canPruneDirectory?: (dir: RemoteItem) => RemoteItem[] | null;
+    configSyncOptions?: ConfigSyncOptions;
     customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>;
     maxItems?: number;
     onFullWalkFallback?: () => void;
@@ -359,6 +368,9 @@ export interface VaultDavSettings {
     resumeSyncCooldownSeconds: number;
     serverTarget: WebDavTargetId;
     startupSyncDelaySeconds: number;
+    syncConfigAppearance: boolean;
+    syncConfigCoreSettings: boolean;
+    syncConfigPluginList: boolean;
     syncDirection: SyncDirection;
     syncInterval: number;
     syncLogRetentionDays: number;

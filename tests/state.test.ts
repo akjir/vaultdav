@@ -6,7 +6,12 @@ import {
     type SyncStateMetadata,
     SyncStateStore
 } from "../src/sync/state";
-import type { CompiledIgnoreRule, SyncStateData, SyncStateRecord } from "../src/types";
+import type {
+    CompiledIgnoreRule,
+    ConfigSyncOptions,
+    SyncStateData,
+    SyncStateRecord
+} from "../src/types";
 import { util } from "../src/utilities";
 
 const TEST_CONFIG_DIR: string = ".obsidian";
@@ -1843,5 +1848,113 @@ describe("SyncStateStore", () => {
             loaded.records["Notes/Tampered.md"]?.remoteFileId
         ).toBeUndefined();
         expect(loaded.records["Notes/Dir"]?.remoteFileId).toBeUndefined();
+    });
+
+    it("persists allowlisted config records and v2 ignoreRulesSignature, updates live via setConfigSyncOptions(), and prunes disabled categories non-destructively", async () => {
+        const { adapter } = createMockAdapter();
+        const appearanceEnabled: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        };
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR,
+            appearanceEnabled
+        );
+        const sig: string = util.computeIgnoreRulesSignature(
+            [],
+            appearanceEnabled
+        );
+        store.setIgnoreRulesSignature(sig);
+        store.upsertRecord({
+            etag: "e-app",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: ".obsidian/appearance.json",
+            remoteMtime: 1000,
+            size: 16
+        });
+        store.upsertRecord({
+            etag: "e-snip",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: ".obsidian/snippets/custom.css",
+            remoteMtime: 1000,
+            size: 32
+        });
+        // Hard-denied and disabled-category paths must be ignored on upsert
+        store.upsertRecord({
+            etag: "e-secret",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: ".obsidian/plugins/vaultdav/data.json",
+            remoteMtime: 1000,
+            size: 50
+        });
+        store.upsertRecord({
+            etag: "e-hotkeys",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: ".obsidian/hotkeys.json",
+            remoteMtime: 1000,
+            size: 20
+        });
+        store.upsertRecord({
+            etag: "e-note",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: "Notes/a.md",
+            remoteMtime: 1000,
+            size: 10
+        });
+        await store.save();
+
+        // Reloading with appearanceEnabled restores allowlisted config records and v2 signature
+        const reloadedEnabled: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR,
+            appearanceEnabled
+        );
+        const loadedEnabled: SyncStateData = await reloadedEnabled.load();
+        expect(loadedEnabled.ignoreRulesSignature).toBe(sig);
+        expect(loadedEnabled.records[".obsidian/appearance.json"]?.etag).toBe(
+            "e-app"
+        );
+        expect(
+            loadedEnabled.records[".obsidian/snippets/custom.css"]?.etag
+        ).toBe("e-snip");
+        expect(
+            loadedEnabled.records[".obsidian/plugins/vaultdav/data.json"]
+        ).toBeUndefined();
+        expect(loadedEnabled.records[".obsidian/hotkeys.json"]).toBeUndefined();
+        expect(reloadedEnabled.getRecord(".obsidian/appearance.json")?.etag).toBe(
+            "e-app"
+        );
+
+        // Live setConfigSyncOptions(disabled) hides records from getRecord and prunes them via pruneExcludedRecords()
+        reloadedEnabled.setConfigSyncOptions(util.DEFAULT_CONFIG_SYNC_OPTIONS);
+        expect(
+            reloadedEnabled.getRecord(".obsidian/appearance.json")
+        ).toBeUndefined();
+        const prunedCount: number = reloadedEnabled.pruneExcludedRecords();
+        expect(prunedCount).toBe(2);
+        expect(Object.keys(reloadedEnabled.getAll())).toEqual(["Notes/a.md"]);
+
+        // Reloading from disk after disabling category drops disabled config records cleanly on load()
+        const reloadedDisabled: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const loadedDisabled: SyncStateData = await reloadedDisabled.load();
+        expect(Object.keys(loadedDisabled.records)).toEqual(["Notes/a.md"]);
     });
 });

@@ -130,7 +130,12 @@ export async function runTargetedSync(
         phase2FileEvents,
         phase3FileDeletes,
         phase4DirDeletes
-    } = filterTargetedEvents(events, runtime.configDirLower, customMatchers);
+    } = filterTargetedEvents(
+        events,
+        runtime.configDirLower,
+        customMatchers,
+        runtime.configSyncOptions
+    );
     if (
         phase1DirEvents.length === 0 &&
         phase2FileEvents.length === 0 &&
@@ -144,6 +149,9 @@ export async function runTargetedSync(
     try {
         await runtime.client.ensureRemoteBaseDir(signal);
         util.throwIfAborted(signal);
+        if (typeof runtime.stateStore.setConfigSyncOptions === "function") {
+            runtime.stateStore.setConfigSyncOptions(runtime.configSyncOptions);
+        }
         stateMetadata =
             typeof runtime.stateStore.loadMetadata === "function"
                 ? await runtime.stateStore.loadMetadata()
@@ -211,7 +219,8 @@ export async function runTargetedSync(
         runtime.stateStore,
         runtime.configDirLower,
         customMatchers,
-        maxFileSizeBytes
+        maxFileSizeBytes,
+        runtime.configSyncOptions
     );
     const plannedFileDeletePathsLower: Set<string> = new Set<string>();
     let allowMassDeletion: boolean = false;
@@ -238,7 +247,8 @@ export async function runTargetedSync(
                 totalTrackedFiles,
                 runtime.settings,
                 runtime.configDir,
-                customMatchers
+                customMatchers,
+                runtime.configSyncOptions
             );
         if (massDeletionRisk !== null) {
             const guardOutcome: "aborted" | "allow" | "cancelled" =

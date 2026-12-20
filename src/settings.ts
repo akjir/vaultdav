@@ -46,6 +46,9 @@ import {
     sanitizeServerUrl,
     sanitizeSettings,
     sanitizeStartupSyncDelaySeconds,
+    sanitizeSyncConfigAppearance,
+    sanitizeSyncConfigCoreSettings,
+    sanitizeSyncConfigPluginList,
     sanitizeSyncDirection,
     sanitizeSyncInterval,
     sanitizeSyncLogRetentionDays,
@@ -94,6 +97,9 @@ export {
     sanitizeServerUrl,
     sanitizeSettings,
     sanitizeStartupSyncDelaySeconds,
+    sanitizeSyncConfigAppearance,
+    sanitizeSyncConfigCoreSettings,
+    sanitizeSyncConfigPluginList,
     sanitizeSyncDirection,
     sanitizeSyncOnlyOnWifi,
     sanitizeSyncOnReconnect,
@@ -810,6 +816,40 @@ export class VaultDavSettingTab extends PluginSettingTab {
                     }
                 ],
                 type: "group"
+            },
+            {
+                heading: "Configuration sync",
+                items: [
+                    {
+                        control: {
+                            defaultValue: DEFAULT_SETTINGS.syncConfigAppearance,
+                            key: "syncConfigAppearance",
+                            type: "toggle"
+                        },
+                        desc: "Sync appearance.json, themes, and snippets across devices (disabled by default; credentials, workspaces, and plugin data remain permanently excluded).",
+                        name: "Sync appearance and snippets"
+                    },
+                    {
+                        control: {
+                            defaultValue:
+                                DEFAULT_SETTINGS.syncConfigCoreSettings,
+                            key: "syncConfigCoreSettings",
+                            type: "toggle"
+                        },
+                        desc: "Sync app.json, core-plugins.json, and hotkeys.json across devices (disabled by default; credentials, workspaces, and plugin data remain permanently excluded).",
+                        name: "Sync core settings and hotkeys"
+                    },
+                    {
+                        control: {
+                            defaultValue: DEFAULT_SETTINGS.syncConfigPluginList,
+                            key: "syncConfigPluginList",
+                            type: "toggle"
+                        },
+                        desc: "Sync community-plugins.json (enabled plugin list only; disabled by default; plugin files, plugin data, credentials, and workspaces remain permanently excluded).",
+                        name: "Sync community plugin list"
+                    }
+                ],
+                type: "group"
             }
         ];
 
@@ -946,6 +986,18 @@ export class VaultDavSettingTab extends PluginSettingTab {
             case "startupSyncDelaySeconds":
                 this.pluginInstance.settings.startupSyncDelaySeconds =
                     sanitizeStartupSyncDelaySeconds(parseNumericInput(value));
+                break;
+            case "syncConfigAppearance":
+                this.pluginInstance.settings.syncConfigAppearance =
+                    sanitizeSyncConfigAppearance(value);
+                break;
+            case "syncConfigCoreSettings":
+                this.pluginInstance.settings.syncConfigCoreSettings =
+                    sanitizeSyncConfigCoreSettings(value);
+                break;
+            case "syncConfigPluginList":
+                this.pluginInstance.settings.syncConfigPluginList =
+                    sanitizeSyncConfigPluginList(value);
                 break;
             case "syncDirection":
                 this.pluginInstance.settings.syncDirection =

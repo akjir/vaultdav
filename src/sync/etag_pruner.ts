@@ -1,5 +1,6 @@
 import type {
     CompiledIgnoreRule,
+    ConfigSyncOptions,
     LocalItem,
     RemoteItem,
     SyncStateRecord
@@ -16,12 +17,15 @@ import type { SyncStateStore } from "./state";
 export function createDirectoryPruner(
     records: Readonly<Record<string, SyncStateRecord>>,
     configDir: string = "",
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    configSyncOptions?: ConfigSyncOptions
 ): (dir: RemoteItem) => RemoteItem[] | null {
     const configDirLower: string = normalizeConfigDirLower(configDir);
     if (configDir !== "" && configDirLower === "") {
         return (): RemoteItem[] | null => null;
     }
+    const safeConfigSyncOptions: Readonly<ConfigSyncOptions> =
+        util.sanitizeConfigSyncOptions(configSyncOptions);
     const dirRecordByExactPath: Map<string, SyncStateRecord> = new Map<
         string,
         SyncStateRecord
@@ -50,7 +54,8 @@ export function createDirectoryPruner(
             childDirsByParent,
             seenPathCasingByLower,
             ancestorCaseMismatchLower,
-            customMatchers
+            customMatchers,
+            safeConfigSyncOptions
         );
     }
 
@@ -65,7 +70,8 @@ export function createDirectoryPruner(
             util.isExcludedNormalizedPath(
                 normDir,
                 configDirLower,
-                customMatchers
+                customMatchers,
+                safeConfigSyncOptions
             )
         ) {
             return null;
@@ -106,8 +112,11 @@ export async function reconcileDirectoryEtags(
     deletedRemotePathsLower: ReadonlySet<string>,
     taintedDirsLower: Set<string>,
     now: number,
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    configSyncOptions?: ConfigSyncOptions
 ): Promise<void> {
+    const safeConfigSyncOptions: Readonly<ConfigSyncOptions> =
+        util.sanitizeConfigSyncOptions(configSyncOptions);
     const survivingRemoteExactPaths: Set<string> = new Set<string>();
     const remoteDirsByExactPath: Map<string, RemoteItem> = new Map<
         string,
@@ -125,7 +134,8 @@ export async function reconcileDirectoryEtags(
             util.isExcludedNormalizedPath(
                 normRemotePath,
                 configDirLower,
-                customMatchers
+                customMatchers,
+                safeConfigSyncOptions
             )
         ) {
             continue;
@@ -284,7 +294,8 @@ function indexStateRecordForPruner(
     childDirsByParent: Map<string, Set<string>>,
     seenPathCasingByLower: Map<string, string>,
     ancestorCaseMismatchLower: Set<string>,
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    configSyncOptions?: ConfigSyncOptions
 ): void {
     if (typeof record !== "object" || record === null) {
         return;
@@ -295,7 +306,8 @@ function indexStateRecordForPruner(
         util.isExcludedNormalizedPath(
             normPath,
             configDirLower,
-            customMatchers
+            customMatchers,
+            configSyncOptions
         ) ||
         util.countNormalizedPathDepth(normPath) > util.MAX_WALK_DEPTH
     ) {

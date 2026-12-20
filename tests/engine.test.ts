@@ -39,6 +39,7 @@ import {
 import { VaultWatcher } from "../src/sync/watcher";
 import {
     type CompiledIgnoreRule,
+    type ConfigSyncOptions,
     type ConflictModalContext,
     type ConflictResolutionDecision,
     type ConflictResolutionHandler,
@@ -374,6 +375,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -543,6 +547,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -640,6 +647,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -736,6 +746,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -831,6 +844,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -901,6 +917,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -963,6 +982,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1013,6 +1035,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1079,6 +1104,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1222,6 +1250,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1383,6 +1414,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1476,6 +1510,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1684,6 +1721,9 @@ describe("SyncEngine delta calculation and execution", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncConfigAppearance: false,
+                    syncConfigCoreSettings: false,
+                    syncConfigPluginList: false,
                     syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -1775,6 +1815,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -1941,6 +1984,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2056,6 +2102,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2232,6 +2281,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2388,6 +2440,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2602,6 +2657,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2756,6 +2814,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -2900,6 +2961,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -3027,6 +3091,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -3238,6 +3305,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -3392,6 +3462,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -3491,6 +3564,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -3730,6 +3806,9 @@ describe("SyncEngine delta calculation and execution", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncConfigAppearance: false,
+                    syncConfigCoreSettings: false,
+                    syncConfigPluginList: false,
                     syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -3784,6 +3863,9 @@ describe("SyncEngine delta calculation and execution", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncConfigAppearance: false,
+                    syncConfigCoreSettings: false,
+                    syncConfigPluginList: false,
                     syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -3892,6 +3974,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -4307,6 +4392,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -4592,6 +4680,9 @@ describe("SyncEngine delta calculation and execution", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncConfigAppearance: false,
+                    syncConfigCoreSettings: false,
+                    syncConfigPluginList: false,
                     syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -4702,6 +4793,9 @@ describe("SyncEngine delta calculation and execution", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncConfigAppearance: false,
+                    syncConfigCoreSettings: false,
+                    syncConfigPluginList: false,
                     syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -4928,6 +5022,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -5002,6 +5099,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -5230,6 +5330,9 @@ describe("SyncEngine delta calculation and execution", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncConfigAppearance: false,
+                    syncConfigCoreSettings: false,
+                    syncConfigPluginList: false,
                     syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -5333,6 +5436,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -5413,6 +5519,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -5501,6 +5610,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -5748,6 +5860,9 @@ describe("SyncEngine delta calculation and execution", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -6289,6 +6404,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -6933,6 +7051,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -7177,6 +7298,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -7342,6 +7466,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -7538,6 +7665,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -7835,6 +7965,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -8054,6 +8187,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -8251,6 +8387,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -8433,6 +8572,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -8598,6 +8740,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -8862,6 +9007,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -9106,6 +9254,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -9333,6 +9484,9 @@ describe("SyncEngine delta calculation and execution", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -9414,6 +9568,9 @@ describe("Mass deletion safety guard (evaluateMassDeletionRisk, executePlan, run
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -10552,6 +10709,9 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -11069,6 +11229,9 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -11485,6 +11648,9 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -11968,6 +12134,9 @@ describe("Interactive conflict resolution (SyncEngine)", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -12287,6 +12456,9 @@ describe("Per-device maximum file size filter (maxFileSizeMB)", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -14303,6 +14475,9 @@ describe("Wave 4 engine bug fixes, hardenings, and efficiency regressions", () =
         resumeSyncCooldownSeconds: 60,
         serverTarget: "nextcloud",
         startupSyncDelaySeconds: 5,
+        syncConfigAppearance: false,
+        syncConfigCoreSettings: false,
+        syncConfigPluginList: false,
         syncDirection: "bidirectional",
         syncInterval: 0,
         syncLogRetentionDays: 30,
@@ -15509,6 +15684,9 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -17476,6 +17654,9 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
                     resumeSyncCooldownSeconds: 60,
                     serverTarget: "nextcloud",
                     startupSyncDelaySeconds: 5,
+                    syncConfigAppearance: false,
+                    syncConfigCoreSettings: false,
+                    syncConfigPluginList: false,
                     syncDirection: "bidirectional",
                     syncInterval: 0,
                     syncLogRetentionDays: 30,
@@ -18045,6 +18226,9 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -19016,6 +19200,9 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -19691,6 +19878,9 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
                 resumeSyncCooldownSeconds: 60,
                 serverTarget: "nextcloud",
                 startupSyncDelaySeconds: 5,
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false,
                 syncDirection: "bidirectional",
                 syncInterval: 0,
                 syncLogRetentionDays: 30,
@@ -21222,5 +21412,650 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
         );
         expect(dlRes.errors).toEqual([]);
         expect(dl.stateStore.getRecord("local-drift.md")?.localMtime).toBe(t0);
+    });
+
+    it("invalidates ETag pruning on config sync toggle, syncs allowlisted custom configDir files and conflicts, protects hard-denied paths, and prunes non-destructively when disabled", async () => {
+        const customConfigDir: string = ".obsidian-custom";
+        const customStatePath: string =
+            util.getSyncStateFilePath(customConfigDir);
+        const t0: number = 1_700_000_000_000;
+        const t1: number = 1_700_000_060_000;
+        const encoder: TextEncoder = new TextEncoder();
+        const localFiles: Map<string, { content: ArrayBuffer; mtime: number }> =
+            new Map([
+                [
+                    `${customConfigDir}/appearance.json`,
+                    { content: encoder.encode('{"theme":"local"}').buffer, mtime: t1 }
+                ],
+                [
+                    `${customConfigDir}/snippets/custom.css`,
+                    { content: encoder.encode("body { color: red; }").buffer, mtime: t1 }
+                ],
+                [
+                    `${customConfigDir}/plugins/vaultdav/data.json`,
+                    { content: encoder.encode('{"secret":"nope"}').buffer, mtime: t1 }
+                ],
+                [
+                    `${customConfigDir}/workspace.json`,
+                    { content: encoder.encode('{"main":{}}').buffer, mtime: t1 }
+                ]
+            ]);
+        const localDirs: Set<string> = new Set([
+            customConfigDir,
+            `${customConfigDir}/snippets`,
+            `${customConfigDir}/plugins`,
+            `${customConfigDir}/plugins/vaultdav`
+        ]);
+        let stateJson: string = JSON.stringify({
+            ignoreRulesSignature: "",
+            records: {
+                "Notes": makeState("Notes", t0, t0, 0, "notes-etag", true),
+                "Notes/a.md": makeState("Notes/a.md", t0, t0, 5, "a-etag")
+            },
+            remoteTarget:
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault",
+            remoteTargetId: "nextcloud",
+            syncsSinceFullWalk: 1,
+            version: 1
+        });
+        localFiles.set("Notes/a.md", {
+            content: encoder.encode("hello").buffer,
+            mtime: t0
+        });
+        localDirs.add("Notes");
+
+        const adapter: DataAdapter = {
+            exists: vi.fn(async (p: string): Promise<boolean> => {
+                if (p === customStatePath) {
+                    return true;
+                }
+                return localFiles.has(p) || localDirs.has(p);
+            }),
+            list: vi.fn(async (dir: string): Promise<ListedFiles> => {
+                const prefix: string = dir === "" ? "" : `${dir}/`;
+                const files: string[] = [];
+                const folders: string[] = [];
+                for (const filePath of localFiles.keys()) {
+                    if (
+                        filePath.startsWith(prefix) &&
+                        !filePath.slice(prefix.length).includes("/")
+                    ) {
+                        files.push(filePath);
+                    }
+                }
+                for (const dirPath of localDirs) {
+                    if (
+                        dirPath.startsWith(prefix) &&
+                        !dirPath.slice(prefix.length).includes("/")
+                    ) {
+                        folders.push(dirPath);
+                    }
+                }
+                return { files, folders };
+            }),
+            mkdir: vi.fn(async (p: string): Promise<void> => {
+                localDirs.add(p);
+            }),
+            read: vi.fn(async (p: string): Promise<string> => {
+                if (p === customStatePath) {
+                    return stateJson;
+                }
+                throw new Error(`ENOENT: ${p}`);
+            }),
+            readBinary: vi.fn(async (p: string): Promise<ArrayBuffer> => {
+                const entry = localFiles.get(p);
+                if (entry === undefined) {
+                    throw new Error(`ENOENT: ${p}`);
+                }
+                return entry.content;
+            }),
+            remove: vi.fn(async (p: string): Promise<void> => {
+                localFiles.delete(p);
+            }),
+            rmdir: vi.fn(async (p: string): Promise<void> => {
+                localDirs.delete(p);
+            }),
+            stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                if (p === customStatePath) {
+                    return {
+                        ctime: t0,
+                        mtime: t0,
+                        size: stateJson.length,
+                        type: "file"
+                    };
+                }
+                const file = localFiles.get(p);
+                if (file !== undefined) {
+                    return {
+                        ctime: file.mtime,
+                        mtime: file.mtime,
+                        size: file.content.byteLength,
+                        type: "file"
+                    };
+                }
+                if (localDirs.has(p)) {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                return null;
+            }),
+            write: vi.fn(async (p: string, data: string): Promise<void> => {
+                if (p === customStatePath) {
+                    stateJson = data;
+                }
+            }),
+            writeBinary: vi.fn(
+                async (p: string, data: ArrayBuffer): Promise<void> => {
+                    localFiles.set(p, { content: data, mtime: t1 });
+                }
+            )
+        } as unknown as DataAdapter;
+
+        const remoteFiles: Map<
+            string,
+            { content: ArrayBuffer; etag: string; mtime: number }
+        > = new Map([
+            [
+                "Notes/a.md",
+                {
+                    content: encoder.encode("hello").buffer,
+                    etag: "a-etag",
+                    mtime: t0
+                }
+            ],
+            [
+                `${customConfigDir}/appearance.json`,
+                {
+                    content: encoder.encode('{"theme":"remote"}').buffer,
+                    etag: "app-remote",
+                    mtime: t1 + 1000
+                }
+            ],
+            [
+                `${customConfigDir}/plugins/vaultdav/data.json`,
+                {
+                    content: encoder.encode('{"secret":"remote"}').buffer,
+                    etag: "sec-remote",
+                    mtime: t1
+                }
+            ]
+        ]);
+        const remoteDirs: Set<string> = new Set([
+            "Notes",
+            customConfigDir,
+            `${customConfigDir}/plugins`,
+            `${customConfigDir}/plugins/vaultdav`
+        ]);
+        const walkOptionsSeen: RemoteWalkOptions[] = [];
+        const uploadedPaths: string[] = [];
+        const deletedRemotePaths: string[] = [];
+        const mockClient: WebDavClient = {
+            createDirectory: vi.fn(async (p: string): Promise<void> => {
+                remoteDirs.add(p);
+            }),
+            deleteItem: vi.fn(async (p: string): Promise<void> => {
+                deletedRemotePaths.push(p);
+                remoteFiles.delete(p);
+                remoteDirs.delete(p);
+            }),
+            downloadFileWithMetadata: vi.fn(
+                async (p: string): Promise<DownloadedFile> => {
+                    const entry = remoteFiles.get(p);
+                    if (entry === undefined) {
+                        throw new Error(`404: ${p}`);
+                    }
+                    return {
+                        content: entry.content,
+                        etag: entry.etag,
+                        mtime: entry.mtime
+                    };
+                }
+            ),
+            ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+            getCapabilities: vi.fn(
+                (): Readonly<WebDavTargetCapabilities> =>
+                    NEXTCLOUD_TARGET.capabilities
+            ),
+            getRemoteTarget: vi.fn(
+                (): string =>
+                    "https://cloud.example.com/remote.php/dav/files/alice/Vault"
+            ),
+            getTargetId: vi.fn((): WebDavTargetId => "nextcloud"),
+            uploadFile: vi.fn(
+                async (
+                    p: string,
+                    content: ArrayBuffer,
+                    mtime: number
+                ): Promise<RemoteItem> => {
+                    uploadedPaths.push(p);
+                    const etag: string = `etag-${uploadedPaths.length}`;
+                    remoteFiles.set(p, { content, etag, mtime });
+                    return makeRemote(p, mtime, content.byteLength, etag);
+                }
+            ),
+            walkRemote: vi.fn(
+                async (opts?: RemoteWalkOptions): Promise<RemoteItem[]> => {
+                    walkOptionsSeen.push(opts ?? {});
+                    const items: RemoteItem[] = [];
+                    for (const d of remoteDirs) {
+                        if (
+                            !util.isExcludedNormalizedPath(
+                                d,
+                                customConfigDir.toLowerCase(),
+                                opts?.customIgnoreMatchers,
+                                opts?.configSyncOptions
+                            )
+                        ) {
+                            items.push(makeRemote(d, t0, 0, "dir-etag", true));
+                        }
+                    }
+                    for (const [p, f] of remoteFiles.entries()) {
+                        if (
+                            !util.isExcludedNormalizedPath(
+                                p,
+                                customConfigDir.toLowerCase(),
+                                opts?.customIgnoreMatchers,
+                                opts?.configSyncOptions
+                            )
+                        ) {
+                            items.push(
+                                makeRemote(
+                                    p,
+                                    f.mtime,
+                                    f.content.byteLength,
+                                    f.etag
+                                )
+                            );
+                        }
+                    }
+                    return items;
+                }
+            )
+        } as unknown as WebDavClient;
+
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            customStatePath,
+            customConfigDir
+        );
+        const appearanceSettings: VaultDavSettings = {
+            ...DEFAULT_SETTINGS,
+            conflictStrategy: "keep_both",
+            syncConfigAppearance: true
+        };
+        const engineEnabled: SyncEngine = new SyncEngine(
+            { adapter, configDir: customConfigDir } as unknown as Vault,
+            mockClient,
+            stateStore,
+            appearanceSettings
+        );
+
+        // 1. Toggling appearance ON bypasses ETag pruning (canPruneDirectory undefined), resolves appearance.json keep_both conflict cleanly, uploads snippets/custom.css, and never touches plugins/ or workspace.json
+        const enableRes: SyncResult = await engineEnabled.runSync();
+        expect(enableRes.errors).toEqual([]);
+        expect(walkOptionsSeen[0]?.canPruneDirectory).toBeUndefined();
+        expect(walkOptionsSeen[0]?.configSyncOptions).toEqual({
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        });
+        expect(enableRes.conflictsResolved).toBe(1);
+        expect(uploadedPaths).toContain(`${customConfigDir}/snippets/custom.css`);
+        const conflictUpload: string | undefined = uploadedPaths.find(
+            (p: string) =>
+                p.startsWith(`${customConfigDir}/appearance.conflict-`) &&
+                p.endsWith(".json")
+        );
+        expect(conflictUpload).toBeDefined();
+        expect(
+            uploadedPaths.some(
+                (p: string) =>
+                    p.includes("/plugins/") || p.endsWith("/workspace.json")
+            )
+        ).toBe(false);
+        expect(stateStore.getIgnoreRulesSignature().startsWith("v2:c1:0:")).toBe(
+            true
+        );
+        expect(
+            stateStore.getRecord(`${customConfigDir}/snippets/custom.css`)
+        ).toBeDefined();
+
+        // 2. Toggling appearance OFF bypasses ETag pruning and prunes config state non-destructively without deleting local or remote copies
+        const engineDisabled: SyncEngine = new SyncEngine(
+            { adapter, configDir: customConfigDir } as unknown as Vault,
+            mockClient,
+            stateStore,
+            {
+                ...DEFAULT_SETTINGS,
+                syncConfigAppearance: false
+            }
+        );
+        const disableRes: SyncResult = await engineDisabled.runSync();
+        expect(disableRes.errors).toEqual([]);
+        expect(walkOptionsSeen[1]?.canPruneDirectory).toBeUndefined();
+        expect(disableRes.deletedLocal).toBe(0);
+        expect(disableRes.deletedRemote).toBe(0);
+        expect(deletedRemotePaths).toEqual([]);
+        expect(
+            localFiles.has(`${customConfigDir}/snippets/custom.css`)
+        ).toBe(true);
+        expect(
+            remoteFiles.has(`${customConfigDir}/snippets/custom.css`)
+        ).toBe(true);
+        expect(
+            stateStore.getRecord(`${customConfigDir}/snippets/custom.css`)
+        ).toBeUndefined();
+        expect(stateStore.getIgnoreRulesSignature()).toBe("");
+
+        // 3. Interactive conflict resolution on allowlisted appearance.json (keep_both) and snippets/custom.css (merge)
+        const interactiveCalls: string[] = [];
+        const interactiveEngine: SyncEngine = new SyncEngine(
+            { adapter, configDir: customConfigDir } as unknown as Vault,
+            mockClient,
+            stateStore,
+            {
+                ...DEFAULT_SETTINGS,
+                conflictStrategy: "interactive",
+                syncConfigAppearance: true
+            },
+            null,
+            null,
+            null,
+            async (
+                ctx: ConflictModalContext
+            ): Promise<ConflictResolutionDecision> => {
+                interactiveCalls.push(ctx.path);
+                if (ctx.path.endsWith("snippets/custom.css")) {
+                    return {
+                        choice: "merge",
+                        mergedContent: encoder.encode("body { color: green; }")
+                            .buffer
+                    };
+                }
+                return { choice: "keep_both" };
+            }
+        );
+        localFiles.set(`${customConfigDir}/appearance.json`, {
+            content: encoder.encode('{"theme":"interactive-local"}').buffer,
+            mtime: t1 + 5000
+        });
+        remoteFiles.set(`${customConfigDir}/appearance.json`, {
+            content: encoder.encode('{"theme":"interactive-remote"}').buffer,
+            etag: "app-remote-2",
+            mtime: t1 + 6000
+        });
+        localFiles.set(`${customConfigDir}/snippets/custom.css`, {
+            content: encoder.encode("body { color: blue; }").buffer,
+            mtime: t1 + 5000
+        });
+        remoteFiles.set(`${customConfigDir}/snippets/custom.css`, {
+            content: encoder.encode("body { color: purple; }").buffer,
+            etag: "css-remote-2",
+            mtime: t1 + 6000
+        });
+        const interactiveRes: SyncResult = await interactiveEngine.runSync();
+        expect(interactiveRes.errors).toEqual([]);
+        expect(interactiveCalls.sort()).toEqual([
+            `${customConfigDir}/appearance.json`,
+            `${customConfigDir}/snippets/custom.css`
+        ]);
+        expect(interactiveRes.conflictsResolved).toBe(2);
+    });
+
+    it("protects <configDir> and nested ancestors against deletion and move across planner, local_fs, plan_phases, and targeted sync", async () => {
+        const t0: number = 1_700_000_000_000;
+        const appearanceOpts: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        };
+
+        // 1. Planner: remote removal of <configDir> (or nested ancestor) never emits delete_local or delete_remote
+        const planLocalOnly: SyncPlan = buildSyncPlan(
+            [makeLocal(".obsidian", t0, 0, true)],
+            [],
+            {
+                ".obsidian": makeState(".obsidian", t0, t0, 0, "etag-cfg", true)
+            },
+            t0,
+            ".obsidian",
+            undefined,
+            0,
+            "bidirectional",
+            appearanceOpts
+        );
+        expect(
+            planLocalOnly.actions.some(
+                (a: SyncAction) =>
+                    a.type === "delete_local" || a.type === "delete_remote"
+            )
+        ).toBe(false);
+        expect(
+            planLocalOnly.actions.find(
+                (a: SyncAction) => a.path === ".obsidian"
+            )?.type
+        ).toBe("prune_state");
+
+        // Nested configDir: local-only ancestor "configs" and "configs/obsidian" are also protected
+        const planNestedLocalOnly: SyncPlan = buildSyncPlan(
+            [
+                makeLocal("configs", t0, 0, true),
+                makeLocal("configs/obsidian", t0, 0, true)
+            ],
+            [],
+            {
+                configs: makeState("configs", t0, t0, 0, "etag-root", true),
+                "configs/obsidian": makeState(
+                    "configs/obsidian",
+                    t0,
+                    t0,
+                    0,
+                    "etag-obs",
+                    true
+                )
+            },
+            t0,
+            "configs/obsidian",
+            undefined,
+            0,
+            "bidirectional",
+            appearanceOpts
+        );
+        expect(
+            planNestedLocalOnly.actions.some(
+                (a: SyncAction) => a.type === "delete_local"
+            )
+        ).toBe(false);
+
+        // Remote-only <configDir> tracked in state never emits delete_remote
+        const planRemoteOnly: SyncPlan = buildSyncPlan(
+            [],
+            [makeRemote(".obsidian", t0, 0, "etag-cfg", true)],
+            {
+                ".obsidian": makeState(".obsidian", t0, t0, 0, "etag-cfg", true)
+            },
+            t0,
+            ".obsidian",
+            undefined,
+            0,
+            "bidirectional",
+            appearanceOpts
+        );
+        expect(
+            planRemoteOnly.actions.some(
+                (a: SyncAction) => a.type === "delete_remote"
+            )
+        ).toBe(false);
+        expect(
+            planRemoteOnly.actions.find(
+                (a: SyncAction) => a.path === ".obsidian"
+            )?.type
+        ).toBe("prune_state");
+
+        // Local-only <configDir> WITH allowlisted descendant emits create_remote_dir in bidirectional, noop in download_only
+        const planWithChild: SyncPlan = buildSyncPlan(
+            [
+                makeLocal(".obsidian", t0, 0, true),
+                makeLocal(".obsidian/appearance.json", t0, 12)
+            ],
+            [],
+            {},
+            t0,
+            ".obsidian",
+            undefined,
+            0,
+            "bidirectional",
+            appearanceOpts
+        );
+        expect(
+            planWithChild.actions.find(
+                (a: SyncAction) => a.path === ".obsidian"
+            )?.type
+        ).toBe("create_remote_dir");
+        const planWithChildDl: SyncPlan = buildSyncPlan(
+            [
+                makeLocal(".obsidian", t0, 0, true),
+                makeLocal(".obsidian/appearance.json", t0, 12)
+            ],
+            [],
+            {
+                ".obsidian": makeState(".obsidian", t0, t0, 0, "etag-cfg", true)
+            },
+            t0,
+            ".obsidian",
+            undefined,
+            0,
+            "download_only",
+            appearanceOpts
+        );
+        expect(
+            planWithChildDl.actions.some(
+                (a: SyncAction) =>
+                    a.type === "create_remote_dir" || a.type === "delete_local"
+            )
+        ).toBe(false);
+
+        // 2. Defense-in-depth refusals in deleteLocalItem, executePlan, and targeted sync
+        const removeSpy = vi.fn(async (): Promise<void> => undefined);
+        const rmdirSpy = vi.fn(async (): Promise<void> => undefined);
+        const clientDeleteSpy = vi.fn(async (): Promise<void> => undefined);
+        const clientMoveSpy = vi.fn(async (): Promise<boolean> => true);
+        const adapter: DataAdapter = {
+            exists: vi.fn(async (): Promise<boolean> => false),
+            list: vi.fn(
+                async (): Promise<ListedFiles> => ({ files: [], folders: [] })
+            ),
+            mkdir: vi.fn(async (): Promise<void> => undefined),
+            read: vi.fn(async (): Promise<string> => "{}"),
+            remove: removeSpy,
+            rmdir: rmdirSpy,
+            stat: vi.fn(async (): Promise<Stat | null> => null),
+            write: vi.fn(async (): Promise<void> => undefined)
+        } as unknown as DataAdapter;
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            ".obsidian",
+            appearanceOpts
+        );
+        stateStore.upsertRecord(
+            makeState(".obsidian", t0, t0, 0, "etag-cfg", true)
+        );
+        const client: WebDavClient = {
+            deleteItem: clientDeleteSpy,
+            ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+            getCapabilities: vi.fn(
+                (): Readonly<WebDavTargetCapabilities> =>
+                    NEXTCLOUD_TARGET.capabilities
+            ),
+            getRemoteTarget: vi.fn(
+                (): string =>
+                    "https://cloud.example.com/remote.php/dav/files/alice/Vault"
+            ),
+            getTargetId: vi.fn((): WebDavTargetId => "nextcloud"),
+            moveItem: clientMoveSpy,
+            statRemote: vi.fn(
+                async (p: string): Promise<RemoteItem | null> =>
+                    p === ".obsidian"
+                        ? makeRemote(".obsidian", t0, 0, "etag-cfg", true)
+                        : null
+            )
+        } as unknown as WebDavClient;
+        const engine: SyncEngine = new SyncEngine(
+            { adapter, configDir: ".obsidian" } as unknown as Vault,
+            client,
+            stateStore,
+            {
+                ...DEFAULT_SETTINGS,
+                syncConfigAppearance: true
+            }
+        );
+
+        await expect(
+            engine.deleteLocalItem(".obsidian", true)
+        ).rejects.toThrow("protected configuration directory");
+        expect(rmdirSpy).not.toHaveBeenCalled();
+
+        // Forced delete plan on .obsidian is refused by executeDirDeletionPhase
+        const forcedPlanRes: SyncResult = await engine.executePlan(
+            {
+                actions: [
+                    {
+                        depth: 1,
+                        isDirectory: true,
+                        path: ".obsidian",
+                        type: "delete_remote"
+                    }
+                ],
+                timestamp: t0,
+                warnings: []
+            },
+            [],
+            [makeRemote(".obsidian", t0, 0, "etag-cfg", true)]
+        );
+        expect(forcedPlanRes.errors).toHaveLength(1);
+        expect(forcedPlanRes.errors[0]).toContain(
+            "protected configuration directory"
+        );
+        expect(clientDeleteSpy).not.toHaveBeenCalled();
+
+        // Targeted delete and rename events targeting <configDir> or hard-denied paths never issue remote DELETE/MOVE
+        const targetedRes: SyncResult = await engine.runTargetedSync([
+            {
+                isDirectory: true,
+                path: ".obsidian",
+                timestamp: t0,
+                type: "delete"
+            },
+            {
+                isDirectory: true,
+                oldPath: ".obsidian",
+                path: ".Obsidian",
+                timestamp: t0 + 1,
+                type: "rename"
+            },
+            {
+                isDirectory: true,
+                oldPath: ".obsidian",
+                path: "MovedConfig",
+                timestamp: t0 + 2,
+                type: "rename"
+            },
+            {
+                isDirectory: false,
+                path: ".obsidian/plugins/vaultdav/data.json",
+                timestamp: t0 + 3,
+                type: "modify"
+            },
+            {
+                isDirectory: false,
+                path: ".obsidian/workspace.json",
+                timestamp: t0 + 4,
+                type: "delete"
+            }
+        ]);
+        expect(targetedRes.errors).toEqual([]);
+        expect(clientDeleteSpy).not.toHaveBeenCalled();
+        expect(clientMoveSpy).not.toHaveBeenCalled();
+        expect(removeSpy).not.toHaveBeenCalled();
     });
 });

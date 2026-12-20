@@ -14,6 +14,7 @@ import {
 import type {
     AutoSyncEligibility,
     CompiledIgnoreRule,
+    ConfigSyncOptions,
     QueuedVaultEvent,
     SyncResult,
     SyncRunTrigger,
@@ -47,7 +48,16 @@ export const RECONNECT_SYNC_DEBOUNCE_MS: number = 2000;
 
 const OFFLINE_ELIGIBILITY_REASON: string = "Device is offline";
 
+function computeConfigSyncMask(options: Readonly<ConfigSyncOptions>): number {
+    return (
+        (options.syncConfigAppearance ? 1 : 0) |
+        (options.syncConfigCoreSettings ? 2 : 0) |
+        (options.syncConfigPluginList ? 4 : 0)
+    );
+}
+
 export class SyncScheduler {
+    private activeRealtimeConfigSyncMask: number | null = null;
     private activeRealtimeDebounceSeconds: number | null = null;
     private activeRealtimeIgnorePatterns: string | null = null;
     private activeSyncInterval: number = 0;
@@ -167,6 +177,7 @@ export class SyncScheduler {
             this.realtimeWatcher = null;
             existingWatcher.dispose();
         }
+        this.activeRealtimeConfigSyncMask = null;
         this.activeRealtimeDebounceSeconds = null;
         this.activeRealtimeIgnorePatterns = null;
     }
@@ -292,6 +303,11 @@ export class SyncScheduler {
         if (!this.isLayoutReady) {
             return;
         }
+        const sanitizedConfigSyncOptions: Readonly<ConfigSyncOptions> =
+            util.sanitizeConfigSyncOptions(settings);
+        const configSyncMask: number = computeConfigSyncMask(
+            sanitizedConfigSyncOptions
+        );
         const sanitizedDebounce: number = sanitizeRealtimeDebounceSeconds(
             settings.realtimeDebounceSeconds
         );
@@ -302,6 +318,12 @@ export class SyncScheduler {
             this.realtimeWatcher !== null &&
             this.realtimeSyncComponent !== null
         ) {
+            if (configSyncMask !== this.activeRealtimeConfigSyncMask) {
+                this.activeRealtimeConfigSyncMask = configSyncMask;
+                this.realtimeWatcher.setConfigSyncOptions(
+                    sanitizedConfigSyncOptions
+                );
+            }
             if (sanitizedDebounce !== this.activeRealtimeDebounceSeconds) {
                 this.activeRealtimeDebounceSeconds = sanitizedDebounce;
                 this.realtimeWatcher.setDebounceSeconds(sanitizedDebounce);
@@ -323,6 +345,7 @@ export class SyncScheduler {
             util.compileIgnorePatterns([sanitizedIgnorePatterns]);
         const watcher: VaultWatcher = new VaultWatcher({
             configDir: vault.configDir,
+            configSyncOptions: sanitizedConfigSyncOptions,
             customIgnoreMatchers,
             debounceSeconds: sanitizedDebounce,
             isFlushDeferred: (): boolean =>
@@ -398,6 +421,7 @@ export class SyncScheduler {
         );
         this.realtimeWatcher = watcher;
         this.realtimeSyncComponent = child;
+        this.activeRealtimeConfigSyncMask = configSyncMask;
         this.activeRealtimeDebounceSeconds = sanitizedDebounce;
         this.activeRealtimeIgnorePatterns = sanitizedIgnorePatterns;
     }

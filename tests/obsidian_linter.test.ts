@@ -1903,6 +1903,19 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 "The next sync will run a full scan and reconcile existing files."
             )
         ).toBe(true);
+        expect(extractedLiterals).toContain("Configuration sync");
+        expect(extractedLiterals).toContain("Sync appearance and snippets");
+        expect(extractedLiterals).toContain(
+            "Sync appearance.json, themes, and snippets across devices (disabled by default; credentials, workspaces, and plugin data remain permanently excluded)."
+        );
+        expect(extractedLiterals).toContain("Sync core settings and hotkeys");
+        expect(extractedLiterals).toContain(
+            "Sync app.json, core-plugins.json, and hotkeys.json across devices (disabled by default; credentials, workspaces, and plugin data remain permanently excluded)."
+        );
+        expect(extractedLiterals).toContain("Sync community plugin list");
+        expect(extractedLiterals).toContain(
+            "Sync community-plugins.json (enabled plugin list only; disabled by default; plugin files, plugin data, credentials, and workspaces remain permanently excluded)."
+        );
         expect(extractedLiterals.length).toBeGreaterThanOrEqual(80);
     });
 });

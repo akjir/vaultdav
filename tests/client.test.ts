@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
 import {
     type CompiledIgnoreRule,
+    type ConfigSyncOptions,
     type ConnectionCheckResult,
     type RemoteItem,
     type RemoteQuotaInfo,
@@ -7083,5 +7084,258 @@ ${childrenXml}
         );
         expect(listDirectoryWithSelf).toHaveBeenCalledTimes(2);
         expect(onFullWalkFallback).not.toHaveBeenCalled();
+    });
+
+    it("supports opt-in config sync in WebDavClient and walkRemote while enforcing hard-denylist, root protection, and remoteBaseDir/listDirectories exclusions", async () => {
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        const appearanceOnly: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        };
+        const allEnabled: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: true,
+            syncConfigPluginList: true
+        };
+        const client: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                remoteBaseDir: "Vault"
+            },
+            0,
+            ".obsidian",
+            appearanceOnly
+        );
+
+        // 1. remoteBaseDir and listDirectories strictly exclude <configDir> even when config sync is enabled
+        const badBaseClient: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                remoteBaseDir: ".obsidian"
+            },
+            0,
+            ".obsidian",
+            allEnabled
+        );
+        await expect(badBaseClient.probeConnection()).rejects.toThrow(
+            "WebDAV remoteBaseDir refused on excluded path: .obsidian"
+        );
+        await expect(client.listDirectories(".obsidian")).rejects.toThrow(
+            "WebDAV PROPFIND refused on excluded path: .obsidian"
+        );
+        const rootBrowseXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/.obsidian/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Notes/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        requestSpy.mockReturnValueOnce(createMockResponse(207, rootBrowseXml));
+        const browsedDirs: RemoteItem[] = await client.listDirectories("");
+        expect(browsedDirs.map((dir: RemoteItem) => dir.path)).toEqual([
+            "Notes"
+        ]);
+
+        // 2. Allowlisted config paths succeed for MKCOL, PUT, GET, PROPFIND, MOVE, and DELETE
+        const payload: ArrayBuffer = new TextEncoder().encode(
+            '{"accentColor":"#fff"}'
+        ).buffer;
+        requestSpy.mockReturnValueOnce(createMockResponse(201));
+        await client.createDirectory(".obsidian/snippets");
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(201, "", { etag: '"etag-app"' })
+        );
+        const uploaded: RemoteItem = await client.uploadFile(
+            ".obsidian/appearance.json",
+            payload,
+            1_700_000_000_000
+        );
+        expect(uploaded.path).toBe(".obsidian/appearance.json");
+        requestSpy.mockReturnValueOnce(
+            createMockResponse(200, "", { etag: '"etag-app"' }, payload)
+        );
+        const downloaded: ArrayBuffer = await client.downloadFile(
+            ".obsidian/appearance.json"
+        );
+        expect(downloaded.byteLength).toBe(payload.byteLength);
+        requestSpy.mockReturnValueOnce(createMockResponse(201));
+        expect(
+            await client.moveItem(
+                ".obsidian/snippets/a.css",
+                ".obsidian/snippets/b.css",
+                false
+            )
+        ).toBe(true);
+        requestSpy.mockReturnValueOnce(createMockResponse(204));
+        await client.deleteItem(
+            ".obsidian/snippets/b.css",
+            false,
+            undefined,
+            "etag-css"
+        );
+
+        // 3. Hard-denied and disabled-category paths are refused without network requests
+        const callsBeforeRefusals: number = requestSpy.mock.calls.length;
+        for (const denied of [
+            ".obsidian/plugins/vaultdav/data.json",
+            ".obsidian/workspace.json",
+            ".obsidian/hotkeys.json",
+            ".obsidian/community-plugins.json"
+        ]) {
+            await expect(client.uploadFile(denied, payload, 1000)).rejects.toThrow(
+                "refused on excluded path"
+            );
+            await expect(client.downloadFile(denied)).rejects.toThrow(
+                "refused on excluded path"
+            );
+            await expect(client.deleteItem(denied, false)).rejects.toThrow(
+                "refused on excluded path"
+            );
+        }
+        // Protected <configDir> root refuses directory DELETE and MOVE
+        await expect(client.deleteItem(".obsidian", true)).rejects.toThrow(
+            "protected configuration directory"
+        );
+        await expect(
+            client.moveItem(".obsidian", "MovedConfig", true)
+        ).rejects.toThrow("protected configuration directory");
+        await expect(
+            client.moveItem("OtherDir", ".obsidian", true)
+        ).rejects.toThrow("protected configuration directory");
+
+        // Nested configDir ancestor also refuses directory DELETE and MOVE
+        const nestedClient: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                remoteBaseDir: "Vault"
+            },
+            0,
+            "configs/obsidian",
+            appearanceOnly
+        );
+        await expect(nestedClient.deleteItem("configs", true)).rejects.toThrow(
+            "protected configuration directory"
+        );
+        await expect(
+            nestedClient.moveItem("configs", "configs-new", true)
+        ).rejects.toThrow("protected configuration directory");
+        expect(requestSpy).toHaveBeenCalledTimes(callsBeforeRefusals);
+
+        // 4. walkRemote traverses allowlisted <configDir> entries, filters hard-denied entries, and warns only on invalid allowlisted paths
+        const walkRootXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"root-etag"</d:getetag></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/.obsidian/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"cfg-etag"</d:getetag></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const walkConfigXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/.obsidian/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"cfg-etag"</d:getetag></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/.obsidian/appearance.json</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/><d:getetag>"app-etag"</d:getetag><d:getcontentlength>12</d:getcontentlength></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/.obsidian/workspace.json</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/><d:getetag>"ws-etag"</d:getetag><d:getcontentlength>12</d:getcontentlength></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/.obsidian/plugins/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"plg-etag"</d:getetag></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/.obsidian/snippets/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"snip-etag"</d:getetag></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const walkSnippetsXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/.obsidian/snippets/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"snip-etag"</d:getetag></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/.obsidian/snippets/custom.css</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/><d:getetag>"css-etag"</d:getetag><d:getcontentlength>20</d:getcontentlength></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/.obsidian/snippets/bad%3Afile.css</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        requestSpy
+            .mockReturnValueOnce(createMockResponse(207, walkRootXml))
+            .mockReturnValueOnce(createMockResponse(207, walkConfigXml))
+            .mockReturnValueOnce(createMockResponse(207, walkSnippetsXml));
+        const walkWarnings: SyncLogEvent[] = [];
+        const walked: RemoteItem[] = await client.walkRemote({
+            warnings: walkWarnings
+        });
+        expect(walked.map((item: RemoteItem) => item.path)).toEqual([
+            ".obsidian",
+            ".obsidian/appearance.json",
+            ".obsidian/snippets",
+            ".obsidian/snippets/custom.css"
+        ]);
+        expect(walkWarnings).toHaveLength(1);
+        expect(walkWarnings[0]?.message).toContain(
+            ".obsidian/snippets/bad:file.css"
+        );
     });
 });

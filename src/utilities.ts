@@ -8,6 +8,9 @@ import {
 import {
     compileIgnorePatterns,
     computeIgnoreRulesSignature,
+    DEFAULT_CONFIG_SYNC_OPTIONS,
+    hasEnabledConfigSync,
+    isConfigDirProtectedRootPath,
     isExcludedNormalizedPath,
     isExcludedPath,
     isRawPathExcluded,
@@ -15,6 +18,7 @@ import {
     MAX_IGNORE_FILE_BYTES,
     MAX_IGNORE_PATTERN_LENGTH,
     MAX_IGNORE_PATTERNS,
+    sanitizeConfigSyncOptions,
     VAULTDAV_IGNORE_FILE_PATH
 } from "./util/ignore";
 import {
@@ -36,6 +40,7 @@ import {
     MAX_WALK_DEPTH,
     MAX_WALK_ITEMS,
     normalizeVaultPath,
+    parseConflictCopyPath,
     PLUGIN_DATA_RELATIVE_PATH,
     SYNC_HISTORY_RELATIVE_PATH,
     SYNC_STATE_RELATIVE_PATH
@@ -72,6 +77,7 @@ export {
     createWebDavScope,
     decodeWebDavHref,
     decodeWebDavHrefWithScope,
+    DEFAULT_CONFIG_SYNC_OPTIONS,
     encodeBasicAuth,
     encodeWebDavPath,
     formatSkippedPathForLog,
@@ -84,8 +90,10 @@ export {
     getSyncHistoryFilePath,
     getSyncStateFilePath,
     hasControlChars,
+    hasEnabledConfigSync,
     inspectInvalidWebDavHref,
     inspectInvalidWebDavHrefWithScope,
+    isConfigDirProtectedRootPath,
     isExcludedNormalizedPath,
     isExcludedPath,
     isExplicitRootPath,
@@ -105,9 +113,11 @@ export {
     normalizeServerUrl,
     normalizeUsername,
     normalizeVaultPath,
+    parseConflictCopyPath,
     type ParsedWebDavScope,
     PLUGIN_DATA_RELATIVE_PATH,
     type PrefixWebDavScope,
+    sanitizeConfigSyncOptions,
     SYNC_HISTORY_RELATIVE_PATH,
     SYNC_STATE_RELATIVE_PATH,
     VAULTDAV_IGNORE_FILE_PATH
@@ -116,8 +126,6 @@ export {
 export const MAX_FILE_SIZE_BYTES: number = 50 * 1024 * 1024;
 export const MAX_REMOTE_FILE_ID_LENGTH: number = 64;
 
-const CONFLICT_COPY_FILENAME_REGEX: RegExp =
-    /^(.+)\.conflict-(\d{8}-\d{6})(?:-\d+)?(\.[^./]+)?$/i;
 const MAX_CONFLICT_TIMESTAMP_MS: number = 253_402_300_799_999;
 const MAX_DATE_TIMESTAMP_MS: number = 8_640_000_000_000_000;
 const MAX_SAFE_TIMEOUT_MS: number = 2_147_483_647;
@@ -301,35 +309,6 @@ export function getConflictPath(
     return parent === "" ? fallbackName : `${parent}/${fallbackName}`;
 }
 
-function isValidConflictStamp(stamp: string): boolean {
-    if (stamp.length !== 15) {
-        return false;
-    }
-    const year: number = Number.parseInt(stamp.slice(0, 4), 10);
-    const month: number = Number.parseInt(stamp.slice(4, 6), 10);
-    const day: number = Number.parseInt(stamp.slice(6, 8), 10);
-    const hour: number = Number.parseInt(stamp.slice(9, 11), 10);
-    const minute: number = Number.parseInt(stamp.slice(11, 13), 10);
-    const second: number = Number.parseInt(stamp.slice(13, 15), 10);
-    if (
-        month < 1 ||
-        month > 12 ||
-        day < 1 ||
-        day > 31 ||
-        hour > 23 ||
-        minute > 59 ||
-        second > 59
-    ) {
-        return false;
-    }
-    const checkDate: Date = new Date(Date.UTC(year, month - 1, day));
-    return (
-        checkDate.getUTCFullYear() === year &&
-        checkDate.getUTCMonth() === month - 1 &&
-        checkDate.getUTCDate() === day
-    );
-}
-
 export function normalizeRemoteFileId(value: unknown): string | undefined {
     if (typeof value !== "string") {
         return undefined;
@@ -344,44 +323,6 @@ export function normalizeRemoteFileId(value: unknown): string | undefined {
         return undefined;
     }
     return trimmed;
-}
-
-export function parseConflictCopyPath(
-    path: string
-): { originalPath: string; timestampUtc: string } | null {
-    const normalized: string = normalizeVaultPath(path);
-    if (normalized === "") {
-        return null;
-    }
-    const parent: string = getParentPathNormalized(normalized);
-    const lastSlash: number = normalized.lastIndexOf("/");
-    const fileName: string =
-        lastSlash === -1 ? normalized : normalized.slice(lastSlash + 1);
-    const match: RegExpExecArray | null =
-        CONFLICT_COPY_FILENAME_REGEX.exec(fileName);
-    if (match === null) {
-        return null;
-    }
-    const stem: string = match[1] ?? "";
-    const stamp: string = match[2] ?? "";
-    const ext: string = match[3] ?? "";
-    if (stem === "" || !isValidConflictStamp(stamp)) {
-        return null;
-    }
-    const originalFileName: string = `${stem}${ext}`;
-    const originalPath: string = normalizeVaultPath(
-        parent === "" ? originalFileName : `${parent}/${originalFileName}`
-    );
-    if (originalPath === "") {
-        return null;
-    }
-    const timestampUtc: string =
-        `${stamp.slice(0, 4)}-${stamp.slice(4, 6)}-${stamp.slice(6, 8)} ` +
-        `${stamp.slice(9, 11)}:${stamp.slice(11, 13)}:${stamp.slice(13, 15)} UTC`;
-    return {
-        originalPath,
-        timestampUtc
-    };
 }
 
 export async function runConcurrent<T>(
@@ -455,6 +396,7 @@ export function toSecondPrecision(ms: number): number {
 }
 
 export const util = {
+    DEFAULT_CONFIG_SYNC_OPTIONS,
     LOW_BATTERY_THRESHOLD,
     MAX_BATTERY_PROBE_TIMEOUT_MS,
     MAX_FILE_SIZE_BYTES,
@@ -499,8 +441,10 @@ export const util = {
     getSyncHistoryFilePath,
     getSyncStateFilePath,
     hasControlChars,
+    hasEnabledConfigSync,
     inspectInvalidWebDavHref,
     inspectInvalidWebDavHrefWithScope,
+    isConfigDirProtectedRootPath,
     isExcludedNormalizedPath,
     isExcludedPath,
     isExplicitRootPath,
@@ -512,6 +456,7 @@ export const util = {
     normalizeVaultPath,
     parseConflictCopyPath,
     runConcurrent,
+    sanitizeConfigSyncOptions,
     throwIfAborted,
     toSecondPrecision
 };

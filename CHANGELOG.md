@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 - Detect remote file renames and moves on Nextcloud during full synchronization to rename local files directly, preserving Obsidian internal links and avoiding unnecessary re-downloads.
 - Add per-device sync direction modes (bidirectional, download only, and upload only) to support read-only mirror and push-only devices.
 - Add commands to force a full remote scan bypassing folder ETag pruning and to reset the local sync index safely after confirmation.
+- Add opt-in configuration sync toggles for appearance and snippets, core settings and hotkeys, and the enabled community plugin list while keeping plugin files, plugin data, credentials, and workspace layouts permanently excluded.
 
 ### Changed
 - Modularize WebDAV server target handling internally while preserving existing Nextcloud synchronization behavior and settings compatibility.

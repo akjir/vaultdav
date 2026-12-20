@@ -7,6 +7,7 @@ import type {
 } from "../settings_store";
 import {
     type AutoSyncEligibility,
+    type ConfigSyncOptions,
     type ConflictModalContext,
     type ConflictResolutionDecision,
     type ConflictResolutionHandler,
@@ -286,10 +287,14 @@ export class SyncCoordinator {
     ): SyncEngine {
         const resolvedSettings: VaultDavSettings =
             this.host.getResolvedSettings();
+        const configSyncOptions: Readonly<ConfigSyncOptions> =
+            util.sanitizeConfigSyncOptions(resolvedSettings);
         const store: SyncStateStore = this.getStateStore();
+        store.setConfigSyncOptions(configSyncOptions);
         const client: WebDavClient = this.createWebDavClient(
             resolvedSettings,
-            appPassword
+            appPassword,
+            configSyncOptions
         );
         const confirmMassDeletion: MassDeletionConfirmHandler | null =
             allowInteractiveModals
@@ -324,14 +329,16 @@ export class SyncCoordinator {
 
     private createWebDavClient(
         resolvedSettings: VaultDavSettings,
-        appPassword: string
+        appPassword: string,
+        configSyncOptions?: ConfigSyncOptions
     ): WebDavClient {
         const clientConfig: WebDavClientConfig =
             this.host.getResolvedClientConfig(resolvedSettings, appPassword);
         return new WebDavClient(
             clientConfig,
             undefined,
-            this.host.app.vault.configDir
+            this.host.app.vault.configDir,
+            configSyncOptions
         );
     }
 
@@ -440,7 +447,8 @@ export class SyncCoordinator {
             this.stateStore = new SyncStateStore(
                 this.host.app.vault.adapter,
                 util.getSyncStateFilePath(configDir),
-                configDir
+                configDir,
+                util.sanitizeConfigSyncOptions(this.host.getSettings())
             );
         }
         return this.stateStore;
@@ -455,7 +463,8 @@ export class SyncCoordinator {
         this.stateStore = new SyncStateStore(
             this.host.app.vault.adapter,
             util.getSyncStateFilePath(configDir),
-            configDir
+            configDir,
+            util.sanitizeConfigSyncOptions(this.host.getSettings())
         );
         this.historyStore = new SyncHistoryStore(
             this.host.app.vault.adapter,

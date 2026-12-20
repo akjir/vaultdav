@@ -283,7 +283,12 @@ export class SyncLogView extends ItemView {
         run: SyncRunRecord | null,
         activeConflicts: ReadonlyArray<ActiveConflictItem>
     ): Promise<void> {
-        const text: string = formatRunSummaryMarkdown(run, activeConflicts, this.getConfigDir());
+        const text: string = formatRunSummaryMarkdown(
+            run,
+            activeConflicts,
+            this.getConfigDir(),
+            util.sanitizeConfigSyncOptions(this.plugin?.settings)
+        );
         if (
             typeof navigator !== "undefined" &&
             navigator.clipboard !== undefined &&

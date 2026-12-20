@@ -1,23 +1,84 @@
-import type { CompiledIgnoreRule } from "../types";
+import type { CompiledIgnoreRule, ConfigSyncOptions } from "../types";
 import {
     BACKSLASH_REGEX,
     DOTS_ONLY_REGEX,
     hasControlChars,
     LEADING_SLASHES_REGEX,
     normalizeVaultPath,
+    parseConflictCopyPath,
     TRAILING_SLASHES_REGEX
 } from "./paths";
 
+export const DEFAULT_CONFIG_SYNC_OPTIONS: Readonly<ConfigSyncOptions> =
+    Object.freeze<ConfigSyncOptions>({
+        syncConfigAppearance: false,
+        syncConfigCoreSettings: false,
+        syncConfigPluginList: false
+    });
 export const MAX_IGNORE_COMPILE_WARNINGS: number = 10;
 export const MAX_IGNORE_FILE_BYTES: number = 64 * 1024;
 export const MAX_IGNORE_PATTERN_LENGTH: number = 256;
 export const MAX_IGNORE_PATTERNS: number = 500;
 export const VAULTDAV_IGNORE_FILE_PATH: string = ".vaultdavignore";
 
+const CONFIG_SYNC_OPTIONS_BY_MASK: ReadonlyArray<Readonly<ConfigSyncOptions>> =
+    Object.freeze<ReadonlyArray<Readonly<ConfigSyncOptions>>>([
+        DEFAULT_CONFIG_SYNC_OPTIONS,
+        Object.freeze<ConfigSyncOptions>({
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        }),
+        Object.freeze<ConfigSyncOptions>({
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: true,
+            syncConfigPluginList: false
+        }),
+        Object.freeze<ConfigSyncOptions>({
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: true,
+            syncConfigPluginList: false
+        }),
+        Object.freeze<ConfigSyncOptions>({
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: true
+        }),
+        Object.freeze<ConfigSyncOptions>({
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: true
+        }),
+        Object.freeze<ConfigSyncOptions>({
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: true,
+            syncConfigPluginList: true
+        }),
+        Object.freeze<ConfigSyncOptions>({
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: true,
+            syncConfigPluginList: true
+        })
+    ]);
 const CONSECUTIVE_SLASHES_REGEX: RegExp = /\/{2,}/g;
 const FNV1A_32_OFFSET_A: number = 0x811c9dc5;
 const FNV1A_32_OFFSET_B: number = 0x9e3779b9;
 const FNV1A_32_PRIME: number = 0x01000193;
+const FORBIDDEN_CONFIG_DIR_SEGMENTS_LOWER: ReadonlySet<string> =
+    new Set<string>([
+        ".ds_store",
+        ".git",
+        ".svn",
+        ".trash",
+        "desktop.ini",
+        "node_modules",
+        "thumbs.db"
+    ]);
+const HARD_DENIED_CONFIG_FILES_LOWER: ReadonlySet<string> = new Set<string>([
+    "workspace-mobile.json",
+    "workspace.json",
+    "workspaces.json"
+]);
 const IGNORED_SEGMENTS_LOWER: ReadonlySet<string> = new Set<string>([
     "desktop.ini",
     "node_modules",
@@ -169,12 +230,22 @@ function compileSingleIgnoreLine(
 }
 
 export function computeIgnoreRulesSignature(
-    matchers: ReadonlyArray<CompiledIgnoreRule>
+    matchers: ReadonlyArray<CompiledIgnoreRule>,
+    configSyncOptions?: ConfigSyncOptions
 ): string {
-    if (matchers.length === 0) {
+    const safeConfig: Readonly<ConfigSyncOptions> =
+        sanitizeConfigSyncOptions(configSyncOptions);
+    const configMask: number =
+        (safeConfig.syncConfigAppearance ? 1 : 0) |
+        (safeConfig.syncConfigCoreSettings ? 2 : 0) |
+        (safeConfig.syncConfigPluginList ? 4 : 0);
+    if (configMask === 0 && matchers.length === 0) {
         return "";
     }
     const tuples: string[] = [];
+    if (configMask > 0) {
+        tuples.push(`C:${configMask}`);
+    }
     for (const rule of matchers) {
         const prefix: string = rule.anchored ? "A:" : "U:";
         tuples.push(`${prefix}${rule.segments.join("/")}`);
@@ -186,6 +257,9 @@ export function computeIgnoreRulesSignature(
     const hexB: string = fnv1a32HashReverse(canonical)
         .toString(16)
         .padStart(8, "0");
+    if (configMask > 0) {
+        return `v2:c${configMask}:${matchers.length}:${hexA}${hexB}`;
+    }
     return `v1:${matchers.length}:${hexA}${hexB}`;
 }
 
@@ -211,6 +285,16 @@ function fnv1a32HashReverse(text: string): number {
         hash = Math.imul(hash, FNV1A_32_PRIME) >>> 0;
     }
     return hash >>> 0;
+}
+
+export function hasEnabledConfigSync(options?: ConfigSyncOptions): boolean {
+    const safe: Readonly<ConfigSyncOptions> =
+        sanitizeConfigSyncOptions(options);
+    return (
+        safe.syncConfigAppearance ||
+        safe.syncConfigCoreSettings ||
+        safe.syncConfigPluginList
+    );
 }
 
 function hasExcludedBuiltInSegment(lowerPath: string): boolean {
@@ -239,37 +323,142 @@ function hasExcludedBuiltInSegment(lowerPath: string): boolean {
     return false;
 }
 
+function isAllowedConfigRelativePath(
+    relativeLower: string,
+    options: Readonly<ConfigSyncOptions>
+): boolean {
+    if (isEnabledRootConfigFile(relativeLower, options)) {
+        return true;
+    }
+    if (
+        options.syncConfigAppearance &&
+        (relativeLower === "themes" ||
+            relativeLower.startsWith("themes/") ||
+            relativeLower === "snippets" ||
+            relativeLower.startsWith("snippets/"))
+    ) {
+        return true;
+    }
+    if (relativeLower.includes("/")) {
+        return false;
+    }
+    const parsedConflict: { originalPath: string; timestampUtc: string } | null =
+        parseConflictCopyPath(relativeLower);
+    return (
+        parsedConflict !== null &&
+        isEnabledRootConfigFile(
+            parsedConflict.originalPath.toLowerCase(),
+            options
+        )
+    );
+}
+
+export function isConfigDirProtectedRootPath(
+    normalizedPath: string,
+    normalizedConfigDirLower: string,
+    configSyncOptions?: ConfigSyncOptions
+): boolean {
+    if (
+        !hasEnabledConfigSync(configSyncOptions) ||
+        normalizedPath === "" ||
+        normalizedConfigDirLower === ""
+    ) {
+        return false;
+    }
+    const lowerPath: string = normalizedPath.toLowerCase();
+    return (
+        lowerPath === normalizedConfigDirLower ||
+        (normalizedConfigDirLower.length > lowerPath.length &&
+            normalizedConfigDirLower.charCodeAt(lowerPath.length) === 47 &&
+            normalizedConfigDirLower.startsWith(lowerPath))
+    );
+}
+
+function isEnabledRootConfigFile(
+    relativeLower: string,
+    options: Readonly<ConfigSyncOptions>
+): boolean {
+    if (options.syncConfigAppearance && relativeLower === "appearance.json") {
+        return true;
+    }
+    if (
+        options.syncConfigCoreSettings &&
+        (relativeLower === "app.json" ||
+            relativeLower === "core-plugins.json" ||
+            relativeLower === "hotkeys.json")
+    ) {
+        return true;
+    }
+    return (
+        options.syncConfigPluginList &&
+        relativeLower === "community-plugins.json"
+    );
+}
+
+function isExcludedConfigDirPath(
+    lowerPath: string,
+    normalizedConfigDirLower: string,
+    customMatchers: ReadonlyArray<CompiledIgnoreRule> | undefined,
+    configSyncOptions: ConfigSyncOptions | undefined
+): boolean {
+    const safeOptions: Readonly<ConfigSyncOptions> =
+        sanitizeConfigSyncOptions(configSyncOptions);
+    if (
+        !hasEnabledConfigSync(safeOptions) ||
+        !isSafeConfigDirForSync(normalizedConfigDirLower)
+    ) {
+        return true;
+    }
+    if (lowerPath === normalizedConfigDirLower) {
+        return matchesCustomIgnoreMatchers(lowerPath, customMatchers);
+    }
+    const relativeLower: string = lowerPath.slice(
+        normalizedConfigDirLower.length + 1
+    );
+    if (
+        relativeLower === "" ||
+        hasExcludedBuiltInSegment(relativeLower) ||
+        relativeLower === "plugins" ||
+        relativeLower.startsWith("plugins/") ||
+        HARD_DENIED_CONFIG_FILES_LOWER.has(relativeLower)
+    ) {
+        return true;
+    }
+    if (!isAllowedConfigRelativePath(relativeLower, safeOptions)) {
+        return true;
+    }
+    return matchesCustomIgnoreMatchers(lowerPath, customMatchers);
+}
+
 export function isExcludedNormalizedPath(
     normalizedPath: string,
     normalizedConfigDirLower: string = "",
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    configSyncOptions?: ConfigSyncOptions
 ): boolean {
     if (normalizedPath === "") {
         return true;
     }
     const lower: string = normalizedPath.toLowerCase();
     if (matchesConfigDirPrefix(lower, normalizedConfigDirLower)) {
-        return true;
+        return isExcludedConfigDirPath(
+            lower,
+            normalizedConfigDirLower,
+            customMatchers,
+            configSyncOptions
+        );
     }
     if (hasExcludedBuiltInSegment(lower)) {
         return true;
     }
-    if (customMatchers === undefined || customMatchers.length === 0) {
-        return false;
-    }
-    const segments: string[] = lower.split("/");
-    for (const rule of customMatchers) {
-        if (matchesCompiledIgnoreRule(rule, segments)) {
-            return true;
-        }
-    }
-    return false;
+    return matchesCustomIgnoreMatchers(lower, customMatchers);
 }
 
 export function isExcludedPath(
     path: string,
     configDir: string = "",
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    configSyncOptions?: ConfigSyncOptions
 ): boolean {
     if (hasControlChars(path)) {
         return true;
@@ -286,14 +475,16 @@ export function isExcludedPath(
     return isExcludedNormalizedPath(
         normalized,
         normalizedConfigDirLower,
-        customMatchers
+        customMatchers,
+        configSyncOptions
     );
 }
 
 export function isRawPathExcluded(
     rawPath: string,
     configDir: string = "",
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    configSyncOptions?: ConfigSyncOptions
 ): boolean {
     const normalizedConfigDirLower: string | null =
         normalizeConfigDirForExclusion(configDir);
@@ -312,8 +503,37 @@ export function isRawPathExcluded(
     return isExcludedNormalizedPath(
         segments.join("/"),
         normalizedConfigDirLower,
-        customMatchers
+        customMatchers,
+        configSyncOptions
     );
+}
+
+function isSafeConfigDirForSync(normalizedConfigDirLower: string): boolean {
+    const dirLen: number = normalizedConfigDirLower.length;
+    if (dirLen === 0) {
+        return false;
+    }
+    let segStart: number = 0;
+    while (segStart <= dirLen) {
+        const slashIdx: number = normalizedConfigDirLower.indexOf("/", segStart);
+        const segEnd: number = slashIdx === -1 ? dirLen : slashIdx;
+        const segment: string = normalizedConfigDirLower.slice(segStart, segEnd);
+        if (
+            segment === "" ||
+            DOTS_ONLY_REGEX.test(segment) ||
+            FORBIDDEN_CONFIG_DIR_SEGMENTS_LOWER.has(segment)
+        ) {
+            return false;
+        }
+        if (slashIdx !== -1 && segment.charCodeAt(0) === 46) {
+            return false;
+        }
+        if (slashIdx === -1) {
+            break;
+        }
+        segStart = slashIdx + 1;
+    }
+    return true;
 }
 
 function matchAnchoredRule(
@@ -405,6 +625,22 @@ function matchesConfigDirPrefix(
     );
 }
 
+function matchesCustomIgnoreMatchers(
+    lowerPath: string,
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): boolean {
+    if (customMatchers === undefined || customMatchers.length === 0) {
+        return false;
+    }
+    const segments: string[] = lowerPath.split("/");
+    for (const rule of customMatchers) {
+        if (matchesCompiledIgnoreRule(rule, segments)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function matchGlobSegment(
     pattern: string,
     text: string,
@@ -457,4 +693,27 @@ function normalizeConfigDirForExclusion(configDir: string): string | null {
     }
     const normalized: string = normalizeVaultPath(configDir).toLowerCase();
     return normalized === "" ? null : normalized;
+}
+
+export function sanitizeConfigSyncOptions(
+    value: unknown
+): Readonly<ConfigSyncOptions> {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        return DEFAULT_CONFIG_SYNC_OPTIONS;
+    }
+    const record: Record<string, unknown> = value as Record<string, unknown>;
+    const mask: number =
+        (Object.hasOwn(record, "syncConfigAppearance") &&
+        record.syncConfigAppearance === true
+            ? 1
+            : 0) |
+        (Object.hasOwn(record, "syncConfigCoreSettings") &&
+        record.syncConfigCoreSettings === true
+            ? 2
+            : 0) |
+        (Object.hasOwn(record, "syncConfigPluginList") &&
+        record.syncConfigPluginList === true
+            ? 4
+            : 0);
+    return CONFIG_SYNC_OPTIONS_BY_MASK[mask] ?? DEFAULT_CONFIG_SYNC_OPTIONS;
 }

@@ -182,6 +182,9 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false,
             syncDirection: "bidirectional",
             syncInterval: 0,
             syncLogRetentionDays: 30,
@@ -10384,6 +10387,186 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
                 configurable: true,
                 value: origNav
             });
+            plugin.onunload();
+            vi.useRealTimers();
+        }
+    });
+
+    it("propagates opt-in configSyncOptions through SyncCoordinator and live VaultWatcher updates while keeping browseRemoteFolders excluding configDir", async () => {
+        vi.useFakeTimers();
+        const layoutHolder: { cb: (() => void) | null } = { cb: null };
+        const vaultHandlers: Map<
+            string,
+            Set<(...args: unknown[]) => void>
+        > = new Map();
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pass");
+        (app as unknown as { workspace: unknown }).workspace = {
+            getLeavesOfType: (): MockWorkspaceLeaf[] => [],
+            onLayoutReady: (cb: () => void): void => {
+                layoutHolder.cb = cb;
+            }
+        };
+        app.vault.on = ((
+            eventName: string,
+            callback: (...args: unknown[]) => void
+        ): EventRef => {
+            let bucket = vaultHandlers.get(eventName);
+            if (bucket === undefined) {
+                bucket = new Set();
+                vaultHandlers.set(eventName, bucket);
+            }
+            bucket.add(callback);
+            return { callback, eventName } as unknown as EventRef;
+        }) as unknown as typeof app.vault.on;
+        app.vault.offref = ((ref: EventRef): void => {
+            const typedRef = ref as unknown as {
+                callback: (...args: unknown[]) => void;
+                eventName: string;
+            };
+            vaultHandlers.get(typedRef.eventName)?.delete(typedRef.callback);
+        }) as unknown as typeof app.vault.offref;
+
+        vi.spyOn(plugin, "loadData").mockResolvedValue(
+            createConfiguredSettings({
+                enableRealtimeSync: true,
+                realtimeDebounceSeconds: 2,
+                syncConfigAppearance: true,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false
+            })
+        );
+        vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
+        const setConfigSpy = vi.spyOn(
+            VaultWatcher.prototype,
+            "setConfigSyncOptions"
+        );
+        const stateSetConfigSpy = vi.spyOn(
+            SyncStateStore.prototype,
+            "setConfigSyncOptions"
+        );
+        const targetedBatches: QueuedVaultEvent[][] = [];
+        vi.spyOn(SyncEngine.prototype, "runTargetedSync").mockImplementation(
+            async (
+                events: ReadonlyArray<QueuedVaultEvent>
+            ): Promise<SyncResult> => {
+                targetedBatches.push([...events]);
+                return {
+                    conflictsResolved: 0,
+                    deletedLocal: 0,
+                    deletedRemote: 0,
+                    downloaded: 0,
+                    errors: [],
+                    events: [],
+                    summary: createEmptyRunSummary(),
+                    timestamp: Date.now(),
+                    uploaded: events.length
+                };
+            }
+        );
+
+        await plugin.onload();
+        layoutHolder.cb?.();
+
+        try {
+            // 1. Live watcher accepts allowlisted appearance.json when enabled, and drops pending event immediately when toggled off
+            const appearanceFile: MockTFile = new MockTFile();
+            appearanceFile.name = "appearance.json";
+            appearanceFile.path = ".obsidian/appearance.json";
+            for (const handler of vaultHandlers.get("modify") ?? []) {
+                handler(appearanceFile);
+            }
+            plugin.settings.syncConfigAppearance = false;
+            await plugin.saveSettings();
+            expect(setConfigSpy).toHaveBeenCalledWith({
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false
+            });
+            await vi.advanceTimersByTimeAsync(2500);
+            expect(targetedBatches).toHaveLength(0);
+
+            // Re-enabling core settings lets hotkeys.json flush via targeted sync while keeping plugins/ excluded
+            plugin.settings.syncConfigCoreSettings = true;
+            await plugin.saveSettings();
+            const hotkeysFile: MockTFile = new MockTFile();
+            hotkeysFile.name = "hotkeys.json";
+            hotkeysFile.path = ".obsidian/hotkeys.json";
+            const secretPluginFile: MockTFile = new MockTFile();
+            secretPluginFile.name = "data.json";
+            secretPluginFile.path = ".obsidian/plugins/vaultdav/data.json";
+            for (const handler of vaultHandlers.get("modify") ?? []) {
+                handler(hotkeysFile);
+                handler(secretPluginFile);
+            }
+            await vi.advanceTimersByTimeAsync(2500);
+            expect(targetedBatches).toHaveLength(1);
+            expect(
+                targetedBatches[0]?.map((evt: QueuedVaultEvent) => evt.path)
+            ).toEqual([".obsidian/hotkeys.json"]);
+
+            // 2. SyncCoordinator propagates configSyncOptions into SyncStateStore during full sync
+            vi.spyOn(SyncEngine.prototype, "runSync").mockResolvedValueOnce({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+            await plugin.triggerSync("manual");
+            expect(stateSetConfigSpy).toHaveBeenCalledWith({
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: true,
+                syncConfigPluginList: false
+            });
+
+            // 3. browseRemoteFolders client strictly excludes <configDir> even when config sync is enabled
+            const requestSpy = vi.spyOn(obsidian, "requestUrl");
+            requestSpy.mockResolvedValueOnce({
+                arrayBuffer: new ArrayBuffer(0),
+                headers: {},
+                json: {},
+                status: 207,
+                text: `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/.obsidian/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+            } as unknown as RequestUrlResponse);
+            const listDirsSpy = vi.spyOn(
+                WebDavClient.prototype,
+                "listDirectories"
+            );
+            const browsePromise: Promise<string | null> =
+                plugin.browseRemoteFolders("");
+            await vi.advanceTimersByTimeAsync(10);
+            expect(listDirsSpy).toHaveBeenCalled();
+            const firstDirsResult: RemoteItem[] = await (listDirsSpy.mock
+                .results[0]?.value as Promise<RemoteItem[]>);
+            expect(firstDirsResult).toEqual([]);
+            plugin.onunload();
+            expect(await browsePromise).toBeNull();
+        } finally {
             plugin.onunload();
             vi.useRealTimers();
         }

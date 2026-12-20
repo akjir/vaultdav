@@ -60,6 +60,9 @@ Use manual setup for reverse proxies or custom authentication setups:
 | Mass deletion percentage threshold | Warn before deleting at least this percentage of tracked files in a single sync (`0` to `100`, default `10`; `0` disables). |
 | Pause auto-sync on cellular or metered networks | Skip automatic background and real-time sync when connected to a cellular, metered, or data-saver network (disabled by default). |
 | Pause auto-sync on low battery | Skip automatic background and real-time sync when the device is discharging at or below 15% battery or data saver is active (disabled by default). |
+| Sync appearance and snippets | Sync `appearance.json`, `themes/`, and `snippets/` across devices (disabled by default; credentials, workspaces, and plugin data remain permanently excluded). |
+| Sync core settings and hotkeys | Sync `app.json`, `core-plugins.json`, and `hotkeys.json` across devices (disabled by default; credentials, workspaces, and plugin data remain permanently excluded). |
+| Sync community plugin list | Sync `community-plugins.json` (enabled plugin list only; disabled by default; plugin files, plugin data, credentials, and workspaces remain permanently excluded). |
 
 ## Commands
 
@@ -76,7 +79,8 @@ On desktop, the status bar displays live vault discovery and transfer progress, 
 
 ## Sync Behavior
 
-- Syncs vault content only (notes, attachments, and regular folders). Excludes `<config-dir>`, all hidden dot-files and dot-folders (for example `.trash/`, `.git/`, `.svn/`, `.DS_Store`, `.vaultdavignore`), `node_modules/`, `Thumbs.db`, and `desktop.ini`.
+- Syncs vault content by default (notes, attachments, and regular folders). Excludes `<config-dir>` by default, all hidden dot-files and dot-folders (for example `.trash/`, `.git/`, `.svn/`, `.DS_Store`, `.vaultdavignore`), `node_modules/`, `Thumbs.db`, and `desktop.ini`.
+- Supports optional, disabled-by-default **Configuration sync** toggles under `<config-dir>` for appearance (`appearance.json`, `themes/`, `snippets/`), core settings (`app.json`, `core-plugins.json`, `hotkeys.json`), and the enabled community plugin list (`community-plugins.json`). Even when enabled, `<config-dir>/plugins/**` (including all plugin code and `data.json` secrets), `workspace*.json`, and hidden entries inside `<config-dir>` remain permanently excluded, `<config-dir>` itself is never deleted or moved, custom ignore rules still apply, toggling a category triggers a full remote scan, and disabling a category stops syncing it without deleting existing local or remote copies.
 - Supports device-local selective sync rules via **Ignore patterns** in settings and an optional vault-root `.vaultdavignore` file (`#` comments, `*`, `?`, `**`, and root-anchored paths containing `/`; `!` matches literally). `.vaultdavignore` is not synced across devices. Adding an ignore rule stops syncing matched paths without deleting existing local or remote copies, and editing rules automatically triggers a full remote scan to rediscover newly un-ignored remote files.
 - Supports a device-local **Maximum file size** limit (`0` to `1024` MB; `0` disables) that skips oversized files non-destructively across full and real-time synchronization without deleting existing local or remote copies, records bounded warnings in the sync log, and automatically triggers a full remote scan when the limit changes.
 - Tracks modification times, ETags, and Nextcloud file IDs locally to sync additions, edits, deletions, and unambiguous remote file renames (renaming local files via Obsidian's `FileManager` so internal links update automatically without re-downloading unchanged bytes). Changing the server, username, or remote base directory resets local sync state automatically so existing files are not deleted.
@@ -114,7 +118,7 @@ VaultDAV uses the following Obsidian capabilities:
 | **Clipboard Access** | Write-only (`navigator.clipboard.writeText`). Runs only when the user clicks **Copy summary** in the sync log pane to copy a Markdown summary of the selected sync run (with credentials redacted and excluded paths filtered). VaultDAV never reads existing clipboard contents. |
 | **External Browser** | Uses `window.open` (`noopener,noreferrer`) only when the user clicks **Sign in with Nextcloud** to open the validated same-origin Nextcloud Login Flow v2 sign-in page in the system browser. |
 
-All sync operations enforce `isExcludedPath` to exclude the entire Obsidian configuration directory (`Vault#configDir`, `.obsidian` by default), all hidden dot-files and dot-folders, `node_modules/`, `Thumbs.db`, and `desktop.ini`. During synchronization, VaultDAV never uploads, downloads, or deletes sensitive paths such as `.obsidian/plugins/vaultdav/data.json`, `.obsidian/plugins/vaultdav/sync-state.json`, `.obsidian/plugins/vaultdav/sync-history.json`, other plugins' `data.json`, workspace files, `.git/`, and `.trash/`.
+All sync operations enforce `isExcludedPath` to exclude the Obsidian configuration directory (`Vault#configDir`, `.obsidian` by default) unless the user explicitly enables safe opt-in **Configuration sync** categories (appearance/themes/snippets, core settings/hotkeys, or `community-plugins.json`), and always exclude hidden dot-files and dot-folders, `node_modules/`, `Thumbs.db`, and `desktop.ini`. Under every configuration, VaultDAV never uploads, downloads, moves, or deletes `<config-dir>` itself, `<config-dir>/plugins/**` (including `<config-dir>/plugins/vaultdav/data.json`, `sync-state.json`, `sync-history.json`, and other plugins' code or `data.json`), `workspace.json`, `workspace-mobile.json`, `workspaces.json`, `.git/`, or `.trash/`.
 
 ## Development
 

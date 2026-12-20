@@ -5,6 +5,7 @@ import {
     type AutoSyncEligibilitySettings,
     type BatteryManagerLike,
     type CompiledIgnoreRule,
+    type ConfigSyncOptions,
     isSyncCancelledError,
     type NavigatorEnvironmentLike,
     type SkippedPathWarningTracker,
@@ -19,8 +20,13 @@ import {
     createPrefixWebDavScope,
     createSkippedPathWarningTracker,
     createWebDavScope,
+    DEFAULT_CONFIG_SYNC_OPTIONS,
     formatSkippedPathForLog,
+    hasEnabledConfigSync,
     inspectInvalidWebDavHref,
+    isConfigDirProtectedRootPath,
+    isExcludedNormalizedPath,
+    isExcludedPath,
     isRawPathExcluded,
     LOW_BATTERY_THRESHOLD,
     MAX_BATTERY_PROBE_TIMEOUT_MS,
@@ -35,8 +41,10 @@ import {
     MAX_WALK_DEPTH,
     type NextcloudWebDavScope,
     normalizeRemoteFileId,
+    parseConflictCopyPath,
     PLUGIN_DATA_RELATIVE_PATH,
     type PrefixWebDavScope,
+    sanitizeConfigSyncOptions,
     SYNC_STATE_RELATIVE_PATH,
     util,
     VAULTDAV_IGNORE_FILE_PATH
@@ -2952,5 +2960,566 @@ describe("skipped-path diagnostic helpers", () => {
                 `expected invalid file id ${JSON.stringify(invalid)} to return undefined`
             ).toBeUndefined();
         }
+    });
+
+    it("sanitizes ConfigSyncOptions strictly via own boolean properties and freezes defaults", () => {
+        expect(DEFAULT_CONFIG_SYNC_OPTIONS).toEqual({
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        });
+        expect(Object.isFrozen(DEFAULT_CONFIG_SYNC_OPTIONS)).toBe(true);
+        expect(util.DEFAULT_CONFIG_SYNC_OPTIONS).toBe(
+            DEFAULT_CONFIG_SYNC_OPTIONS
+        );
+        expect(util.sanitizeConfigSyncOptions).toBe(sanitizeConfigSyncOptions);
+        expect(util.hasEnabledConfigSync).toBe(hasEnabledConfigSync);
+        expect(util.isConfigDirProtectedRootPath).toBe(
+            isConfigDirProtectedRootPath
+        );
+        expect(util.parseConflictCopyPath).toBe(parseConflictCopyPath);
+
+        for (const malformed of [
+            undefined,
+            null,
+            false,
+            true,
+            42,
+            "true",
+            [],
+            {},
+            {
+                syncConfigAppearance: "true",
+                syncConfigCoreSettings: 1,
+                syncConfigPluginList: {}
+            }
+        ]) {
+            const sanitized: Readonly<ConfigSyncOptions> =
+                sanitizeConfigSyncOptions(malformed);
+            expect(
+                sanitized,
+                `expected malformed input ${JSON.stringify(malformed)} to return DEFAULT_CONFIG_SYNC_OPTIONS`
+            ).toBe(DEFAULT_CONFIG_SYNC_OPTIONS);
+            expect(hasEnabledConfigSync(sanitized)).toBe(false);
+        }
+
+        const inherited: Record<string, unknown> = Object.create({
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: true,
+            syncConfigPluginList: true
+        }) as Record<string, unknown>;
+        expect(sanitizeConfigSyncOptions(inherited)).toBe(
+            DEFAULT_CONFIG_SYNC_OPTIONS
+        );
+        expect(
+            hasEnabledConfigSync(inherited as unknown as ConfigSyncOptions)
+        ).toBe(false);
+
+        const partial: Readonly<ConfigSyncOptions> = sanitizeConfigSyncOptions({
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: "yes",
+            syncConfigPluginList: false
+        });
+        expect(partial).toEqual({
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        });
+        expect(Object.isFrozen(partial)).toBe(true);
+        expect(hasEnabledConfigSync(partial)).toBe(true);
+    });
+
+    it("preserves full <configDir> exclusion when config sync is omitted, disabled, malformed, or prototype-polluted", () => {
+        const inheritedEnabled: ConfigSyncOptions = Object.create({
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: true,
+            syncConfigPluginList: true
+        }) as ConfigSyncOptions;
+        const disabledVariants: ReadonlyArray<ConfigSyncOptions | undefined> = [
+            undefined,
+            DEFAULT_CONFIG_SYNC_OPTIONS,
+            {
+                syncConfigAppearance: false,
+                syncConfigCoreSettings: false,
+                syncConfigPluginList: false
+            },
+            {
+                syncConfigAppearance: "true" as unknown as boolean,
+                syncConfigCoreSettings: 1 as unknown as boolean,
+                syncConfigPluginList: {} as unknown as boolean
+            },
+            inheritedEnabled
+        ];
+        const sampleConfigPaths: ReadonlyArray<string> = [
+            ".obsidian",
+            ".obsidian/appearance.json",
+            ".obsidian/themes",
+            ".obsidian/themes/Minimal/theme.css",
+            ".obsidian/snippets/custom.css",
+            ".obsidian/app.json",
+            ".obsidian/core-plugins.json",
+            ".obsidian/hotkeys.json",
+            ".obsidian/community-plugins.json",
+            ".obsidian/appearance.conflict-20261219-120000.json"
+        ];
+        for (const variant of disabledVariants) {
+            for (const candidate of sampleConfigPaths) {
+                expect(
+                    isExcludedPath(candidate, ".obsidian", undefined, variant),
+                    `isExcludedPath(${candidate}) must exclude when disabled`
+                ).toBe(true);
+                expect(
+                    isExcludedNormalizedPath(
+                        candidate,
+                        ".obsidian",
+                        undefined,
+                        variant
+                    ),
+                    `isExcludedNormalizedPath(${candidate}) must exclude when disabled`
+                ).toBe(true);
+                expect(
+                    isRawPathExcluded(
+                        candidate,
+                        ".obsidian",
+                        undefined,
+                        variant
+                    ),
+                    `isRawPathExcluded(${candidate}) must exclude when disabled`
+                ).toBe(true);
+            }
+        }
+    });
+
+    it("allowlists only enabled opt-in config categories, dynamic/nested configDir, root conflict copies, and respects customMatchers", () => {
+        const appearanceOnly: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        };
+        const coreOnly: ConfigSyncOptions = {
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: true,
+            syncConfigPluginList: false
+        };
+        const pluginListOnly: ConfigSyncOptions = {
+            syncConfigAppearance: false,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: true
+        };
+        const allEnabled: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: true,
+            syncConfigPluginList: true
+        };
+
+        for (const configDir of [
+            ".obsidian",
+            ".obsidian-mobile",
+            "configs/obsidian"
+        ]) {
+            const configDirLower: string = configDir.toLowerCase();
+            // Appearance allowlist
+            for (const rel of [
+                "",
+                "appearance.json",
+                "APPEARANCE.JSON",
+                "appearance.conflict-20261219-120000.json",
+                "appearance.conflict-20261219-120000-2.json",
+                "themes",
+                "themes/Minimal/theme.css",
+                "themes/Minimal/theme.conflict-20261219-120000.css",
+                "snippets",
+                "snippets/custom.css",
+                "snippets/nested/a.css"
+            ]) {
+                const fullPath: string = rel === "" ? configDir : `${configDir}/${rel}`;
+                expect(
+                    isExcludedPath(fullPath, configDir, undefined, appearanceOnly),
+                    `appearanceOnly should allow ${fullPath}`
+                ).toBe(false);
+                expect(
+                    isExcludedNormalizedPath(
+                        fullPath,
+                        configDirLower,
+                        undefined,
+                        appearanceOnly
+                    ),
+                    `normalized appearanceOnly should allow ${fullPath}`
+                ).toBe(false);
+                expect(
+                    isRawPathExcluded(fullPath, configDir, undefined, appearanceOnly),
+                    `raw appearanceOnly should allow ${fullPath}`
+                ).toBe(false);
+            }
+            // Appearance-only must still exclude core and plugin-list files
+            for (const rel of [
+                "app.json",
+                "core-plugins.json",
+                "hotkeys.json",
+                "hotkeys.conflict-20261219-120000.json",
+                "community-plugins.json",
+                "community-plugins.conflict-20261219-120000.json"
+            ]) {
+                expect(
+                    isExcludedPath(
+                        `${configDir}/${rel}`,
+                        configDir,
+                        undefined,
+                        appearanceOnly
+                    ),
+                    `appearanceOnly must exclude ${configDir}/${rel}`
+                ).toBe(true);
+            }
+
+            // Core settings allowlist
+            for (const rel of [
+                "",
+                "app.json",
+                "app.conflict-20261219-120000.json",
+                "core-plugins.json",
+                "core-plugins.conflict-20261219-120000.json",
+                "hotkeys.json",
+                "hotkeys.conflict-20261219-120000.json"
+            ]) {
+                const fullPath: string = rel === "" ? configDir : `${configDir}/${rel}`;
+                expect(
+                    isExcludedPath(fullPath, configDir, undefined, coreOnly),
+                    `coreOnly should allow ${fullPath}`
+                ).toBe(false);
+            }
+            expect(
+                isExcludedPath(
+                    `${configDir}/appearance.json`,
+                    configDir,
+                    undefined,
+                    coreOnly
+                )
+            ).toBe(true);
+            expect(
+                isExcludedPath(
+                    `${configDir}/community-plugins.json`,
+                    configDir,
+                    undefined,
+                    coreOnly
+                )
+            ).toBe(true);
+
+            // Community plugin list allowlist
+            for (const rel of [
+                "",
+                "community-plugins.json",
+                "community-plugins.conflict-20261219-120000.json"
+            ]) {
+                const fullPath: string = rel === "" ? configDir : `${configDir}/${rel}`;
+                expect(
+                    isExcludedPath(
+                        fullPath,
+                        configDir,
+                        undefined,
+                        pluginListOnly
+                    ),
+                    `pluginListOnly should allow ${fullPath}`
+                ).toBe(false);
+            }
+            expect(
+                isExcludedPath(
+                    `${configDir}/appearance.json`,
+                    configDir,
+                    undefined,
+                    pluginListOnly
+                )
+            ).toBe(true);
+            expect(
+                isExcludedPath(
+                    `${configDir}/app.json`,
+                    configDir,
+                    undefined,
+                    pluginListOnly
+                )
+            ).toBe(true);
+
+            // Custom ignore rules override opt-in allowlist
+            const customRules: ReadonlyArray<CompiledIgnoreRule> =
+                compileIgnorePatterns([
+                    `${configDir}/snippets/local-only.css`,
+                    `${configDir}/hotkeys.json`
+                ]);
+            expect(
+                isExcludedPath(
+                    `${configDir}/snippets/local-only.css`,
+                    configDir,
+                    customRules,
+                    allEnabled
+                )
+            ).toBe(true);
+            expect(
+                isExcludedPath(
+                    `${configDir}/snippets/shared.css`,
+                    configDir,
+                    customRules,
+                    allEnabled
+                )
+            ).toBe(false);
+            expect(
+                isExcludedPath(
+                    `${configDir}/hotkeys.json`,
+                    configDir,
+                    customRules,
+                    allEnabled
+                )
+            ).toBe(true);
+            const blockWholeConfigDir: ReadonlyArray<CompiledIgnoreRule> =
+                compileIgnorePatterns([`${configDir}/**`]);
+            expect(
+                isExcludedPath(configDir, configDir, blockWholeConfigDir, allEnabled)
+            ).toBe(true);
+            expect(
+                isExcludedPath(
+                    `${configDir}/appearance.json`,
+                    configDir,
+                    blockWholeConfigDir,
+                    allEnabled
+                )
+            ).toBe(true);
+        }
+
+        // Nested non-dot parent directory remains visible alongside nested configDir
+        expect(
+            isExcludedPath("configs", "configs/obsidian", undefined, allEnabled)
+        ).toBe(false);
+        expect(
+            isExcludedPath(
+                "configs/notes.md",
+                "configs/obsidian",
+                undefined,
+                allEnabled
+            )
+        ).toBe(false);
+    });
+
+    it("enforces immutable hard-denylist, conflict-copy bounds, and safe configDir checks even when all toggles are enabled", () => {
+        const allEnabled: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: true,
+            syncConfigPluginList: true
+        };
+        const hardDeniedPaths: ReadonlyArray<string> = [
+            ".obsidian/plugins",
+            ".obsidian/PLUGINS",
+            ".obsidian/plugins/vaultdav/data.json",
+            ".obsidian/plugins/vaultdav/sync-state.json",
+            ".obsidian/plugins/vaultdav/sync-history.json",
+            ".obsidian/plugins/other-plugin/data.json",
+            ".obsidian/plugins/other-plugin/main.js",
+            ".obsidian/workspace.json",
+            ".obsidian/WORKSPACE.JSON",
+            ".obsidian/workspace-mobile.json",
+            ".obsidian/workspaces.json",
+            ".obsidian/workspace.conflict-20261219-120000.json",
+            ".obsidian/workspace-mobile.conflict-20261219-120000.json",
+            ".obsidian/workspaces.conflict-20261219-120000.json",
+            ".obsidian/appearance.conflict-20261219-120000.conflict-20261219-120001.json",
+            ".obsidian/appearance.conflict-20260230-120000.json",
+            ".obsidian/appearance.conflict-notadate.json",
+            ".obsidian/plugins.conflict-20261219-120000.json",
+            ".obsidian/appearance.json.bak",
+            ".obsidian/appearance.json/nested.json",
+            ".obsidian/themes2/x.css",
+            ".obsidian/snippets2/x.css",
+            ".obsidian/graph.json",
+            ".obsidian/daily-notes.json",
+            ".obsidian/.DS_Store",
+            ".obsidian/.git/config",
+            ".obsidian/.trash/appearance.json",
+            ".obsidian/snippets/.hidden.css",
+            ".obsidian/themes/.git/config",
+            ".obsidian/themes/MyTheme/node_modules/a.js",
+            ".obsidian/themes/MyTheme/Thumbs.db",
+            ".obsidian/snippets/desktop.ini",
+            ".obsidian-backup/appearance.json",
+            ".obsidian/snippets/../plugins/vaultdav/data.json",
+            ".obsidian/themes/../../secret.md"
+        ];
+        for (const denied of hardDeniedPaths) {
+            expect(
+                isExcludedPath(denied, ".obsidian", undefined, allEnabled),
+                `isExcludedPath(${denied}) must stay excluded`
+            ).toBe(true);
+            expect(
+                isRawPathExcluded(denied, ".obsidian", undefined, allEnabled),
+                `isRawPathExcluded(${denied}) must stay excluded`
+            ).toBe(true);
+        }
+
+        // Invalid/unsafe configDir values fail closed even when all flags are true
+        for (const unsafeConfigDir of [
+            ".git",
+            ".svn",
+            ".trash",
+            ".ds_store",
+            "node_modules",
+            "Thumbs.db",
+            "desktop.ini",
+            "configs/.git",
+            ".hidden/obsidian",
+            ".hidden/nested/obsidian",
+            "..",
+            "."
+        ]) {
+            expect(
+                isExcludedNormalizedPath(
+                    `${unsafeConfigDir.toLowerCase()}/appearance.json`,
+                    unsafeConfigDir.toLowerCase(),
+                    undefined,
+                    allEnabled
+                ),
+                `unsafe configDir ${unsafeConfigDir} must fail closed`
+            ).toBe(true);
+            expect(
+                isExcludedPath(
+                    `${unsafeConfigDir}/appearance.json`,
+                    unsafeConfigDir,
+                    undefined,
+                    allEnabled
+                ),
+                `isExcludedPath with unsafe configDir ${unsafeConfigDir} must fail closed`
+            ).toBe(true);
+        }
+
+        // Raw-path check emits warnings on invalid paths under allowlisted folders but stays silent under plugins/
+        expect(
+            isRawPathExcluded(
+                ".obsidian/snippets/bad:name.css",
+                ".obsidian",
+                undefined,
+                allEnabled
+            )
+        ).toBe(false);
+        expect(
+            isRawPathExcluded(
+                ".obsidian/themes/MyTheme/bad:name.css",
+                ".obsidian",
+                undefined,
+                allEnabled
+            )
+        ).toBe(false);
+        expect(
+            isRawPathExcluded(
+                ".obsidian/plugins/bad:plugin/data.json",
+                ".obsidian",
+                undefined,
+                allEnabled
+            )
+        ).toBe(true);
+        expect(
+            isRawPathExcluded(
+                ".obsidian/snippets/.bad:hidden.css",
+                ".obsidian",
+                undefined,
+                allEnabled
+            )
+        ).toBe(true);
+    });
+
+    it("computes distinct regex-compliant ignore signatures for ConfigSyncOptions and guards protected config roots", () => {
+        const signatureRegex: RegExp = /^[a-z0-9:_-]{1,64}$/;
+        const customRules: ReadonlyArray<CompiledIgnoreRule> =
+            compileIgnorePatterns(["Assets/**", "*.pdf"]);
+
+        // Disabled options preserve exact legacy "" / v1: format
+        expect(computeIgnoreRulesSignature([])).toBe("");
+        expect(
+            computeIgnoreRulesSignature([], DEFAULT_CONFIG_SYNC_OPTIONS)
+        ).toBe("");
+        const v1Sig: string = computeIgnoreRulesSignature(customRules);
+        expect(v1Sig.startsWith("v1:2:")).toBe(true);
+        expect(
+            computeIgnoreRulesSignature(
+                customRules,
+                DEFAULT_CONFIG_SYNC_OPTIONS
+            )
+        ).toBe(v1Sig);
+
+        // Every non-zero bitmask produces a unique regex-valid v2:c<mask> signature
+        const seenEmptySigs: Set<string> = new Set<string>();
+        const seenCustomSigs: Set<string> = new Set<string>();
+        for (let mask: number = 1; mask <= 7; mask += 1) {
+            const opts: ConfigSyncOptions = {
+                syncConfigAppearance: (mask & 1) !== 0,
+                syncConfigCoreSettings: (mask & 2) !== 0,
+                syncConfigPluginList: (mask & 4) !== 0
+            };
+            const emptySig: string = computeIgnoreRulesSignature([], opts);
+            const customSig: string = computeIgnoreRulesSignature(
+                customRules,
+                opts
+            );
+            expect(emptySig.startsWith(`v2:c${mask}:0:`)).toBe(true);
+            expect(customSig.startsWith(`v2:c${mask}:2:`)).toBe(true);
+            expect(signatureRegex.test(emptySig)).toBe(true);
+            expect(signatureRegex.test(customSig)).toBe(true);
+            expect(emptySig).not.toBe(customSig);
+            seenEmptySigs.add(emptySig);
+            seenCustomSigs.add(customSig);
+        }
+        expect(seenEmptySigs.size).toBe(7);
+        expect(seenCustomSigs.size).toBe(7);
+
+        // Protected config root checks
+        const enabled: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        };
+        expect(
+            isConfigDirProtectedRootPath(".obsidian", ".obsidian", enabled)
+        ).toBe(true);
+        expect(
+            isConfigDirProtectedRootPath(".OBSIDIAN", ".obsidian", enabled)
+        ).toBe(true);
+        expect(
+            isConfigDirProtectedRootPath(
+                ".obsidian/themes",
+                ".obsidian",
+                enabled
+            )
+        ).toBe(false);
+        expect(
+            isConfigDirProtectedRootPath(
+                ".obsidian",
+                ".obsidian",
+                DEFAULT_CONFIG_SYNC_OPTIONS
+            )
+        ).toBe(false);
+        expect(
+            isConfigDirProtectedRootPath("", ".obsidian", enabled)
+        ).toBe(false);
+        expect(
+            isConfigDirProtectedRootPath(".obsidian", "", enabled)
+        ).toBe(false);
+        expect(
+            isConfigDirProtectedRootPath(
+                "configs",
+                "configs/obsidian",
+                enabled
+            )
+        ).toBe(true);
+        expect(
+            isConfigDirProtectedRootPath(
+                "configs/obsidian",
+                "configs/obsidian",
+                enabled
+            )
+        ).toBe(true);
+        expect(
+            isConfigDirProtectedRootPath("config", "configs/obsidian", enabled)
+        ).toBe(false);
+        expect(
+            isConfigDirProtectedRootPath(
+                "configs/obsidian/snippets",
+                "configs/obsidian",
+                enabled
+            )
+        ).toBe(false);
     });
 });

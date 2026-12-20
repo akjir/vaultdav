@@ -3,6 +3,7 @@ import { log } from "../log";
 import { MAX_USER_FILE_SIZE_MB } from "../settings_schema";
 import type {
     CompiledIgnoreRule,
+    ConfigSyncOptions,
     SyncStateData,
     SyncStateRecord,
     WebDavTargetId
@@ -117,7 +118,8 @@ function isSupportedStateVersion(rawVersion: unknown): boolean {
 
 function parseStateRecords(
     rawRecords: Readonly<Record<string, unknown>>,
-    configDirLower: string
+    configDirLower: string,
+    configSyncOptions?: ConfigSyncOptions
 ): ParsedStateRecords | null {
     const records: Map<string, SyncStateRecord> = new Map<
         string,
@@ -134,7 +136,12 @@ function parseStateRecords(
         const normalizedKey: string = util.normalizeVaultPath(key);
         if (
             normalizedKey === "" ||
-            util.isExcludedNormalizedPath(normalizedKey, configDirLower)
+            util.isExcludedNormalizedPath(
+                normalizedKey,
+                configDirLower,
+                undefined,
+                configSyncOptions
+            )
         ) {
             continue;
         }
@@ -261,6 +268,7 @@ function sanitizeSyncsSinceFullWalk(value: unknown): number | undefined {
 export class SyncStateStore {
     private readonly adapter: DataAdapter;
     private readonly configDirLower: string;
+    private configSyncOptions: Readonly<ConfigSyncOptions>;
     private descendantCounts: Map<string, number> = new Map<string, number>();
     private ignoreRulesSignature: string = "";
     private lowerKeyMap: Map<string, string> = new Map<string, string>();
@@ -279,7 +287,8 @@ export class SyncStateStore {
     public constructor(
         adapter: DataAdapter,
         stateFilePath: string,
-        configDir: string = ""
+        configDir: string = "",
+        configSyncOptions?: ConfigSyncOptions
     ) {
         this.adapter = adapter;
         this.stateFilePath = resolvePluginStoreFilePath(
@@ -292,6 +301,8 @@ export class SyncStateStore {
         const normalizedConfigDir: string =
             configDir !== "" ? util.normalizeVaultPath(configDir) : "";
         this.configDirLower = normalizedConfigDir.toLowerCase();
+        this.configSyncOptions =
+            util.sanitizeConfigSyncOptions(configSyncOptions);
         this.parentDirEnsurer = new ParentDirEnsurer(
             this.adapter,
             this.stateFilePath
@@ -391,7 +402,12 @@ export class SyncStateStore {
         const normalized: string = util.normalizeVaultPath(path);
         if (
             normalized === "" ||
-            util.isExcludedNormalizedPath(normalized, this.configDirLower)
+            util.isExcludedNormalizedPath(
+                normalized,
+                this.configDirLower,
+                undefined,
+                this.configSyncOptions
+            )
         ) {
             return undefined;
         }
@@ -482,7 +498,8 @@ export class SyncStateStore {
         }
         const parsedState: ParsedStateRecords | null = parseStateRecords(
             rawRecords,
-            this.configDirLower
+            this.configDirLower,
+            this.configSyncOptions
         );
         if (parsedState === null) {
             this.resetFields("");
@@ -514,15 +531,21 @@ export class SyncStateStore {
     }
 
     public pruneExcludedRecords(
-        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+        configSyncOptions?: ConfigSyncOptions
     ): number {
+        const effectiveConfigSyncOptions: Readonly<ConfigSyncOptions> =
+            configSyncOptions !== undefined
+                ? util.sanitizeConfigSyncOptions(configSyncOptions)
+                : this.configSyncOptions;
         let removed: number = 0;
         for (const path of this.records.keys()) {
             if (
                 util.isExcludedNormalizedPath(
                     path,
                     this.configDirLower,
-                    customMatchers
+                    customMatchers,
+                    effectiveConfigSyncOptions
                 )
             ) {
                 this.records.delete(path);
@@ -582,6 +605,11 @@ export class SyncStateStore {
         );
     }
 
+    public setConfigSyncOptions(configSyncOptions?: ConfigSyncOptions): void {
+        this.configSyncOptions =
+            util.sanitizeConfigSyncOptions(configSyncOptions);
+    }
+
     public setIgnoreRulesSignature(signature: string): void {
         this.ignoreRulesSignature = sanitizeIgnoreRulesSignature(signature);
     }
@@ -613,7 +641,12 @@ export class SyncStateStore {
         const normalized: string = util.normalizeVaultPath(record.path);
         if (
             normalized === "" ||
-            util.isExcludedNormalizedPath(normalized, this.configDirLower)
+            util.isExcludedNormalizedPath(
+                normalized,
+                this.configDirLower,
+                undefined,
+                this.configSyncOptions
+            )
         ) {
             return;
         }

@@ -6,6 +6,7 @@ import {
 } from "../settings_schema";
 import type {
     CompiledIgnoreRule,
+    ConfigSyncOptions,
     QueuedVaultEvent,
     WatcherEventType
 } from "../types";
@@ -20,6 +21,7 @@ export { MAX_PENDING_WATCHER_EVENTS };
 
 interface VaultWatcherOptions {
     configDir: string;
+    configSyncOptions?: ConfigSyncOptions;
     customIgnoreMatchers?: ReadonlyArray<CompiledIgnoreRule>;
     debounceSeconds: number;
     isFlushDeferred?: () => boolean;
@@ -71,6 +73,7 @@ export class VaultWatcher {
     private readonly coalescer: WatcherEventCoalescer =
         new WatcherEventCoalescer();
     private readonly configDirLower: string;
+    private configSyncOptions: Readonly<ConfigSyncOptions>;
     private customIgnoreMatchers: ReadonlyArray<CompiledIgnoreRule>;
     private debounceSeconds: number;
     private readonly ignoredLocalMutationExpiryByLower: Map<string, number> =
@@ -98,6 +101,9 @@ export class VaultWatcher {
         } else {
             this.configDirLower = "";
         }
+        this.configSyncOptions = util.sanitizeConfigSyncOptions(
+            options.configSyncOptions
+        );
         this.customIgnoreMatchers =
             options.customIgnoreMatchers !== undefined
                 ? [...options.customIgnoreMatchers]
@@ -274,7 +280,8 @@ export class VaultWatcher {
         return util.isExcludedNormalizedPath(
             normalizedPath,
             this.configDirLower,
-            this.customIgnoreMatchers
+            this.customIgnoreMatchers,
+            this.configSyncOptions
         );
     }
 
@@ -322,6 +329,17 @@ export class VaultWatcher {
         this.timerId = window.setTimeout((): void => {
             this.flush();
         }, this.debounceSeconds * 1000);
+    }
+
+    public setConfigSyncOptions(options?: ConfigSyncOptions): void {
+        this.configSyncOptions = util.sanitizeConfigSyncOptions(options);
+        if (!this.active || this.coalescer.isOverflowed()) {
+            return;
+        }
+        this.coalescer.rebuildForExcludedPredicate((normalizedPath: string) =>
+            this.isExcluded(normalizedPath)
+        );
+        this.updateTimerAfterMutation();
     }
 
     public setCustomIgnoreMatchers(

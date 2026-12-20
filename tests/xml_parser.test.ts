@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type {
     CompiledIgnoreRule,
+    ConfigSyncOptions,
     MultiStatusResult,
     RemoteItem,
     RemoteQuotaInfo,
@@ -2159,5 +2160,81 @@ describe("webdav xml_parser", () => {
                 extractor
             )?.remoteFileId
         ).toBeUndefined();
+    });
+
+    it("applies configSyncOptions when filtering invalid remote path warnings in parseMultiStatus()", () => {
+        const snippetsXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/.obsidian/snippets/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/.obsidian/snippets/bad%3Aname.css</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const pluginsXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/.obsidian/plugins/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/.obsidian/plugins/bad%3Aplugin/data.json</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+
+        const appearanceEnabled: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        };
+
+        // Disabled by default: invalid snippet path stays silent
+        const disabledWarnings: SyncLogEvent[] = [];
+        parseMultiStatus(snippetsXml, "alice", "Vault", ".obsidian/snippets", {
+            configDir: ".obsidian",
+            warnings: disabledWarnings
+        });
+        expect(disabledWarnings).toEqual([]);
+
+        // Appearance enabled: invalid path under allowlisted snippets/ emits bounded warning
+        const enabledWarnings: SyncLogEvent[] = [];
+        parseMultiStatus(snippetsXml, "alice", "Vault", ".obsidian/snippets", {
+            configDir: ".obsidian",
+            configSyncOptions: appearanceEnabled,
+            warnings: enabledWarnings
+        });
+        expect(enabledWarnings).toHaveLength(1);
+        expect(enabledWarnings[0]?.message).toContain(
+            ".obsidian/snippets/bad:name.css"
+        );
+
+        // Hard-denied plugins/** always stays silent even with all categories enabled
+        const pluginWarnings: SyncLogEvent[] = [];
+        parseMultiStatus(pluginsXml, "alice", "Vault", ".obsidian/plugins", {
+            configDir: ".obsidian",
+            configSyncOptions: {
+                syncConfigAppearance: true,
+                syncConfigCoreSettings: true,
+                syncConfigPluginList: true
+            },
+            warnings: pluginWarnings
+        });
+        expect(pluginWarnings).toEqual([]);
     });
 });
