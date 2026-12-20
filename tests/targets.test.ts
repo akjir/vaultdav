@@ -387,6 +387,26 @@ describe("WebDAV target registry and descriptors", () => {
         ).toBe(
             "https://cloud.example.com/nextcloud/apps/files/?dir=/Vault/Projects"
         );
+        expect(
+            buildUrl(
+                "https://cloud.example.com/nextcloud/remote.php/dav",
+                "Vault",
+                "Projects/Plan.md",
+                false
+            )
+        ).toBe(
+            "https://cloud.example.com/nextcloud/apps/files/?dir=/Vault/Projects"
+        );
+        expect(
+            buildUrl(
+                "https://cloud.example.com/nextcloud/remote.php/webdav/",
+                "Vault",
+                "Projects/Plan.md",
+                false
+            )
+        ).toBe(
+            "https://cloud.example.com/nextcloud/apps/files/?dir=/Vault/Projects"
+        );
 
         // Valid numeric remoteFileId applies only to files, never directories
         expect(
@@ -456,6 +476,8 @@ describe("WebDAV target registry and descriptors", () => {
             "https://cloud.example.com/nextcloud/./here",
             "https://cloud.example.com/nextcloud/%2e%2e/escape",
             "https://cloud.example.com/nextcloud/%2e/here",
+            "https://cloud.example.com/nextcloud/%20.%20/here",
+            "https://cloud.example.com/nextcloud/%20..%20/escape",
             "https://cloud.example.com/nextcloud/%ZZ",
             "https://cloud.example.com/nextcloud/a%2fb",
             "https://cloud.example.com/nextcloud/a%5cb",
@@ -470,6 +492,22 @@ describe("WebDAV target registry and descriptors", () => {
         expect(() =>
             buildUrl(123 as unknown as string, "Vault", "note.md", false)
         ).toThrow();
+        expect(() =>
+            buildUrl(
+                "https://cloud.example.com",
+                123 as unknown as string,
+                "note.md",
+                false
+            )
+        ).toThrow("Invalid Nextcloud remoteBaseDir");
+        expect(() =>
+            buildUrl(
+                "https://cloud.example.com",
+                "Vault",
+                123 as unknown as string,
+                false
+            )
+        ).toThrow("Invalid Nextcloud vault path");
 
         // Rejects invalid remoteBaseDir and empty/traversal/invalid vaultPath
         for (const badBaseDir of ["../escape", "bad:dir", "bad\0dir"]) {

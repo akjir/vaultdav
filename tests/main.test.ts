@@ -10983,7 +10983,60 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(runTargetedSpy).toHaveBeenCalledTimes(
             targetedBeforeDownloadOnly
         );
+        plugin.settings.syncDirection = "upload_only";
+        const targetedBeforeUploadOnly: number =
+            runTargetedSpy.mock.calls.length;
+        await plugin.syncSinglePath("note.md", false);
+        expect(runTargetedSpy).toHaveBeenCalledTimes(
+            targetedBeforeUploadOnly + 1
+        );
+        expect(runSyncSpy).toHaveBeenCalledTimes(2);
         plugin.settings.syncDirection = "bidirectional";
+
+        // 3b. Background real-time targeted sync stays quiet on cancel and marks mass-deletion abort as blocked
+        plugin.settings.enableRealtimeSync = true;
+        plugin.setAutoSyncPaused(false);
+        vi.stubGlobal("navigator", { onLine: true });
+        notifySpy.mockClear();
+        runTargetedSpy.mockResolvedValueOnce({
+            cancelled: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        await plugin.triggerTargetedSync([
+            { isDirectory: false, path: "note.md", timestamp: Date.now(), type: "modify" }
+        ]);
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        notifySpy.mockClear();
+        runTargetedSpy.mockResolvedValueOnce({
+            aborted: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        await plugin.triggerTargetedSync([
+            { isDirectory: false, path: "note.md", timestamp: Date.now(), type: "modify" }
+        ]);
+        expect(notifySpy).toHaveBeenCalledWith(
+            "Mass deletion blocked by safety guard; run a manual sync to review and confirm."
+        );
+        plugin.settings.enableRealtimeSync = false;
+        plugin.setAutoSyncPaused(true);
+        vi.stubGlobal("navigator", { onLine: false });
 
         // 4. Click-time busy, conflict, index-reset, excluded, and custom-ignored guards
         notifySpy.mockClear();
@@ -11025,6 +11078,23 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(await plugin.syncSinglePath(".obsidian/app.json", false)).toBeNull();
         plugin.settings.ignorePatterns = "/ignored.md";
         expect(await plugin.syncSinglePath("ignored.md", false)).toBeNull();
+        plugin.settings.ignorePatterns = "";
+
+        // Click-time unconfigured credentials failure notifies and aborts manual targeted sync
+        notifySpy.mockClear();
+        const savedSecretId: string = plugin.settings.appPasswordSecret;
+        plugin.settings.appPasswordSecret = "";
+        expect(await plugin.syncSinglePath("note.md", false)).toBeNull();
+        expect(notifySpy).toHaveBeenCalledWith(
+            "Configure Nextcloud WebDAV settings before syncing."
+        );
+        plugin.settings.appPasswordSecret = savedSecretId;
+
+        // Unloaded plugin returns null immediately without syncing
+        const targetedBeforeUnload: number = runTargetedSpy.mock.calls.length;
+        plugin.onunload();
+        expect(await plugin.syncSinglePath("note.md", false)).toBeNull();
+        expect(runTargetedSpy).toHaveBeenCalledTimes(targetedBeforeUnload);
 
         reportProgressSpy.mockRestore();
         expect(app.vault.configDir).toBe(".obsidian");
@@ -11110,6 +11180,35 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             "Could not save ignore patterns."
         );
         expect(configureRealtimeSpy).toHaveBeenCalled();
+
+        // 7b. Unload during saveSettings() rejects silently without stale notice or stale rollback
+        const { plugin: unloadSavePlugin } = createTestPlugin();
+        unloadSavePlugin.settings.ignorePatterns = "/initial.md";
+        const saveControl: {
+            reject: ((err: Error) => void) | null;
+            started: (() => void) | null;
+        } = {
+            reject: null,
+            started: null
+        };
+        const saveStarted: Promise<void> = new Promise<void>((resolve) => {
+            saveControl.started = resolve;
+        });
+        vi.spyOn(unloadSavePlugin, "saveData").mockImplementationOnce(
+            () =>
+                new Promise<void>((_resolve, reject) => {
+                    saveControl.reject = reject;
+                    saveControl.started?.();
+                })
+        );
+        notifySpy.mockClear();
+        const pendingExclude: Promise<boolean> =
+            unloadSavePlugin.excludePathFromSync("mid-unload.md", false);
+        await saveStarted;
+        unloadSavePlugin.onunload();
+        saveControl.reject?.(new Error("Late write failure"));
+        expect(await pendingExclude).toBe(false);
+        expect(notifySpy).not.toHaveBeenCalled();
 
         // 8. Unloaded plugin rejects immediately
         plugin.onunload();
@@ -11311,6 +11410,30 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(notifySpy).toHaveBeenCalledWith(
             "Could not open the Nextcloud page in your browser."
         );
+
+        // 6b. Handles buildWebFileUrl() failure (e.g., raw traversal in server URL) cleanly without calling window.open
+        vi.stubGlobal("window", {
+            clearInterval: globalThis.clearInterval,
+            clearTimeout: globalThis.clearTimeout,
+            open: openSpy,
+            setInterval: globalThis.setInterval,
+            setTimeout: globalThis.setTimeout
+        });
+        openSpy.mockClear();
+        errorSpy.mockClear();
+        notifySpy.mockClear();
+        const savedUrl: string = plugin.settings.url;
+        plugin.settings.url = "https://cloud.example.com/nextcloud/../escape";
+        expect(await plugin.openPathInNextcloud("Projects/Plan.md", false)).toBe(false);
+        expect(openSpy).not.toHaveBeenCalled();
+        expect(errorSpy).toHaveBeenCalledWith(
+            "Failed to build Nextcloud file URL:",
+            expect.any(Error)
+        );
+        expect(notifySpy).toHaveBeenCalledWith(
+            "Could not open the Nextcloud page in your browser."
+        );
+        plugin.settings.url = savedUrl;
 
         // 7. Guards unload staleness after async cold-start state load
         const { app: unloadApp, plugin: unloadPlugin } = createTestPlugin("My Vault");
