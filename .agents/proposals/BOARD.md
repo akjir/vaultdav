@@ -9,7 +9,7 @@ This directory serves as the collaborative feature roadmap and specification hub
 | ID | Title | Date | Status | Specification |
 | :--- | :--- | :--- | :--- | :--- |
 | `007` | Client-Side End-to-End Encryption | `2026-10-15` | `Draft` | [007-client-side-e2ee.md](007-client-side-e2ee.md) |
-| `022` | Dry-Run Sync Preview Modal | `2026-12-13` | `Draft` | [022-dry-run-sync-preview.md](022-dry-run-sync-preview.md) |
+| `022` | Dry-Run Sync Preview Modal | `2026-12-13` | `Approved` | [022-dry-run-sync-preview.md](022-dry-run-sync-preview.md) |
 
 ### Completed Proposals
 
