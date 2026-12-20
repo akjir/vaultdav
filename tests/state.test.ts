@@ -1957,4 +1957,106 @@ describe("SyncStateStore", () => {
         const loadedDisabled: SyncStateData = await reloadedDisabled.load();
         expect(Object.keys(loadedDisabled.records)).toEqual(["Notes/a.md"]);
     });
+
+    it("guards new inserts against MAX_STATE_RECORDS while allowing updates and serializes ensureParentDirectory() through queue", async () => {
+        const { adapter, dirs } = createMockAdapter();
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+
+        // 1. ensureParentDirectory() must serialize with save() through this.queue
+        const writeGate: { release: (() => void) | null } = { release: null };
+        const originalWrite = adapter.write.bind(adapter);
+        const eventsOrder: string[] = [];
+        await store.ensureParentDirectory();
+        dirs.delete(`${TEST_CONFIG_DIR}/plugins/vaultdav`);
+        adapter.write = vi.fn(async (): Promise<void> => {
+            eventsOrder.push("write-start");
+            await new Promise<void>((resolve) => {
+                writeGate.release = resolve;
+            });
+            eventsOrder.push("write-fail");
+            throw new Error("ENOENT: parent missing");
+        });
+        const originalMkdir = adapter.mkdir.bind(adapter);
+        adapter.mkdir = vi.fn(async (targetPath: string): Promise<void> => {
+            eventsOrder.push(`mkdir:${targetPath}`);
+            await originalMkdir(targetPath);
+        });
+
+        const failingSave: Promise<void> = store.save();
+        await Promise.resolve();
+        await Promise.resolve();
+        // Queue ensureParentDirectory() while save() is in-flight; must wait for save() failure + reset
+        const queuedEnsure: Promise<void> = store.ensureParentDirectory();
+        await Promise.resolve();
+        expect(eventsOrder).toEqual(["write-start"]);
+
+        writeGate.release?.();
+        await expect(failingSave).rejects.toThrow("ENOENT: parent missing");
+        await queuedEnsure;
+        expect(eventsOrder).toEqual([
+            "write-start",
+            "write-fail",
+            `mkdir:${TEST_CONFIG_DIR}/plugins/vaultdav`
+        ]);
+        adapter.write = originalWrite;
+
+        // 2. Guard new inserts at MAX_STATE_RECORDS (200_000) without blocking updates
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        try {
+            const limit: number = util.MAX_WALK_ITEMS * 2;
+            const cappedStore: SyncStateStore = new SyncStateStore(
+                adapter,
+                SYNC_STATE_FILE_PATH,
+                TEST_CONFIG_DIR
+            );
+            for (let i: number = 0; i < limit; i += 1) {
+                cappedStore.upsertRecord({
+                    etag: "e",
+                    isDirectory: false,
+                    lastSyncTime: 1000,
+                    localMtime: 1000,
+                    path: `d/${i}`,
+                    remoteMtime: 1000,
+                    size: 1
+                });
+            }
+            expect(warnSpy).not.toHaveBeenCalled();
+
+            // 200_001st new insert must be refused and log a warning
+            cappedStore.upsertRecord({
+                etag: "overflow",
+                isDirectory: false,
+                lastSyncTime: 2000,
+                localMtime: 2000,
+                path: "Overflow/Extra.md",
+                remoteMtime: 2000,
+                size: 5
+            });
+            expect(warnSpy).toHaveBeenCalledTimes(1);
+            expect(cappedStore.getRecord("Overflow/Extra.md")).toBeUndefined();
+            expect(cappedStore.hasDescendants("Overflow")).toBe(false);
+
+            // Existing record update (including case-only change) must still succeed
+            cappedStore.upsertRecord({
+                etag: "updated-0",
+                isDirectory: false,
+                lastSyncTime: 3000,
+                localMtime: 3000,
+                path: "D/0",
+                remoteMtime: 3000,
+                size: 9
+            });
+            expect(cappedStore.getRecord("d/0")?.etag).toBe("updated-0");
+            expect(cappedStore.getRecord("d/0")?.path).toBe("D/0");
+            expect(warnSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            warnSpy.mockRestore();
+        }
+    });
 });

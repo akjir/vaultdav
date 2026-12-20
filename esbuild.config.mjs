@@ -1,6 +1,12 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import esbuild from "esbuild";
 
 const ALL_IMPORTS_REGEX = /.*/;
+const SRC_DIR = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "src"
+);
 const ZERO_EXTERNAL_DEPENDENCIES_PLUGIN = Object.freeze({
     name: "zero-external-dependencies",
     setup(build) {
@@ -12,7 +18,17 @@ const ZERO_EXTERNAL_DEPENDENCIES_PLUGIN = Object.freeze({
                 return { external: true, path: "obsidian" };
             }
             if (args.path.startsWith("./") || args.path.startsWith("../")) {
-                return null;
+                const resolvedTarget = path.resolve(args.resolveDir, args.path);
+                if (isPathInsideDir(resolvedTarget, SRC_DIR)) {
+                    return null;
+                }
+                return {
+                    errors: [
+                        {
+                            text: `Relative import "${args.path}" escapes src/. Only "obsidian" and relative imports within src/ are allowed.`
+                        }
+                    ]
+                };
             }
             return {
                 errors: [
@@ -24,6 +40,15 @@ const ZERO_EXTERNAL_DEPENDENCIES_PLUGIN = Object.freeze({
         });
     }
 });
+
+function isPathInsideDir(targetPath, baseDir) {
+    const relative = path.relative(baseDir, targetPath);
+    return (
+        relative !== ".." &&
+        !relative.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relative)
+    );
+}
 
 async function runBuild() {
     const isProduction = process.argv[2] === "production";

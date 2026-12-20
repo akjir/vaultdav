@@ -18,7 +18,8 @@ const METERED_CONNECTION_TYPES: ReadonlySet<string> = new Set<string>([
 
 export async function checkAutoSyncEligibility(
     settings: AutoSyncEligibilitySettings,
-    nav?: NavigatorEnvironmentLike
+    nav?: NavigatorEnvironmentLike,
+    signal?: AbortSignal
 ): Promise<AutoSyncEligibility> {
     const syncEligibility: AutoSyncEligibility | null =
         checkAutoSyncEligibilitySync(settings, nav);
@@ -34,7 +35,11 @@ export async function checkAutoSyncEligibility(
     if (resolvedNav === undefined || getBattery === undefined) {
         return { allowed: true, reason: "" };
     }
-    const battery: unknown = await probeBatteryManager(resolvedNav, getBattery);
+    const battery: unknown = await probeBatteryManager(
+        resolvedNav,
+        getBattery,
+        signal
+    );
     if (isBatteryLevelLow(battery)) {
         return { allowed: false, reason: "Battery level is low" };
     }
@@ -104,8 +109,12 @@ function isBatteryLevelLow(battery: unknown): boolean {
 
 function probeBatteryManager(
     nav: NavigatorEnvironmentLike,
-    getBattery: () => Promise<BatteryManagerLike>
+    getBattery: () => Promise<BatteryManagerLike>,
+    signal?: AbortSignal
 ): Promise<unknown> {
+    if (signal?.aborted === true) {
+        return Promise.resolve(null);
+    }
     let batteryPromise: Promise<unknown> = Promise.resolve(null);
     try {
         batteryPromise = Promise.resolve(getBattery.call(nav));
@@ -115,17 +124,28 @@ function probeBatteryManager(
     return new Promise<unknown>((resolve: (value: unknown) => void): void => {
         let settled: boolean = false;
         let timerId: number = 0;
-        const finish = (value: unknown): void => {
+        const onAbort = (): void => {
+            finish(null);
+        };
+        function finish(value: unknown): void {
             if (settled) {
                 return;
             }
             settled = true;
             window.clearTimeout(timerId);
+            signal?.removeEventListener("abort", onAbort);
             resolve(value);
-        };
+        }
         timerId = window.setTimeout((): void => {
             finish(null);
         }, MAX_BATTERY_PROBE_TIMEOUT_MS);
+        if (!settled && signal !== undefined) {
+            if (signal.aborted) {
+                finish(null);
+            } else {
+                signal.addEventListener("abort", onAbort, { once: true });
+            }
+        }
         batteryPromise.then(
             (battery: unknown): void => {
                 finish(battery);

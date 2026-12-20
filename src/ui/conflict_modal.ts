@@ -15,11 +15,19 @@ import { util } from "../utilities";
 import {
     AbortableModal,
     focusElementIfPossible,
-    formatTimestamp
+    formatTimestamp,
+    openAbortableModal,
+    type PagerClassNames,
+    type PagerRefs,
+    renderPager,
+    updateOrExhaustPager
 } from "./ui_utils";
 
-export const DIFF_PAGE_SIZE: number = 300;
-
+const CONFLICT_PAGER_CLASSES: Readonly<PagerClassNames> = Object.freeze({
+    buttonCls: "vaultdav-log-mini-btn",
+    countCls: "",
+    pagerCls: "vaultdav-conflict-diff-pager"
+});
 const DEFAULT_KEEP_BOTH_LABEL: string = "Keep both";
 const DEFAULT_KEEP_LOCAL_LABEL: string = "Keep local";
 const DEFAULT_KEEP_REMOTE_LABEL: string = "Keep remote";
@@ -40,6 +48,7 @@ const DIFF_LINE_MARKERS: Readonly<Record<DiffLineType, string>> = Object.freeze(
         remove: "-"
     }
 );
+const DIFF_PAGE_SIZE: number = 300;
 const SKIP_REASON_NOTICES: Readonly<Record<ConflictDiffSkipReason, string>> =
     Object.freeze({
         binary: "Binary file detected; visual diff is unavailable.",
@@ -55,19 +64,11 @@ export function resolveConflictModal(
     context: ConflictModalContext,
     signal?: AbortSignal
 ): Promise<ConflictResolutionDecision> {
-    if (signal?.aborted === true) {
-        return Promise.resolve({ choice: "keep_both" });
-    }
-    return new Promise<ConflictResolutionDecision>(
-        (resolve: (decision: ConflictResolutionDecision) => void): void => {
-            const modal: ConflictResolutionModal = new ConflictResolutionModal(
-                app,
-                context,
-                resolve,
-                signal
-            );
-            modal.open();
-        }
+    return openAbortableModal<ConflictResolutionDecision>(
+        (resolve: (decision: ConflictResolutionDecision) => void) =>
+            new ConflictResolutionModal(app, context, resolve, signal),
+        { choice: "keep_both" },
+        signal
     );
 }
 
@@ -115,6 +116,13 @@ function buildDiffLinesFragment(
 
 function encodeUtf8ToArrayBuffer(text: string): ArrayBuffer {
     const encoded: Uint8Array = UTF8_ENCODER.encode(text);
+    if (
+        encoded.buffer instanceof ArrayBuffer &&
+        encoded.byteOffset === 0 &&
+        encoded.byteLength === encoded.buffer.byteLength
+    ) {
+        return encoded.buffer;
+    }
     const buffer: ArrayBuffer = new ArrayBuffer(encoded.byteLength);
     new Uint8Array(buffer).set(encoded);
     return buffer;
@@ -255,12 +263,7 @@ export class ConflictResolutionModal extends AbortableModal<ConflictResolutionDe
             analysis,
             editorEl
         );
-        if (
-            keepBothButtonEl !== null &&
-            typeof keepBothButtonEl.focus === "function"
-        ) {
-            keepBothButtonEl.focus();
-        }
+        focusElementIfPossible(keepBothButtonEl);
     }
 
     private renderDiffViewer(lines: ReadonlyArray<DiffLine>): void {
@@ -282,41 +285,36 @@ export class ConflictResolutionModal extends AbortableModal<ConflictResolutionDe
             return;
         }
 
-        const pagerEl: HTMLDivElement = this.contentEl.createDiv({
-            cls: "vaultdav-conflict-diff-pager"
-        });
-        const countEl: HTMLSpanElement = pagerEl.createSpan({
-            text: `Showing ${renderedCount} of ${lines.length} lines`
-        });
         const remainingInitial: number = lines.length - renderedCount;
-        const moreBtn: HTMLButtonElement = pagerEl.createEl("button", {
-            cls: "vaultdav-log-mini-btn",
-            text: `Show more lines (${remainingInitial} remaining)`
-        });
-        moreBtn.type = "button";
-        moreBtn.addEventListener("click", (): void => {
-            const nextCount: number = Math.min(
-                lines.length,
-                renderedCount + DIFF_PAGE_SIZE
-            );
-            diffEl.appendChild(
-                buildDiffLinesFragment(lines, renderedCount, nextCount)
-            );
-            renderedCount = nextCount;
-            if (renderedCount >= lines.length) {
-                if (
-                    typeof activeDocument !== "undefined" &&
-                    activeDocument.activeElement === moreBtn
-                ) {
-                    focusElementIfPossible(diffEl);
+        let pager: PagerRefs | null = renderPager(
+            this.contentEl,
+            `Showing ${renderedCount} of ${lines.length} lines`,
+            `Show more lines (${remainingInitial} remaining)`,
+            (): void => {
+                const nextCount: number = Math.min(
+                    lines.length,
+                    renderedCount + DIFF_PAGE_SIZE
+                );
+                diffEl.appendChild(
+                    buildDiffLinesFragment(lines, renderedCount, nextCount)
+                );
+                renderedCount = nextCount;
+                if (pager === null) {
+                    return;
                 }
-                pagerEl.remove();
-                return;
-            }
-            const remaining: number = lines.length - renderedCount;
-            countEl.textContent = `Showing ${renderedCount} of ${lines.length} lines`;
-            moreBtn.textContent = `Show more lines (${remaining} remaining)`;
-        });
+                const remaining: number = lines.length - renderedCount;
+                pager = updateOrExhaustPager(
+                    pager,
+                    renderedCount,
+                    lines.length,
+                    `Showing ${renderedCount} of ${lines.length} lines`,
+                    `Show more lines (${remaining} remaining)`,
+                    null,
+                    diffEl
+                );
+            },
+            CONFLICT_PAGER_CLASSES
+        );
     }
 
     private renderMetadataSection(): void {

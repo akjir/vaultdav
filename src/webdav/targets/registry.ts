@@ -3,11 +3,11 @@ import { NEXTCLOUD_TARGET } from "./nextcloud";
 import type { WebDavTarget } from "./types";
 import { STANDARD_WEBDAV_TARGET } from "./webdav";
 
-export interface CapabilityAwareClient {
+interface CapabilityAwareClient {
     readonly getCapabilities?: () => Readonly<WebDavTargetCapabilities>;
 }
 
-export interface TargetAwareClient {
+interface TargetAwareClient {
     readonly getTargetId?: () => WebDavTargetId;
 }
 

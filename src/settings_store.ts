@@ -25,7 +25,13 @@ export type AutoConfigFailureState =
     | "missing_secret_storage"
     | "unconfigured";
 
-export interface SettingsStoreHost {
+export interface StoredAppPasswordResult {
+    readonly previousSecretValue: string | null;
+    readonly reusedExistingSlot: boolean;
+    readonly secretId: string;
+}
+
+interface SettingsStoreHost {
     getConfigDir: () => string;
     getLifecycleVersion: () => number;
     getSecretStorage: () => SecretStorage | null | undefined;
@@ -180,7 +186,9 @@ export class SettingsStore {
                 ? record.url
                 : "";
         const hadEmbeddedUrlCredentials: boolean =
-            rawUrl !== "" && hasEmbeddedUrlCredentials(rawUrl);
+            rawUrl !== "" &&
+            (hasEmbeddedUrlCredentials(rawUrl) ||
+                (sanitized.url === "" && rawUrl.includes("@")));
         const hadQueryOrHashUrl: boolean =
             rawUrl !== "" && hasServerUrlQueryOrHash(rawUrl);
 
@@ -283,10 +291,9 @@ export class SettingsStore {
                 }
             }
             return resolved.secretId;
-        } catch (err: unknown) {
+        } catch {
             log.error(
-                "Failed to migrate legacy app password to secret storage:",
-                err
+                "Failed to migrate legacy app password to secret storage."
             );
             return null;
         }
@@ -322,8 +329,8 @@ export class SettingsStore {
                 return "";
             }
             return sanitizeAppPassword(storedSecret);
-        } catch (err: unknown) {
-            log.warn("Failed to read app password from secret storage:", err);
+        } catch {
+            log.warn("Failed to read app password from secret storage.");
             return "";
         }
     }
@@ -383,10 +390,52 @@ export class SettingsStore {
         return this.findAvailableSecretId(storage, legacyAppPassword);
     }
 
+    public restoreAppPassword(stored: StoredAppPasswordResult): boolean {
+        if (
+            !stored.reusedExistingSlot ||
+            stored.previousSecretValue === null
+        ) {
+            return false;
+        }
+        const secretId: string = sanitizeSecretId(stored.secretId);
+        if (secretId === "") {
+            return false;
+        }
+        const storage: SecretStorage | null = this.getSecretStorage();
+        if (storage === null) {
+            return false;
+        }
+        try {
+            storage.setSecret(secretId, stored.previousSecretValue);
+            const verified: string | null = storage.getSecret(secretId);
+            if (verified !== stored.previousSecretValue) {
+                log.error(
+                    "Failed to verify restored app password in secret storage."
+                );
+                return false;
+            }
+            return true;
+        } catch {
+            log.error(
+                "Failed to restore previous app password in secret storage."
+            );
+            return false;
+        }
+    }
+
     public storeAppPassword(
         appPassword: string,
-        existingSecretId: string
+        existingSecretId: string = ""
     ): string | null {
+        const stored: StoredAppPasswordResult | null =
+            this.storeAppPasswordWithRollback(appPassword, existingSecretId);
+        return stored === null ? null : stored.secretId;
+    }
+
+    public storeAppPasswordWithRollback(
+        appPassword: string,
+        existingSecretId: string = ""
+    ): StoredAppPasswordResult | null {
         const storage: SecretStorage | null = this.getSecretStorage();
         if (storage === null) {
             return null;
@@ -397,9 +446,21 @@ export class SettingsStore {
         }
         const sanitizedExistingId: string = sanitizeSecretId(existingSecretId);
         try {
+            let previousSecretValue: string | null = null;
+            let reusedExistingSlot: boolean = false;
             let secretId: string = sanitizedExistingId;
             let shouldWrite: boolean = true;
-            if (secretId === "") {
+            if (secretId !== "") {
+                reusedExistingSlot = true;
+                const existingRaw: string | null | undefined =
+                    storage.getSecret(secretId);
+                if (
+                    typeof existingRaw === "string" &&
+                    sanitizeAppPassword(existingRaw) !== ""
+                ) {
+                    previousSecretValue = existingRaw;
+                }
+            } else {
                 const resolved: {
                     secretId: string;
                     shouldWrite: boolean;
@@ -429,7 +490,11 @@ export class SettingsStore {
                     return null;
                 }
             }
-            return secretId;
+            return Object.freeze<StoredAppPasswordResult>({
+                previousSecretValue,
+                reusedExistingSlot,
+                secretId
+            });
         } catch {
             log.error("Failed to store app password in secret storage.");
             return null;

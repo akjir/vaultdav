@@ -131,14 +131,20 @@ describe("Nextcloud Login Flow v2 client", () => {
             ]
         ];
 
-        for (const [input, origin, expectedUrl] of cases) {
+        for (const [input, _origin, expectedUrl] of cases) {
+            const expectedBase: string = expectedUrl.slice(
+                0,
+                -"/index.php/login/v2".length
+            );
             const spy = vi
                 .spyOn(obsidian, "requestUrl")
-                .mockResolvedValueOnce(createResponse(200, createValidInitJson(origin)));
+                .mockResolvedValueOnce(
+                    createResponse(200, createValidInitJson(expectedBase))
+                );
             const result = await initiateLoginFlow(input);
             expect(result).toEqual({
-                loginUrl: `${origin}/login/v2/flow/abc123`,
-                pollEndpoint: `${origin}/login/v2/poll`,
+                loginUrl: `${expectedBase}/login/v2/flow/abc123`,
+                pollEndpoint: `${expectedBase}/login/v2/poll`,
                 pollToken: "tok+slash/eq="
             });
             expect(spy).toHaveBeenCalledTimes(1);
@@ -878,6 +884,208 @@ describe("Nextcloud Login Flow v2 client", () => {
             );
             await capAssert;
             expect(spy).toHaveBeenCalledTimes(MAX_LOGIN_FLOW_POLL_ATTEMPTS);
+        } finally {
+            dateNowSpy.mockRestore();
+        }
+    });
+
+    it("rejects raw pathname traversal, malformed authority, and subpath escapes while skipping trailing delay on final poll attempt", async () => {
+        // 1. deriveInstanceBaseUrl rejects raw traversal and bad percent escapes
+        for (const badServer of [
+            "https://cloud.example.com/nextcloud/../escape",
+            "https://cloud.example.com/nextcloud/%2e%2e/escape",
+            "https://cloud.example.com/nextcloud/a%2fb",
+            "https://cloud.example.com/nextcloud/a%5cb",
+            "https://cloud.example.com/nextcloud/a%00b",
+            "https://cloud.example.com/nextcloud/%ZZ"
+        ]) {
+            await expect(
+                initiateLoginFlow(badServer),
+                `expected rejection for serverUrl=${badServer}`
+            ).rejects.toThrow("Invalid Nextcloud server URL");
+        }
+
+        // 2. validateLoginFlowUrl rejects port 0, trailing colon, bad hostname dots, and raw path traversal
+        const badFlowUrls: ReadonlyArray<string> = [
+            "https://cloud.example.com:0/login/v2/flow/abc",
+            "https://cloud.example.com:/login/v2/flow/abc",
+            "https://cloud.example.com/login/../escape",
+            "https://cloud.example.com/login/%2e%2e/escape",
+            "https://cloud.example.com/login/a%2fb",
+            "https://cloud.example.com/login/a%5cb",
+            "https://cloud.example.com/login/%ZZ"
+        ];
+        for (const badFlowUrl of badFlowUrls) {
+            vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce(
+                createResponse(
+                    200,
+                    JSON.stringify({
+                        login: badFlowUrl,
+                        poll: {
+                            endpoint: "https://cloud.example.com/login/v2/poll",
+                            token: "valid-token"
+                        }
+                    })
+                )
+            );
+            await expect(
+                initiateLoginFlow("https://cloud.example.com"),
+                `expected login rejection for ${badFlowUrl}`
+            ).rejects.toThrow("Nextcloud sign-in returned an invalid response.");
+        }
+
+        // 3. Subpath scoping enforces boundary on login, poll.endpoint, and credentials.server
+        for (const escapedUrl of [
+            "https://cloud.example.com/login/v2/flow/abc",
+            "https://cloud.example.com/other/login/v2/flow/abc",
+            "https://cloud.example.com/nextcloud-evil/login/v2/flow/abc"
+        ]) {
+            vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce(
+                createResponse(
+                    200,
+                    JSON.stringify({
+                        login: escapedUrl,
+                        poll: {
+                            endpoint: "https://cloud.example.com/nextcloud/login/v2/poll",
+                            token: "valid-token"
+                        }
+                    })
+                )
+            );
+            await expect(
+                initiateLoginFlow("https://cloud.example.com/nextcloud"),
+                `expected subpath login escape rejection for ${escapedUrl}`
+            ).rejects.toThrow("Nextcloud sign-in returned an invalid response.");
+        }
+
+        vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce(
+            createResponse(
+                200,
+                JSON.stringify({
+                    login: "https://cloud.example.com/nextcloud/login/v2/flow/abc",
+                    poll: {
+                        endpoint: "https://cloud.example.com/nextcloud-evil/login/v2/poll",
+                        token: "valid-token"
+                    }
+                })
+            )
+        );
+        await expect(
+            initiateLoginFlow("https://cloud.example.com/nextcloud")
+        ).rejects.toThrow("Nextcloud sign-in returned an invalid response.");
+
+        // Valid subpath init propagates prefix through pollLoginFlow to reject escaped credentials.server
+        vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce(
+            createResponse(
+                200,
+                createValidInitJson("https://cloud.example.com/nextcloud")
+            )
+        );
+        const subpathInit = await initiateLoginFlow("https://cloud.example.com/nextcloud");
+        for (const escapedServer of [
+            "https://cloud.example.com",
+            "https://cloud.example.com/",
+            "https://cloud.example.com/other/",
+            "https://cloud.example.com/nextcloud-evil/"
+        ]) {
+            vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce(
+                createResponse(
+                    200,
+                    JSON.stringify({
+                        appPassword: "pw-1",
+                        loginName: "alice",
+                        server: escapedServer
+                    })
+                )
+            );
+            await expect(
+                pollLoginFlow(subpathInit),
+                `expected credentials.server escape rejection for ${escapedServer}`
+            ).rejects.toThrow("Nextcloud sign-in returned invalid credentials.");
+        }
+
+        // Valid subpath credentials.server succeeds (exact subpath or trailing slash)
+        vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce(
+            createResponse(
+                200,
+                JSON.stringify({
+                    appPassword: "pw-1",
+                    loginName: "alice",
+                    server: "https://cloud.example.com/nextcloud"
+                })
+            )
+        );
+        await expect(pollLoginFlow(subpathInit)).resolves.toEqual({
+            appPassword: "pw-1",
+            loginName: "alice",
+            server: "https://cloud.example.com/nextcloud"
+        });
+
+        // Direct pollLoginFlow with subpath pollEndpoint also scopes credentials.server
+        vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce(
+            createResponse(
+                200,
+                JSON.stringify({
+                    appPassword: "pw-1",
+                    loginName: "alice",
+                    server: "https://cloud.example.com/other"
+                })
+            )
+        );
+        await expect(
+            pollLoginFlow({
+                loginUrl: "https://cloud.example.com/team/nc/login/v2/flow/abc",
+                pollEndpoint: "https://cloud.example.com/team/nc/index.php/login/v2/poll",
+                pollToken: "tok"
+            })
+        ).rejects.toThrow("Nextcloud sign-in returned invalid credentials.");
+
+        // Direct pollLoginFlow rejects port 0, trailing colon, and bad hostname dots on pollEndpoint
+        for (const badEndpoint of [
+            "https://cloud.example.com:0/login/v2/poll",
+            "https://cloud.example.com:/login/v2/poll",
+            "https://cloud.example.com./login/v2/poll"
+        ]) {
+            await expect(
+                pollLoginFlow({
+                    loginUrl: "https://cloud.example.com/login/v2/flow/abc",
+                    pollEndpoint: badEndpoint,
+                    pollToken: "tok"
+                }),
+                `expected pollEndpoint rejection for ${badEndpoint}`
+            ).rejects.toThrow("Invalid Nextcloud sign-in poll configuration.");
+        }
+
+        // 4. Final poll attempt does not schedule a trailing util.delay()
+        vi.useFakeTimers();
+        const spy = vi
+            .spyOn(obsidian, "requestUrl")
+            .mockResolvedValue(createResponse(404, ""));
+        const dateNowSpy = vi.spyOn(Date, "now").mockReturnValue(1_000);
+        const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+        try {
+            const noTrailingSleepPromise = pollLoginFlow({
+                loginUrl: "https://cloud.example.com/login/v2/flow/abc",
+                pollEndpoint: "https://cloud.example.com/login/v2/poll",
+                pollToken: "tok"
+            });
+            let settled: boolean = false;
+            let caughtErr: unknown = null;
+            const tracked = noTrailingSleepPromise.catch((err: unknown): void => {
+                settled = true;
+                caughtErr = err;
+            });
+            await vi.advanceTimersByTimeAsync(
+                (MAX_LOGIN_FLOW_POLL_ATTEMPTS - 1) * LOGIN_FLOW_POLL_INTERVAL_MS
+            );
+            await tracked;
+            expect(settled).toBe(true);
+            expect(caughtErr).toBeInstanceOf(WebDavTimeoutError);
+            expect(spy).toHaveBeenCalledTimes(MAX_LOGIN_FLOW_POLL_ATTEMPTS);
+            const pollDelays: number[] = setTimeoutSpy.mock.calls
+                .map((call): number => Number(call[1]))
+                .filter((ms: number): boolean => ms === LOGIN_FLOW_POLL_INTERVAL_MS);
+            expect(pollDelays).toHaveLength(MAX_LOGIN_FLOW_POLL_ATTEMPTS - 1);
         } finally {
             dateNowSpy.mockRestore();
         }

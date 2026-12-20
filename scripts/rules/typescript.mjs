@@ -12,6 +12,7 @@ import {
     WHITESPACE_CHAR_REGEX
 } from "./utils.mjs";
 
+const BARREL_EXPORT_REGEX = /(?:^|[;{}\n])\s*export\s*\*\s*from(?=\s*["'])/g;
 const DYNAMIC_IMPORT_CALL_REGEX = /(?:^|[^.\w$])import\s*\(/g;
 const LOOKBEHIND_REGEX = new RegExp("\\(\\?<" + "[=!]", "g");
 const MJS_FORBIDDEN_CODE_PATTERNS = [
@@ -22,7 +23,7 @@ const MJS_FORBIDDEN_CODE_PATTERNS = [
 ];
 const MJS_FORBIDDEN_MASKED_PATTERNS = [
     {
-        pattern: /^[ \t]*export\s+\*\s+from\b/gm,
+        pattern: BARREL_EXPORT_REGEX,
         reason: "forbidden barrel export (* from)"
     },
     {
@@ -42,12 +43,18 @@ const MJS_FORBIDDEN_MASKED_PATTERNS = [
         reason: "forbidden debugger statement"
     }
 ];
-const STATIC_IMPORT_EXPORT_REGEX =
-    /^[ \t]*(?:import|export)\s+(?:(type)\s+)?(?:(\{[^}]*\}|[^{;\n]*\{[^}]*\}|[^;\n]*)\s+from\s+)?(["'])([^"'\n]*)\3/gm;
+const STATIC_IMPORT_EXPORT_HEAD_REGEX =
+    /(?:^|[;{}\n])\s*(import|export)(?=\s|[*{"'])/g;
 const STATIC_STRING_ARG_REGEX = /^(?:"([^"\\]*)"|'([^'\\]*)')$/;
+const TOP_LEVEL_TYPE_BINDING_REGEX = /^type(?:\s+from\b|\s*,)/;
+const TOP_LEVEL_TYPE_MODIFIER_REGEX = /^type(?=[\s{*])/;
 const TS_FORBIDDEN_CODE_PATTERNS = [
     {
-        pattern: /\.setAttr(?:ibute)?\s*\(\s*["'`]style["'`]/g,
+        pattern: /\.setAttr(?:ibute)?\s*\(\s*["'`]style["'`]/gi,
+        reason: "forbidden inline style mutation (use CSS classes in styles.css)"
+    },
+    {
+        pattern: /\battr\s*:\s*\{[^}]*["']style["']\s*:/gi,
         reason: "forbidden inline style mutation (use CSS classes in styles.css)"
     },
     {
@@ -60,13 +67,13 @@ const TS_FORBIDDEN_CODE_PATTERNS = [
     },
     {
         pattern:
-            /\/[^\n/]*(?:\\x(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])|\\u00(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])|\\c[A-Za-z])[^\n/]*\//g,
+            /\/[^\n/]*(?:\\x(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])|\\u00(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])|\\u\{0*(?:[01]?[0-9a-fA-F]|7[fF])\}|\\c[A-Za-z])[^\n/]*\//g,
         reason: "forbidden control-character regex literal (use util.hasControlChars)"
     }
 ];
 const TS_FORBIDDEN_MASKED_PATTERNS = [
     {
-        pattern: /^[ \t]*export\s+\*\s+from\b/gm,
+        pattern: BARREL_EXPORT_REGEX,
         reason: "forbidden barrel export (* from)"
     },
     {
@@ -83,7 +90,11 @@ const TS_FORBIDDEN_MASKED_PATTERNS = [
     },
     {
         pattern:
-            /\.style(?:\s*\.\s*[a-zA-Z_$][a-zA-Z0-9_$]*\s*=|\s*\.\s*(?:setProperty|cssText)\b)|\.setCssStyles\s*\(|\battr\s*:\s*\{[^}]*\bstyle\s*:/g,
+            /\.style(?:\s*\.\s*[a-zA-Z_$][a-zA-Z0-9_$]*\s*=(?!=)|\s*\[[^\]]+\]\s*=(?!=)|\s*\.\s*(?:setProperty|cssText)\b)|\.setCssStyles\s*\(/g,
+        reason: "forbidden inline style mutation (use CSS classes in styles.css)"
+    },
+    {
+        pattern: /\battr\s*:\s*\{[^}]*\bstyle\s*:/gi,
         reason: "forbidden inline style mutation (use CSS classes in styles.css)"
     },
     {
@@ -114,7 +125,7 @@ const TS_FORBIDDEN_MASKED_PATTERNS = [
     },
     {
         pattern:
-            /[=|:&,<(]\s*any\b|\b(?:as|satisfies)\s+any\b|\bany\s*\[\]|=>\s*any\b/g,
+            /[=|:&,<([?]\s*any\b|\b(?:as|satisfies|keyof)\s+any\b|\bany\s*\[\]|=>\s*any\b/g,
         reason: "forbidden explicit any type"
     },
     {
@@ -135,7 +146,7 @@ const TS_FORBIDDEN_MASKED_PATTERNS = [
     },
     {
         pattern:
-            /(?:^|[^.\w$])(?:setTimeout|clearTimeout|setInterval|clearInterval)\s*\(/g,
+            /(?:(?:^|[^.\w$])|\bglobalThis\s*\.\s*)(?:setTimeout|clearTimeout|setInterval|clearInterval)\s*\(/g,
         reason: "forbidden bare timer call (use window.setTimeout/clearTimeout/setInterval/clearInterval)"
     },
     {
@@ -178,6 +189,8 @@ const TS_FORBIDDEN_SUPPRESSION_PATTERNS = [
         reason: "forbidden eslint-disable directive"
     }
 ];
+const TYPE_SPECIFIER_PREFIX_REGEX =
+    /^type\s+(?!as\s+[A-Za-z_$][A-Za-z0-9_$]*$)/;
 
 export function checkMjsRules(rootDir, files, errors, advisories) {
     const mjsFiles = files.filter(
@@ -188,6 +201,7 @@ export function checkMjsRules(rootDir, files, errors, advisories) {
         allowTypeOnlySkip: false,
         extension: ".mjs",
         requireRelativeDynamicImport: false,
+        srcDir: "",
         validateSpecifier: validateScriptImportSpecifier
     };
 
@@ -195,7 +209,9 @@ export function checkMjsRules(rootDir, files, errors, advisories) {
         const relativePath = toPosixPath(path.relative(rootDir, filePath));
         const rawText = fs.readFileSync(filePath, "utf8");
         const scanned = extractJsCommentsAndCode(rawText);
-        if (relativePath.startsWith("scripts/")) {
+        const lineStarts = buildLineStarts(scanned.codeText);
+        const isEsbuildConfig = relativePath === "esbuild.config.mjs";
+        if (!isEsbuildConfig) {
             const lineCount = countLines(rawText);
             if (lineCount > ADVISORY_PROD_LINE_LIMIT) {
                 advisories.push(
@@ -206,15 +222,17 @@ export function checkMjsRules(rootDir, files, errors, advisories) {
         checkFilePatterns(
             relativePath,
             scanned,
+            lineStarts,
             MJS_FORBIDDEN_CODE_PATTERNS,
             MJS_FORBIDDEN_MASKED_PATTERNS,
             errors
         );
-        if (relativePath.startsWith("scripts/")) {
+        if (!isEsbuildConfig) {
             const relativeTargets = collectImports(
                 relativePath,
                 filePath,
                 scanned,
+                lineStarts,
                 importOptions,
                 errors
             );
@@ -235,6 +253,7 @@ export function checkTypeScriptRules(rootDir, files, errors, advisories) {
         allowTypeOnlySkip: true,
         extension: ".ts",
         requireRelativeDynamicImport: true,
+        srcDir: path.resolve(rootDir, "src"),
         validateSpecifier: validateTsImportSpecifier
     };
 
@@ -242,6 +261,7 @@ export function checkTypeScriptRules(rootDir, files, errors, advisories) {
         const relativePath = toPosixPath(path.relative(rootDir, filePath));
         const rawText = fs.readFileSync(filePath, "utf8");
         const scanned = extractJsCommentsAndCode(rawText);
+        const lineStarts = buildLineStarts(scanned.codeText);
         const lineCount = countLines(rawText);
         if (lineCount > ADVISORY_PROD_LINE_LIMIT) {
             advisories.push(
@@ -251,6 +271,7 @@ export function checkTypeScriptRules(rootDir, files, errors, advisories) {
         checkFilePatterns(
             relativePath,
             scanned,
+            lineStarts,
             TS_FORBIDDEN_CODE_PATTERNS,
             TS_FORBIDDEN_MASKED_PATTERNS,
             errors
@@ -259,6 +280,7 @@ export function checkTypeScriptRules(rootDir, files, errors, advisories) {
             relativePath,
             filePath,
             scanned,
+            lineStarts,
             importOptions,
             errors
         );
@@ -304,6 +326,7 @@ function checkCommentPatterns(relativePath, commentLines, patterns, errors) {
 function checkFilePatterns(
     relativePath,
     scanned,
+    lineStarts,
     codePatterns,
     maskedPatterns,
     errors
@@ -314,7 +337,6 @@ function checkFilePatterns(
         TS_FORBIDDEN_SUPPRESSION_PATTERNS,
         errors
     );
-    const lineStarts = buildLineStarts(scanned.codeText);
     checkFullTextPatterns(
         relativePath,
         scanned.codeText,
@@ -337,7 +359,7 @@ function checkFullTextPatterns(relativePath, text, lineStarts, patterns, errors)
         entry.pattern.lastIndex = 0;
         let match = entry.pattern.exec(text);
         while (match !== null) {
-            const tokenOffset = skipLeadingWhitespace(
+            const tokenOffset = skipLeadingStatementPrefix(
                 text,
                 match.index,
                 match.index + match[0].length
@@ -404,10 +426,16 @@ function collectDynamicImports(
     }
 }
 
-function collectImports(relativePath, filePath, scanned, options, errors) {
+function collectImports(
+    relativePath,
+    filePath,
+    scanned,
+    lineStarts,
+    options,
+    errors
+) {
     const targets = [];
     const seen = new Set();
-    const lineStarts = buildLineStarts(scanned.codeText);
     collectStaticImports(
         relativePath,
         filePath,
@@ -441,29 +469,42 @@ function collectStaticImports(
 ) {
     const masked = scanned.maskedCodeText;
     const code = scanned.codeText;
-    STATIC_IMPORT_EXPORT_REGEX.lastIndex = 0;
-    let match = STATIC_IMPORT_EXPORT_REGEX.exec(masked);
+    STATIC_IMPORT_EXPORT_HEAD_REGEX.lastIndex = 0;
+    let match = STATIC_IMPORT_EXPORT_HEAD_REGEX.exec(masked);
     while (match !== null) {
-        const isTopLevelType = match[1] === "type";
-        const clause = match[2] ?? "";
-        const maskedSpec = match[4] ?? "";
-        const specEnd = match.index + match[0].length - 1;
-        const specStart = specEnd - maskedSpec.length;
-        const specifier = code.slice(specStart, specEnd);
-        options.validateSpecifier(relativePath, specifier, errors);
-        const isRuntime =
-            !options.allowTypeOnlySkip ||
-            (!isTopLevelType && !isAllTypeClause(clause));
-        if (isRuntime && isRelativeSpecifier(specifier)) {
-            addResolvedTarget(
+        const keyword = match[1] ?? "";
+        const afterKeywordIndex = match.index + match[0].length;
+        const parsed = parseStaticImportExportAt(
+            masked,
+            code,
+            keyword,
+            afterKeywordIndex
+        );
+        if (parsed !== null) {
+            options.validateSpecifier(
+                relativePath,
+                parsed.specifier,
+                errors,
                 filePath,
-                specifier,
-                options.extension,
-                targets,
-                seen
+                options.srcDir
             );
+            const isRuntime =
+                !options.allowTypeOnlySkip ||
+                (!parsed.isTopLevelType && !isAllTypeClause(parsed.clause));
+            if (isRuntime && isRelativeSpecifier(parsed.specifier)) {
+                addResolvedTarget(
+                    filePath,
+                    parsed.specifier,
+                    options.extension,
+                    targets,
+                    seen
+                );
+            }
+            if (parsed.endIndex > STATIC_IMPORT_EXPORT_HEAD_REGEX.lastIndex) {
+                STATIC_IMPORT_EXPORT_HEAD_REGEX.lastIndex = parsed.endIndex;
+            }
         }
-        match = STATIC_IMPORT_EXPORT_REGEX.exec(masked);
+        match = STATIC_IMPORT_EXPORT_HEAD_REGEX.exec(masked);
     }
 }
 
@@ -512,11 +553,23 @@ function handleDynamicImportSpecifier(
                 `${relativePath}:${lineNumber}: forbidden dynamic import() with non-relative specifier '${specifier}'`
             );
         } else {
-            options.validateSpecifier(relativePath, specifier, errors);
+            options.validateSpecifier(
+                relativePath,
+                specifier,
+                errors,
+                filePath,
+                options.srcDir
+            );
         }
         return;
     }
-    options.validateSpecifier(relativePath, specifier, errors);
+    options.validateSpecifier(
+        relativePath,
+        specifier,
+        errors,
+        filePath,
+        options.srcDir
+    );
     if (isRelativeSpecifier(specifier)) {
         addResolvedTarget(filePath, specifier, options.extension, targets, seen);
     }
@@ -543,20 +596,126 @@ function isAllTypeClause(clause) {
     }
     const inner = trimmed.slice(1, -1).trim();
     if (inner === "") {
-        return true;
+        return false;
     }
     const items = inner
         .split(",")
         .map((item) => item.trim())
         .filter((item) => item !== "");
     if (items.length === 0) {
-        return true;
+        return false;
     }
-    return items.every((item) => item.startsWith("type "));
+    return items.every((item) => TYPE_SPECIFIER_PREFIX_REGEX.test(item));
+}
+
+function isIdentChar(ch) {
+    if (ch === undefined) {
+        return false;
+    }
+    return (
+        (ch >= "a" && ch <= "z") ||
+        (ch >= "A" && ch <= "Z") ||
+        (ch >= "0" && ch <= "9") ||
+        ch === "_" ||
+        ch === "$"
+    );
+}
+
+function isPathInsideDir(targetPath, baseDir) {
+    const relative = path.relative(baseDir, targetPath);
+    return (
+        relative !== ".." &&
+        !relative.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(relative)
+    );
 }
 
 function isRelativeSpecifier(specifier) {
     return specifier.startsWith("./") || specifier.startsWith("../");
+}
+
+function parseStaticImportExportAt(masked, code, keyword, afterKeywordIndex) {
+    let pos = skipLeadingWhitespace(masked, afterKeywordIndex, masked.length);
+    if (pos >= masked.length) {
+        return null;
+    }
+    if (keyword === "import" && (masked[pos] === '"' || masked[pos] === "'")) {
+        return readQuotedSpecifier(masked, code, pos, "", false);
+    }
+
+    let isTopLevelType = false;
+    const rest = masked.slice(pos);
+    if (
+        TOP_LEVEL_TYPE_MODIFIER_REGEX.test(rest) &&
+        !TOP_LEVEL_TYPE_BINDING_REGEX.test(rest)
+    ) {
+        isTopLevelType = true;
+        pos = skipLeadingWhitespace(masked, pos + 4, masked.length);
+    }
+    if (keyword === "export" && masked[pos] !== "*" && masked[pos] !== "{") {
+        return null;
+    }
+
+    const clauseStart = pos;
+    let braceDepth = 0;
+    while (pos < masked.length) {
+        const ch = masked[pos];
+        if (ch === "{") {
+            braceDepth += 1;
+            pos += 1;
+            continue;
+        }
+        if (ch === "}") {
+            braceDepth -= 1;
+            if (braceDepth < 0) {
+                return null;
+            }
+            pos += 1;
+            continue;
+        }
+        if (braceDepth === 0) {
+            if (ch === ";" || ch === "=" || ch === "(") {
+                return null;
+            }
+            if (
+                masked.startsWith("from", pos) &&
+                (pos === clauseStart || !isIdentChar(masked[pos - 1])) &&
+                !isIdentChar(masked[pos + 4])
+            ) {
+                const quotePos = skipLeadingWhitespace(
+                    masked,
+                    pos + 4,
+                    masked.length
+                );
+                if (masked[quotePos] === '"' || masked[quotePos] === "'") {
+                    const clause = code.slice(clauseStart, pos).trim();
+                    return readQuotedSpecifier(
+                        masked,
+                        code,
+                        quotePos,
+                        clause,
+                        isTopLevelType
+                    );
+                }
+            }
+        }
+        pos += 1;
+    }
+    return null;
+}
+
+function readQuotedSpecifier(masked, code, quotePos, clause, isTopLevelType) {
+    const quoteChar = masked[quotePos];
+    const endQuote = masked.indexOf(quoteChar, quotePos + 1);
+    if (endQuote === -1) {
+        return null;
+    }
+    return {
+        clause,
+        endIndex: endQuote + 1,
+        isTopLevelType,
+        specifier: code.slice(quotePos + 1, endQuote)
+    };
 }
 
 function recordCycle(rootDir, pathStack, nextNode, reported, errors, label) {
@@ -586,6 +745,20 @@ function resolveModuleTarget(sourceFilePath, specifier, extension) {
     return null;
 }
 
+function skipLeadingStatementPrefix(text, start, end) {
+    let offset = start;
+    while (
+        offset < end &&
+        (WHITESPACE_CHAR_REGEX.test(text[offset]) ||
+            text[offset] === ";" ||
+            text[offset] === "{" ||
+            text[offset] === "}")
+    ) {
+        offset += 1;
+    }
+    return offset;
+}
+
 function skipLeadingWhitespace(text, start, end) {
     let offset = start;
     while (offset < end && WHITESPACE_CHAR_REGEX.test(text[offset])) {
@@ -603,8 +776,23 @@ function validateScriptImportSpecifier(relativePath, specifier, errors) {
     );
 }
 
-function validateTsImportSpecifier(relativePath, specifier, errors) {
-    if (specifier === "obsidian" || isRelativeSpecifier(specifier)) {
+function validateTsImportSpecifier(
+    relativePath,
+    specifier,
+    errors,
+    filePath,
+    srcDir
+) {
+    if (specifier === "obsidian") {
+        return;
+    }
+    if (isRelativeSpecifier(specifier)) {
+        const resolved = path.resolve(path.dirname(filePath), specifier);
+        if (srcDir !== "" && !isPathInsideDir(resolved, srcDir)) {
+            errors.push(
+                `${relativePath}: prohibited relative import '${specifier}' escaping src/ (only 'obsidian' and relative imports within src/ allowed)`
+            );
+        }
         return;
     }
     errors.push(

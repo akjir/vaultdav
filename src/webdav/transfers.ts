@@ -10,10 +10,10 @@ import {
 import { util } from "../utilities";
 import {
     type ExtractedHeaderEtag,
-    extractHeaderEtag,
     extractHeaderEtagInfo,
     extractHeaderValue,
-    formatStatusError
+    formatStatusError,
+    sanitizeIfMatchEtag
 } from "./http";
 
 export interface WebDavTransferContext {
@@ -44,17 +44,91 @@ export interface WebDavTransferContext {
     readonly uploadsRootUrl?: string;
 }
 
+interface ChunkDownloadState {
+    assembled: Uint8Array<ArrayBuffer> | null;
+    completedChunks: number;
+    directResult: ArrayBuffer | null;
+    failed: boolean;
+    fullBodyReceived: boolean;
+    observedEtag: string;
+    strongIfRangeEtag: string;
+}
+
 export const MAX_CHUNKED_FILE_SIZE_BYTES: number = 1024 * 1024 * 1024;
 export const MAX_CHUNKING_THRESHOLD_MB: number = 512;
 export const MAX_CHUNK_SIZE_MB: number = 512;
+export const MAX_DOWNLOAD_CHUNKS: number = 4096;
 export const OCTET_STREAM_CONTENT_TYPE: string = "application/octet-stream";
 
 const BYTES_PER_MB: number = 1024 * 1024;
 const CHUNK_DOWNLOAD_CONCURRENCY: number = 4;
-const CONTENT_RANGE_REGEX: RegExp = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
+const CONTENT_RANGE_REGEX: RegExp = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
 const DEFAULT_CHUNKING_THRESHOLD_MB: number = 90;
 const DEFAULT_CHUNK_SIZE_MB: number = 10;
 const TRANSFER_TIMEOUT_MS: number = 60000;
+
+function applyChunkDownloadResponse(
+    state: ChunkDownloadState,
+    response: RequestUrlResponse,
+    normalizedPath: string,
+    chunkIndex: number,
+    start: number,
+    end: number,
+    safeTotalSize: number,
+    totalChunks: number,
+    runController: AbortController,
+    onProgress?: (completedChunks: number, totalChunks: number) => void,
+    signal?: AbortSignal
+): void {
+    const rawBuffer: ArrayBuffer = response.arrayBuffer;
+    if (response.status === 206) {
+        const expectedLength: number = end - start + 1;
+        validateContentRange(
+            response.headers,
+            normalizedPath,
+            start,
+            end,
+            safeTotalSize
+        );
+        if (rawBuffer.byteLength !== expectedLength) {
+            throw new Error(
+                `WebDAV GET ${normalizedPath} returned unexpected chunk length (${rawBuffer.byteLength} bytes, expected ${expectedLength} bytes)`
+            );
+        }
+        if (
+            chunkIndex === 0 &&
+            totalChunks === 1 &&
+            start === 0 &&
+            state.assembled === null
+        ) {
+            state.directResult = rawBuffer;
+            state.completedChunks = 1;
+        } else {
+            if (state.assembled === null) {
+                state.assembled = new Uint8Array(safeTotalSize);
+            }
+            state.assembled.set(new Uint8Array(rawBuffer), start);
+            state.completedChunks += 1;
+        }
+        if (!signal?.aborted) {
+            onProgress?.(state.completedChunks, totalChunks);
+        }
+        return;
+    }
+    if (rawBuffer.byteLength !== safeTotalSize) {
+        throw new Error(
+            `WebDAV GET ${normalizedPath} returned unexpected full body length (${rawBuffer.byteLength} bytes, expected ${safeTotalSize} bytes)`
+        );
+    }
+    state.directResult = rawBuffer;
+    state.assembled = null;
+    state.fullBodyReceived = true;
+    state.completedChunks = totalChunks;
+    runController.abort();
+    if (!signal?.aborted) {
+        onProgress?.(state.completedChunks, totalChunks);
+    }
+}
 
 export async function downloadFileChunked(
     ctx: WebDavTransferContext,
@@ -81,6 +155,11 @@ export async function downloadFileChunked(
 
     const chunkSizeBytes: number = getChunkSizeBytes(ctx.chunkSizeMB);
     const totalChunks: number = Math.ceil(safeTotalSize / chunkSizeBytes);
+    if (totalChunks > MAX_DOWNLOAD_CHUNKS) {
+        throw new Error(
+            `WebDAV GET refused: chunk count (${totalChunks}) exceeds maximum (${MAX_DOWNLOAD_CHUNKS}) for ${normalizedPath}`
+        );
+    }
     const runController: AbortController = new AbortController();
     const handleParentAbort = (): void => {
         runController.abort();
@@ -92,20 +171,14 @@ export async function downloadFileChunked(
         signal.addEventListener("abort", handleParentAbort, { once: true });
     }
 
-    const state: {
-        assembled: Uint8Array<ArrayBuffer> | null;
-        completedChunks: number;
-        directResult: ArrayBuffer | null;
-        failed: boolean;
-        fullBodyReceived: boolean;
-        observedEtag: string;
-    } = {
+    const state: ChunkDownloadState = {
         assembled: null,
         completedChunks: 0,
         directResult: null,
         failed: false,
         fullBodyReceived: false,
-        observedEtag: util.normalizeEtag(expectedEtag)
+        observedEtag: util.normalizeEtag(expectedEtag),
+        strongIfRangeEtag: sanitizeIfMatchEtag(expectedEtag)
     };
 
     const downloadChunk = async (chunkIndex: number): Promise<void> => {
@@ -118,12 +191,13 @@ export async function downloadFileChunked(
             start + chunkSizeBytes - 1,
             safeTotalSize - 1
         );
-        const expectedLength: number = end - start + 1;
-
         try {
             const response: RequestUrlResponse = await ctx.requestWithRetry(
                 {
                     headers: {
+                        ...(state.strongIfRangeEtag !== ""
+                            ? { "If-Range": `"${state.strongIfRangeEtag}"` }
+                            : {}),
                         Range: `bytes=${start}-${end}`
                     },
                     method: "GET",
@@ -140,82 +214,43 @@ export async function downloadFileChunked(
             if (response.status !== 206 && response.status !== 200) {
                 throw formatStatusError("GET", normalizedPath, response.status);
             }
-            const responseEtag: string = extractHeaderEtag(
+            const responseEtagInfo: ExtractedHeaderEtag = extractHeaderEtagInfo(
                 response.headers,
                 ctx.etagFallbackHeaders
             );
-            if (responseEtag !== "") {
-                if (
-                    state.observedEtag !== "" &&
-                    responseEtag !== state.observedEtag
-                ) {
-                    throw new Error(
-                        `WebDAV GET ${normalizedPath} ETag changed during chunked download (expected ${state.observedEtag}, got ${responseEtag})`
-                    );
-                }
-                state.observedEtag = responseEtag;
-            }
-
-            const rawBuffer: ArrayBuffer = response.arrayBuffer;
-            if (response.status === 206) {
-                validateContentRange(
-                    response.headers,
-                    normalizedPath,
-                    start,
-                    end,
-                    safeTotalSize
+            if (
+                response.status === 206 &&
+                totalChunks > 1 &&
+                responseEtagInfo.isWeak
+            ) {
+                throw new Error(
+                    `WebDAV GET ${normalizedPath} returned weak ETag on multi-chunk 206 Partial Content response`
                 );
-                if (rawBuffer.byteLength !== expectedLength) {
-                    throw new Error(
-                        `WebDAV GET ${normalizedPath} returned unexpected chunk length (${rawBuffer.byteLength} bytes, expected ${expectedLength} bytes)`
-                    );
-                }
-                if (
-                    chunkIndex === 0 &&
-                    totalChunks === 1 &&
-                    start === 0 &&
-                    state.assembled === null
-                ) {
-                    state.directResult = rawBuffer;
-                    state.completedChunks = 1;
-                    if (!signal?.aborted) {
-                        onProgress?.(state.completedChunks, totalChunks);
-                    }
-                    return;
-                }
-                if (state.assembled === null) {
-                    state.assembled = new Uint8Array(safeTotalSize);
-                }
-                state.assembled.set(new Uint8Array(rawBuffer), start);
-                state.completedChunks += 1;
-                if (!signal?.aborted) {
-                    onProgress?.(state.completedChunks, totalChunks);
-                }
-            } else {
-                if (rawBuffer.byteLength !== safeTotalSize) {
-                    throw new Error(
-                        `WebDAV GET ${normalizedPath} returned unexpected full body length (${rawBuffer.byteLength} bytes, expected ${safeTotalSize} bytes)`
-                    );
-                }
-                state.directResult = rawBuffer;
-                state.assembled = null;
-                state.fullBodyReceived = true;
-                state.completedChunks = totalChunks;
-                runController.abort();
-                if (!signal?.aborted) {
-                    onProgress?.(state.completedChunks, totalChunks);
-                }
             }
+            recordChunkResponseEtag(state, responseEtagInfo, normalizedPath);
+            applyChunkDownloadResponse(
+                state,
+                response,
+                normalizedPath,
+                chunkIndex,
+                start,
+                end,
+                safeTotalSize,
+                totalChunks,
+                runController,
+                onProgress,
+                signal
+            );
         } catch (err: unknown) {
             if (signal?.aborted === true) {
                 throw isSyncCancelledError(err)
                     ? err
                     : new SyncCancelledError();
             }
-            if (state.fullBodyReceived) {
-                return;
-            }
-            if (state.failed && isSyncCancelledError(err)) {
+            if (
+                state.fullBodyReceived ||
+                (state.failed && isSyncCancelledError(err))
+            ) {
                 return;
             }
             state.failed = true;
@@ -231,16 +266,10 @@ export async function downloadFileChunked(
             return state.directResult;
         }
         if (!state.fullBodyReceived && totalChunks > 1) {
-            const remainingTasks: Array<() => Promise<void>> = [];
-            for (let i: number = 1; i < totalChunks; i += 1) {
-                const index: number = i;
-                remainingTasks.push(async (): Promise<void> => {
-                    await downloadChunk(index);
-                });
-            }
-            await util.runConcurrent(
-                remainingTasks,
-                CHUNK_DOWNLOAD_CONCURRENCY,
+            await runChunkDownloadWorkers(
+                totalChunks,
+                downloadChunk,
+                state,
                 signal
             );
         }
@@ -248,9 +277,12 @@ export async function downloadFileChunked(
         if (state.directResult !== null) {
             return state.directResult;
         }
-        return state.assembled !== null
-            ? state.assembled.buffer
-            : new ArrayBuffer(0);
+        if (state.assembled === null || state.completedChunks !== totalChunks) {
+            throw new Error(
+                `WebDAV GET ${normalizedPath} incomplete chunked download (${state.completedChunks}/${totalChunks} chunks)`
+            );
+        }
+        return state.assembled.buffer;
     } finally {
         if (signal !== undefined) {
             signal.removeEventListener("abort", handleParentAbort);
@@ -299,7 +331,7 @@ export async function downloadFileWithMetadata(
     throw formatStatusError("GET", normalizedPath, response.status);
 }
 
-export function getChunkingThresholdBytes(chunkingThresholdMB: number): number {
+function getChunkingThresholdBytes(chunkingThresholdMB: number): number {
     if (Number.isFinite(chunkingThresholdMB) && chunkingThresholdMB >= 1) {
         const clampedMb: number = Math.min(
             MAX_CHUNKING_THRESHOLD_MB,
@@ -391,9 +423,100 @@ export async function reconcileUploadedRemoteItem(
     };
 }
 
+function recordChunkResponseEtag(
+    state: ChunkDownloadState,
+    responseEtagInfo: ExtractedHeaderEtag,
+    normalizedPath: string
+): void {
+    if (responseEtagInfo.etag === "") {
+        return;
+    }
+    if (
+        state.observedEtag !== "" &&
+        responseEtagInfo.etag !== state.observedEtag
+    ) {
+        throw new Error(
+            `WebDAV GET ${normalizedPath} ETag changed during chunked download (expected ${state.observedEtag}, got ${responseEtagInfo.etag})`
+        );
+    }
+    state.observedEtag = responseEtagInfo.etag;
+    if (state.strongIfRangeEtag === "" && !responseEtagInfo.isWeak) {
+        const strongCandidate: string = sanitizeIfMatchEtag(
+            responseEtagInfo.etag
+        );
+        if (strongCandidate !== "") {
+            state.strongIfRangeEtag = strongCandidate;
+        }
+    }
+}
+
 export function resolveUploadMtime(localMtime: number): number {
     const normalized: number = util.toSecondPrecision(localMtime);
     return normalized > 0 ? normalized : util.toSecondPrecision(Date.now());
+}
+
+async function runChunkDownloadWorkers(
+    totalChunks: number,
+    downloadChunk: (chunkIndex: number) => Promise<void>,
+    state: ChunkDownloadState,
+    signal?: AbortSignal
+): Promise<void> {
+    const workerCount: number = Math.min(
+        CHUNK_DOWNLOAD_CONCURRENCY,
+        totalChunks - 1
+    );
+    let nextChunkIndex: number = 1;
+    const errorState: {
+        cancelledError: SyncCancelledError | null;
+        firstError: unknown;
+        hasError: boolean;
+    } = {
+        cancelledError: null,
+        firstError: undefined,
+        hasError: false
+    };
+
+    const worker = async (): Promise<void> => {
+        while (
+            !state.failed &&
+            !state.fullBodyReceived &&
+            !(signal?.aborted ?? false) &&
+            nextChunkIndex < totalChunks
+        ) {
+            const chunkIndex: number = nextChunkIndex;
+            nextChunkIndex += 1;
+            try {
+                await downloadChunk(chunkIndex);
+            } catch (err: unknown) {
+                if (
+                    errorState.cancelledError === null &&
+                    isSyncCancelledError(err)
+                ) {
+                    errorState.cancelledError = err;
+                }
+                if (!errorState.hasError) {
+                    errorState.hasError = true;
+                    errorState.firstError = err;
+                }
+                return;
+            }
+        }
+    };
+
+    const workers: Array<Promise<void>> = [];
+    for (let i: number = 0; i < workerCount; i += 1) {
+        workers.push(worker());
+    }
+    await Promise.allSettled(workers);
+    if (errorState.cancelledError !== null) {
+        throw errorState.cancelledError;
+    }
+    if (signal?.aborted === true) {
+        throw new SyncCancelledError();
+    }
+    if (errorState.hasError) {
+        throw errorState.firstError;
+    }
 }
 
 export async function uploadFile(
@@ -470,15 +593,13 @@ function validateContentRange(
     const rangeStart: number =
         rangeMatch !== null ? Number(rangeMatch[1]) : -1;
     const rangeEnd: number = rangeMatch !== null ? Number(rangeMatch[2]) : -1;
-    const rawRangeTotal: string =
-        rangeMatch !== null ? (rangeMatch[3] ?? "") : "";
-    const rangeTotalMatches: boolean =
-        rawRangeTotal === "*" || Number(rawRangeTotal) === safeTotalSize;
+    const rangeTotal: number =
+        rangeMatch !== null ? Number(rangeMatch[3]) : -1;
     if (
         rangeMatch === null ||
         rangeStart !== start ||
         rangeEnd !== end ||
-        !rangeTotalMatches
+        rangeTotal !== safeTotalSize
     ) {
         throw new Error(
             `WebDAV GET ${normalizedPath} returned mismatched Content-Range: ${contentRange}`

@@ -35,6 +35,25 @@ export interface TargetedSyncEvent extends QueuedVaultEvent {
     oldFsPath?: string;
 }
 
+interface Phase1ProjectionGraph {
+    readonly dependents: number[][];
+    readonly edgeKeys: Set<string>;
+    readonly inDegree: number[];
+    readonly renameSourceIndicesByLower: Map<string, number[]>;
+    readonly sorted: ReadonlyArray<TargetedSyncEvent>;
+    readonly targetIndicesByLower: ReadonlyMap<string, number[]>;
+}
+
+interface VacatedPathCandidate {
+    readonly path: string;
+    readonly usedRenames: ReadonlySet<number>;
+}
+
+interface VacatedRenameState {
+    readonly candidates: VacatedPathCandidate[];
+    readonly seenLower: Set<string>;
+}
+
 const BACKSLASH_REGEX: RegExp = /\\/g;
 const DOTS_ONLY_REGEX: RegExp = /^\.+$/;
 const FORBIDDEN_PATH_SEGMENTS: ReadonlySet<string> = new Set<string>([
@@ -42,6 +61,8 @@ const FORBIDDEN_PATH_SEGMENTS: ReadonlySet<string> = new Set<string>([
     "constructor",
     "prototype"
 ]);
+const MAX_PROJECTED_VACATED_PATHS_PER_RENAME: number = 256;
+const MAX_VACATED_PROJECTION_PASSES: number = 32;
 
 export function filterTargetedEvents(
     events: ReadonlyArray<QueuedVaultEvent>,
@@ -61,19 +82,15 @@ export function filterTargetedEvents(
             batchPaths.add(normalizedEvent.oldPath);
         }
         if (normalizedEvent.isDirectory) {
-            if (
-                normalizedEvent.type === "create" ||
-                normalizedEvent.type === "rename"
-            ) {
+            if (normalizedEvent.type === "create" || normalizedEvent.type === "rename") {
                 phase1DirEvents.push(normalizedEvent);
             } else if (normalizedEvent.type === "delete") {
-                const entry: TargetedDirDeleteEntry = {
+                phase4DirDeletes.push({
+                    ...(normalizedEvent.fsPath !== undefined
+                        ? { fsPath: normalizedEvent.fsPath }
+                        : {}),
                     path: normalizedEvent.path
-                };
-                if (normalizedEvent.fsPath !== undefined) {
-                    entry.fsPath = normalizedEvent.fsPath;
-                }
-                phase4DirDeletes.push(entry);
+                });
             }
         } else if (normalizedEvent.type === "delete") {
             phase3FileDeletes.push(normalizedEvent);
@@ -84,18 +101,12 @@ export function filterTargetedEvents(
 
     for (const rawEvent of events) {
         if (rawEvent.type === "rename") {
-            const rawOldPath: string =
-                typeof rawEvent.oldPath === "string" ? rawEvent.oldPath : "";
-            if (
-                isMalformedRawPath(rawOldPath) ||
-                isMalformedRawPath(rawEvent.path)
-            ) {
+            const rawOldPath: string = typeof rawEvent.oldPath === "string" ? rawEvent.oldPath : "";
+            if (isMalformedRawPath(rawOldPath) || isMalformedRawPath(rawEvent.path)) {
                 continue;
             }
             const candidateOld: string = util.normalizeVaultPath(rawOldPath);
-            const normalizedPath: string = util.normalizeVaultPath(
-                rawEvent.path
-            );
+            const normalizedPath: string = util.normalizeVaultPath(rawEvent.path);
             const oldExcluded: boolean =
                 candidateOld === "" ||
                 util.isExcludedNormalizedPath(
@@ -124,66 +135,49 @@ export function filterTargetedEvents(
                     ? extractPreservedFsPath(candidateOld, rawOldPath)
                     : undefined;
             if (oldExcluded) {
-                const createEvent: TargetedSyncEvent = {
+                routeEvent({
+                    ...(preservedFsPath !== undefined ? { fsPath: preservedFsPath } : {}),
                     isDirectory: rawEvent.isDirectory,
                     path: normalizedPath,
                     timestamp: rawEvent.timestamp,
                     type: "create"
-                };
-                if (preservedFsPath !== undefined) {
-                    createEvent.fsPath = preservedFsPath;
-                }
-                routeEvent(createEvent);
+                });
                 continue;
             }
             if (newExcluded) {
-                const deleteEvent: TargetedSyncEvent = {
+                routeEvent({
+                    ...(preservedOldFsPath !== undefined ? { fsPath: preservedOldFsPath } : {}),
                     isDirectory: rawEvent.isDirectory,
                     path: candidateOld,
                     timestamp: rawEvent.timestamp,
                     type: "delete"
-                };
-                if (preservedOldFsPath !== undefined) {
-                    deleteEvent.fsPath = preservedOldFsPath;
-                }
-                routeEvent(deleteEvent);
+                });
                 continue;
             }
             if (candidateOld === normalizedPath) {
-                if (
-                    !rawEvent.isDirectory &&
-                    rawEvent.hasLocalModification === true
-                ) {
-                    const modifyEvent: TargetedSyncEvent = {
+                if (!rawEvent.isDirectory && rawEvent.hasLocalModification === true) {
+                    routeEvent({
+                        ...(preservedFsPath !== undefined ? { fsPath: preservedFsPath } : {}),
                         isDirectory: false,
                         path: normalizedPath,
                         timestamp: rawEvent.timestamp,
                         type: "modify"
-                    };
-                    if (preservedFsPath !== undefined) {
-                        modifyEvent.fsPath = preservedFsPath;
-                    }
-                    routeEvent(modifyEvent);
+                    });
                 }
                 continue;
             }
-            const renameEvent: TargetedSyncEvent = {
+            routeEvent({
+                ...(preservedFsPath !== undefined ? { fsPath: preservedFsPath } : {}),
+                ...(rawEvent.hasLocalModification === true
+                    ? { hasLocalModification: true }
+                    : {}),
                 isDirectory: rawEvent.isDirectory,
+                ...(preservedOldFsPath !== undefined ? { oldFsPath: preservedOldFsPath } : {}),
                 oldPath: candidateOld,
                 path: normalizedPath,
                 timestamp: rawEvent.timestamp,
                 type: "rename"
-            };
-            if (rawEvent.hasLocalModification === true) {
-                renameEvent.hasLocalModification = true;
-            }
-            if (preservedFsPath !== undefined) {
-                renameEvent.fsPath = preservedFsPath;
-            }
-            if (preservedOldFsPath !== undefined) {
-                renameEvent.oldFsPath = preservedOldFsPath;
-            }
-            routeEvent(renameEvent);
+            });
             continue;
         }
         const normalizedPath: string = util.normalizeVaultPath(rawEvent.path);
@@ -202,16 +196,13 @@ export function filterTargetedEvents(
             normalizedPath,
             rawEvent.path
         );
-        const filteredEvent: TargetedSyncEvent = {
+        routeEvent({
+            ...(preservedFsPath !== undefined ? { fsPath: preservedFsPath } : {}),
             isDirectory: rawEvent.isDirectory,
             path: normalizedPath,
             timestamp: rawEvent.timestamp,
             type: rawEvent.type
-        };
-        if (preservedFsPath !== undefined) {
-            filteredEvent.fsPath = preservedFsPath;
-        }
-        routeEvent(filteredEvent);
+        });
     }
 
     return {
@@ -223,26 +214,13 @@ export function filterTargetedEvents(
     };
 }
 
-export function isCoveredByMovedDirectory(
-    oldPath: string,
-    newPath: string,
-    movedDirPrefixes: ReadonlyArray<MovedDirPrefix>
-): boolean {
-    const resolved: MovedPathResolution = resolveMovedPath(
-        oldPath,
-        movedDirPrefixes
-    );
-    return resolved.matched && resolved.path === newPath;
-}
-
 export function orderPhase1DirectoryEvents(
     events: ReadonlyArray<TargetedSyncEvent>
 ): TargetedSyncEvent[] {
     const sorted: TargetedSyncEvent[] = [...events].sort(
         (a: TargetedSyncEvent, b: TargetedSyncEvent): number => {
             const depthDiff: number =
-                util.countNormalizedPathDepth(a.path) -
-                util.countNormalizedPathDepth(b.path);
+                util.countNormalizedPathDepth(a.path) - util.countNormalizedPathDepth(b.path);
             if (depthDiff !== 0) {
                 return depthDiff;
             }
@@ -254,28 +232,28 @@ export function orderPhase1DirectoryEvents(
         return sorted;
     }
 
-    const { dependents, inDegree, targetIndicesByLower } =
-        buildEventTargetIndex(sorted);
-    const renameSourceIndicesByLower: Map<string, number[]> = new Map<
-        string,
-        number[]
-    >();
+    const { dependents, inDegree, targetIndicesByLower } = buildEventTargetIndex(sorted);
+    const renameSourceIndicesByLower: Map<string, number[]> = new Map<string, number[]>();
+    const vacatedByRename: Map<number, VacatedRenameState> = new Map<number, VacatedRenameState>();
     for (let i: number = 0; i < count; i += 1) {
         const evt: TargetedSyncEvent | undefined = sorted[i];
         if (evt === undefined || evt.type !== "rename" || evt.oldPath === undefined) {
             continue;
         }
         const oldLower: string = evt.oldPath.toLowerCase();
-        const bucket: number[] | undefined =
-            renameSourceIndicesByLower.get(oldLower);
-        if (bucket !== undefined) {
-            bucket.push(i);
-        } else {
-            renameSourceIndicesByLower.set(oldLower, [i]);
-        }
+        addRenameSourceIndex(renameSourceIndicesByLower, oldLower, i);
+        vacatedByRename.set(i, {
+            candidates: [{ path: evt.oldPath, usedRenames: new Set<number>([i]) }],
+            seenLower: new Set<string>([oldLower])
+        });
     }
 
     const edgeKeys: Set<string> = new Set<string>();
+    projectVacatedRenamePaths(
+        { dependents, edgeKeys, inDegree, renameSourceIndicesByLower, sorted, targetIndicesByLower },
+        vacatedByRename
+    );
+
     for (let u: number = 0; u < count; u += 1) {
         const evt: TargetedSyncEvent | undefined = sorted[u];
         if (evt === undefined) {
@@ -283,28 +261,16 @@ export function orderPhase1DirectoryEvents(
         }
         for (const ancestor of util.getNormalizedFolderLevels(evt.path, false)) {
             const ancestorLower: string = ancestor.toLowerCase();
-            const ancestorIndices: number[] | undefined =
-                targetIndicesByLower.get(ancestorLower);
-            if (ancestorIndices !== undefined) {
-                for (const aIdx of ancestorIndices) {
-                    addGraphEdge(aIdx, u, dependents, inDegree, edgeKeys);
-                }
+            for (const aIdx of targetIndicesByLower.get(ancestorLower) ?? []) {
+                addGraphEdge(aIdx, u, dependents, inDegree, edgeKeys);
             }
-            const vacatedAncestors: number[] | undefined =
-                renameSourceIndicesByLower.get(ancestorLower);
-            if (vacatedAncestors !== undefined) {
-                for (const rIdx of vacatedAncestors) {
-                    addGraphEdge(rIdx, u, dependents, inDegree, edgeKeys);
-                }
+            for (const rIdx of renameSourceIndicesByLower.get(ancestorLower) ?? []) {
+                addGraphEdge(rIdx, u, dependents, inDegree, edgeKeys);
             }
         }
         if (evt.type === "rename" && evt.oldPath !== undefined) {
-            const blockedTargets: number[] | undefined =
-                targetIndicesByLower.get(evt.oldPath.toLowerCase());
-            if (blockedTargets !== undefined) {
-                for (const v of blockedTargets) {
-                    addGraphEdge(u, v, dependents, inDegree, edgeKeys);
-                }
+            for (const v of targetIndicesByLower.get(evt.oldPath.toLowerCase()) ?? []) {
+                addGraphEdge(u, v, dependents, inDegree, edgeKeys);
             }
         }
     }
@@ -373,9 +339,7 @@ export function partitionPhase2FileWaves(
         return single !== undefined ? [[single]] : [];
     }
 
-    const { dependents, inDegree, targetIndicesByLower } =
-        buildEventTargetIndex(events);
-
+    const { dependents, inDegree, targetIndicesByLower } = buildEventTargetIndex(events);
     const edgeKeys: Set<string> = new Set<string>();
     for (const indices of targetIndicesByLower.values()) {
         for (let k: number = 0; k + 1 < indices.length; k += 1) {
@@ -388,27 +352,15 @@ export function partitionPhase2FileWaves(
     }
     for (let u: number = 0; u < count; u += 1) {
         const evt: TargetedSyncEvent | undefined = events[u];
-        if (
-            evt === undefined ||
-            evt.type !== "rename" ||
-            evt.oldPath === undefined
-        ) {
+        if (evt === undefined || evt.type !== "rename" || evt.oldPath === undefined) {
             continue;
         }
-        const resolvedOld: MovedPathResolution = resolveMovedPath(
-            evt.oldPath,
-            movedDirPrefixes
-        );
+        const resolvedOld: MovedPathResolution = resolveMovedPath(evt.oldPath, movedDirPrefixes);
         if (resolvedOld.matched && resolvedOld.path === evt.path) {
             continue;
         }
-        const blockedTargets: number[] | undefined = targetIndicesByLower.get(
-            resolvedOld.path.toLowerCase()
-        );
-        if (blockedTargets !== undefined) {
-            for (const v of blockedTargets) {
-                addGraphEdge(u, v, dependents, inDegree, edgeKeys);
-            }
+        for (const v of targetIndicesByLower.get(resolvedOld.path.toLowerCase()) ?? []) {
+            addGraphEdge(u, v, dependents, inDegree, edgeKeys);
         }
     }
 
@@ -461,10 +413,7 @@ export function partitionPhase2FileWaves(
                 if (scheduled[dep]) {
                     continue;
                 }
-                const nextDegree: number = Math.max(
-                    0,
-                    (inDegree[dep] ?? 0) - 1
-                );
+                const nextDegree: number = Math.max(0, (inDegree[dep] ?? 0) - 1);
                 inDegree[dep] = nextDegree;
                 if (nextDegree === 0) {
                     nextReady.push(dep);
@@ -536,6 +485,19 @@ function addGraphEdge(
     inDegree[to] = (inDegree[to] ?? 0) + 1;
 }
 
+function addRenameSourceIndex(
+    renameSourceIndicesByLower: Map<string, number[]>,
+    lowerPath: string,
+    renameIndex: number
+): void {
+    const bucket: number[] | undefined = renameSourceIndicesByLower.get(lowerPath);
+    if (bucket === undefined) {
+        renameSourceIndicesByLower.set(lowerPath, [renameIndex]);
+    } else if (!bucket.includes(renameIndex)) {
+        bucket.push(renameIndex);
+    }
+}
+
 function buildEventTargetIndex(
     events: ReadonlyArray<TargetedSyncEvent>
 ): {
@@ -543,10 +505,7 @@ function buildEventTargetIndex(
     inDegree: number[];
     targetIndicesByLower: Map<string, number[]>;
 } {
-    const targetIndicesByLower: Map<string, number[]> = new Map<
-        string,
-        number[]
-    >();
+    const targetIndicesByLower: Map<string, number[]> = new Map<string, number[]>();
     const dependents: number[][] = [];
     const inDegree: number[] = [];
     for (let i: number = 0; i < events.length; i += 1) {
@@ -567,6 +526,69 @@ function buildEventTargetIndex(
     return { dependents, inDegree, targetIndicesByLower };
 }
 
+function expandRenameVacatedCandidate(
+    graph: Phase1ProjectionGraph,
+    renameIndex: number,
+    targetLower: string,
+    candidate: VacatedPathCandidate,
+    state: VacatedRenameState
+): boolean {
+    let changed: boolean = false;
+    for (const ancestor of util.getNormalizedFolderLevels(candidate.path, false)) {
+        const ancestorLower: string = ancestor.toLowerCase();
+        const ancestorRenames: number[] | undefined =
+            graph.renameSourceIndicesByLower.get(ancestorLower);
+        if (ancestorRenames === undefined) {
+            continue;
+        }
+        const suffix: string | null = extractDescendantSuffix(
+            candidate.path,
+            ancestorLower,
+            util.countNormalizedPathDepth(ancestor)
+        );
+        if (suffix === null) {
+            continue;
+        }
+        for (const rIdx of ancestorRenames) {
+            if (rIdx === renameIndex || candidate.usedRenames.has(rIdx)) {
+                continue;
+            }
+            const rEvt: TargetedSyncEvent | undefined = graph.sorted[rIdx];
+            if (rEvt === undefined || rEvt.type !== "rename") {
+                continue;
+            }
+            const projected: string = `${rEvt.path}/${suffix}`;
+            const projectedLower: string = projected.toLowerCase();
+            if (projectedLower === targetLower) {
+                continue;
+            }
+            for (const targetIdx of graph.targetIndicesByLower.get(projectedLower) ?? []) {
+                if (targetIdx !== renameIndex && targetIdx !== rIdx) {
+                    addGraphEdge(
+                        renameIndex,
+                        targetIdx,
+                        graph.dependents,
+                        graph.inDegree,
+                        graph.edgeKeys
+                    );
+                }
+            }
+            if (
+                !state.seenLower.has(projectedLower) &&
+                state.candidates.length < MAX_PROJECTED_VACATED_PATHS_PER_RENAME
+            ) {
+                state.seenLower.add(projectedLower);
+                const nextUsed: Set<number> = new Set<number>(candidate.usedRenames);
+                nextUsed.add(rIdx);
+                state.candidates.push({ path: projected, usedRenames: nextUsed });
+                addRenameSourceIndex(graph.renameSourceIndicesByLower, projectedLower, renameIndex);
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
 function extractPreservedFsPath(
     normalizedPath: string,
     rawPath: string
@@ -574,11 +596,7 @@ function extractPreservedFsPath(
     if (rawPath === normalizedPath) {
         return undefined;
     }
-    const safeFsPath: string = resolveLocalFsPath(
-        normalizedPath,
-        undefined,
-        rawPath
-    );
+    const safeFsPath: string = resolveLocalFsPath(normalizedPath, undefined, rawPath);
     return safeFsPath !== normalizedPath ? safeFsPath : undefined;
 }
 
@@ -586,10 +604,7 @@ function isMalformedRawPath(rawPath: string): boolean {
     if (rawPath === "" || util.hasControlChars(rawPath)) {
         return true;
     }
-    const trimmed: string = rawPath
-        .normalize("NFC")
-        .trim()
-        .replace(BACKSLASH_REGEX, "/");
+    const trimmed: string = rawPath.normalize("NFC").trim().replace(BACKSLASH_REGEX, "/");
     if (trimmed === "" || trimmed === "/" || DOTS_ONLY_REGEX.test(trimmed)) {
         return true;
     }
@@ -655,6 +670,38 @@ function popMinHeap(heap: number[]): number {
     return top;
 }
 
+function projectVacatedRenamePaths(
+    graph: Phase1ProjectionGraph,
+    vacatedByRename: ReadonlyMap<number, VacatedRenameState>
+): void {
+    if (vacatedByRename.size === 0) {
+        return;
+    }
+    const maxPasses: number = Math.min(graph.sorted.length, MAX_VACATED_PROJECTION_PASSES);
+    for (let pass: number = 0; pass < maxPasses; pass += 1) {
+        let changed: boolean = false;
+        for (const [renameIndex, state] of vacatedByRename.entries()) {
+            const evt: TargetedSyncEvent | undefined = graph.sorted[renameIndex];
+            if (evt === undefined) {
+                continue;
+            }
+            const targetLower: string = evt.path.toLowerCase();
+            for (let cIdx: number = 0; cIdx < state.candidates.length; cIdx += 1) {
+                const candidate: VacatedPathCandidate | undefined = state.candidates[cIdx];
+                if (
+                    candidate !== undefined &&
+                    expandRenameVacatedCandidate(graph, renameIndex, targetLower, candidate, state)
+                ) {
+                    changed = true;
+                }
+            }
+        }
+        if (!changed) {
+            break;
+        }
+    }
+}
+
 function pushMinHeap(heap: number[], value: number): void {
     heap.push(value);
     let index: number = heap.length - 1;
@@ -662,11 +709,7 @@ function pushMinHeap(heap: number[], value: number): void {
         const parent: number = (index - 1) >> 1;
         const parentVal: number | undefined = heap[parent];
         const currentVal: number | undefined = heap[index];
-        if (
-            parentVal === undefined ||
-            currentVal === undefined ||
-            parentVal <= currentVal
-        ) {
+        if (parentVal === undefined || currentVal === undefined || parentVal <= currentVal) {
             break;
         }
         heap[parent] = currentVal;

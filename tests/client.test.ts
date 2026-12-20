@@ -74,7 +74,7 @@ describe("WebDavClient", () => {
                 ) {
                     return createMockResponse(
                         207,
-                        `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"/>`
+                        `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/Vault/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
                     );
                 }
                 if (
@@ -477,7 +477,7 @@ describe("WebDavClient", () => {
                     }
                     return createMockResponse(
                         207,
-                        `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"/>`
+                        `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/Vault/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
                     );
                 }
                 if (param.url.endsWith("/remote.php/dav/files/alice/Vault/SubVault/")) {
@@ -7401,5 +7401,516 @@ ${childrenXml}
             "protected configuration directory"
         );
         expect(requestSpy).not.toHaveBeenCalled();
+    });
+
+    it("fails closed on createDirectory 405 missing stat, ensureRemoteBaseDir unverified folder, getRemoteTarget validation, and independent retryOnTimeout/retryOnNetworkError", async () => {
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 0);
+
+        // 1. createDirectory throws 405 when follow-up statRemote returns null (404)
+        requestSpy
+            .mockImplementationOnce((): RequestUrlResponsePromise => createMockResponse(405))
+            .mockImplementationOnce((): RequestUrlResponsePromise => createMockResponse(404));
+        await expect(client.createDirectory("MissingDir")).rejects.toThrow(
+            "WebDAV MKCOL MissingDir failed (HTTP 405)"
+        );
+
+        // 2. ensureRemoteBaseDir fails closed when PROPFIND 207 has no matching folder entry
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+            createMockResponse(207, '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"/>')
+        );
+        await expect(client.ensureRemoteBaseDir()).rejects.toThrow(
+            "WebDAV PROPFIND Vault failed (remote folder could not be verified)"
+        );
+
+        // 3. getRemoteTarget validates remoteBaseDir (rejects empty and excluded base dirs)
+        const emptyBaseClient: WebDavClient = new WebDavClient(
+            { ...DEFAULT_TEST_SETTINGS, remoteBaseDir: "" },
+            0
+        );
+        expect(() => emptyBaseClient.getRemoteTarget()).toThrow(
+            "WebDAV remoteBaseDir must not be empty"
+        );
+        const excludedBaseClient: WebDavClient = new WebDavClient(
+            { ...DEFAULT_TEST_SETTINGS, remoteBaseDir: ".git" },
+            0
+        );
+        expect(() => excludedBaseClient.getRemoteTarget()).toThrow(
+            /excluded path/i
+        );
+
+        // 4. retryOnTimeout governs WebDavTimeoutError independently of retryOnNetworkError
+        let timeoutAttempts: number = 0;
+        requestSpy.mockImplementation((): RequestUrlResponsePromise => {
+            timeoutAttempts += 1;
+            if (timeoutAttempts === 1) {
+                return Promise.reject(
+                    new Error("WebDAV GET a.md timed out after 100ms")
+                ) as unknown as RequestUrlResponsePromise;
+            }
+            return createMockResponse(200, "ok");
+        });
+        const timeoutResp: RequestUrlResponse = await client.requestWithRetry(
+            {
+                maxRetries: 1,
+                method: "GET",
+                path: "a.md",
+                retryOnNetworkError: false,
+                retryOnTimeout: true
+            },
+            false
+        );
+        expect(timeoutResp.status).toBe(200);
+        expect(timeoutAttempts).toBe(2);
+
+        let networkAttempts: number = 0;
+        requestSpy.mockImplementation((): RequestUrlResponsePromise => {
+            networkAttempts += 1;
+            if (networkAttempts === 1) {
+                return Promise.reject(
+                    new Error("ECONNRESET")
+                ) as unknown as RequestUrlResponsePromise;
+            }
+            return createMockResponse(200, "ok");
+        });
+        const netResp: RequestUrlResponse = await client.requestWithRetry(
+            {
+                maxRetries: 1,
+                method: "GET",
+                path: "a.md",
+                retryOnNetworkError: true,
+                retryOnTimeout: false
+            },
+            false
+        );
+        expect(netResp.status).toBe(200);
+        expect(networkAttempts).toBe(2);
+    });
+
+    it("hardens request URL origin/query/hash/control checks, header sanitization, and conditional If-Match on moveItem", async () => {
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 0);
+
+        // 1. assertUrlMatchesOrigin rejects control chars, backslashes, raw @, query, and hash
+        const badUrls: ReadonlyArray<string> = [
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/a\n.md",
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/a\\b.md",
+            "https://@cloud.example.com/remote.php/dav/files/alice/Vault/a.md",
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/a.md?x=1",
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/a.md#frag"
+        ];
+        for (const badUrl of badUrls) {
+            await expect(
+                client.requestWithRetry({ method: "GET", path: "a.md" }, false, badUrl),
+                `expected rejection for urlOverride=${badUrl}`
+            ).rejects.toThrow();
+        }
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        // 2. buildRequestHeaders rejects control chars and strips prototype/canonical-override keys
+        await expect(
+            client.requestWithRetry(
+                { headers: { "X-Bad": "val\r\nX-Injected: 1" }, method: "GET", path: "a.md" },
+                false
+            )
+        ).rejects.toThrow(/header/i);
+        await expect(
+            client.requestWithRetry(
+                { headers: { "X-Bad\nKey": "val" }, method: "GET", path: "a.md" },
+                false
+            )
+        ).rejects.toThrow(/header/i);
+
+        const maliciousHeaders: Record<string, string> = {};
+        Object.defineProperty(maliciousHeaders, "__proto__", {
+            configurable: true,
+            enumerable: true,
+            value: "polluted",
+            writable: true
+        });
+        Object.defineProperty(maliciousHeaders, "constructor", {
+            configurable: true,
+            enumerable: true,
+            value: "polluted",
+            writable: true
+        });
+        Object.defineProperty(maliciousHeaders, "prototype", {
+            configurable: true,
+            enumerable: true,
+            value: "polluted",
+            writable: true
+        });
+        maliciousHeaders["cache-control"] = "public, max-age=999";
+        maliciousHeaders["depth"] = "infinity";
+        maliciousHeaders["authorization"] = "Basic ZmFrZQ==";
+        maliciousHeaders["X-Keep"] = "ok";
+
+        let capturedHeaders: Record<string, string> | undefined = undefined;
+        requestSpy.mockImplementationOnce(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam = typeof req === "string" ? { url: req } : req;
+                capturedHeaders = param.headers;
+                return createMockResponse(207);
+            }
+        );
+        await client.requestWithRetry(
+            { depth: "1", headers: maliciousHeaders, method: "PROPFIND", path: "" },
+            true
+        );
+        expect(capturedHeaders?.["Cache-Control"]).toBe("no-cache");
+        expect(capturedHeaders?.["cache-control"]).toBeUndefined();
+        expect(capturedHeaders?.["Depth"]).toBe("1");
+        expect(capturedHeaders?.["depth"]).toBeUndefined();
+        expect(capturedHeaders?.["authorization"]).toBeUndefined();
+        expect(Object.hasOwn(capturedHeaders ?? {}, "__proto__")).toBe(false);
+        expect(Object.hasOwn(capturedHeaders ?? {}, "constructor")).toBe(false);
+        expect(Object.hasOwn(capturedHeaders ?? {}, "prototype")).toBe(false);
+        expect(capturedHeaders?.["X-Keep"]).toBe("ok");
+
+        // 3. moveItem attaches If-Match for strong file ETags only, skips weak/dir ETags, and maps 412 -> false
+        const moveHeadersList: Array<Record<string, string> | undefined> = [];
+        requestSpy
+            .mockImplementationOnce((req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                moveHeadersList.push(typeof req === "string" ? undefined : req.headers);
+                return createMockResponse(201);
+            })
+            .mockImplementationOnce((req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                moveHeadersList.push(typeof req === "string" ? undefined : req.headers);
+                return createMockResponse(412);
+            })
+            .mockImplementationOnce((req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                moveHeadersList.push(typeof req === "string" ? undefined : req.headers);
+                return createMockResponse(201);
+            })
+            .mockImplementationOnce((req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                moveHeadersList.push(typeof req === "string" ? undefined : req.headers);
+                return createMockResponse(201);
+            })
+            .mockImplementationOnce((req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                moveHeadersList.push(typeof req === "string" ? undefined : req.headers);
+                return createMockResponse(201);
+            });
+
+        expect(await client.moveItem("a.md", "b.md", false, undefined, "strong-1", false)).toBe(true);
+        expect(await client.moveItem("a.md", "b.md", false, undefined, '"strong-2"')).toBe(false);
+        expect(await client.moveItem("a.md", "b.md", false, undefined, "weak-1", true)).toBe(true);
+        expect(await client.moveItem("a.md", "b.md", false, undefined, 'W/"weak-2"')).toBe(true);
+        expect(await client.moveItem("DirA", "DirB", true, undefined, "strong-dir", false)).toBe(true);
+
+        expect(moveHeadersList[0]?.["If-Match"]).toBe('"strong-1"');
+        expect(moveHeadersList[1]?.["If-Match"]).toBe('"strong-2"');
+        expect(moveHeadersList[2]?.["If-Match"]).toBeUndefined();
+        expect(moveHeadersList[3]?.["If-Match"]).toBeUndefined();
+        expect(moveHeadersList[4]?.["If-Match"]).toBeUndefined();
+    });
+
+    it("hardens downloadFileChunked with If-Range, weak-ETag multi-chunk rejection, strict Content-Range total, and MAX_DOWNLOAD_CHUNKS bound", async () => {
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        const smallChunkClient: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                chunkSizeMB: 4 / (1024 * 1024)
+            },
+            0
+        );
+
+        // 1. Multi-chunk download sends If-Range when strong ETag is known (either passed or learned on chunk 0)
+        const capturedIfRanges: Array<string | undefined> = [];
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam = typeof req === "string" ? { url: req } : req;
+                capturedIfRanges.push(param.headers?.["If-Range"]);
+                const range: string = param.headers?.["Range"] ?? "";
+                if (range === "bytes=0-3") {
+                    return createMockResponse(
+                        206,
+                        "",
+                        { "Content-Range": "bytes 0-3/8", ETag: '"strong-v1"' },
+                        new Uint8Array([1, 2, 3, 4]).buffer
+                    );
+                }
+                return createMockResponse(
+                    206,
+                    "",
+                    { "Content-Range": "bytes 4-7/8", ETag: '"strong-v1"' },
+                    new Uint8Array([5, 6, 7, 8]).buffer
+                );
+            }
+        );
+        const downloaded: ArrayBuffer = await smallChunkClient.downloadFileChunked(
+            "Notes/IfRange.bin",
+            8
+        );
+        expect(new Uint8Array(downloaded)).toEqual(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+        expect(capturedIfRanges).toEqual([undefined, '"strong-v1"']);
+
+        // 1b. Strong expectedEtag sends If-Range starting from chunk 0; weak expectedEtag omits If-Range on single-chunk 206
+        const passedEtagIfRanges: Array<string | undefined> = [];
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam = typeof req === "string" ? { url: req } : req;
+                passedEtagIfRanges.push(param.headers?.["If-Range"]);
+                const range: string = param.headers?.["Range"] ?? "";
+                return range === "bytes=0-3"
+                    ? createMockResponse(
+                          206,
+                          "",
+                          { "Content-Range": "bytes 0-3/8", ETag: '"pre-known"' },
+                          new Uint8Array([1, 2, 3, 4]).buffer
+                      )
+                    : createMockResponse(
+                          206,
+                          "",
+                          { "Content-Range": "bytes 4-7/8", ETag: '"pre-known"' },
+                          new Uint8Array([5, 6, 7, 8]).buffer
+                      );
+            }
+        );
+        await smallChunkClient.downloadFileChunked("Notes/PreKnown.bin", 8, undefined, '"pre-known"');
+        expect(passedEtagIfRanges).toEqual(['"pre-known"', '"pre-known"']);
+
+        let weakSingleIfRange: string | undefined = "sentinel";
+        requestSpy.mockImplementationOnce(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam = typeof req === "string" ? { url: req } : req;
+                weakSingleIfRange = param.headers?.["If-Range"];
+                return createMockResponse(
+                    206,
+                    "",
+                    { "Content-Range": "bytes 0-3/4", ETag: 'W/"weak-single"' },
+                    new Uint8Array([9, 8, 7, 6]).buffer
+                );
+            }
+        );
+        const weakSingleBuf: ArrayBuffer = await smallChunkClient.downloadFileChunked(
+            "Notes/WeakSingle.bin",
+            4,
+            undefined,
+            'W/"weak-single"'
+        );
+        expect(weakSingleIfRange).toBeUndefined();
+        expect(new Uint8Array(weakSingleBuf)).toEqual(new Uint8Array([9, 8, 7, 6]));
+
+        // 2. Rejects multi-chunk 206 with weak ETag
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+            createMockResponse(
+                206,
+                "",
+                { "Content-Range": "bytes 0-3/8", ETag: 'W/"weak-chunk"' },
+                new Uint8Array([1, 2, 3, 4]).buffer
+            )
+        );
+        await expect(
+            smallChunkClient.downloadFileChunked("Notes/WeakMulti.bin", 8)
+        ).rejects.toThrow(/weak ETag/i);
+
+        // 3. Rejects Content-Range with wildcard total ("*") on 206 chunked download
+        requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+            createMockResponse(
+                206,
+                "",
+                { "Content-Range": "bytes 0-3/*", ETag: '"strong-star"' },
+                new Uint8Array([1, 2, 3, 4]).buffer
+            )
+        );
+        await expect(
+            smallChunkClient.downloadFileChunked("Notes/WildcardTotal.bin", 8)
+        ).rejects.toThrow(/Content-Range/i);
+
+        // 4. Rejects excessive chunk count (> 4096 chunks) before making any network requests
+        requestSpy.mockClear();
+        await expect(
+            smallChunkClient.downloadFileChunked("Notes/TooManyChunks.bin", 4 * 4097)
+        ).rejects.toThrow(/chunk count/i);
+        expect(requestSpy).not.toHaveBeenCalled();
+    });
+
+    it("rejects weak collection ETags in walkRemote pruning, records sanitized case-collision warnings, and halts bounded BFS waves on maxItems", async () => {
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 0);
+
+        // 1. Weak root collection ETag triggers onFullWalkFallback and disables pruning
+        const fallbackSpy = vi.fn();
+        const pruneSpy = vi.fn((): RemoteItem[] | null => []);
+        requestSpy
+            .mockImplementationOnce((): RequestUrlResponsePromise =>
+                createMockResponse(
+                    207,
+                    `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>W/"weak-root"</d:getetag><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/Sub/</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>"strong-sub"</d:getetag><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+                )
+            )
+            .mockImplementationOnce((): RequestUrlResponsePromise =>
+                createMockResponse(
+                    207,
+                    `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/Sub/</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>"strong-sub"</d:getetag><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+                )
+            );
+        await client.walkRemote({
+            canPruneDirectory: pruneSpy,
+            onFullWalkFallback: fallbackSpy
+        });
+        expect(fallbackSpy).toHaveBeenCalledTimes(1);
+        expect(pruneSpy).not.toHaveBeenCalled();
+
+        // 2. Weak subdirectory collection ETag skips canPruneDirectory and descends into that directory
+        const weakDirFallback = vi.fn();
+        const weakDirPrune = vi.fn((): RemoteItem[] | null => []);
+        requestSpy
+            .mockImplementationOnce((): RequestUrlResponsePromise =>
+                createMockResponse(
+                    207,
+                    `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>"strong-root"</d:getetag><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/WeakDir/</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>W/"weak-dir"</d:getetag><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+                )
+            )
+            .mockImplementationOnce((): RequestUrlResponsePromise =>
+                createMockResponse(
+                    207,
+                    `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/WeakDir/</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>W/"weak-dir"</d:getetag><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/WeakDir/inside.md</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>"f1"</d:getetag><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+                )
+            );
+        const weakDirWalk: RemoteItem[] = await client.walkRemote({
+            canPruneDirectory: weakDirPrune,
+            onFullWalkFallback: weakDirFallback
+        });
+        expect(weakDirFallback).not.toHaveBeenCalled();
+        expect(weakDirPrune).not.toHaveBeenCalled();
+        expect(weakDirWalk.map((item: RemoteItem) => item.path)).toEqual([
+            "WeakDir",
+            "WeakDir/inside.md"
+        ]);
+
+        // 3. Case-collision skip records sanitized warning into options.warnings
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation((): void => undefined);
+        try {
+            requestSpy.mockImplementationOnce((): RequestUrlResponsePromise =>
+                createMockResponse(
+                    207,
+                    `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/Note.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/SubVault/note.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`
+                )
+            );
+            const collisionWarnings: SyncLogEvent[] = [];
+            await client.walkRemote({ warnings: collisionWarnings });
+            expect(collisionWarnings).toEqual([
+                {
+                    isDirectory: false,
+                    kind: "warning",
+                    message: "Skipping case-colliding remote path: note.md (collides with Note.md)"
+                }
+            ]);
+        } finally {
+            warnSpy.mockRestore();
+        }
+
+        // 4. Bounded BFS waves halt immediately after first wave overflows maxItems
+        const fetchedUrls: string[] = [];
+        const rootDirEntries: string[] = [];
+        for (let i: number = 0; i < 40; i += 1) {
+            rootDirEntries.push(
+                `<d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/Dir${i}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`
+            );
+        }
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam = typeof req === "string" ? { url: req } : req;
+                fetchedUrls.push(param.url);
+                if (param.url.endsWith("/Vault/SubVault/")) {
+                    return createMockResponse(
+                        207,
+                        `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>${rootDirEntries.join("")}</d:multistatus>`
+                    );
+                }
+                const dirMatch: RegExpExecArray | null = /\/(Dir\d+)\/$/.exec(param.url);
+                const dirName: string = dirMatch?.[1] ?? "Dir0";
+                return createMockResponse(
+                    207,
+                    `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/${dirName}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/${dirName}/f1.md</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/${dirName}/f2.md</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+                );
+            }
+        );
+        await expect(client.walkRemote({ maxItems: 50 })).rejects.toThrow(
+            /maximum limit/i
+        );
+        // Root (1) + first bounded wave (16) = 17 requests, NOT all 41
+        expect(fetchedUrls.length).toBeLessThanOrEqual(17);
     });
 });

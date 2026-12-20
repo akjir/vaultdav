@@ -3,19 +3,21 @@ import type { SyncLogEvent, SyncRunRecord } from "../types";
 import { util } from "../utilities";
 import {
     buildSummaryPills,
-    computeRunEventStats,
-    FILTER_CHIPS,
     formatDuration,
     getConflictResolutionLabel,
     getEventKindBadgeClass,
     getEventKindLabel,
     getRunStatusMeta,
-    matchesEventFilter,
-    type RunEventStats,
     type RunStatusMeta,
     type SummaryPillSpec,
-    type SyncLogFilter,
     toSafeCount
+} from "./sync_log_format";
+import {
+    computeRunEventStats,
+    FILTER_CHIPS,
+    matchesEventFilter,
+    type RunEventStats,
+    type SyncLogFilter
 } from "./sync_log_model";
 import {
     type ChipButtonEntry,
@@ -141,6 +143,9 @@ export function renderRunDetails(
 
     for (const entry of chipButtons) {
         entry.btn.addEventListener("click", (): void => {
+            if (options.getActiveFilter() === entry.id) {
+                return;
+            }
             options.onFilterChange(entry.id);
             updateChipButtonStates(chipButtons, options.getActiveFilter());
             populateEvents(false);
@@ -285,10 +290,11 @@ function populateRunEventsList(
     }
     options.onVisibleEventsChange(state.renderedCount);
 
-    if (!selectedRun.detailsPruned && selectedRun.omittedEvents > 0) {
+    const omittedEvents: number = toSafeCount(selectedRun.omittedEvents);
+    if (!selectedRun.detailsPruned && omittedEvents > 0) {
         const omissionText: string = eventStats.hasOmittedCritical
-            ? `${selectedRun.omittedEvents} event(s) omitted to stay within per-run storage limits. Summary totals remain complete.`
-            : `${selectedRun.omittedEvents} routine event(s) omitted to stay within per-run storage limits. Conflicts, errors, and totals remain complete.`;
+            ? `${omittedEvents} event(s) omitted to stay within per-run storage limits. Summary totals remain complete.`
+            : `${omittedEvents} routine event(s) omitted to stay within per-run storage limits. Conflicts, errors, and totals remain complete.`;
         eventsList.createDiv({ cls: "vaultdav-log-notice-box", text: omissionText });
     }
     eventsList.scrollTop = prevScrollTop;
@@ -467,10 +473,11 @@ function renderRunDetailsMeta(section: HTMLElement, selectedRun: SyncRunRecord):
         }
     }
 
-    if (selectedRun.collapsedCount > 1 && selectedRun.firstCollapsedAt !== undefined) {
+    const collapsedCount: number = toSafeCount(selectedRun.collapsedCount);
+    if (collapsedCount > 1 && selectedRun.firstCollapsedAt !== undefined) {
         section.createDiv({
             cls: "vaultdav-log-notice-box",
-            text: `${selectedRun.collapsedCount} consecutive no-op checks folded (${formatTimestamp(selectedRun.firstCollapsedAt)} to ${formatTimestamp(selectedRun.finishedAt)}).`
+            text: `${collapsedCount} consecutive no-op checks folded (${formatTimestamp(selectedRun.firstCollapsedAt)} to ${formatTimestamp(selectedRun.finishedAt)}).`
         });
     }
 }

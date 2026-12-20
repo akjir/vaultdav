@@ -1,6 +1,6 @@
 ---
 name: proposal-verification-loop
-description: Bounded single-agent verification loop (max 5 passes) on proposals and docs (`/verify-proposal` or `/verify-spec`).
+description: Bounded proposal/doc verification loop (max 5 passes; `/verify-proposal`, `/verify-spec`).
 ---
 
 # Bounded Proposal and Documentation Verification Loop

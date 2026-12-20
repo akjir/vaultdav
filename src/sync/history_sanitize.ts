@@ -136,34 +136,6 @@ export function capRunEvents(
     };
 }
 
-export function cloneLogEvent(event: SyncLogEvent): SyncLogEvent {
-    const copy: SyncLogEvent = {
-        kind: event.kind
-    };
-    if (event.path !== undefined) {
-        copy.path = event.path;
-    }
-    if (event.oldPath !== undefined) {
-        copy.oldPath = event.oldPath;
-    }
-    if (event.conflictCopyPath !== undefined) {
-        copy.conflictCopyPath = event.conflictCopyPath;
-    }
-    if (event.isDirectory !== undefined) {
-        copy.isDirectory = event.isDirectory;
-    }
-    if (event.message !== undefined) {
-        copy.message = event.message;
-    }
-    if (event.resolution !== undefined) {
-        copy.resolution = event.resolution;
-    }
-    if (event.size !== undefined) {
-        copy.size = event.size;
-    }
-    return copy;
-}
-
 export function cloneRunRecord(run: SyncRunRecord): SyncRunRecord {
     const copy: SyncRunRecord = {
         collapsedCount: run.collapsedCount,
@@ -454,6 +426,34 @@ function appendBucketItems(
     }
 }
 
+function cloneLogEvent(event: SyncLogEvent): SyncLogEvent {
+    const copy: SyncLogEvent = {
+        kind: event.kind
+    };
+    if (event.path !== undefined) {
+        copy.path = event.path;
+    }
+    if (event.oldPath !== undefined) {
+        copy.oldPath = event.oldPath;
+    }
+    if (event.conflictCopyPath !== undefined) {
+        copy.conflictCopyPath = event.conflictCopyPath;
+    }
+    if (event.isDirectory !== undefined) {
+        copy.isDirectory = event.isDirectory;
+    }
+    if (event.message !== undefined) {
+        copy.message = event.message;
+    }
+    if (event.resolution !== undefined) {
+        copy.resolution = event.resolution;
+    }
+    if (event.size !== undefined) {
+        copy.size = event.size;
+    }
+    return copy;
+}
+
 function cloneRunSummary(summary: SyncRunSummary): SyncRunSummary {
     return {
         bytesDownloaded: summary.bytesDownloaded,
@@ -481,18 +481,25 @@ function flattenMessageControlChars(value: string): string {
     if (!util.hasControlChars(value)) {
         return value;
     }
-    let out: string = "";
+    const parts: string[] = [];
+    let spanStart: number = 0;
     for (let i: number = 0; i < value.length; i += 1) {
         const code: number = value.charCodeAt(i);
-        if (code === 10 || code === 13 || code === 9) {
-            out += " ";
-        } else if (code <= 0x1f || code === 0x7f) {
+        if (code > 0x1f && code !== 0x7f) {
             continue;
-        } else {
-            out += value.charAt(i);
         }
+        if (i > spanStart) {
+            parts.push(value.slice(spanStart, i));
+        }
+        if (code === 10 || code === 13 || code === 9) {
+            parts.push(" ");
+        }
+        spanStart = i + 1;
     }
-    return out;
+    if (spanStart < value.length) {
+        parts.push(value.slice(spanStart));
+    }
+    return parts.join("");
 }
 
 function getEventPriority(kind: unknown): number {
@@ -520,12 +527,18 @@ function isSyncRunTrigger(value: unknown): value is SyncRunTrigger {
     return typeof value === "string" && VALID_RUN_TRIGGERS.has(value);
 }
 
-function redactBoundedText(raw: string): string {
+function redactBoundedText(
+    raw: string,
+    flattenControls: boolean = false
+): string {
     const wasBounded: boolean = raw.length > MAX_RAW_EVENT_MESSAGE_LENGTH;
     const boundedRaw: string = wasBounded
-        ? raw.slice(0, MAX_RAW_EVENT_MESSAGE_LENGTH)
+        ? sliceUtf16Safe(raw, MAX_RAW_EVENT_MESSAGE_LENGTH)
         : raw;
-    const redacted: string = redactSensitiveText(boundedRaw);
+    const prepared: string = flattenControls
+        ? flattenMessageControlChars(boundedRaw)
+        : boundedRaw;
+    const redacted: string = redactSensitiveText(prepared);
     return wasBounded ? redactTruncatedUrlAuthority(redacted) : redacted;
 }
 
@@ -555,13 +568,12 @@ function sanitizeEventMessage(raw: unknown): string | undefined {
     if (typeof raw !== "string") {
         return undefined;
     }
-    const redacted: string = redactBoundedText(raw);
-    const trimmed: string = flattenMessageControlChars(redacted).trim();
+    const trimmed: string = redactBoundedText(raw, true).trim();
     if (trimmed === "") {
         return undefined;
     }
     if (trimmed.length > MAX_EVENT_MESSAGE_LENGTH) {
-        return `${trimmed.slice(0, MAX_EVENT_MESSAGE_LENGTH - 3)}...`;
+        return `${sliceUtf16Safe(trimmed, MAX_EVENT_MESSAGE_LENGTH - 3)}...`;
     }
     return trimmed;
 }
@@ -639,7 +651,7 @@ function sanitizeRunId(rawIdVal: unknown): string {
     if (redacted === "" || util.hasControlChars(redacted)) {
         return "";
     }
-    return redacted.slice(0, MAX_RUN_ID_LENGTH);
+    return sliceUtf16Safe(redacted, MAX_RUN_ID_LENGTH);
 }
 
 function sanitizeRunSummary(
@@ -686,4 +698,19 @@ function sanitizeRunSummary(
         uploaded: sanitizeNonNegativeInt(readOwn(raw, "uploaded")),
         warnings: sanitizeNonNegativeInt(readOwn(raw, "warnings"))
     };
+}
+
+function sliceUtf16Safe(value: string, maxLength: number): string {
+    if (maxLength <= 0) {
+        return "";
+    }
+    if (value.length <= maxLength) {
+        return value;
+    }
+    let end: number = maxLength;
+    const lastCode: number = value.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+        end -= 1;
+    }
+    return value.slice(0, end);
 }

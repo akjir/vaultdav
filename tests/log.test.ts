@@ -422,6 +422,7 @@ describe("log", () => {
         const loggedQueryOnlyUrl: string = String(args[6]);
         expect(loggedQueryOnlyUrl).toContain("secret=[REDACTED]");
         expect(loggedQueryOnlyUrl).not.toContain("only_query_secret");
+        expect(loggedQueryOnlyUrl).not.toContain("frag_tok");
 
         const loggedObj: Record<string, unknown> = args[3] as Record<string, unknown>;
         expect(Object.keys(loggedObj)).toEqual([
@@ -481,5 +482,319 @@ describe("log", () => {
         expect(loggedMap.get("pollToken")).toBe("[REDACTED]");
         expect(loggedMap.get("polltoken")).toBe("[REDACTED]");
         expect(loggedMap.get("safe")).toBe("ok");
+    });
+
+    it("guards malformed Errors, throwing getters, and hostile containers without throwing", () => {
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+        const throwingError: Error = new Error("initial");
+        Object.defineProperty(throwingError, "name", {
+            configurable: true,
+            get(): string {
+                throw new Error("name boom");
+            }
+        });
+        Object.defineProperty(throwingError, "message", {
+            configurable: true,
+            get(): string {
+                throw new Error("message boom");
+            }
+        });
+        Object.defineProperty(throwingError, "stack", {
+            configurable: true,
+            get(): string {
+                throw new Error("stack boom");
+            }
+        });
+        Object.defineProperty(throwingError, "cause", {
+            configurable: true,
+            get(): unknown {
+                throw new Error("cause boom");
+            }
+        });
+
+        const nonStringError: Error = new Error("initial");
+        Object.defineProperty(nonStringError, "name", {
+            configurable: true,
+            value: 123
+        });
+        Object.defineProperty(nonStringError, "message", {
+            configurable: true,
+            value: null
+        });
+        Object.defineProperty(nonStringError, "stack", {
+            configurable: true,
+            value: { leaked: "secret" }
+        });
+
+        let protoCauseAccessed: boolean = false;
+        const protoWithCause: Error = Object.create(Error.prototype) as Error;
+        Object.defineProperty(protoWithCause, "cause", {
+            configurable: true,
+            get(): unknown {
+                protoCauseAccessed = true;
+                throw new Error("prototype cause must not be read");
+            }
+        });
+        const inheritedCauseError: Error = Object.create(protoWithCause) as Error;
+        Object.defineProperty(inheritedCauseError, "message", {
+            configurable: true,
+            value: "safe error"
+        });
+
+        const throwingAgg: AggregateError = new AggregateError([], "agg");
+        Object.defineProperty(throwingAgg, "errors", {
+            configurable: true,
+            get(): unknown[] {
+                throw new Error("errors boom");
+            }
+        });
+
+        const throwingArray: unknown[] = [];
+        Object.defineProperty(throwingArray, 0, {
+            configurable: true,
+            enumerable: true,
+            get(): unknown {
+                throw new Error("array element boom");
+            }
+        });
+        throwingArray.length = 1;
+
+        class ThrowingMap extends Map<unknown, unknown> {
+            public override entries(): MapIterator<[unknown, unknown]> {
+                throw new Error("map entries boom");
+            }
+        }
+        class ThrowingSet extends Set<unknown> {
+            public override values(): SetIterator<unknown> {
+                throw new Error("set values boom");
+            }
+        }
+        const throwingHeaders: Headers = new Headers({ a: "1" });
+        Object.defineProperty(throwingHeaders, "forEach", {
+            configurable: true,
+            value(): never {
+                throw new Error("headers forEach boom");
+            }
+        });
+        const throwingUrl: URL = new URL("https://cloud.example.com/dav");
+        Object.defineProperty(throwingUrl, "href", {
+            configurable: true,
+            get(): string {
+                throw new Error("url href boom");
+            }
+        });
+        const throwingParams: URLSearchParams = new URLSearchParams("a=1");
+        Object.defineProperty(throwingParams, "forEach", {
+            configurable: true,
+            value(): never {
+                throw new Error("params forEach boom");
+            }
+        });
+
+        expect(() =>
+            log.error(
+                "Hostile inputs",
+                throwingError,
+                nonStringError,
+                inheritedCauseError,
+                throwingAgg,
+                throwingArray,
+                new ThrowingMap(),
+                new ThrowingSet(),
+                throwingHeaders,
+                throwingUrl,
+                throwingParams
+            )
+        ).not.toThrow();
+
+        expect(protoCauseAccessed).toBe(false);
+        const args: unknown[] = errorSpy.mock.calls[0] ?? [];
+        expect(args[1]).toBeInstanceOf(Error);
+        expect((args[1] as Error).name).toBe("[Unreadable]");
+        expect((args[1] as Error).message).toBe("[Unreadable]");
+        expect((args[1] as Error).stack).toBe("[Unreadable]");
+        expect((args[1] as Error & { cause?: unknown }).cause).toBe("[Unreadable]");
+        expect(args[2]).toBeInstanceOf(Error);
+        expect((args[2] as Error).name).toBe("[Unreadable]");
+        expect((args[2] as Error).message).toBe("[Unreadable]");
+        expect((args[2] as Error).stack).toBe("[Unreadable]");
+        expect(args[4]).toBeInstanceOf(AggregateError);
+        expect(args[5]).toBe("[Unreadable]");
+        expect(args[6]).toBe("[Unreadable]");
+        expect(args[7]).toBe("[Unreadable]");
+        expect(args[8]).toBe("[Unreadable]");
+        expect(args[9]).toBe("[Unreadable]");
+        expect(args[10]).toBe("[Unreadable]");
+    });
+
+    it("redacts percent-encoded Basic/Bearer auth, URL fragments and pathnames, and sensitive plain-string URL query params", () => {
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+        expect(redactSensitiveText("Basic%20dXNlcjpwYXNz and Basic%09YWxpY2U6cHc=")).toBe(
+            "Basic [REDACTED] and Basic [REDACTED]"
+        );
+        expect(redactSensitiveText("Bearer%20tok_abc_123 and Bearer%09tok_tab_456")).toBe(
+            "Bearer [REDACTED] and Bearer [REDACTED]"
+        );
+        expect(
+            redactSensitiveText(
+                "GET https://cloud.example.com/dav?token=tok123&page=2&password=pw_456&sort=asc failed"
+            )
+        ).toBe(
+            "GET https://cloud.example.com/dav?token=[REDACTED]&page=2&password=[REDACTED]&sort=asc failed"
+        );
+        expect(
+            redactSensitiveText(
+                '{"url":"https://cloud.example.com/dav?pollToken=pt_sec&safe=ok"}'
+            )
+        ).toBe(
+            '{"url":"https://cloud.example.com/dav?pollToken=[REDACTED]&safe=ok"}'
+        );
+        expect(
+            redactSensitiveText(
+                "(https://cloud.example.com/dav?a=Bearer%20tok1&token=t2&safe=1)"
+            )
+        ).toBe(
+            "(https://cloud.example.com/dav?a=Bearer [REDACTED]&token=[REDACTED]&safe=1)"
+        );
+
+        const fragParamsUrl: URL = new URL(
+            "https://cloud.example.com/dav#token=frag_secret&safe=1&password=frag_pw"
+        );
+        const fragEncodedAuthUrl: URL = new URL(
+            "https://cloud.example.com/dav#Basic%20dXNlcjpwYXNz%3D%3D"
+        );
+        const fragUserinfoUrl: URL = new URL(
+            "https://cloud.example.com/dav#https://bob:frag_pw@evil.example/p"
+        );
+        const pathAuthUrl: URL = new URL(
+            "https://cloud.example.com/dav/Basic%20dXNlcjpwYXNz%3D%3D/file.md"
+        );
+        const pathUserinfoUrl: URL = new URL(
+            "https://cloud.example.com/dav/https%3A%2F%2Fbob%3Apath_pw%40host%2Fp"
+        );
+        const safeEncodedUrl: URL = new URL(
+            "https://cloud.example.com/dav/My%20Notes/file.md#section-1"
+        );
+
+        log.error(
+            "URL component redaction",
+            fragParamsUrl,
+            fragEncodedAuthUrl,
+            fragUserinfoUrl,
+            pathAuthUrl,
+            pathUserinfoUrl,
+            safeEncodedUrl
+        );
+
+        const args: unknown[] = errorSpy.mock.calls[0] ?? [];
+        const loggedFragParams: string = String(args[1]);
+        expect(loggedFragParams).toContain("token=[REDACTED]");
+        expect(loggedFragParams).toContain("password=[REDACTED]");
+        expect(loggedFragParams).toContain("safe=1");
+        expect(loggedFragParams).not.toContain("frag_secret");
+        expect(loggedFragParams).not.toContain("frag_pw");
+
+        const loggedFragAuth: string = String(args[2]);
+        expect(loggedFragAuth).toContain("[REDACTED]");
+        expect(loggedFragAuth).not.toContain("dXNlcjpwYXNz");
+
+        const loggedFragUserinfo: string = String(args[3]);
+        expect(loggedFragUserinfo).toContain("[REDACTED]");
+        expect(loggedFragUserinfo).not.toContain("frag_pw");
+
+        const loggedPathAuth: string = String(args[4]);
+        expect(loggedPathAuth).toContain("[REDACTED]");
+        expect(loggedPathAuth).not.toContain("dXNlcjpwYXNz");
+
+        const loggedPathUserinfo: string = String(args[5]);
+        expect(loggedPathUserinfo).toContain("[REDACTED]");
+        expect(loggedPathUserinfo).not.toContain("path_pw");
+
+        expect(args[6]).toBe(safeEncodedUrl);
+    });
+
+    it("redacts non-enumerable own string properties on Errors, plain objects, and Arrays", () => {
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+        const errWithHidden: Error = new Error("Request failed");
+        Object.defineProperty(errWithHidden, "appPassword", {
+            configurable: true,
+            enumerable: false,
+            value: "hidden-err-pw"
+        });
+        Object.defineProperty(errWithHidden, "endpoint", {
+            configurable: true,
+            enumerable: false,
+            value: "https://alice:hidden-url-pw@cloud.example.com/dav"
+        });
+
+        const objWithHidden: Record<string, unknown> = { safe: "ok" };
+        Object.defineProperty(objWithHidden, "token", {
+            configurable: true,
+            enumerable: false,
+            value: "hidden-obj-tok"
+        });
+
+        const arrWithHidden: string[] = ["safe-item"];
+        Object.defineProperty(arrWithHidden, "secret", {
+            configurable: true,
+            enumerable: false,
+            value: "hidden-arr-secret"
+        });
+
+        log.error("Hidden props", errWithHidden, objWithHidden, arrWithHidden);
+
+        const args: unknown[] = errorSpy.mock.calls[0] ?? [];
+        const loggedErr: Error & Record<string, unknown> = args[1] as Error &
+            Record<string, unknown>;
+        expect(loggedErr).toBeInstanceOf(Error);
+        expect(loggedErr).not.toBe(errWithHidden);
+        expect(loggedErr.appPassword).toBe("[REDACTED]");
+        expect(loggedErr.endpoint).toBe("https://[REDACTED]@cloud.example.com/dav");
+        expect(
+            JSON.stringify(loggedErr, Object.getOwnPropertyNames(loggedErr))
+        ).not.toContain("hidden-err-pw");
+        expect(
+            JSON.stringify(loggedErr, Object.getOwnPropertyNames(loggedErr))
+        ).not.toContain("hidden-url-pw");
+
+        const loggedObj: Record<string, unknown> = args[2] as Record<
+            string,
+            unknown
+        >;
+        expect(loggedObj).not.toBe(objWithHidden);
+        expect(loggedObj.token).toBe("[REDACTED]");
+        expect(loggedObj.safe).toBe("ok");
+
+        const loggedArr: unknown[] & Record<string, unknown> = args[3] as unknown[] &
+            Record<string, unknown>;
+        expect(Array.isArray(loggedArr)).toBe(true);
+        expect(loggedArr).not.toBe(arrWithHidden);
+        expect(loggedArr[0]).toBe("safe-item");
+        expect(loggedArr.secret).toBe("[REDACTED]");
+    });
+
+    it("enforces a per-call node visit budget to defeat shared-reference DAG traversal DoS", () => {
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+        let level: Record<string, unknown> = { leaf: "ok", secret: "dag-secret" };
+        for (let depth: number = 0; depth < 5; depth += 1) {
+            const parent: Record<string, unknown> = {};
+            for (let branch: number = 0; branch < 10; branch += 1) {
+                parent[`b${branch}`] = level;
+            }
+            level = parent;
+        }
+
+        const startMs: number = performance.now();
+        log.error("DAG DoS check", level);
+        const elapsedMs: number = performance.now() - startMs;
+
+        expect(elapsedMs).toBeLessThan(200);
+        const serialized: string = JSON.stringify(errorSpy.mock.calls[0]?.[1]);
+        expect(serialized).toContain("[Truncated]");
+        expect(serialized).not.toContain("dag-secret");
     });
 });

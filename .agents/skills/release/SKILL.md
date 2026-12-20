@@ -1,6 +1,6 @@
 ---
 name: release
-description: Runs the end-to-end release workflow (verify, version bump, changelog, tag, attested GitHub Release) via `/release <version>`.
+description: End-to-end release (verify, version bump, changelog, tag, attested GitHub Release; `/release <version>`).
 ---
 
 # VaultDAV Release Workflow (`/release`)

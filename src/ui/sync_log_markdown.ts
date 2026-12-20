@@ -8,7 +8,6 @@ import type {
 } from "../types";
 import { util } from "../utilities";
 import {
-    computeRunEventStats,
     formatDuration,
     getConflictResolutionLabel,
     getEventKindLabel,
@@ -16,8 +15,15 @@ import {
     type NormalizedRunSummaryMetrics,
     normalizeRunSummaryMetrics,
     toSafeCount
-} from "./sync_log_model";
+} from "./sync_log_format";
+import { computeRunEventStats } from "./sync_log_model";
 import { formatTimestamp } from "./ui_utils";
+
+interface NormalizedMarkdownConflict {
+    conflictPath: string;
+    originalPath: string;
+    timestampUtc: string;
+}
 
 export const MAX_MARKDOWN_CONFLICTS: number = 500;
 export const MAX_MARKDOWN_EVENTS: number = 500;
@@ -32,9 +38,11 @@ const MARKDOWN_INLINE_ESCAPES: ReadonlyMap<string, string> = new Map<
     ["[[", "\\[\\["],
     ["](", "\\]("],
     ["][", "\\]["],
+    ["][[", "\\]\\[\\["],
     ["]]", "\\]\\]"]
 ]);
-const MARKDOWN_INLINE_TOKEN_REGEX: RegExp = /\\|\[\[|\]\]|\]\(|\]\[|[<>]/g;
+const MARKDOWN_INLINE_TOKEN_REGEX: RegExp =
+    /\\|\[\[|\]\]|\]\(|\]\[\[|\]\[|[<>]/g;
 const WHITESPACE_RUN_REGEX: RegExp = /\s+/g;
 
 export function formatRunSummaryMarkdown(
@@ -44,28 +52,61 @@ export function formatRunSummaryMarkdown(
     configSyncOptions?: ConfigSyncOptions
 ): string {
     const lines: string[] = ["# VaultDAV sync summary"];
+    const normalizedConfigDirLower: string | null =
+        normalizeConfigDirLower(configDir);
     if (run === null) {
         lines.push("", "No sync runs recorded yet.");
     } else {
-        appendRunMarkdownSection(lines, run, configDir, configSyncOptions);
+        appendRunMarkdownSection(
+            lines,
+            run,
+            normalizedConfigDirLower,
+            configSyncOptions
+        );
     }
-    appendActiveConflictsMarkdownSection(lines, activeConflicts, configDir);
+    appendActiveConflictsMarkdownSection(
+        lines,
+        activeConflicts,
+        normalizedConfigDirLower
+    );
     return lines.join("\n");
 }
 
 function appendActiveConflictsMarkdownSection(
     lines: string[],
     activeConflicts: ReadonlyArray<ActiveConflictItem>,
-    configDir: string
+    normalizedConfigDirLower: string | null
 ): void {
-    const safeConflicts: ActiveConflictItem[] = [];
+    if (normalizedConfigDirLower === null) {
+        return;
+    }
+    const safeConflicts: NormalizedMarkdownConflict[] = [];
     for (const item of activeConflicts) {
+        const normalizedConflictPath: string = util.normalizeVaultPath(
+            item.conflictPath
+        );
+        const normalizedOriginalPath: string = util.normalizeVaultPath(
+            item.originalPath
+        );
         if (
-            !util.isExcludedPath(item.conflictPath, configDir) &&
-            !util.isExcludedPath(item.originalPath, configDir)
+            normalizedConflictPath === "" ||
+            normalizedOriginalPath === "" ||
+            util.isExcludedNormalizedPath(
+                normalizedConflictPath,
+                normalizedConfigDirLower
+            ) ||
+            util.isExcludedNormalizedPath(
+                normalizedOriginalPath,
+                normalizedConfigDirLower
+            )
         ) {
-            safeConflicts.push(item);
+            continue;
         }
+        safeConflicts.push({
+            conflictPath: normalizedConflictPath,
+            originalPath: normalizedOriginalPath,
+            timestampUtc: item.timestampUtc
+        });
     }
     if (safeConflicts.length === 0) {
         return;
@@ -76,7 +117,7 @@ function appendActiveConflictsMarkdownSection(
     );
     lines.push("", `## Active conflict copies (${safeConflicts.length})`);
     for (let i: number = 0; i < visibleConflicts; i += 1) {
-        const item: ActiveConflictItem | undefined = safeConflicts[i];
+        const item: NormalizedMarkdownConflict | undefined = safeConflicts[i];
         if (item === undefined) {
             continue;
         }
@@ -99,7 +140,7 @@ function appendActiveConflictsMarkdownSection(
 function appendRunMarkdownSection(
     lines: string[],
     run: SyncRunRecord,
-    configDir: string,
+    normalizedConfigDirLower: string | null,
     configSyncOptions?: ConfigSyncOptions
 ): void {
     const metrics: NormalizedRunSummaryMetrics = normalizeRunSummaryMetrics(run);
@@ -139,7 +180,11 @@ function appendRunMarkdownSection(
             const event: SyncLogEvent | undefined = run.events[i];
             if (event !== undefined) {
                 lines.push(
-                    formatEventMarkdownLine(event, configDir, configSyncOptions)
+                    formatEventMarkdownLine(
+                        event,
+                        normalizedConfigDirLower,
+                        configSyncOptions
+                    )
                 );
             }
         }
@@ -168,14 +213,18 @@ function escapeMarkdownInlineToken(token: string): string {
 
 function formatEventMarkdownLine(
     event: SyncLogEvent,
-    configDir: string,
+    normalizedConfigDirLower: string | null,
     configSyncOptions?: ConfigSyncOptions
 ): string {
     const label: string = getEventKindLabel(event.kind);
     const parts: string[] = [`- [${label}]`];
     if (event.path !== undefined && event.path !== "") {
         parts.push(
-            sanitizeMarkdownPath(event.path, configDir, configSyncOptions)
+            sanitizeMarkdownPath(
+                event.path,
+                normalizedConfigDirLower,
+                configSyncOptions
+            )
         );
     }
     if (
@@ -184,7 +233,7 @@ function formatEventMarkdownLine(
         event.oldPath !== ""
     ) {
         parts.push(
-            `(from ${sanitizeMarkdownPath(event.oldPath, configDir, configSyncOptions)})`
+            `(from ${sanitizeMarkdownPath(event.oldPath, normalizedConfigDirLower, configSyncOptions)})`
         );
     }
     if (event.resolution !== undefined) {
@@ -197,7 +246,7 @@ function formatEventMarkdownLine(
     }
     if (event.conflictCopyPath !== undefined && event.conflictCopyPath !== "") {
         parts.push(
-            `-> ${sanitizeMarkdownPath(event.conflictCopyPath, configDir, configSyncOptions)}`
+            `-> ${sanitizeMarkdownPath(event.conflictCopyPath, normalizedConfigDirLower, configSyncOptions)}`
         );
     }
     if (event.size !== undefined) {
@@ -212,12 +261,32 @@ function formatEventMarkdownLine(
     return parts.join(" ");
 }
 
+function isStrippedControlCode(code: number): boolean {
+    return (
+        code <= 0x1f ||
+        (code >= 0x7f && code <= 0x9f) ||
+        code === 0x061c ||
+        code === 0x200e ||
+        code === 0x200f ||
+        (code >= 0x202a && code <= 0x202e) ||
+        (code >= 0x2066 && code <= 0x2069)
+    );
+}
+
+function normalizeConfigDirLower(configDir: string): string | null {
+    if (configDir === "") {
+        return "";
+    }
+    const normalized: string = util.normalizeVaultPath(configDir).toLowerCase();
+    return normalized === "" ? null : normalized;
+}
+
 function sanitizeMarkdownInline(value: string): string {
-    const redacted: string = redactSensitiveText(value);
-    const flattened: string = stripAndFlattenControlChars(redacted)
+    const flattened: string = stripAndFlattenControlChars(value)
         .replace(WHITESPACE_RUN_REGEX, " ")
         .trim();
-    return flattened.replace(
+    const redacted: string = redactSensitiveText(flattened);
+    return redacted.replace(
         MARKDOWN_INLINE_TOKEN_REGEX,
         escapeMarkdownInlineToken
     );
@@ -225,13 +294,21 @@ function sanitizeMarkdownInline(value: string): string {
 
 function sanitizeMarkdownPath(
     path: string,
-    configDir: string,
+    normalizedConfigDirLower: string | null,
     configSyncOptions?: ConfigSyncOptions
 ): string {
+    if (normalizedConfigDirLower === null) {
+        return "(excluded path)";
+    }
     const normalized: string = util.normalizeVaultPath(path);
     if (
         normalized === "" ||
-        util.isExcludedPath(normalized, configDir, undefined, configSyncOptions)
+        util.isExcludedNormalizedPath(
+            normalized,
+            normalizedConfigDirLower,
+            undefined,
+            configSyncOptions
+        )
     ) {
         return "(excluded path)";
     }
@@ -248,11 +325,12 @@ function stripAndFlattenControlChars(value: string): string {
             code === 9 ||
             code === 10 ||
             code === 13 ||
+            code === 0x85 ||
             code === 0x2028 ||
             code === 0x2029;
-        const isOtherControl: boolean =
-            (code <= 0x1f && !isLineBreakOrTab) || code === 0x7f;
-        if (isLineBreakOrTab || isOtherControl) {
+        const isStripped: boolean =
+            !isLineBreakOrTab && isStrippedControlCode(code);
+        if (isLineBreakOrTab || isStripped) {
             changed = true;
             if (i > sliceStart) {
                 result += value.slice(sliceStart, i);

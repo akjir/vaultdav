@@ -8,11 +8,11 @@ import type {
 import { util } from "../utilities";
 import {
     addTaintedDirectoryChain,
-    flushTaintedDirectoryEtags,
-    isRemoteModified,
-    normalizeConfigDirLower
+    flushTaintedDirectoryEtags
 } from "./engine_helpers";
 import type { SyncStateStore } from "./state";
+import { normalizeConfigDirLower } from "./sync_paths";
+import { isRemoteModified } from "./sync_policy";
 
 export function createDirectoryPruner(
     records: Readonly<Record<string, SyncStateRecord>>,
@@ -44,7 +44,11 @@ export function createDirectoryPruner(
     >();
     const ancestorCaseMismatchLower: Set<string> = new Set<string>();
 
-    for (const [rawKey, record] of Object.entries(records)) {
+    for (const rawKey of Object.keys(records)) {
+        const record: SyncStateRecord | undefined = records[rawKey];
+        if (record === undefined) {
+            continue;
+        }
         indexStateRecordForPruner(
             rawKey,
             record,
@@ -74,6 +78,9 @@ export function createDirectoryPruner(
                 safeConfigSyncOptions
             )
         ) {
+            return null;
+        }
+        if (dir.isWeakEtag === true) {
             return null;
         }
         const remoteEtag: string = util.normalizeEtag(dir.etag);
@@ -175,7 +182,8 @@ export async function reconcileDirectoryEtags(
             record === undefined ||
             record.path !== normRemotePath ||
             record.isDirectory !== item.isDirectory ||
-            (!item.isDirectory && isRemoteModified(item, record)) ||
+            (!item.isDirectory &&
+                (item.isWeakEtag === true || isRemoteModified(item, record))) ||
             (localMatch !== undefined &&
                 (localMatch.isDirectory !== item.isDirectory ||
                     util.normalizeVaultPath(localMatch.path) !==
@@ -214,6 +222,13 @@ export async function reconcileDirectoryEtags(
             !existing.isDirectory ||
             existing.path !== exactDirPath
         ) {
+            continue;
+        }
+        if (remoteDir.isWeakEtag === true) {
+            if (existing.etag !== "") {
+                stateStore.clearDirectoryEtag(exactDirPath);
+                reconciledDirty = true;
+            }
             continue;
         }
         const normalizedRemoteEtag: string = util.normalizeEtag(remoteDir.etag);

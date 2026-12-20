@@ -56,10 +56,18 @@ import {
     VaultDavSettingTab
 } from "../src/settings";
 import {
+    MAX_APP_PASSWORD_LENGTH,
     MAX_CHUNK_SIZE_MB as SCHEMA_MAX_CHUNK_SIZE_MB,
     MAX_CHUNKING_THRESHOLD_MB as SCHEMA_MAX_CHUNKING_THRESHOLD_MB,
+    MAX_SERVER_URL_LENGTH,
+    MAX_USERNAME_LENGTH,
+    sanitizeAppPassword,
     sanitizeRemoteBaseDir
 } from "../src/settings_schema";
+import {
+    SettingsStore,
+    type StoredAppPasswordResult
+} from "../src/settings_store";
 import { MAX_IGNORE_FILE_BYTES } from "../src/utilities";
 import {
     PluginSettingTab as MockPluginSettingTab,
@@ -2621,5 +2629,457 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(plugin.settings.syncConfigAppearance).toBe(false);
         expect(plugin.settings.syncConfigCoreSettings).toBe(true);
         expect(saveSettingsSpy).toHaveBeenCalledTimes(5);
+    });
+
+    it("rejects unsafe raw server pathname segments and enforces MAX_* length bounds across URL, username, and appPassword sanitizers", () => {
+        expect(MAX_SERVER_URL_LENGTH).toBe(2048);
+        expect(MAX_USERNAME_LENGTH).toBe(256);
+        expect(MAX_APP_PASSWORD_LENGTH).toBe(4096);
+
+        // Unsafe raw pathname segments rejected uniformly by sanitizeServerUrl() and resolveWebDavUrlPreview()
+        for (const unsafeUrl of [
+            "https://cloud.example.com/a/../b",
+            "https://cloud.example.com/.",
+            "https://cloud.example.com/%2e%2e/secret",
+            "https://cloud.example.com/a%2fb",
+            "https://cloud.example.com/a%5cb",
+            "https://cloud.example.com/a%00b",
+            "https://cloud.example.com/bad%ZZseg",
+            "https://cloud.example.com/foo:bar",
+            "https://cloud.example.com/trailing.",
+            "https://cloud.example.com/trailing%20",
+            "https://cloud.example.com/__proto__/dav"
+        ]) {
+            expect(
+                sanitizeServerUrl(unsafeUrl),
+                `sanitizeServerUrl must reject "${unsafeUrl}"`
+            ).toBe("");
+            for (const targetId of ["nextcloud", "webdav"] as const) {
+                expect(
+                    resolveWebDavUrlPreview(
+                        unsafeUrl,
+                        "alice",
+                        "Vault",
+                        "Vault",
+                        ".obsidian",
+                        targetId
+                    ),
+                    `resolveWebDavUrlPreview(${targetId}) must reject "${unsafeUrl}"`
+                ).toEqual({
+                    isError: true,
+                    isReady: false,
+                    text: "Enter a valid server URL (http:// or https://)."
+                });
+                // Even with empty username on Nextcloud, invalid server pathname surfaces URL error
+                expect(
+                    resolveWebDavUrlPreview(
+                        unsafeUrl,
+                        "",
+                        "",
+                        "Vault",
+                        ".obsidian",
+                        targetId
+                    ),
+                    `resolveWebDavUrlPreview(${targetId}, empty user) must reject "${unsafeUrl}"`
+                ).toEqual({
+                    isError: true,
+                    isReady: false,
+                    text: "Enter a valid server URL (http:// or https://)."
+                });
+            }
+        }
+
+        // Exact MAX_SERVER_URL_LENGTH boundary accepted; +1 rejected; bare host exceeding limit after https:// prepend rejected
+        const prefix: string = "https://cloud.example.com/";
+        const maxLenUrl: string = `${prefix}${"a".repeat(MAX_SERVER_URL_LENGTH - prefix.length)}`;
+        expect(maxLenUrl.length).toBe(MAX_SERVER_URL_LENGTH);
+        expect(sanitizeServerUrl(maxLenUrl)).toBe(maxLenUrl);
+        expect(sanitizeServerUrl(`  ${maxLenUrl}  `)).toBe(maxLenUrl);
+        expect(sanitizeServerUrl(`${maxLenUrl}a`)).toBe("");
+        expect(
+            resolveWebDavUrlPreview(
+                `${maxLenUrl}a`,
+                "alice",
+                "Vault",
+                "Vault",
+                ".obsidian",
+                "nextcloud"
+            )
+        ).toEqual({
+            isError: true,
+            isReady: false,
+            text: "Enter a valid server URL (http:// or https://)."
+        });
+        const barePrefix: string = "cloud.example.com/";
+        const bareOverflowUrl: string = `${barePrefix}${"a".repeat(MAX_SERVER_URL_LENGTH - barePrefix.length)}`;
+        expect(bareOverflowUrl.length).toBe(MAX_SERVER_URL_LENGTH);
+        expect(sanitizeServerUrl(bareOverflowUrl)).toBe("");
+        expect(
+            resolveWebDavUrlPreview(
+                bareOverflowUrl,
+                "alice",
+                "Vault",
+                "Vault",
+                ".obsidian",
+                "nextcloud"
+            )
+        ).toEqual({
+            isError: true,
+            isReady: false,
+            text: "Enter a valid server URL (http:// or https://)."
+        });
+
+        // Exact MAX_USERNAME_LENGTH boundary accepted; +1 rejected
+        const maxUser: string = "u".repeat(MAX_USERNAME_LENGTH);
+        expect(sanitizeUsername(maxUser)).toBe(maxUser);
+        expect(sanitizeUsername(`  ${maxUser}  `)).toBe(maxUser);
+        expect(sanitizeUsername(`${maxUser}u`)).toBe("");
+        expect(
+            resolveWebDavUrlPreview(
+                "https://cloud.example.com",
+                `${maxUser}u`,
+                "Vault",
+                "Vault",
+                ".obsidian"
+            )
+        ).toEqual({
+            isError: true,
+            isReady: false,
+            text: "Username must not contain colons, slashes, or control characters."
+        });
+
+        // Exact MAX_APP_PASSWORD_LENGTH boundary accepted; +1 rejected
+        const maxPass: string = "p".repeat(MAX_APP_PASSWORD_LENGTH);
+        expect(sanitizeAppPassword(maxPass)).toBe(maxPass);
+        expect(sanitizeAppPassword(`  ${maxPass}  `)).toBe(maxPass);
+        expect(sanitizeAppPassword(`${maxPass}p`)).toBe("");
+        expect(sanitizeAppPassword("   ")).toBe("");
+        expect(sanitizeAppPassword("bad\x00pw")).toBe("");
+    });
+
+    it("detects malformed @ URL credentials in hasEmbeddedUrlCredentials() and scrubs them in SettingsStore.loadSettings()", async () => {
+        for (const malformedCredUrl of [
+            "https://alice:sec\\ret@cloud.example.com",
+            "https://@cloud.example.com",
+            "@cloud.example.com",
+            "https://cloud.example.com\\@evil.com"
+        ]) {
+            expect(
+                hasEmbeddedUrlCredentials(malformedCredUrl),
+                `hasEmbeddedUrlCredentials must detect "${malformedCredUrl}"`
+            ).toBe(true);
+            expect(
+                sanitizeServerUrl(malformedCredUrl),
+                `sanitizeServerUrl must reject "${malformedCredUrl}"`
+            ).toBe("");
+        }
+
+        const { plugin } = createTestPlugin();
+        const saveDataSpy = vi
+            .spyOn(plugin, "saveData")
+            .mockResolvedValue(undefined);
+
+        for (const rawUrl of [
+            "https://alice:sec\\ret@cloud.example.com",
+            "https://@cloud.example.com",
+            "https://alice:pw/slash@cloud.example.com"
+        ]) {
+            saveDataSpy.mockClear();
+            vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+                url: rawUrl,
+                username: "alice"
+            });
+            await plugin.loadSettings();
+            expect(plugin.settings.url, `rawUrl "${rawUrl}" must sanitize to empty`).toBe("");
+            expect(
+                saveDataSpy,
+                `rawUrl "${rawUrl}" must be scrubbed from data.json`
+            ).toHaveBeenCalledTimes(1);
+        }
+
+        // Valid URL with @ in pathname must NOT trigger startup scrub write
+        saveDataSpy.mockClear();
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce({
+            url: "https://cloud.example.com/users/alice@example.com",
+            username: "alice"
+        });
+        await plugin.loadSettings();
+        expect(plugin.settings.url).toBe(
+            "https://cloud.example.com/users/alice@example.com"
+        );
+        expect(saveDataSpy).not.toHaveBeenCalled();
+    });
+
+    it("omits raw errors in migrateLegacyAppPassword() and readSecretPassword() and supports atomic rollback in storeAppPasswordWithRollback()/restoreAppPassword()", async () => {
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+
+        const secretStorage: MockSecretStorage = new MockSecretStorage();
+        let storageRef: MockSecretStorage | null = secretStorage;
+        let loadedPayload: unknown = {};
+        const saveDataMock = vi.fn(async (): Promise<void> => undefined);
+        const store: SettingsStore = new SettingsStore({
+            getConfigDir: (): string => ".obsidian",
+            getLifecycleVersion: (): number => 1,
+            getSecretStorage: () =>
+                storageRef as unknown as App["secretStorage"],
+            getVaultName: (): string => "MyVault",
+            isUnloaded: (): boolean => false,
+            loadData: async (): Promise<unknown> => loadedPayload,
+            saveData: saveDataMock
+        });
+
+        // 1. migrateLegacyAppPassword() never logs raw err or plaintext legacy password
+        const legacySecret: string = "LEGACY-PLAINTEXT-PW-42";
+        vi.spyOn(secretStorage, "setSecret").mockImplementationOnce((): never => {
+            throw new Error(`keychain write failed for ${legacySecret}`);
+        });
+        loadedPayload = {
+            appPassword: legacySecret,
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+        let appliedSettings = { ...DEFAULT_SETTINGS };
+        await store.loadSettings((next) => {
+            appliedSettings = next;
+        });
+        expect(appliedSettings.appPasswordSecret).toBe("");
+        expect(saveDataMock).not.toHaveBeenCalled();
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy).toHaveBeenCalledWith(
+            "Failed to migrate legacy app password to secret storage."
+        );
+        expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(legacySecret);
+
+        // 2. readSecretPassword() never logs raw err or stored password
+        const storedSecret: string = "STORED-SECRET-PW-99";
+        vi.spyOn(secretStorage, "getSecret").mockImplementationOnce((): never => {
+            throw new Error(`keychain read error exposing ${storedSecret}`);
+        });
+        warnSpy.mockClear();
+        expect(
+            store.getAppPassword({
+                ...DEFAULT_SETTINGS,
+                appPasswordSecret: "vaultdav-app-password"
+            })
+        ).toBe("");
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledWith(
+            "Failed to read app password from secret storage."
+        );
+        expect(JSON.stringify(warnSpy.mock.calls)).not.toContain(storedSecret);
+
+        // 3. storeAppPassword() 1-arg backward compatibility + storeAppPasswordWithRollback() new slot
+        const newSlotStored: StoredAppPasswordResult | null =
+            store.storeAppPasswordWithRollback("first-pw");
+        expect(newSlotStored).toEqual({
+            previousSecretValue: null,
+            reusedExistingSlot: false,
+            secretId: "vaultdav-app-password"
+        });
+        expect(secretStorage.getSecret("vaultdav-app-password")).toBe("first-pw");
+        expect(store.storeAppPassword("second-pw")).toBe("vaultdav-app-password-2");
+
+        // Restoring a non-reused slot is a no-op returning false without calling setSecret
+        const setSpy = vi.spyOn(secretStorage, "setSecret");
+        setSpy.mockClear();
+        expect(store.restoreAppPassword(newSlotStored!)).toBe(false);
+        expect(setSpy).not.toHaveBeenCalled();
+
+        // 4. Overwriting an existing populated slot captures previousSecretValue and restoreAppPassword() rolls it back
+        const overwritten: StoredAppPasswordResult | null =
+            store.storeAppPasswordWithRollback("new-pw", "vaultdav-app-password");
+        expect(overwritten).toEqual({
+            previousSecretValue: "first-pw",
+            reusedExistingSlot: true,
+            secretId: "vaultdav-app-password"
+        });
+        expect(secretStorage.getSecret("vaultdav-app-password")).toBe("new-pw");
+        expect(store.restoreAppPassword(overwritten!)).toBe(true);
+        expect(secretStorage.getSecret("vaultdav-app-password")).toBe("first-pw");
+
+        // 5. Overwriting an existing empty slot has previousSecretValue: null; restoreAppPassword() is a no-op
+        const emptyExisting: StoredAppPasswordResult | null =
+            store.storeAppPasswordWithRollback("brand-new", "custom-empty-slot");
+        expect(emptyExisting).toEqual({
+            previousSecretValue: null,
+            reusedExistingSlot: true,
+            secretId: "custom-empty-slot"
+        });
+        setSpy.mockClear();
+        expect(store.restoreAppPassword(emptyExisting!)).toBe(false);
+        expect(setSpy).not.toHaveBeenCalled();
+
+        // 6. restoreAppPassword() fails closed without leaking password on throw, read-back mismatch, invalid ID, or missing storage
+        const secretToRestore: string = "PREVIOUS-SECRET-DO-NOT-LEAK";
+        const rollbackTarget: StoredAppPasswordResult = {
+            previousSecretValue: secretToRestore,
+            reusedExistingSlot: true,
+            secretId: "vaultdav-app-password"
+        };
+        errorSpy.mockClear();
+        setSpy.mockImplementationOnce((): never => {
+            throw new Error(`write error for ${secretToRestore}`);
+        });
+        expect(store.restoreAppPassword(rollbackTarget)).toBe(false);
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(secretToRestore);
+
+        errorSpy.mockClear();
+        vi.spyOn(secretStorage, "getSecret").mockReturnValueOnce("corrupted-val");
+        expect(store.restoreAppPassword(rollbackTarget)).toBe(false);
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(errorSpy.mock.calls)).not.toContain(secretToRestore);
+
+        expect(
+            store.restoreAppPassword({
+                previousSecretValue: secretToRestore,
+                reusedExistingSlot: true,
+                secretId: "INVALID_ID!"
+            })
+        ).toBe(false);
+
+        storageRef = null;
+        expect(store.restoreAppPassword(rollbackTarget)).toBe(false);
+        expect(store.storeAppPasswordWithRollback("pw", "vaultdav-app-password")).toBeNull();
+
+        errorSpy.mockRestore();
+        warnSpy.mockRestore();
+    });
+
+    it("cleans up Server URL blur listeners and all custom render slots idempotently on re-render and hide()", async () => {
+        const { app, plugin } = createTestPlugin();
+        vi.spyOn(plugin, "saveSettings").mockResolvedValue(undefined);
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+
+        // 1. hide() without invoking returned cleanups detaches Server URL blur listener
+        renderDeclarativeTab(tab);
+        const firstUrlInput: HTMLInputElement | undefined =
+            getSettingByName("Server URL").textComponent?.inputEl;
+        expect(firstUrlInput).toBeDefined();
+        tab.hide();
+        if (firstUrlInput !== undefined) {
+            firstUrlInput.value = "example.org";
+            firstUrlInput.dispatchEvent(new Event("blur"));
+            expect(firstUrlInput.value).toBe("example.org");
+        }
+
+        // 2. Re-rendering without prior cleanup detaches old blur listener, and calling stale cleanup later does not clobber active render
+        MockSetting.instances.length = 0;
+        const firstRender = renderDeclarativeTab(tab);
+        const staleUrlInput: HTMLInputElement | undefined =
+            getSettingByName("Server URL").textComponent?.inputEl;
+        const staleUserInput: HTMLInputElement | undefined =
+            getSettingByName("Username").textComponent?.inputEl;
+
+        MockSetting.instances.length = 0;
+        const secondRender = renderDeclarativeTab(tab);
+        const activeUrlSetting: MockSetting = getSettingByName("Server URL");
+        const activePreviewEl: Element | null = getSettingByName(
+            "Resolved WebDAV URL"
+        ).descEl.querySelector(".vaultdav-settings-endpoint-preview");
+
+        // Stale blur listener from first render was already removed on re-render
+        if (staleUrlInput !== undefined) {
+            staleUrlInput.value = "stale.example.org";
+            staleUrlInput.dispatchEvent(new Event("blur"));
+            expect(staleUrlInput.value).toBe("stale.example.org");
+        }
+
+        // Enter invalid draft in active render, then call stale cleanups from first render — must NOT clobber active draft or preview
+        await activeUrlSetting.textOnChange?.("ftp://active-draft.example.com");
+        expect(activePreviewEl?.textContent).toBe(
+            "Server URL must use http:// or https://."
+        );
+        for (const staleCleanup of firstRender.cleanups) {
+            staleCleanup();
+        }
+        // Refreshing active preview via username input still sees active invalid URL draft
+        await getSettingByName("Username").textOnChange?.("alice");
+        expect(activePreviewEl?.textContent).toBe(
+            "Server URL must use http:// or https://."
+        );
+        expect(staleUserInput).toBeDefined();
+
+        // Calling active cleanups twice is idempotent
+        for (const activeCleanup of secondRender.cleanups) {
+            activeCleanup();
+            activeCleanup();
+        }
+        tab.hide();
+    });
+
+    it("cancels in-flight Login Flow v2 when Server URL changes without disposing the Sign in button", async () => {
+        const { app, plugin } = createTestPlugin();
+        vi.spyOn(plugin, "saveSettings").mockResolvedValue(undefined);
+        plugin.settings.url = "https://cloud-a.example.com";
+
+        const signals: Array<AbortSignal | undefined> = [];
+        const resolvers: Array<(ok: boolean) => void> = [];
+        const signInSpy = vi
+            .spyOn(plugin, "signInWithNextcloud")
+            .mockImplementation(
+                (signal?: AbortSignal): Promise<boolean> => {
+                    signals.push(signal);
+                    return new Promise<boolean>((resolve) => {
+                        resolvers.push(resolve);
+                    });
+                }
+            );
+        const cancelSpy = vi.spyOn(plugin, "cancelSignIn");
+
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+        const updateSpy = vi.spyOn(tab, "update");
+        renderDeclarativeTab(tab);
+
+        const urlSetting: MockSetting = getSettingByName("Server URL");
+        const signInSetting: MockSetting = getSettingByName(
+            "Sign in with Nextcloud"
+        );
+        const signInBtn = signInSetting.buttonComponent;
+
+        // Start sign-in against cloud-a
+        const firstFlow: Promise<unknown> = Promise.resolve(
+            signInSetting.buttonOnClick?.()
+        );
+        expect(signals).toHaveLength(1);
+        expect(signals[0]?.aborted).toBe(false);
+        expect(signInBtn?.buttonEl.textContent).toBe("Cancel sign-in");
+
+        // Typing whitespace-only variation of the SAME URL must NOT cancel sign-in
+        cancelSpy.mockClear();
+        await urlSetting.textOnChange?.("  https://cloud-a.example.com  ");
+        expect(signals[0]?.aborted).toBe(false);
+        expect(cancelSpy).not.toHaveBeenCalled();
+        expect(signInBtn?.buttonEl.textContent).toBe("Cancel sign-in");
+
+        // Changing Server URL cancels active sign-in, calls plugin.cancelSignIn(), and resets button text without disposing button
+        await urlSetting.textOnChange?.("https://cloud-b.example.com");
+        expect(signals[0]?.aborted).toBe(true);
+        expect(cancelSpy).toHaveBeenCalledTimes(1);
+        expect(signInBtn?.buttonEl.textContent).toBe("Sign in with Nextcloud");
+
+        // Even if the aborted first flow resolves true later, it must NOT trigger syncSignInSuccessFields()/update()
+        updateSpy.mockClear();
+        resolvers[0]?.(true);
+        await firstFlow;
+        expect(updateSpy).not.toHaveBeenCalled();
+
+        // Clicking the SAME Sign in button immediately starts a fresh flow for cloud-b
+        const secondFlow: Promise<unknown> = Promise.resolve(
+            signInSetting.buttonOnClick?.()
+        );
+        expect(signInSpy).toHaveBeenCalledTimes(2);
+        expect(signals[1]?.aborted).toBe(false);
+        expect(signInBtn?.buttonEl.textContent).toBe("Cancel sign-in");
+
+        resolvers[1]?.(false);
+        await secondFlow;
+        expect(signInBtn?.buttonEl.textContent).toBe("Sign in with Nextcloud");
+        tab.hide();
     });
 });

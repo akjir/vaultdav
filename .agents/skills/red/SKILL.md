@@ -1,6 +1,6 @@
 ---
 name: red
-description: Adversarial Red Team security audit and TDD hardening workflow (`/red [<filename>|all]`).
+description: Adversarial Red Team security audit and TDD hardening (`/red [<filename>|all]`).
 ---
 
 # Red Team Audit & Hardening Workflow

@@ -1,6 +1,6 @@
 # Obsidian CSS Theming, Responsive Layout and Accessibility Reference
 
-Details for Sections 2, 3, and 4 of [SKILL.md](../SKILL.md).
+Details for Section 2 of [SKILL.md](../SKILL.md).
 
 ## 1. Obsidian CSS Custom Property Catalog (`P-CSS-TOKENS`)
 Always prefer documented Obsidian theme variables over literal colors, fonts, borders, or spacing values so Light, Dark, High-Contrast, and community themes adapt automatically:
@@ -27,7 +27,7 @@ Obsidian panes can dock into a narrow left/right sidebar (~260px), split into a 
 - **Container Queries over Viewport Queries:** Declare `container-type: inline-size` on the plugin workspace wrapper (for example `.vaultdav-log-workspace`) and switch from single-column (`minmax(0, 1fr)`) to two-column (`minmax(250px, 320px) minmax(0, 1fr)`) inside `@container (min-width: 680px)`.
 - **Touch Ergonomics (`@media (pointer: coarse)`):** Keep Desktop controls compact (`min-height: 24px` to `28px`) and enlarge touch controls (`min-height: 36px`, comfortable padding) inside `@media (pointer: coarse)` for phones and tablets without relying on unscoped `.is-mobile` ancestors.
 - **Overflow and Scroll Guards:** Set `min-width: 0` on flex/grid containers holding paths or URLs; apply `word-break: break-all` on monospace paths/URLs and standard `overflow-wrap: break-word` (never deprecated `word-break: break-word`) on prose summaries, notices, and error messages. Set `overscroll-behavior: contain` on bounded scrollable lists so inner scroll does not hijack the parent pane.
-- **Wrapping Toolbars and Empty Containers:** Use `display: flex; flex-wrap: wrap` on toolbars, filter chip bars, summary pills, and pagination controls. Collapse empty optional wrappers (such as `.vaultdav-log-conflict-footer:empty`, `.vaultdav-log-run-footer:empty`, `.vaultdav-status:empty`) with `display: none` so flex `gap` or status-bar padding does not create phantom spacing.
+- **Wrapping Toolbars and Empty Containers:** Use `display: flex; flex-wrap: wrap` on toolbars, filter chip bars, summary pills, and pagination controls. Collapse optional empty containers inside flex/grid parents with `gap` (such as `.vaultdav-log-conflict-footer:empty`, `.vaultdav-log-run-footer:empty`, `.vaultdav-status:empty`) via `:empty { display: none; }` (or omit them from the DOM) so flex `gap` or status-bar padding does not create phantom spacing.
 - **Logical Properties (RTL):** Prefer `border-inline-start`, `padding-inline-start`, `padding-inline-end`, and `text-align: start` over physical `left`/`right` properties so RTL Obsidian vaults mirror cleanly.
 - **iOS Safari / WebView Quirks:** Pair `user-select: text` / `user-select: none` with `-webkit-user-select: text` / `-webkit-user-select: none` on selectable URL previews and non-selectable placeholders.
 - **Tabular Numerals:** Apply `font-variant-numeric: tabular-nums` to all timestamps, durations, byte sizes, transfer total bars, summary pills, run summaries, pagination counters, and live status-bar progress so updating figures do not jitter horizontally.
@@ -42,5 +42,5 @@ Obsidian panes can dock into a narrow left/right sidebar (~260px), split into a 
 ## 4. Selector Hygiene and Performance (`P-CSS-NAMESPACE`, `P-CSS-PERF`)
 - Every selector in `styles.css` (including comma-separated lists and rules inside `@container`, `@media`, `@supports`, `@layer`, `@scope`, or `@starting-style`) must begin with `.vaultdav-[a-z0-9-]+`.
 - Prefix every `@keyframes` name with `vaultdav-` and every declared CSS custom property with `--vaultdav-` (never declare variables on `:root` or `body`).
-- Prohibit universal `*`, `#id`, attribute-substring `[class*="..."]`, `:has()` (toggle explicit `.is-*` state classes instead), and deep (`> 3` compound level) descendant selectors.
+- Prohibit `!important`, universal `*`, `#id`, attribute-substring `[class*="..."]`, `:has()` (toggle explicit `.is-*` state classes instead), deep (`> 3` compound level) descendant selectors, and static inline styles in `src/` (`no-static-styles-assignment`).
 - Keep `styles.css` self-contained without `@import` rules or external font/image `url(...)` references (zero external runtime network requests).

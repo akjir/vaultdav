@@ -7,6 +7,7 @@
  * Uses Node.js built-ins only (zero external dependencies).
  */
 
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkCssRules } from "./rules/css.mjs";
@@ -20,6 +21,42 @@ const DEFAULT_ROOT = path.resolve(
     ".."
 );
 
+export function runRuleChecks(rootDir = DEFAULT_ROOT, options = {}) {
+    const resolvedRoot = path.resolve(rootDir);
+    const files = iterWorkspaceFiles(resolvedRoot);
+    const errors = [];
+    const advisories = [];
+
+    checkAgentsBudget(resolvedRoot, errors);
+    checkFileHygiene(resolvedRoot, files, errors);
+    checkMjsRules(resolvedRoot, files, errors, advisories);
+    checkProposalHygiene(resolvedRoot, files, errors);
+    checkTypeScriptRules(resolvedRoot, files, errors, advisories);
+    checkCssRules(resolvedRoot, errors);
+
+    return {
+        advisories,
+        errors,
+        exitCode: errors.length > 0 ? 1 : 0,
+        filesScanned: files.length,
+        showAdvisories: options.showAdvisories === true
+    };
+}
+
+function isDirectExecution() {
+    const argvPath = process.argv[1];
+    if (argvPath === undefined || argvPath === "") {
+        return false;
+    }
+    const selfPath = fileURLToPath(import.meta.url);
+    const invokedPath = path.resolve(argvPath);
+    try {
+        return fs.realpathSync(selfPath) === fs.realpathSync(invokedPath);
+    } catch {
+        return path.resolve(selfPath) === invokedPath;
+    }
+}
+
 function main() {
     let options = { rootDir: DEFAULT_ROOT, showAdvisories: false };
     try {
@@ -30,34 +67,29 @@ function main() {
         return 2;
     }
 
-    const files = iterWorkspaceFiles(options.rootDir);
-    const errors = [];
-    const advisories = [];
+    const result = runRuleChecks(options.rootDir, {
+        showAdvisories: options.showAdvisories
+    });
 
-    checkAgentsBudget(options.rootDir, errors);
-    checkFileHygiene(options.rootDir, files, errors);
-    checkMjsRules(options.rootDir, files, errors, advisories);
-    checkProposalHygiene(options.rootDir, files, errors);
-    checkTypeScriptRules(options.rootDir, files, errors, advisories);
-    checkCssRules(options.rootDir, errors);
-
-    if (options.showAdvisories && advisories.length > 0) {
-        console.log(`Advisories (${advisories.length}):`);
-        for (const item of advisories) {
+    if (options.showAdvisories && result.advisories.length > 0) {
+        console.log(`Advisories (${result.advisories.length}):`);
+        for (const item of result.advisories) {
             console.log(`  [advisory] ${item}`);
         }
     }
 
-    if (errors.length > 0) {
-        console.error(`Rule check failed with ${errors.length} error(s):`);
-        for (const item of errors) {
+    if (result.errors.length > 0) {
+        console.error(
+            `Rule check failed with ${result.errors.length} error(s):`
+        );
+        for (const item of result.errors) {
             console.error(`  [error] ${item}`);
         }
         return 1;
     }
 
     console.log(
-        `Rule check passed (${files.length} files scanned, ${advisories.length} size advisories).`
+        `Rule check passed (${result.filesScanned} files scanned, ${result.advisories.length} size advisories).`
     );
     return 0;
 }
@@ -85,4 +117,6 @@ function parseCliArgs(argv) {
     return { rootDir, showAdvisories };
 }
 
-process.exit(main());
+if (isDirectExecution()) {
+    process.exit(main());
+}

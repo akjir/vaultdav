@@ -1,5 +1,4 @@
 import type { DataAdapter } from "obsidian";
-import { log } from "../log";
 import type { SyncHistoryData, SyncRunRecord } from "../types";
 import { util } from "../utilities";
 import {
@@ -7,7 +6,9 @@ import {
     DEFAULT_HISTORY_RETENTION_DAYS,
     MAX_HISTORY_FILE_BYTES,
     MAX_HISTORY_RUNS,
-    pruneHistoryRuns
+    type PrunedHistoryResult,
+    pruneHistoryRuns,
+    pruneHistoryRunsForStore
 } from "./history_retention";
 import {
     capRunEvents,
@@ -23,12 +24,11 @@ import {
 import {
     addSafeNonNegativeInt,
     AsyncOperationQueue,
-    isPlainRecord,
     ParentDirEnsurer,
-    readBoundedJsonStoreFile,
     readOwn,
+    readVersionedJsonStoreRecord,
     resolvePluginStoreFilePath,
-    writeJsonStoreFile
+    writeSerializedJsonStoreFile
 } from "./storage";
 
 export {
@@ -43,17 +43,11 @@ export {
     pruneHistoryRuns
 };
 
+const EMPTY_HISTORY_JSON: string = JSON.stringify({
+    runs: [],
+    version: CURRENT_HISTORY_VERSION
+});
 const MAX_PARSED_HISTORY_RUNS: number = 50_000;
-
-function isSupportedHistoryVersion(rawVersion: unknown): boolean {
-    return (
-        rawVersion === undefined ||
-        (typeof rawVersion === "number" &&
-            Number.isSafeInteger(rawVersion) &&
-            rawVersion >= 1 &&
-            rawVersion <= CURRENT_HISTORY_VERSION)
-    );
-}
 
 export class SyncHistoryStore {
     private readonly adapter: DataAdapter;
@@ -84,7 +78,12 @@ export class SyncHistoryStore {
 
     public clear(): Promise<void> {
         return this.queue.enqueue(async (): Promise<void> => {
-            await this.writeSnapshotInternal([]);
+            await writeSerializedJsonStoreFile(
+                this.adapter,
+                this.parentDirEnsurer,
+                this.historyFilePath,
+                EMPTY_HISTORY_JSON
+            );
             this.runs = [];
             this.isLoaded = true;
         });
@@ -122,45 +121,15 @@ export class SyncHistoryStore {
         retentionDays: number,
         now: number
     ): Promise<void> {
-        const sanitizedRaw: string | null = await readBoundedJsonStoreFile(
-            this.adapter,
-            this.historyFilePath,
-            MAX_HISTORY_FILE_BYTES,
-            "sync history"
-        );
-        if (sanitizedRaw === null) {
-            this.runs = [];
-            this.isLoaded = true;
-            return;
-        }
-
-        let parsed: unknown = null;
-        try {
-            parsed = JSON.parse(sanitizedRaw);
-        } catch (err: unknown) {
-            log.warn(
-                "Failed to parse sync history file; resetting history.",
-                err
+        const parsed: Record<string, unknown> | null =
+            await readVersionedJsonStoreRecord(
+                this.adapter,
+                this.historyFilePath,
+                MAX_HISTORY_FILE_BYTES,
+                CURRENT_HISTORY_VERSION,
+                "sync history"
             );
-            this.runs = [];
-            this.isLoaded = true;
-            return;
-        }
-
-        if (!isPlainRecord(parsed)) {
-            this.runs = [];
-            this.isLoaded = true;
-            return;
-        }
-        const rawVersion: unknown = readOwn(parsed, "version");
-        if (!isSupportedHistoryVersion(rawVersion)) {
-            const versionLabel: string =
-                typeof rawVersion === "number"
-                    ? String(rawVersion)
-                    : typeof rawVersion;
-            log.warn(
-                `Unsupported sync history schema version (${versionLabel}); resetting history.`
-            );
+        if (parsed === null) {
             this.runs = [];
             this.isLoaded = true;
             return;
@@ -183,7 +152,12 @@ export class SyncHistoryStore {
                 validated.push(run);
             }
         }
-        this.runs = pruneHistoryRuns(validated, now, retentionDays);
+        this.runs = pruneHistoryRunsForStore(
+            validated,
+            now,
+            retentionDays,
+            false
+        ).runs;
         this.isLoaded = true;
     }
 
@@ -252,13 +226,19 @@ export class SyncHistoryStore {
             candidateRuns = [sanitized, ...this.runs];
         }
 
-        const nextRuns: SyncRunRecord[] = pruneHistoryRuns(
+        const pruned: PrunedHistoryResult = pruneHistoryRunsForStore(
             candidateRuns,
             now,
-            retentionDays
+            retentionDays,
+            true
         );
-        await this.writeSnapshotInternal(nextRuns);
-        this.runs = nextRuns;
+        await writeSerializedJsonStoreFile(
+            this.adapter,
+            this.parentDirEnsurer,
+            this.historyFilePath,
+            pruned.serialized
+        );
+        this.runs = pruned.runs;
     }
 
     public async recordRunWithoutSnapshot(
@@ -268,21 +248,6 @@ export class SyncHistoryStore {
     ): Promise<void> {
         return this.queue.enqueue((): Promise<void> =>
             this.recordRunInternal(run, retentionDays, now)
-        );
-    }
-
-    private writeSnapshotInternal(
-        runsSnapshot: SyncRunRecord[]
-    ): Promise<void> {
-        const payload: SyncHistoryData = {
-            runs: runsSnapshot,
-            version: CURRENT_HISTORY_VERSION
-        };
-        return writeJsonStoreFile(
-            this.adapter,
-            this.parentDirEnsurer,
-            this.historyFilePath,
-            payload
         );
     }
 }

@@ -1,9 +1,9 @@
 # TypeScript Performance, Cancellation, Concurrency, Disposal and Testing Reference
 
-Details for Sections 4 and 5 of [SKILL.md](../SKILL.md).
+Details for Section 3 of [SKILL.md](../SKILL.md).
 
 ## 1. Hot-Path Allocations, V8 Shapes and Binary Safety (`P-ZERO-ALLOC`, `P-MONOMORPHIC-SHAPES`, `P-NO-QUADRATIC`, `P-BINARY-SAFE`)
-- Hoist every static `ReadonlySet`, `ReadonlyMap`, `Readonly<Record<...>>`, `RegExp`, and lookup table to module top-level (`UPPER_SNAKE_CASE`) in both `src/` and `.mjs` tooling. Never construct `new RegExp(...)`, regex literals, `new Set(...)`, or `new Map(...)` inside per-file, per-chunk, per-character, per-XML-node, or per-render loops.
+- Never construct `new RegExp(...)`, regex literals, `new Set(...)`, or `new Map(...)` inside per-file, per-chunk, per-character, per-XML-node, or per-render loops (hoist static tables and regexes to top-level `UPPER_SNAKE_CASE` per [SKILL.md](../SKILL.md) Section 2).
 - Reset `lastIndex = 0` before reusing any stateful `/g` or `/y` `RegExp` with `.exec()` or `.test()` (prefer non-global patterns and linear string methods).
 - Replace nested `Array.includes()`, `Array.find()`, and repeated linear scans inside sync planning or delta loops with `Map` or `Set` indexes (`O(N)` total instead of `O(N^2)`).
 - Keep hot data records (`RemoteItem`, `LocalItem`, `SyncStateRecord`, `SyncLogEvent`, `SyncAction`) monomorphic: initialize fields in a consistent order with explicit defaults, and prohibit the `delete` operator in `src/` (use `Map` for mutable key-value stores instead of deleting properties from objects).
@@ -28,18 +28,14 @@ Details for Sections 4 and 5 of [SKILL.md](../SKILL.md).
   - Register listeners on persistent or external targets (`window`, `document`, `statusBarItem`, Obsidian-owned `Setting` inputs) via `Component#registerDomEvent` or an explicit cleanup callback returned from declarative `render`.
   - Register vault/workspace listeners via `registerEvent` and intervals via `registerInterval(window.setInterval(...))` (using child `Component`s via `addChild`/`removeChild` when reconfiguring dynamically).
   - Do **not** register listeners on ephemeral child elements created and destroyed on every `ItemView` re-render directly onto the parent `ItemView` via `this.registerDomEvent`: `Component` retains references until `onClose()`, which leaks detached DOM trees across re-renders. Either let `empty()` release ephemeral children for GC or scope them to a child `Component` unloaded before each re-render.
-- Guard all post-`await` state mutations and UI renders against `this.isUnloaded`, `this.isViewOpen`, or monotonic `lifecycleVersion` counters so late async completions never write to a closed plugin or stale view.
-- Never call `workspace.detachLeavesOfType(...)` in `onunload()` so user pane layouts survive plugin reloads and updates.
+- Guard all post-`await` state mutations and UI renders against `this.isUnloaded`, `this.isViewOpen`, or monotonic `lifecycleVersion` counters so late async completions never write to a closed plugin or stale view; see [security-and-obsidian.md](security-and-obsidian.md) Section 5 for `onunload()` and `detach-leaves` rules.
 
 ## 4. Pragmatic Boundary
 Never trade data integrity, `P-PATH-SAFETY`, `P-SECRET-HYGIENE`, `P-ABORT-SAFE`, or `P-VERTICAL-CLARITY` for micro-obfuscation. Prioritize preventing data loss, root deletion, XSS, prototype pollution, mobile OOM, `O(N^2)` vault scans, Nextcloud `423 Locked` storms, and timer/listener leaks.
 
-## 5. Loops, Strict TypeScript Idioms and Errors (`P-NO-NESTED-LOOPS`, `P-FLAT-CONTROL-FLOW`, `P-ERR-PRESERVE`)
-- Avoid nested loops (`for`, `while`, `.forEach`, `.map` containing inner loops); extract stateless helpers and pre-index with `Map`/`Set`.
-- Keep control-flow nesting inside a function body flat (`<= 3` levels) using early returns, `continue` guards, and focused helpers.
-- Never use `while (true)` (`no-constant-condition`); bind loops with an explicit termination condition or safety counter (for example `MAX_MIGRATION_SECRET_ATTEMPTS`).
-- Enforce compile-time exhaustiveness over closed string literal and discriminated unions (`SyncActionType`, `ConflictStrategy`, `ConflictResolutionMode`, `SyncEventKind`, `WatcherEventType`, `SyncLogFilter`, `SyncRunFilter`) using `switch` with a `never` helper or `Readonly<Record<UnionType, Value>>` / `satisfies` tables so adding a variant fails `tsc --noEmit` immediately.
-- Guard every numeric input (`timestamp`, `mtime`, `size`, `concurrency`, `chunkSizeMB`, `syncInterval`, `syncLogRetentionDays`) with `Number.isFinite()` before arithmetic, clamping, or `new Date(...)`; clamp timestamps against `MAX_SAFE_TIMESTAMP_MS`.
+## 5. Loops and Error Boundaries (`P-NO-NESTED-LOOPS`, `P-FLAT-CONTROL-FLOW`, `P-ERR-PRESERVE`)
+- Flatten loops and branches per [SKILL.md](../SKILL.md) Sections 1–2 (`P-VERTICAL-CLARITY`, union exhaustiveness, numeric guards): avoid nested loops (`for`, `while`, `.forEach`, `.map` containing inner loops); extract stateless helpers and pre-index with `Map`/`Set`.
+- Never use `while (true)` (`no-constant-condition`) in `src/` or `.mjs` tooling; bind loops with an explicit termination condition or safety counter (for example `MAX_MIGRATION_SECRET_ATTEMPTS`).
 - Never leave empty `catch {}` blocks or fire-and-forget unhandled `Promise` chains (`void promise.catch(...)`, `await` inside `try/catch`, or top-level `.catch(...)` in `.mjs` scripts). Surface actionable, redacted errors to `SyncResult.errors`, `SyncLogEvent`, `log.error`, and user `Notice`s while preserving unexpected I/O errors instead of masking corruption.
 
 ## 6. Vitest and `happy-dom` Testing Catalog (`P-TEST-MIRROR`, `M-*`)

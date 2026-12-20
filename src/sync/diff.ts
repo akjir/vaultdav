@@ -35,8 +35,10 @@ export const MAX_DIFF_EDIT_DISTANCE: number = 1500;
 export const MAX_DIFF_LINES: number = 5000;
 export const MAX_DIFF_TEXT_BYTES: number = 1024 * 1024;
 
-const CRLF_OR_CR_REGEX: RegExp = /\r\n?/g;
-const UTF8_DECODER: TextDecoder = new TextDecoder("utf-8", { fatal: true });
+const UTF8_DECODER: TextDecoder = new TextDecoder("utf-8", {
+    fatal: true,
+    ignoreBOM: true
+});
 
 function advanceMyersSnake(
     localMid: ReadonlyArray<string>,
@@ -73,14 +75,25 @@ export function analyzeConflictBuffers(
     if (localText === null) {
         return { isTextDiff: false, reason: "binary" };
     }
+    const localLines: string[] | null = splitTextLinesBounded(
+        localText,
+        MAX_DIFF_LINES
+    );
+    if (localLines === null) {
+        return { isTextDiff: false, reason: "too_many_lines" };
+    }
     const remoteText: string | null = decodeTextIfValid(remoteContent);
     if (remoteText === null) {
         return { isTextDiff: false, reason: "binary" };
     }
-    const lines: DiffLine[] | null = computeLineDiff(localText, remoteText);
-    if (lines === null) {
+    const remoteLines: string[] | null = splitTextLinesBounded(
+        remoteText,
+        MAX_DIFF_LINES
+    );
+    if (remoteLines === null) {
         return { isTextDiff: false, reason: "too_many_lines" };
     }
+    const lines: DiffLine[] = computeLineDiffFromLines(localLines, remoteLines);
     return {
         isTextDiff: true,
         lines,
@@ -221,14 +234,27 @@ export function computeLineDiff(
     localText: string,
     remoteText: string
 ): DiffLine[] | null {
-    const localLines: string[] = splitTextLines(localText);
-    const remoteLines: string[] = splitTextLines(remoteText);
-    if (
-        localLines.length > MAX_DIFF_LINES ||
-        remoteLines.length > MAX_DIFF_LINES
-    ) {
+    const localLines: string[] | null = splitTextLinesBounded(
+        localText,
+        MAX_DIFF_LINES
+    );
+    if (localLines === null) {
         return null;
     }
+    const remoteLines: string[] | null = splitTextLinesBounded(
+        remoteText,
+        MAX_DIFF_LINES
+    );
+    if (remoteLines === null) {
+        return null;
+    }
+    return computeLineDiffFromLines(localLines, remoteLines);
+}
+
+function computeLineDiffFromLines(
+    localLines: ReadonlyArray<string>,
+    remoteLines: ReadonlyArray<string>
+): DiffLine[] {
 
     const minLen: number = Math.min(localLines.length, remoteLines.length);
     let prefixLen: number = 0;
@@ -431,8 +457,35 @@ function pushReverseSnake(
 }
 
 export function splitTextLines(text: string): string[] {
+    return splitTextLinesBounded(text, Number.POSITIVE_INFINITY) ?? [];
+}
+
+function splitTextLinesBounded(
+    text: string,
+    maxLines: number
+): string[] | null {
     if (text === "") {
         return [];
     }
-    return text.replace(CRLF_OR_CR_REGEX, "\n").split("\n");
+    if (maxLines < 1) {
+        return null;
+    }
+    const lines: string[] = [];
+    const len: number = text.length;
+    let lineStart: number = 0;
+    for (let i: number = 0; i < len; i += 1) {
+        const code: number = text.charCodeAt(i);
+        if (code === 10 || code === 13) {
+            lines.push(text.slice(lineStart, i));
+            if (lines.length >= maxLines) {
+                return null;
+            }
+            if (code === 13 && i + 1 < len && text.charCodeAt(i + 1) === 10) {
+                i += 1;
+            }
+            lineStart = i + 1;
+        }
+    }
+    lines.push(text.slice(lineStart));
+    return lines;
 }

@@ -47,25 +47,29 @@ import {
     SYNC_STATE_RELATIVE_PATH
 } from "./util/paths";
 import {
-    buildNextcloudWebDavBaseUrl,
-    buildStandardWebDavBaseUrl,
     createPrefixWebDavScope,
     createWebDavScope,
     decodeWebDavHref,
     decodeWebDavHrefWithScope,
-    encodeBasicAuth,
-    encodeWebDavPath,
     inspectInvalidWebDavHref,
     inspectInvalidWebDavHrefWithScope,
     type NextcloudWebDavScope,
-    normalizeEtag,
-    normalizeServerUrl,
-    normalizeUsername,
     type ParsedWebDavScope,
     type PrefixWebDavScope
+} from "./util/webdav_href";
+import {
+    assertSafeRawServerPathname,
+    buildNextcloudWebDavBaseUrl,
+    buildStandardWebDavBaseUrl,
+    encodeBasicAuth,
+    encodeWebDavPath,
+    normalizeEtag,
+    normalizeServerUrl,
+    normalizeUsername
 } from "./util/webdav_url";
 
 export {
+    assertSafeRawServerPathname,
     buildIgnorePatternForPath,
     buildNextcloudWebDavBaseUrl,
     buildStandardWebDavBaseUrl,
@@ -339,8 +343,15 @@ export async function runConcurrent<T>(
     const safeConcurrency: number = Math.max(1, Math.min(5, rawConcurrency));
     const results: T[] = new Array<T>(tasks.length);
     let aborted: boolean = false;
-    let firstError: unknown = undefined;
-    let hasError: boolean = false;
+    const errorState: {
+        cancelledError: SyncCancelledError | null;
+        firstError: unknown;
+        hasError: boolean;
+    } = {
+        cancelledError: null,
+        firstError: undefined,
+        hasError: false
+    };
     let nextIndex: number = 0;
 
     const worker = async (): Promise<void> => {
@@ -356,9 +367,15 @@ export async function runConcurrent<T>(
                 try {
                     results[currentIndex] = await task();
                 } catch (err: unknown) {
-                    if (!hasError) {
-                        hasError = true;
-                        firstError = err;
+                    if (
+                        errorState.cancelledError === null &&
+                        isSyncCancelledError(err)
+                    ) {
+                        errorState.cancelledError = err;
+                    }
+                    if (!errorState.hasError) {
+                        errorState.hasError = true;
+                        errorState.firstError = err;
                     }
                     aborted = true;
                     return;
@@ -373,13 +390,14 @@ export async function runConcurrent<T>(
         workers.push(worker());
     }
     await Promise.allSettled(workers);
-    if (signal?.aborted === true) {
-        throw isSyncCancelledError(firstError)
-            ? firstError
-            : new SyncCancelledError();
+    if (errorState.cancelledError !== null) {
+        throw errorState.cancelledError;
     }
-    if (hasError) {
-        throw firstError;
+    if (signal?.aborted === true) {
+        throw new SyncCancelledError();
+    }
+    if (errorState.hasError) {
+        throw errorState.firstError;
     }
     return results;
 }
@@ -416,6 +434,7 @@ export const util = {
     SYNC_STATE_RELATIVE_PATH,
     VAULTDAV_IGNORE_FILE_PATH,
     areArrayBuffersEqual,
+    assertSafeRawServerPathname,
     buildIgnorePatternForPath,
     buildNextcloudWebDavBaseUrl,
     buildStandardWebDavBaseUrl,

@@ -18,8 +18,8 @@ import {
     defineOwnProperty,
     isPlainRecord,
     ParentDirEnsurer,
-    readBoundedJsonStoreFile,
     readOwn,
+    readVersionedJsonStoreRecord,
     resolvePluginStoreFilePath,
     sanitizePositiveTimestamp,
     writeJsonStoreFile
@@ -76,44 +76,40 @@ function buildSanitizedRecord(
     raw: Readonly<Record<string, unknown>>
 ): SyncStateRecord {
     const isDirectory: boolean = readOwn(raw, "isDirectory") === true;
-    const remoteFileId: string | undefined = !isDirectory
-        ? sanitizeRecordRemoteFileId(readOwn(raw, "remoteFileId"))
-        : undefined;
-    return {
+    const out: SyncStateRecord = {
         etag: sanitizeRecordEtag(readOwn(raw, "etag")),
         isDirectory,
         lastSyncTime: sanitizePositiveTimestamp(readOwn(raw, "lastSyncTime")),
         localMtime: sanitizePositiveTimestamp(readOwn(raw, "localMtime")),
         path: normalizedPath,
-        ...(remoteFileId !== undefined ? { remoteFileId } : {}),
         remoteMtime: sanitizePositiveTimestamp(readOwn(raw, "remoteMtime")),
         size: sanitizeRecordSize(readOwn(raw, "size"))
     };
+    if (!isDirectory) {
+        const remoteFileId: string | undefined = sanitizeRecordRemoteFileId(
+            readOwn(raw, "remoteFileId")
+        );
+        if (remoteFileId !== undefined) {
+            out.remoteFileId = remoteFileId;
+        }
+    }
+    return out;
 }
 
 function cloneRecord(record: SyncStateRecord): SyncStateRecord {
-    return {
+    const out: SyncStateRecord = {
         etag: record.etag,
         isDirectory: record.isDirectory,
         lastSyncTime: record.lastSyncTime,
         localMtime: record.localMtime,
         path: record.path,
-        ...(!record.isDirectory && record.remoteFileId !== undefined
-            ? { remoteFileId: record.remoteFileId }
-            : {}),
         remoteMtime: record.remoteMtime,
         size: record.size
     };
-}
-
-function isSupportedStateVersion(rawVersion: unknown): boolean {
-    return (
-        rawVersion === undefined ||
-        (typeof rawVersion === "number" &&
-            Number.isSafeInteger(rawVersion) &&
-            rawVersion >= 1 &&
-            rawVersion <= CURRENT_STATE_VERSION)
-    );
+    if (!record.isDirectory && record.remoteFileId !== undefined) {
+        out.remoteFileId = record.remoteFileId;
+    }
+    return out;
 }
 
 function parseStateRecords(
@@ -375,7 +371,9 @@ export class SyncStateStore {
     }
 
     public ensureParentDirectory(): Promise<void> {
-        return this.parentDirEnsurer.ensure();
+        return this.queue.enqueue((): Promise<void> =>
+            this.parentDirEnsurer.ensure()
+        );
     }
 
     public forEachRecord(
@@ -455,39 +453,15 @@ export class SyncStateStore {
     }
 
     private async loadIntoMemoryInternal(): Promise<void> {
-        const sanitizedRaw: string | null = await readBoundedJsonStoreFile(
-            this.adapter,
-            this.stateFilePath,
-            MAX_FILE_SIZE_BYTES,
-            "sync state"
-        );
-        if (sanitizedRaw === null) {
-            this.resetFields("");
-            return;
-        }
-
-        let parsed: unknown = null;
-        try {
-            parsed = JSON.parse(sanitizedRaw);
-        } catch (err: unknown) {
-            log.warn("Failed to parse sync state file; resetting state.", err);
-            this.resetFields("");
-            return;
-        }
-
-        if (!isPlainRecord(parsed)) {
-            this.resetFields("");
-            return;
-        }
-        const rawVersion: unknown = readOwn(parsed, "version");
-        if (!isSupportedStateVersion(rawVersion)) {
-            const versionLabel: string =
-                typeof rawVersion === "number"
-                    ? String(rawVersion)
-                    : typeof rawVersion;
-            log.warn(
-                `Unsupported sync state schema version (${versionLabel}); resetting state.`
+        const parsed: Record<string, unknown> | null =
+            await readVersionedJsonStoreRecord(
+                this.adapter,
+                this.stateFilePath,
+                MAX_FILE_SIZE_BYTES,
+                CURRENT_STATE_VERSION,
+                "sync state"
             );
+        if (parsed === null) {
             this.resetFields("");
             return;
         }
@@ -652,6 +626,15 @@ export class SyncStateStore {
         }
         const lower: string = normalized.toLowerCase();
         const existingKey: string | undefined = this.lowerKeyMap.get(lower);
+        if (
+            existingKey === undefined &&
+            this.records.size >= MAX_STATE_RECORDS
+        ) {
+            log.warn(
+                `Sync state reached maximum record count (${MAX_STATE_RECORDS}); skipping insert.`
+            );
+            return;
+        }
         if (existingKey !== undefined && existingKey !== normalized) {
             this.records.delete(existingKey);
         }

@@ -675,3 +675,212 @@ describe("ResetSyncIndexModal and confirmResetSyncIndexModal", () => {
         );
     });
 });
+
+describe("AbortableModal resilience, openAbortableModal, and openExternalUrl", () => {
+    beforeEach(() => {
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        vi.restoreAllMocks();
+    });
+
+    it("settles modal even when cleanupOnClose() or contentEl.empty() throws, keeps cleanup idempotent, and closes modal in finally when onResolve throws", async () => {
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        const app: App = createMockApp();
+
+        // 1. cleanupOnClose() throwing during onClose() still clears DOM and settles promise
+        class ThrowingCleanupModal extends MassDeletionModal {
+            public cleanupCalls: number = 0;
+
+            protected override cleanupOnClose(): void {
+                this.cleanupCalls += 1;
+                throw new Error("Simulated cleanup error");
+            }
+        }
+        const onResolve1 = vi.fn();
+        const modal1: ThrowingCleanupModal = new ThrowingCleanupModal(
+            app,
+            createSummary(),
+            onResolve1
+        );
+        modal1.open();
+        modal1.close();
+        expect(onResolve1).toHaveBeenCalledTimes(1);
+        expect(onResolve1).toHaveBeenCalledWith(false);
+        expect(modal1.contentEl.childElementCount).toBe(0);
+        expect(modal1.cleanupCalls).toBe(1);
+        expect(warnSpy).toHaveBeenCalled();
+
+        // Subsequent onClose() does not double-run cleanup
+        modal1.onClose();
+        expect(modal1.cleanupCalls).toBe(1);
+
+        // 2. contentEl.empty() throwing during onClose() still settles promise
+        const promise2: Promise<boolean> = confirmResetSyncIndexModal(app);
+        const modal2: MockModal | undefined = MockModal.instances[1];
+        expect(modal2).toBeDefined();
+        if (modal2 !== undefined) {
+            (modal2.contentEl as HTMLElement & { empty: () => void }).empty =
+                (): void => {
+                    throw new Error("Simulated DOM clear error");
+                };
+        }
+        modal2?.close();
+        await expect(promise2).resolves.toBe(false);
+
+        // 3. Direct throwing onResolve in settleAndClose() still closes and cleans up modal via finally
+        const throwingModal: ResetSyncIndexModal = new ResetSyncIndexModal(
+            app,
+            (): void => {
+                throw new Error("Caller callback failed");
+            }
+        );
+        throwingModal.open();
+        const throwingMock: MockModal | undefined =
+            MockModal.instances[MockModal.instances.length - 1];
+        const closeSpy = vi.spyOn(throwingModal, "close");
+        const lastSetting: MockSetting | undefined =
+            MockSetting.instances[MockSetting.instances.length - 1];
+        expect((): void => {
+            lastSetting?.buttons[1]?.buttonEl.click();
+        }).toThrow("Caller callback failed");
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        expect(throwingMock?.isOpen).toBe(false);
+        expect(throwingModal.contentEl.childElementCount).toBe(0);
+
+        // 4. Direct throwing onResolve on abort still closes modal via finally
+        const abortCtrl: AbortController = new AbortController();
+        const abortThrowingModal: ResetSyncIndexModal = new ResetSyncIndexModal(
+            app,
+            (): void => {
+                throw new Error("Abort callback failed");
+            },
+            abortCtrl.signal
+        );
+        abortThrowingModal.open();
+        const abortThrowingMock: MockModal | undefined =
+            MockModal.instances[MockModal.instances.length - 1];
+        expect((): void => {
+            abortCtrl.abort();
+        }).toThrow("Abort callback failed");
+        expect(abortThrowingMock?.isOpen).toBe(false);
+        expect(abortThrowingModal.contentEl.childElementCount).toBe(0);
+    });
+
+    it("guards openAbortableModal against pre-onOpen aborts, synchronous open() throws, and post-settlement onOpen() calls", async () => {
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+        const app: App = createMockApp();
+
+        // 1. Pre-onOpen abort when open() defers onOpen()
+        const deferredCtrl: AbortController = new AbortController();
+        const deferredOpenSpy = vi
+            .spyOn(MockModal.prototype, "open")
+            .mockImplementation(function (this: MockModal): void {
+                this.isOpen = true;
+            });
+        const p1: Promise<boolean> = confirmMassDeletionModal(
+            app,
+            createSummary(),
+            deferredCtrl.signal
+        );
+        const m1: MockModal | undefined = MockModal.instances[0];
+        deferredCtrl.abort();
+        await expect(p1).resolves.toBe(false);
+        m1?.onOpen();
+        expect(m1?.contentEl.childElementCount).toBe(0);
+        deferredOpenSpy.mockRestore();
+
+        // 2. Synchronous open() throw logs, detaches listener, and resolves fallback false
+        const throwCtrl: AbortController = new AbortController();
+        const removeSpy = vi.spyOn(throwCtrl.signal, "removeEventListener");
+        const throwOpenSpy = vi
+            .spyOn(MockModal.prototype, "open")
+            .mockImplementation((): void => {
+                throw new Error("open() failed");
+            });
+        const p2: Promise<boolean> = confirmResetSyncIndexModal(
+            app,
+            throwCtrl.signal
+        );
+        await expect(p2).resolves.toBe(false);
+        expect(errorSpy).toHaveBeenCalled();
+        expect(removeSpy).toHaveBeenCalledTimes(1);
+        throwOpenSpy.mockRestore();
+
+        // 3. Post-settlement direct onOpen() never renders a dead modal
+        const onResolve = vi.fn();
+        const settledModal: ResetSyncIndexModal = new ResetSyncIndexModal(
+            app,
+            onResolve
+        );
+        settledModal.open();
+        settledModal.close();
+        expect(onResolve).toHaveBeenCalledTimes(1);
+        settledModal.onOpen();
+        expect(settledModal.contentEl.childElementCount).toBe(0);
+    });
+
+    it("opens valid http/https URLs safely in openExternalUrl() and rejects unsafe schemes or throwing/missing window.open", async () => {
+        const uiUtils = await import("../src/ui/ui_utils");
+        expect(typeof uiUtils.openExternalUrl).toBe("function");
+
+        const openSpy = vi
+            .spyOn(window, "open")
+            .mockImplementation((): Window | null => null);
+
+        expect(uiUtils.openExternalUrl("https://cloud.example.com/apps/files")).toBe(
+            true
+        );
+        expect(openSpy).toHaveBeenCalledWith(
+            "https://cloud.example.com/apps/files",
+            "_blank",
+            "noopener,noreferrer"
+        );
+        expect(uiUtils.openExternalUrl("http://localhost:8080/dav")).toBe(true);
+
+        openSpy.mockClear();
+        for (const badUrl of [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "//evil.example.com/path",
+            "https://cloud.example.com/\nheader",
+            "not a url"
+        ]) {
+            expect(
+                uiUtils.openExternalUrl(badUrl),
+                `expected openExternalUrl(${JSON.stringify(badUrl)}) to return false`
+            ).toBe(false);
+        }
+        expect(openSpy).not.toHaveBeenCalled();
+
+        openSpy.mockImplementationOnce((): never => {
+            throw new Error("Blocked popup");
+        });
+        expect(uiUtils.openExternalUrl("https://cloud.example.com/ok")).toBe(
+            false
+        );
+
+        const savedOpen = window.open;
+        Object.defineProperty(window, "open", {
+            configurable: true,
+            value: undefined,
+            writable: true
+        });
+        try {
+            expect(uiUtils.openExternalUrl("https://cloud.example.com/ok")).toBe(
+                false
+            );
+        } finally {
+            Object.defineProperty(window, "open", {
+                configurable: true,
+                value: savedOpen,
+                writable: true
+            });
+        }
+    });
+});

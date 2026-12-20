@@ -24,6 +24,11 @@ export interface WebDavWalkContext {
     ) => Promise<MultiStatusResult>;
 }
 
+interface AdmittedWalkCandidate {
+    readonly depth: number;
+    readonly lowerPath: string;
+}
+
 interface WalkDirectoryFetchResult {
     items: RemoteItem[];
     omitted: number;
@@ -46,6 +51,36 @@ interface WalkLoopState {
 }
 
 const WALK_CONCURRENCY: number = 4;
+const WALK_WAVE_SIZE: number = WALK_CONCURRENCY * 4;
+
+function admitWalkCandidate(
+    ctx: WebDavWalkContext,
+    itemPath: string,
+    isDirectory: boolean,
+    state: WalkLoopState
+): AdmittedWalkCandidate | null {
+    if (
+        itemPath === "" ||
+        util.isExcludedNormalizedPath(
+            itemPath,
+            ctx.configDirLower,
+            state.customIgnoreMatchers,
+            state.configSyncOptions
+        )
+    ) {
+        return null;
+    }
+    const depth: number = util.countNormalizedPathDepth(itemPath);
+    if (depth > util.MAX_WALK_DEPTH) {
+        recordDepthLimitWarning(itemPath, isDirectory, "exceeded", state);
+        return null;
+    }
+    const lowerPath: string = itemPath.toLowerCase();
+    if (!tryRegisterWalkPath(itemPath, lowerPath, isDirectory, state)) {
+        return null;
+    }
+    return { depth, lowerPath };
+}
 
 function assertRootEntryIsDirectory(
     entry: WalkDirectoryFetchResult | undefined
@@ -113,41 +148,26 @@ function ingestPrunedDescendants(
             continue;
         }
         const normDescPath: string = util.normalizeVaultPath(descendant.path);
-        if (
-            normDescPath === "" ||
-            !normDescPath.startsWith(requiredPrefix) ||
-            util.isExcludedNormalizedPath(
-                normDescPath,
-                ctx.configDirLower,
-                state.customIgnoreMatchers,
-                state.configSyncOptions
-            )
-        ) {
+        if (!normDescPath.startsWith(requiredPrefix)) {
             continue;
         }
         const isDescDir: boolean = Boolean(descendant.isDirectory);
-        const depth: number = util.countNormalizedPathDepth(normDescPath);
-        if (depth > util.MAX_WALK_DEPTH) {
-            recordDepthLimitWarning(
-                normDescPath,
-                isDescDir,
-                "exceeded",
-                state
-            );
-            continue;
-        }
-        const descLower: string = normDescPath.toLowerCase();
-        if (!tryRegisterWalkPath(normDescPath, descLower, state)) {
+        const admitted: AdmittedWalkCandidate | null = admitWalkCandidate(
+            ctx,
+            normDescPath,
+            isDescDir,
+            state
+        );
+        if (admitted === null) {
             continue;
         }
         if (isDescDir) {
-            if (
-                !state.visitedLowerDirs.has(descLower) &&
-                depth >= util.MAX_WALK_DEPTH
-            ) {
-                recordDepthLimitWarning(normDescPath, true, "at_max", state);
-            }
-            state.visitedLowerDirs.add(descLower);
+            recordWalkDirectoryVisit(
+                normDescPath,
+                admitted.lowerPath,
+                admitted.depth,
+                state
+            );
         }
         const rawHref: string =
             typeof descendant.href === "string" ? descendant.href : "";
@@ -214,42 +234,30 @@ function processWalkDirectoryChildren(
     state: WalkLoopState
 ): void {
     for (const item of children) {
+        const admitted: AdmittedWalkCandidate | null = admitWalkCandidate(
+            ctx,
+            item.path,
+            item.isDirectory,
+            state
+        );
+        if (admitted === null) {
+            continue;
+        }
+        state.discovered.push(item);
         if (
-            item.path === "" ||
-            util.isExcludedNormalizedPath(
+            !item.isDirectory ||
+            !recordWalkDirectoryVisit(
                 item.path,
-                ctx.configDirLower,
-                state.customIgnoreMatchers,
-                state.configSyncOptions
+                admitted.lowerPath,
+                admitted.depth,
+                state
             )
         ) {
             continue;
         }
-        const depth: number = util.countNormalizedPathDepth(item.path);
-        if (depth > util.MAX_WALK_DEPTH) {
-            recordDepthLimitWarning(
-                item.path,
-                item.isDirectory,
-                "exceeded",
-                state
-            );
-            continue;
-        }
-        const lowerPath: string = item.path.toLowerCase();
-        if (!tryRegisterWalkPath(item.path, lowerPath, state)) {
-            continue;
-        }
-        state.discovered.push(item);
-        if (!item.isDirectory || state.visitedLowerDirs.has(lowerPath)) {
-            continue;
-        }
-        state.visitedLowerDirs.add(lowerPath);
-        if (depth >= util.MAX_WALK_DEPTH) {
-            recordDepthLimitWarning(item.path, true, "at_max", state);
-            continue;
-        }
         if (
             state.activePruneFn !== undefined &&
+            item.isWeakEtag !== true &&
             util.normalizeEtag(item.etag) !== ""
         ) {
             const cachedDescendants: RemoteItem[] | null =
@@ -260,6 +268,23 @@ function processWalkDirectoryChildren(
             }
         }
         nextQueue.push(item.path);
+    }
+}
+
+function processWalkWaveResults(
+    ctx: WebDavWalkContext,
+    waveResults: ReadonlyArray<WalkDirectoryFetchResult>,
+    nextQueue: string[],
+    state: WalkLoopState
+): void {
+    for (const entry of waveResults) {
+        mergeSkippedWalkWarnings(
+            entry.warnings,
+            entry.omitted,
+            state.walkTracker,
+            state.targetWarnings
+        );
+        processWalkDirectoryChildren(ctx, entry.items, nextQueue, state);
     }
 }
 
@@ -307,7 +332,24 @@ function recordSkippedWalkWarning(
     }
 }
 
-export function resolveMaxWalkItems(rawLimit?: number): number {
+function recordWalkDirectoryVisit(
+    itemPath: string,
+    lowerPath: string,
+    depth: number,
+    state: WalkLoopState
+): boolean {
+    if (state.visitedLowerDirs.has(lowerPath)) {
+        return false;
+    }
+    state.visitedLowerDirs.add(lowerPath);
+    if (depth >= util.MAX_WALK_DEPTH) {
+        recordDepthLimitWarning(itemPath, true, "at_max", state);
+        return false;
+    }
+    return true;
+}
+
+function resolveMaxWalkItems(rawLimit?: number): number {
     if (rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit >= 1) {
         return Math.min(util.MAX_WALK_ITEMS, Math.floor(rawLimit));
     }
@@ -317,14 +359,28 @@ export function resolveMaxWalkItems(rawLimit?: number): number {
 function tryRegisterWalkPath(
     itemPath: string,
     lowerPath: string,
+    isDirectory: boolean,
     state: WalkLoopState
 ): boolean {
     const existingPath: string | undefined = state.seenLowerPaths.get(lowerPath);
     if (existingPath !== undefined) {
         if (existingPath !== itemPath) {
-            log.warn(
-                `Skipping case-colliding remote path: ${itemPath} (collides with ${existingPath})`
-            );
+            if (state.walkTracker.emitted >= state.walkTracker.maxWarnings) {
+                state.walkTracker.omitted += 1;
+            } else {
+                const safeItemPath: string = redactSensitiveText(
+                    util.formatSkippedPathForLog(itemPath)
+                );
+                const safeExistingPath: string = redactSensitiveText(
+                    util.formatSkippedPathForLog(existingPath)
+                );
+                recordSkippedWalkWarning(
+                    isDirectory,
+                    `Skipping case-colliding remote path: ${safeItemPath} (collides with ${safeExistingPath})`,
+                    state.walkTracker,
+                    state.targetWarnings
+                );
+            }
         }
         return false;
     }
@@ -366,7 +422,6 @@ export async function walkRemote(
         const batch: string[] = currentQueue;
         currentQueue = [];
 
-        let batchResults: WalkDirectoryFetchResult[] = [];
         if (isRootBatch && state.activePruneFn !== undefined) {
             const rootFetch: WalkDirectoryFetchResult =
                 await fetchWalkDirectory(
@@ -381,15 +436,26 @@ export async function walkRemote(
             assertRootEntryIsDirectory(rootFetch);
             if (
                 rootFetch.self === null ||
+                rootFetch.self.isWeakEtag === true ||
                 util.normalizeEtag(rootFetch.self.etag) === ""
             ) {
                 state.activePruneFn = undefined;
                 options?.onFullWalkFallback?.();
             }
-            batchResults = [rootFetch];
-        } else {
+            processWalkWaveResults(ctx, [rootFetch], currentQueue, state);
+            isRootBatch = false;
+            continue;
+        }
+
+        for (
+            let offset: number = 0;
+            offset < batch.length;
+            offset += WALK_WAVE_SIZE
+        ) {
+            util.throwIfAborted(signal);
+            const wave: string[] = batch.slice(offset, offset + WALK_WAVE_SIZE);
             const tasks: Array<() => Promise<WalkDirectoryFetchResult>> =
-                batch.map(
+                wave.map(
                     (dirPath: string) =>
                         (): Promise<WalkDirectoryFetchResult> =>
                             fetchWalkDirectory(
@@ -401,26 +467,14 @@ export async function walkRemote(
                                 signal
                             )
                 );
-            batchResults = await util.runConcurrent(
-                tasks,
-                WALK_CONCURRENCY,
-                signal
-            );
-            if (isRootBatch) {
-                assertRootEntryIsDirectory(batchResults[0]);
+            const waveResults: WalkDirectoryFetchResult[] =
+                await util.runConcurrent(tasks, WALK_CONCURRENCY, signal);
+            if (isRootBatch && offset === 0) {
+                assertRootEntryIsDirectory(waveResults[0]);
             }
+            processWalkWaveResults(ctx, waveResults, currentQueue, state);
         }
         isRootBatch = false;
-
-        for (const entry of batchResults) {
-            mergeSkippedWalkWarnings(
-                entry.warnings,
-                entry.omitted,
-                state.walkTracker,
-                state.targetWarnings
-            );
-            processWalkDirectoryChildren(ctx, entry.items, currentQueue, state);
-        }
     }
 
     if (state.walkTracker.omitted > 0) {

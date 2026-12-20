@@ -1,10 +1,12 @@
 import type { Stat } from "obsidian";
-import { log } from "../log";
+import { sanitizeSyncDirection } from "../settings_schema";
 import {
+    type ConflictOutcome,
     isSyncCancelledError,
     type LocalItem,
     type RemoteItem,
     SyncCancelledError,
+    type SyncDirection,
     type SyncStateRecord
 } from "../types";
 import { util } from "../utilities";
@@ -12,38 +14,63 @@ import {
     addProtectedAndTaintedAncestors,
     addTaintedDirectoryChain,
     buildLocalFileItemFromStat,
-    deleteRemoteFileItem,
-    exceedsMassDeletionThresholds,
     exceedsMaxFileSize,
-    extractDescendantSuffix,
     isLocalModified,
+    isOversizedFileSkipError,
     isRemoteModified,
     isResultAborted,
     isSignalAborted,
+    recordRemoteModifiedDeleteWarning,
     resolveRemotePathCasing
 } from "./engine_helpers";
 import {
-    addPathToStateChildrenIndex,
-    ensureRemoteAncestors,
-    executeTargetedCreateOrModify,
-    executeTargetedDelete,
+    isDownloadOnlySyncDirection,
     recordTargetedError,
+    recordTargetedFileTransfer,
     recordTargetedOversizedWarning,
     resolveTargetedRemoteSourcePath,
+    shouldSkipTargetedPath,
+    skipTargetedOversizedFile,
     statWithFsPathFallback,
     taintTargetedCancelPaths,
-    type TargetedSyncContext
+    type TargetedSyncContext,
+    tryReserveDegradedFileDelete
+} from "./targeted_context";
+import {
+    deleteAndRecordTargetedRemoteFile,
+    ensureRemoteAncestors,
+    executeTargetedConflict,
+    executeTargetedCreateOrModify,
+    executeTargetedDelete,
+    executeTargetedDownload,
+    type TargetedPreprobedItem
 } from "./targeted_events";
+import {
+    isInvalidAtomicMoveTarget,
+    tryAtomicTargetedMove
+} from "./targeted_move";
 import {
     type MovedPathResolution,
     resolveMovedPath,
     type TargetedSyncEvent
 } from "./targeted_order";
 
-interface MigratedDescendant {
-    migratedPath: string;
-    record: SyncStateRecord;
-    suffix: string;
+interface FallbackRenameParams {
+    readonly effectiveNewFsPath: string | undefined;
+    readonly fileIndex: number;
+    readonly hasLocalModification: boolean;
+    readonly isDir: boolean;
+    readonly isOldPathExcluded: boolean;
+    readonly localNewStat: Stat;
+    readonly newPath: string;
+    readonly newRemote: RemoteItem | null;
+    readonly oldFsPath: string | undefined;
+    readonly oldIsDir: boolean;
+    readonly oldPath: string;
+    readonly oldRemote: RemoteItem | null;
+    readonly oldRemotePath: string;
+    readonly oldState: SyncStateRecord | undefined;
+    readonly preprobed: TargetedPreprobedItem | undefined;
 }
 
 export async function dispatchRemappedTargetedRename(
@@ -94,12 +121,7 @@ export async function dispatchRemappedTargetedRename(
               existingRecord === undefined ||
               existingRecord.isDirectory;
         if (needsCoveredSync) {
-            await executeTargetedCreateOrModify(
-                event.path,
-                fileIndex,
-                ctx,
-                event.fsPath
-            );
+            await executeTargetedCreateOrModify(event.path, fileIndex, ctx, event.fsPath);
         }
         return;
     }
@@ -141,14 +163,9 @@ export async function executeTargetedFileEvent(
             );
             return;
         }
-        await executeTargetedCreateOrModify(
-            fileEvent.path,
-            fileIndex,
-            ctx,
-            fileEvent.fsPath
-        );
+        await executeTargetedCreateOrModify(fileEvent.path, fileIndex, ctx, fileEvent.fsPath);
     } catch (err: unknown) {
-        if (isSyncCancelledError(err)) {
+        if (isSyncCancelledError(err) || isSignalAborted(ctx.signal)) {
             taintTargetedCancelPaths(
                 ctx,
                 fileEvent.path,
@@ -156,19 +173,241 @@ export async function executeTargetedFileEvent(
                 effectiveOldPath,
                 fileEvent.oldPath
             );
-            throw err;
+            throw isSyncCancelledError(err) ? err : new SyncCancelledError();
         }
-        recordTargetedError(
-            fileEvent.path,
-            false,
-            err,
-            ctx,
-            effectiveOldPath
-        );
+        recordTargetedError(fileEvent.path, false, err, ctx, effectiveOldPath);
     }
 }
 
-export async function executeTargetedRename(
+function checkOversizedRenameAfterRemote(
+    oldPath: string,
+    newPath: string,
+    localNewStat: Stat,
+    oldState: SyncStateRecord | undefined,
+    oldRemote: RemoteItem | null,
+    newRemote: RemoteItem | null,
+    ctx: TargetedSyncContext
+): boolean {
+    if (ctx.maxFileSizeBytes <= 0) {
+        return false;
+    }
+    const oldRemoteSize: number =
+        oldRemote !== null && !oldRemote.isDirectory ? getFiniteFileSize(oldRemote.size) : 0;
+    const newRemoteSize: number =
+        newRemote !== null && !newRemote.isDirectory ? getFiniteFileSize(newRemote.size) : 0;
+    const oldRemoteOversized: boolean = exceedsMaxFileSize(oldRemoteSize, ctx.maxFileSizeBytes);
+    const newRemoteOversized: boolean = exceedsMaxFileSize(newRemoteSize, ctx.maxFileSizeBytes);
+    if (!oldRemoteOversized && !newRemoteOversized) {
+        return false;
+    }
+    skipTargetedOversizedRename(
+        oldPath,
+        newPath,
+        oldState,
+        newRemoteOversized ? newPath : oldPath,
+        Math.max(getFiniteFileSize(localNewStat.size), oldRemoteSize, newRemoteSize),
+        ctx
+    );
+    return true;
+}
+
+function checkOversizedRenameBeforeRemote(
+    oldPath: string,
+    newPath: string,
+    localNewStat: Stat,
+    oldState: SyncStateRecord | undefined,
+    ctx: TargetedSyncContext
+): boolean {
+    if (ctx.maxFileSizeBytes <= 0) {
+        return false;
+    }
+    const localNewSize: number = getFiniteFileSize(localNewStat.size);
+    const oldStateSize: number =
+        oldState !== undefined && !oldState.isDirectory ? getFiniteFileSize(oldState.size) : 0;
+    const localNewOversized: boolean = exceedsMaxFileSize(localNewSize, ctx.maxFileSizeBytes);
+    const oldStateOversized: boolean = exceedsMaxFileSize(oldStateSize, ctx.maxFileSizeBytes);
+    if (!localNewOversized && !oldStateOversized) {
+        return false;
+    }
+    skipTargetedOversizedRename(
+        oldPath,
+        newPath,
+        oldState,
+        localNewOversized ? newPath : oldPath,
+        Math.max(localNewSize, oldStateSize),
+        ctx
+    );
+    return true;
+}
+
+function clearDescendantRemoteDirCasing(
+    dirPathLower: string,
+    remoteDirCasingByLower: Map<string, string>
+): void {
+    const prefix: string = `${dirPathLower}/`;
+    for (const cachedKey of Array.from(remoteDirCasingByLower.keys())) {
+        if (cachedKey.startsWith(prefix)) {
+            remoteDirCasingByLower.delete(cachedKey);
+        }
+    }
+}
+
+async function executeFallbackTargetedRename(
+    params: FallbackRenameParams,
+    ctx: TargetedSyncContext
+): Promise<void> {
+    const {
+        effectiveNewFsPath,
+        fileIndex,
+        hasLocalModification,
+        isDir,
+        isOldPathExcluded,
+        localNewStat,
+        newPath,
+        newRemote,
+        oldFsPath,
+        oldIsDir,
+        oldPath,
+        oldRemote,
+        oldRemotePath,
+        oldState,
+        preprobed
+    } = params;
+    const isCaseOnlyRename: boolean =
+        oldPath.toLowerCase() === newPath.toLowerCase() && oldPath !== newPath;
+    const isCaseOnlyModifiedRemoteFile: boolean =
+        isCaseOnlyRename &&
+        !isDir &&
+        !oldIsDir &&
+        oldRemote !== null &&
+        !oldRemote.isDirectory &&
+        newRemote === null &&
+        oldState !== undefined &&
+        !oldState.isDirectory &&
+        isRemoteModified(oldRemote, oldState);
+    const syncDirection: SyncDirection = sanitizeSyncDirection(
+        ctx.runtime.settings.syncDirection
+    );
+
+    if (
+        isCaseOnlyModifiedRemoteFile &&
+        oldRemote !== null &&
+        oldState !== undefined &&
+        syncDirection === "bidirectional"
+    ) {
+        await resolveCaseOnlyModifiedRemoteRename(
+            oldPath,
+            newPath,
+            oldRemotePath,
+            oldRemote,
+            oldState,
+            localNewStat,
+            effectiveNewFsPath,
+            hasLocalModification,
+            fileIndex,
+            ctx
+        );
+        return;
+    }
+
+    const synced: boolean = await executeTargetedCreateOrModify(
+        newPath,
+        fileIndex,
+        ctx,
+        effectiveNewFsPath,
+        {
+            forceLocalModified: !isDir && !isCaseOnlyRename,
+            ...(preprobed !== undefined ? { preprobed } : {})
+        }
+    );
+    if (!synced) {
+        if (
+            !isDir &&
+            !isCaseOnlyRename &&
+            oldState !== undefined &&
+            !oldState.isDirectory &&
+            ctx.warnedOversizedPathsLower.has(newPath.toLowerCase())
+        ) {
+            ctx.runtime.stateStore.removeRecord(oldPath);
+        }
+        addProtectedAndTaintedAncestors(oldPath, ctx.protectedDeleteDirsLower, ctx.taintedDirsLower);
+        return;
+    }
+
+    if (isDir && isCaseOnlyRename) {
+        clearDescendantRemoteDirCasing(newPath.toLowerCase(), ctx.remoteDirCasingByLower);
+    }
+
+    if (!isCaseOnlyRename) {
+        if (isOldPathExcluded) {
+            return;
+        }
+        if (oldIsDir) {
+            ctx.fallbackDeleteDirs.push({
+                afterPrefixIndex: ctx.movedDirPrefixes.length,
+                ...(oldFsPath !== undefined ? { fsPath: oldFsPath } : {}),
+                path: oldPath
+            });
+            return;
+        }
+        await executeTargetedDelete(oldPath, false, fileIndex, ctx, oldFsPath);
+        return;
+    }
+
+    if (oldIsDir) {
+        if (oldRemote !== null && oldRemote.isDirectory && newRemote === null) {
+            const staleRemoteDir: string = util.normalizeVaultPath(oldRemote.path) || oldRemotePath;
+            ctx.fallbackCaseOnlyDeleteDirs.push({
+                afterPrefixIndex: ctx.movedDirPrefixes.length,
+                path: staleRemoteDir
+            });
+            ctx.staleCaseOnlyRemoteDirCasingByLower.set(
+                staleRemoteDir.toLowerCase(),
+                staleRemoteDir
+            );
+        }
+        return;
+    }
+
+    if (
+        oldRemote === null ||
+        oldRemote.isDirectory ||
+        newRemote !== null ||
+        oldState === undefined ||
+        oldState.isDirectory
+    ) {
+        return;
+    }
+    const staleRemoteFile: string = util.normalizeVaultPath(oldRemote.path) || oldRemotePath;
+    if (isRemoteModified(oldRemote, oldState)) {
+        addProtectedAndTaintedAncestors(oldPath, ctx.protectedDeleteDirsLower, ctx.taintedDirsLower);
+        addTaintedDirectoryChain(ctx.taintedDirsLower, staleRemoteFile, false);
+        if (
+            recordRemoteModifiedDeleteWarning(
+                staleRemoteFile,
+                ctx.remoteModifiedDeleteTracker,
+                ctx.result.events
+            )
+        ) {
+            ctx.result.summary.warnings += 1;
+        }
+        return;
+    }
+    util.throwIfAborted(ctx.signal);
+    if (isResultAborted(ctx.result)) {
+        return;
+    }
+    const expectedDeleteEtag: string =
+        util.normalizeEtag(oldRemote.etag) || util.normalizeEtag(oldState.etag);
+    await deleteAndRecordTargetedRemoteFile(
+        staleRemoteFile,
+        expectedDeleteEtag,
+        oldRemote.isWeakEtag === true,
+        ctx
+    );
+}
+
+async function executeTargetedRename(
     oldPath: string,
     newPath: string,
     eventIsDirectory: boolean,
@@ -179,24 +418,46 @@ export async function executeTargetedRename(
     newFsPath?: string
 ): Promise<void> {
     util.throwIfAborted(ctx.signal);
-    if (isResultAborted(ctx.result)) {
+    if (shouldSkipTargetedPath(newPath, ctx)) {
+        return;
+    }
+    if (
+        util.isConfigDirProtectedRootPath(
+            oldPath,
+            ctx.runtime.configDirLower,
+            ctx.runtime.configSyncOptions
+        ) ||
+        util.isConfigDirProtectedRootPath(
+            newPath,
+            ctx.runtime.configDirLower,
+            ctx.runtime.configSyncOptions
+        )
+    ) {
+        addProtectedAndTaintedAncestors(oldPath, ctx.protectedDeleteDirsLower, ctx.taintedDirsLower);
+        addTaintedDirectoryChain(ctx.taintedDirsLower, oldPath, true);
+        addTaintedDirectoryChain(ctx.taintedDirsLower, newPath, true);
         return;
     }
     const { effectiveFsPath: effectiveNewFsPath, stat: localNewStat } =
-        await statWithFsPathFallback(
-            ctx.runtime.vault,
-            newPath,
-            newFsPath,
-            ctx.signal
-        );
+        await statWithFsPathFallback(ctx.runtime.vault, newPath, newFsPath, ctx.signal);
     if (isResultAborted(ctx.result)) {
         return;
     }
-    const oldState: SyncStateRecord | undefined =
-        ctx.runtime.stateStore.getRecord(oldPath);
+    const isOldPathExcluded: boolean = util.isExcludedNormalizedPath(
+        oldPath,
+        ctx.runtime.configDirLower,
+        ctx.customMatchers,
+        ctx.runtime.configSyncOptions
+    );
+    const oldState: SyncStateRecord | undefined = isOldPathExcluded
+        ? undefined
+        : ctx.runtime.stateStore.getRecord(oldPath);
+    const oldIsDir: boolean = oldState?.isDirectory ?? eventIsDirectory;
     if (localNewStat === null) {
-        const deleteIsDir: boolean = oldState?.isDirectory ?? eventIsDirectory;
-        if (deleteIsDir) {
+        if (isOldPathExcluded) {
+            return;
+        }
+        if (oldIsDir) {
             ctx.fallbackDeleteDirs.push({
                 afterPrefixIndex: ctx.movedDirPrefixes.length,
                 ...(oldFsPath !== undefined ? { fsPath: oldFsPath } : {}),
@@ -207,33 +468,14 @@ export async function executeTargetedRename(
         if (!tryReserveDegradedFileDelete(oldPath, oldState, ctx)) {
             return;
         }
-        await executeTargetedDelete(
-            oldPath,
-            false,
-            fileIndex,
-            ctx,
-            oldFsPath
-        );
+        await executeTargetedDelete(oldPath, false, fileIndex, ctx, oldFsPath);
         return;
     }
     const isDir: boolean = localNewStat.type === "folder";
-    if (
-        !isDir &&
-        checkOversizedRenameBeforeRemote(
-            oldPath,
-            newPath,
-            localNewStat,
-            oldState,
-            ctx
-        )
-    ) {
+    if (!isDir && checkOversizedRenameBeforeRemote(oldPath, newPath, localNewStat, oldState, ctx)) {
         return;
     }
-    const oldRemotePath: string = resolveTargetedRemoteSourcePath(
-        oldPath,
-        isDir,
-        ctx
-    );
+    const oldRemotePath: string = resolveTargetedRemoteSourcePath(oldPath, oldIsDir, ctx);
     const newRemotePath: string = resolveRemotePathCasing(
         newPath,
         undefined,
@@ -241,11 +483,7 @@ export async function executeTargetedRename(
     );
     const oldRemote: RemoteItem | null =
         oldState !== undefined
-            ? await ctx.runtime.client.statRemote(
-                  oldRemotePath,
-                  isDir,
-                  ctx.signal
-              )
+            ? await ctx.runtime.client.statRemote(oldRemotePath, oldIsDir, ctx.signal)
             : null;
     util.throwIfAborted(ctx.signal);
     if (isResultAborted(ctx.result)) {
@@ -260,7 +498,6 @@ export async function executeTargetedRename(
     if (isResultAborted(ctx.result)) {
         return;
     }
-
     if (
         !isDir &&
         checkOversizedRenameAfterRemote(
@@ -281,13 +518,10 @@ export async function executeTargetedRename(
         oldState.isDirectory === isDir &&
         oldRemote !== null &&
         oldRemote.isDirectory === isDir &&
-        newRemote === null;
-    if (
-        canAtomicMove &&
-        !isDir &&
-        oldRemote !== null &&
-        oldState !== undefined
-    ) {
+        newRemote === null &&
+        !isInvalidAtomicMoveTarget(oldPath, newPath, isDir) &&
+        !isInvalidAtomicMoveTarget(oldRemotePath, newRemotePath, isDir);
+    if (canAtomicMove && !isDir && oldRemote !== null && oldState !== undefined) {
         const localNewItem: LocalItem = buildLocalFileItemFromStat(
             newPath,
             localNewStat,
@@ -299,7 +533,9 @@ export async function executeTargetedRename(
             !isLocalModified(localNewItem, oldState);
     }
 
+    let attemptedAtomicMove: boolean = false;
     if (canAtomicMove && oldRemote !== null && oldState !== undefined) {
+        attemptedAtomicMove = true;
         const atomicHandled: boolean = await tryAtomicTargetedMove(
             oldPath,
             newPath,
@@ -317,274 +553,26 @@ export async function executeTargetedRename(
     }
 
     await executeFallbackTargetedRename(
-        oldPath,
-        newPath,
-        oldRemotePath,
-        oldRemote,
-        newRemote,
-        oldState,
-        isDir,
-        fileIndex,
-        ctx,
-        oldFsPath,
-        effectiveNewFsPath
-    );
-}
-
-function checkOversizedRenameAfterRemote(
-    oldPath: string,
-    newPath: string,
-    localNewStat: Stat,
-    oldState: SyncStateRecord | undefined,
-    oldRemote: RemoteItem | null,
-    newRemote: RemoteItem | null,
-    ctx: TargetedSyncContext
-): boolean {
-    if (ctx.maxFileSizeBytes <= 0) {
-        return false;
-    }
-    const oldRemoteSize: number =
-        oldRemote !== null && !oldRemote.isDirectory
-            ? getFiniteFileSize(oldRemote.size)
-            : 0;
-    const newRemoteSize: number =
-        newRemote !== null && !newRemote.isDirectory
-            ? getFiniteFileSize(newRemote.size)
-            : 0;
-    const oldRemoteOversized: boolean = exceedsMaxFileSize(
-        oldRemoteSize,
-        ctx.maxFileSizeBytes
-    );
-    const newRemoteOversized: boolean = exceedsMaxFileSize(
-        newRemoteSize,
-        ctx.maxFileSizeBytes
-    );
-    if (!oldRemoteOversized && !newRemoteOversized) {
-        return false;
-    }
-    skipTargetedOversizedRename(
-        oldPath,
-        newPath,
-        oldState,
-        newRemoteOversized ? newPath : oldPath,
-        Math.max(
-            getFiniteFileSize(localNewStat.size),
-            oldRemoteSize,
-            newRemoteSize
-        ),
-        ctx
-    );
-    return true;
-}
-
-function checkOversizedRenameBeforeRemote(
-    oldPath: string,
-    newPath: string,
-    localNewStat: Stat,
-    oldState: SyncStateRecord | undefined,
-    ctx: TargetedSyncContext
-): boolean {
-    if (ctx.maxFileSizeBytes <= 0) {
-        return false;
-    }
-    const localNewSize: number = getFiniteFileSize(localNewStat.size);
-    const oldStateSize: number =
-        oldState !== undefined && !oldState.isDirectory
-            ? getFiniteFileSize(oldState.size)
-            : 0;
-    const localNewOversized: boolean = exceedsMaxFileSize(
-        localNewSize,
-        ctx.maxFileSizeBytes
-    );
-    const oldStateOversized: boolean = exceedsMaxFileSize(
-        oldStateSize,
-        ctx.maxFileSizeBytes
-    );
-    if (!localNewOversized && !oldStateOversized) {
-        return false;
-    }
-    skipTargetedOversizedRename(
-        oldPath,
-        newPath,
-        oldState,
-        localNewOversized ? newPath : oldPath,
-        Math.max(localNewSize, oldStateSize),
-        ctx
-    );
-    return true;
-}
-
-function collectDescendantsFromStateIndex(
-    index: Map<string, Map<string, string>>,
-    oldPathLower: string,
-    oldSegmentCount: number,
-    newPrefix: string,
-    ctx: TargetedSyncContext
-): {
-    descendants: MigratedDescendant[];
-    visitedDirsLower: Set<string>;
-} {
-    const descendants: MigratedDescendant[] = [];
-    const visitedDirsLower: Set<string> = new Set<string>([oldPathLower]);
-    const seenRecordsLower: Set<string> = new Set<string>();
-    const stack: string[] = [oldPathLower];
-    while (stack.length > 0) {
-        const dirLower: string | undefined = stack.pop();
-        if (dirLower === undefined) {
-            continue;
-        }
-        const children: Map<string, string> | undefined = index.get(dirLower);
-        if (children === undefined) {
-            continue;
-        }
-        for (const [childLower, childPath] of children.entries()) {
-            if (index.has(childLower) && !visitedDirsLower.has(childLower)) {
-                visitedDirsLower.add(childLower);
-                stack.push(childLower);
-            }
-            if (seenRecordsLower.has(childLower)) {
-                continue;
-            }
-            const record: SyncStateRecord | undefined =
-                ctx.runtime.stateStore.getRecord(childPath);
-            if (record === undefined) {
-                continue;
-            }
-            const suffix: string | null = extractDescendantSuffix(
-                record.path,
-                oldPathLower,
-                oldSegmentCount
-            );
-            if (suffix !== null) {
-                seenRecordsLower.add(childLower);
-                descendants.push({
-                    migratedPath: `${newPrefix}${suffix}`,
-                    record,
-                    suffix
-                });
-            }
-        }
-    }
-    return { descendants, visitedDirsLower };
-}
-
-async function executeFallbackTargetedRename(
-    oldPath: string,
-    newPath: string,
-    oldRemotePath: string,
-    oldRemote: RemoteItem | null,
-    newRemote: RemoteItem | null,
-    oldState: SyncStateRecord | undefined,
-    isDir: boolean,
-    fileIndex: number,
-    ctx: TargetedSyncContext,
-    oldFsPath: string | undefined,
-    effectiveNewFsPath: string | undefined
-): Promise<void> {
-    const isCaseOnlyRename: boolean =
-        oldPath.toLowerCase() === newPath.toLowerCase() && oldPath !== newPath;
-
-    if (isDir) {
-        const syncedDir: boolean = await executeTargetedCreateOrModify(
-            newPath,
+        {
+            effectiveNewFsPath,
             fileIndex,
-            ctx,
-            effectiveNewFsPath
-        );
-        if (syncedDir) {
-            if (!isCaseOnlyRename) {
-                ctx.fallbackDeleteDirs.push({
-                    afterPrefixIndex: ctx.movedDirPrefixes.length,
-                    ...(oldFsPath !== undefined ? { fsPath: oldFsPath } : {}),
-                    path: oldPath
-                });
-            } else if (
-                oldRemote !== null &&
-                oldRemote.isDirectory &&
-                newRemote === null
-            ) {
-                const staleRemoteDir: string =
-                    util.normalizeVaultPath(oldRemote.path) || oldRemotePath;
-                ctx.fallbackCaseOnlyDeleteDirs.push({
-                    afterPrefixIndex: ctx.movedDirPrefixes.length,
-                    path: staleRemoteDir
-                });
-                ctx.staleCaseOnlyRemoteDirCasingByLower.set(
-                    staleRemoteDir.toLowerCase(),
-                    staleRemoteDir
-                );
-            }
-        }
-        return;
-    }
-
-    const syncedFile: boolean = await executeTargetedCreateOrModify(
-        newPath,
-        fileIndex,
-        ctx,
-        effectiveNewFsPath
-    );
-    if (syncedFile) {
-        if (!isCaseOnlyRename) {
-            await executeTargetedDelete(
-                oldPath,
-                false,
-                fileIndex,
-                ctx,
-                oldFsPath
-            );
-        } else if (
-            oldRemote !== null &&
-            !oldRemote.isDirectory &&
-            newRemote === null &&
-            oldState !== undefined &&
-            !oldState.isDirectory &&
-            !isRemoteModified(oldRemote, oldState)
-        ) {
-            util.throwIfAborted(ctx.signal);
-            if (ctx.result.aborted === true) {
-                return;
-            }
-            const staleRemoteFile: string =
-                util.normalizeVaultPath(oldRemote.path) || oldRemotePath;
-            const expectedDeleteEtag: string =
-                util.normalizeEtag(oldRemote.etag) ||
-                util.normalizeEtag(oldState.etag);
-            await deleteRemoteFileItem(
-                ctx.runtime.client,
-                staleRemoteFile,
-                ctx.signal,
-                expectedDeleteEtag,
-                oldRemote.isWeakEtag === true
-            );
-            ctx.result.deletedRemote += 1;
-            ctx.result.summary.deletedRemote += 1;
-            ctx.result.events.push({
-                isDirectory: false,
-                kind: "delete_remote",
-                path: staleRemoteFile
-            });
-            addTaintedDirectoryChain(
-                ctx.taintedDirsLower,
-                staleRemoteFile,
-                false
-            );
-        }
-        return;
-    }
-
-    if (
-        !isCaseOnlyRename &&
-        oldState !== undefined &&
-        !oldState.isDirectory &&
-        ctx.warnedOversizedPathsLower.has(newPath.toLowerCase())
-    ) {
-        ctx.runtime.stateStore.removeRecord(oldPath);
-    }
-    addProtectedAndTaintedAncestors(
-        oldPath,
-        ctx.protectedDeleteDirsLower,
-        ctx.taintedDirsLower
+            hasLocalModification,
+            isDir,
+            isOldPathExcluded,
+            localNewStat,
+            newPath,
+            newRemote,
+            oldFsPath,
+            oldIsDir,
+            oldPath,
+            oldRemote,
+            oldRemotePath,
+            oldState,
+            preprobed: attemptedAtomicMove
+                ? undefined
+                : { effectiveFsPath: effectiveNewFsPath, localStat: localNewStat, remoteItem: newRemote }
+        },
+        ctx
     );
 }
 
@@ -592,151 +580,111 @@ function getFiniteFileSize(size: number): number {
     return Number.isFinite(size) && size > 0 ? size : 0;
 }
 
-function getOrBuildStateChildrenIndex(
-    ctx: TargetedSyncContext
-): Map<string, Map<string, string>> {
-    if (ctx.stateChildrenByParentLower !== null) {
-        return ctx.stateChildrenByParentLower;
-    }
-    const index: Map<string, Map<string, string>> = new Map<
-        string,
-        Map<string, string>
-    >();
-    ctx.runtime.stateStore.forEachRecord(
-        (record: Readonly<SyncStateRecord>): void => {
-            addPathToStateChildrenIndex(index, record.path);
-        }
-    );
-    ctx.stateChildrenByParentLower = index;
-    return index;
-}
-
-function migrateMovedDirectoryState(
+async function resolveCaseOnlyModifiedRemoteRename(
     oldPath: string,
     newPath: string,
-    destMovePath: string,
+    oldRemotePath: string,
+    oldRemote: RemoteItem,
+    oldState: SyncStateRecord,
+    localNewStat: Stat,
+    effectiveNewFsPath: string | undefined,
+    hasLocalModification: boolean,
+    fileIndex: number,
     ctx: TargetedSyncContext
-): void {
-    const oldPathLower: string = oldPath.toLowerCase();
-    const oldSegmentCount: number = util.countNormalizedPathDepth(oldPath);
-    const newPrefix: string = `${newPath}/`;
-    const stateIndex: Map<string, Map<string, string>> | null =
-        ctx.phase1DirRenameCount >= 2 ? getOrBuildStateChildrenIndex(ctx) : null;
-    let descendantsToMigrate: MigratedDescendant[] = [];
-    let visitedDirsLower: Set<string> | null = null;
+): Promise<void> {
+    const staleRemoteFile: string = util.normalizeVaultPath(oldRemote.path) || oldRemotePath;
+    addProtectedAndTaintedAncestors(oldPath, ctx.protectedDeleteDirsLower, ctx.taintedDirsLower);
+    addTaintedDirectoryChain(ctx.taintedDirsLower, staleRemoteFile, false);
 
-    if (stateIndex !== null) {
-        const collected = collectDescendantsFromStateIndex(
-            stateIndex,
-            oldPathLower,
-            oldSegmentCount,
-            newPrefix,
-            ctx
-        );
-        descendantsToMigrate = collected.descendants;
-        visitedDirsLower = collected.visitedDirsLower;
-    } else {
-        ctx.runtime.stateStore.forEachRecord(
-            (record: Readonly<SyncStateRecord>): void => {
-                const suffix: string | null = extractDescendantSuffix(
-                    record.path,
-                    oldPathLower,
-                    oldSegmentCount
-                );
-                if (suffix !== null) {
-                    descendantsToMigrate.push({
-                        migratedPath: `${newPrefix}${suffix}`,
-                        record: { ...record },
-                        suffix
-                    });
-                }
-            }
-        );
-    }
-
-    ctx.runtime.stateStore.removeRecord(oldPath);
-    ctx.runtime.stateStore.upsertRecord({
-        etag: "",
-        isDirectory: true,
-        lastSyncTime: ctx.now,
-        localMtime: util.toSecondPrecision(ctx.now),
-        path: newPath,
-        remoteMtime: util.toSecondPrecision(ctx.now),
-        size: 0
-    });
-    if (stateIndex !== null && visitedDirsLower !== null) {
-        const oldParentLower: string = util
-            .getParentPathNormalized(oldPath)
-            .toLowerCase();
-        if (oldParentLower !== "") {
-            stateIndex.get(oldParentLower)?.delete(oldPathLower);
-        }
-        for (const dirLower of visitedDirsLower) {
-            stateIndex.delete(dirLower);
-        }
-        addPathToStateChildrenIndex(stateIndex, newPath);
-    }
-    ctx.remoteDirCasingByLower.delete(oldPathLower);
-    ctx.remoteDirCasingByLower.set(newPath.toLowerCase(), destMovePath);
-
-    for (const item of descendantsToMigrate) {
-        ctx.runtime.stateStore.removeRecord(item.record.path);
-        if (
-            util.isExcludedNormalizedPath(
-                item.migratedPath,
-                ctx.runtime.configDirLower,
-                ctx.customMatchers,
-                ctx.runtime.configSyncOptions
-            ) ||
-            (!item.record.isDirectory &&
-                exceedsMaxFileSize(item.record.size, ctx.maxFileSizeBytes))
-        ) {
-            if (item.record.isDirectory) {
-                ctx.remoteDirCasingByLower.delete(
-                    item.record.path.toLowerCase()
-                );
-            }
-            continue;
-        }
-        ctx.runtime.stateStore.upsertRecord({
-            ...item.record,
-            etag: item.record.isDirectory ? "" : item.record.etag,
-            lastSyncTime: ctx.now,
-            path: item.migratedPath
-        });
-        if (stateIndex !== null) {
-            addPathToStateChildrenIndex(stateIndex, item.migratedPath);
-        }
-        if (item.record.isDirectory) {
-            ctx.remoteDirCasingByLower.delete(item.record.path.toLowerCase());
-            ctx.remoteDirCasingByLower.set(
-                item.migratedPath.toLowerCase(),
-                `${destMovePath}/${item.suffix}`
-            );
-        }
-    }
-
-    ctx.movedDirPrefixes.push({
-        newPrefix,
-        oldPathLower,
-        oldSegmentCount
-    });
-    addTaintedDirectoryChain(ctx.taintedDirsLower, oldPath, true);
-    addTaintedDirectoryChain(ctx.taintedDirsLower, newPath, true);
-    ctx.result.summary.dirsCreatedRemote += 1;
-    ctx.result.summary.deletedRemoteDirs += 1;
-    ctx.result.events.push(
-        {
-            isDirectory: true,
-            kind: "create_remote_dir",
-            path: newPath
-        },
-        {
-            isDirectory: true,
-            kind: "delete_remote",
-            path: oldPath
-        }
+    const localNewItem: LocalItem = buildLocalFileItemFromStat(
+        newPath,
+        localNewStat,
+        effectiveNewFsPath
     );
+    const localMod: boolean = hasLocalModification || isLocalModified(localNewItem, oldState);
+    const localMap: Map<string, LocalItem> = new Map<string, LocalItem>([[newPath, localNewItem]]);
+    const remoteMap: Map<string, RemoteItem> = new Map<string, RemoteItem>([[newPath, oldRemote]]);
+    let staleEtag: string =
+        util.normalizeEtag(oldRemote.etag) || util.normalizeEtag(oldState.etag);
+    let staleIsWeak: boolean = oldRemote.isWeakEtag === true;
+
+    try {
+        if (localMod) {
+            const outcome: ConflictOutcome | null = await executeTargetedConflict(
+                newPath,
+                localMap,
+                remoteMap,
+                fileIndex,
+                ctx
+            );
+            util.throwIfAborted(ctx.signal);
+            if (outcome === null || isResultAborted(ctx.result)) {
+                return;
+            }
+            if (
+                outcome.resolution === "interactive_local" ||
+                outcome.resolution === "interactive_merged" ||
+                outcome.resolution === "newest_wins_local"
+            ) {
+                staleEtag = util.normalizeEtag(ctx.runtime.stateStore.getRecord(newPath)?.etag);
+                staleIsWeak = false;
+            }
+        } else {
+            await executeTargetedDownload(
+                newPath,
+                remoteMap,
+                localMap,
+                fileIndex,
+                ctx,
+                effectiveNewFsPath
+            );
+            util.throwIfAborted(ctx.signal);
+            if (isResultAborted(ctx.result)) {
+                return;
+            }
+        }
+    } catch (err: unknown) {
+        if (isOversizedFileSkipError(err)) {
+            skipTargetedOversizedFile(newPath, err.fileSize, ctx);
+            return;
+        }
+        throw err;
+    }
+
+    if (isDownloadOnlySyncDirection(ctx)) {
+        return;
+    }
+    const { effectiveFsPath: refreshedFsPath, stat: refreshedStat } =
+        await statWithFsPathFallback(ctx.runtime.vault, newPath, effectiveNewFsPath, ctx.signal);
+    if (isResultAborted(ctx.result) || refreshedStat === null) {
+        return;
+    }
+    await ensureRemoteAncestors(newPath, ctx);
+    util.throwIfAborted(ctx.signal);
+    if (isResultAborted(ctx.result) || isDownloadOnlySyncDirection(ctx)) {
+        return;
+    }
+    const freshLocalMap: Map<string, LocalItem> = new Map<string, LocalItem>([
+        [newPath, buildLocalFileItemFromStat(newPath, refreshedStat, refreshedFsPath)]
+    ]);
+    const uploadedSize: number = await ctx.runtime.executeUpload(
+        newPath,
+        freshLocalMap,
+        ctx.now,
+        fileIndex,
+        ctx.totalFiles,
+        new Map<string, RemoteItem>(),
+        ctx.remoteDirCasingByLower,
+        ctx.signal,
+        ctx.customMatchers
+    );
+    recordTargetedFileTransfer(ctx, "upload", newPath, uploadedSize);
+    addTaintedDirectoryChain(ctx.taintedDirsLower, newPath, false);
+    util.throwIfAborted(ctx.signal);
+    if (isResultAborted(ctx.result)) {
+        return;
+    }
+    await deleteAndRecordTargetedRemoteFile(staleRemoteFile, staleEtag, staleIsWeak, ctx);
 }
 
 function skipTargetedOversizedRename(
@@ -750,181 +698,11 @@ function skipTargetedOversizedRename(
     if (oldState !== undefined && !oldState.isDirectory) {
         ctx.runtime.stateStore.removeRecord(oldPath);
     }
-    const newState: SyncStateRecord | undefined =
-        ctx.runtime.stateStore.getRecord(newPath);
+    const newState: SyncStateRecord | undefined = ctx.runtime.stateStore.getRecord(newPath);
     if (newState !== undefined && !newState.isDirectory) {
         ctx.runtime.stateStore.removeRecord(newPath);
     }
-    addProtectedAndTaintedAncestors(
-        oldPath,
-        ctx.protectedDeleteDirsLower,
-        ctx.taintedDirsLower
-    );
-    addProtectedAndTaintedAncestors(
-        newPath,
-        ctx.protectedDeleteDirsLower,
-        ctx.taintedDirsLower
-    );
+    addProtectedAndTaintedAncestors(oldPath, ctx.protectedDeleteDirsLower, ctx.taintedDirsLower);
+    addProtectedAndTaintedAncestors(newPath, ctx.protectedDeleteDirsLower, ctx.taintedDirsLower);
     recordTargetedOversizedWarning(warningPath, warningSize, ctx);
-}
-
-async function tryAtomicTargetedMove(
-    oldPath: string,
-    newPath: string,
-    oldRemotePath: string,
-    oldRemote: RemoteItem,
-    oldState: SyncStateRecord,
-    localNewStat: Stat,
-    effectiveNewFsPath: string | undefined,
-    isDir: boolean,
-    ctx: TargetedSyncContext
-): Promise<boolean> {
-    await ensureRemoteAncestors(newPath, ctx);
-    util.throwIfAborted(ctx.signal);
-    if (isResultAborted(ctx.result)) {
-        return true;
-    }
-    const sourceMovePath: string =
-        util.normalizeVaultPath(oldRemote.path) || oldRemotePath;
-    const destMovePath: string = resolveRemotePathCasing(
-        newPath,
-        undefined,
-        ctx.remoteDirCasingByLower
-    );
-    const moved: boolean = await ctx.runtime.client.moveItem(
-        sourceMovePath,
-        destMovePath,
-        isDir,
-        ctx.signal
-    );
-    if (!moved) {
-        return false;
-    }
-    if (isDir) {
-        migrateMovedDirectoryState(oldPath, newPath, destMovePath, ctx);
-        return true;
-    }
-    let postMoveCancelled: boolean = isSignalAborted(ctx.signal);
-    let freshRemote: RemoteItem | null = null;
-    if (!postMoveCancelled) {
-        try {
-            freshRemote = await ctx.runtime.client.statRemote(
-                destMovePath,
-                false,
-                ctx.signal
-            );
-        } catch (statErr: unknown) {
-            if (isSyncCancelledError(statErr)) {
-                postMoveCancelled = true;
-            } else {
-                log.warn(
-                    `Failed to fetch post-MOVE metadata for ${newPath}:`,
-                    statErr
-                );
-            }
-        }
-    }
-    const localNewItem: LocalItem = buildLocalFileItemFromStat(
-        newPath,
-        localNewStat,
-        effectiveNewFsPath
-    );
-    const resolvedEtag: string =
-        freshRemote !== null && !freshRemote.isDirectory
-            ? util.normalizeEtag(freshRemote.etag)
-            : util.normalizeEtag(oldState.etag);
-    const resolvedRemoteMtime: number =
-        freshRemote !== null &&
-        !freshRemote.isDirectory &&
-        freshRemote.mtime > 0
-            ? util.toSecondPrecision(freshRemote.mtime)
-            : util.toSecondPrecision(oldState.remoteMtime);
-    const resolvedSize: number =
-        freshRemote !== null && !freshRemote.isDirectory
-            ? freshRemote.size
-            : localNewItem.size;
-    const resolvedRemoteFileId: string | undefined =
-        (freshRemote !== null && !freshRemote.isDirectory
-            ? util.normalizeRemoteFileId(freshRemote.remoteFileId)
-            : undefined) ??
-        util.normalizeRemoteFileId(oldRemote.remoteFileId) ??
-        util.normalizeRemoteFileId(oldState.remoteFileId);
-    ctx.runtime.stateStore.removeRecord(oldPath);
-    ctx.runtime.stateStore.upsertRecord({
-        etag: resolvedEtag,
-        isDirectory: false,
-        lastSyncTime: ctx.now,
-        localMtime: util.toSecondPrecision(localNewItem.mtime),
-        path: newPath,
-        ...(resolvedRemoteFileId !== undefined
-            ? { remoteFileId: resolvedRemoteFileId }
-            : {}),
-        remoteMtime: resolvedRemoteMtime,
-        size: resolvedSize
-    });
-    addTaintedDirectoryChain(ctx.taintedDirsLower, oldPath, false);
-    addTaintedDirectoryChain(ctx.taintedDirsLower, newPath, false);
-    ctx.result.uploaded += 1;
-    ctx.result.summary.uploaded += 1;
-    ctx.result.deletedRemote += 1;
-    ctx.result.summary.deletedRemote += 1;
-    ctx.result.events.push(
-        {
-            isDirectory: false,
-            kind: "upload",
-            path: newPath,
-            size: 0
-        },
-        {
-            isDirectory: false,
-            kind: "delete_remote",
-            path: oldPath
-        }
-    );
-    if (postMoveCancelled || isSignalAborted(ctx.signal)) {
-        throw new SyncCancelledError();
-    }
-    return true;
-}
-
-function tryReserveDegradedFileDelete(
-    oldPath: string,
-    oldState: SyncStateRecord | undefined,
-    ctx: TargetedSyncContext
-): boolean {
-    if (isResultAborted(ctx.result)) {
-        return false;
-    }
-    if (
-        oldState === undefined ||
-        oldState.isDirectory ||
-        exceedsMaxFileSize(oldState.size, ctx.maxFileSizeBytes) ||
-        ctx.allowMassDeletion
-    ) {
-        return true;
-    }
-    const lowerOldPath: string = oldPath.toLowerCase();
-    if (ctx.plannedFileDeletePathsLower.has(lowerOldPath)) {
-        return true;
-    }
-    const projectedDeletions: number = ctx.plannedFileDeletePathsLower.size + 1;
-    if (
-        exceedsMassDeletionThresholds(
-            projectedDeletions,
-            ctx.totalTrackedFiles,
-            ctx.runtime.settings
-        )
-    ) {
-        const message: string = "Mass deletion aborted by safety guard.";
-        ctx.result.aborted = true;
-        ctx.result.errors.push(message);
-        ctx.result.summary.errors += 1;
-        ctx.result.events.push({
-            kind: "error",
-            message
-        });
-        return false;
-    }
-    ctx.plannedFileDeletePathsLower.add(lowerOldPath);
-    return true;
 }

@@ -3,25 +3,29 @@ import type { ActiveConflictItem, SyncRunRecord } from "../types";
 import { util } from "../utilities";
 import {
     calculateTotalTransferBytes,
-    computeRunFilterCounts,
     formatDateGroupLabel,
     formatDuration,
     formatTimeOfDay,
     getCompactRunSummaryText,
     getRunStatusMeta,
+    type RunStatusMeta,
+    type TransferByteTotals
+} from "./sync_log_format";
+import {
+    computeRunFilterCounts,
     RUN_FILTER_CHIPS,
     type RunFilterCounts,
-    type RunStatusMeta,
-    type SyncRunFilter,
-    type TransferByteTotals
+    type SyncRunFilter
 } from "./sync_log_model";
 import {
     type ChipButtonEntry,
     clearElement,
     createSearchInput,
     formatTimestamp,
+    type InputSelectionSnapshot,
     type PagerRefs,
     renderPager,
+    restoreInputFocusAndSelection,
     updateOrExhaustPager
 } from "./ui_utils";
 
@@ -62,6 +66,10 @@ export interface RunListRenderOptions {
     preserveScroll: boolean;
     runButtonMap: Map<string, HTMLButtonElement>;
     totalRunsCount: number;
+}
+
+export interface SearchFocusSnapshot extends InputSelectionSnapshot {
+    target: "event" | "run";
 }
 
 export interface ToolbarCallbacks {
@@ -117,6 +125,34 @@ interface RunRowsBatch {
     firstFocusableEl: HTMLButtonElement | null;
     fragment: DocumentFragment;
     renderedCount: number;
+}
+
+export function captureSearchFocusSnapshot(
+    runSearchEl: HTMLInputElement | null,
+    eventSearchEl: HTMLInputElement | null
+): SearchFocusSnapshot | null {
+    if (
+        typeof activeDocument === "undefined" ||
+        activeDocument.activeElement === null
+    ) {
+        return null;
+    }
+    const activeEl: Element = activeDocument.activeElement;
+    if (runSearchEl !== null && activeEl === runSearchEl) {
+        return {
+            selectionEnd: runSearchEl.selectionEnd,
+            selectionStart: runSearchEl.selectionStart,
+            target: "run"
+        };
+    }
+    if (eventSearchEl !== null && activeEl === eventSearchEl) {
+        return {
+            selectionEnd: eventSearchEl.selectionEnd,
+            selectionStart: eventSearchEl.selectionStart,
+            target: "event"
+        };
+    }
+    return null;
 }
 
 export function createRunHistorySection(
@@ -234,6 +270,14 @@ export function createToolbar(
     };
 }
 
+export function isToolbarClearConfirmFocused(refs: ToolbarRefs | null): boolean {
+    if (typeof activeDocument === "undefined" || refs === null) {
+        return false;
+    }
+    const activeEl: Element | null = activeDocument.activeElement;
+    return activeEl === refs.confirmClearBtn || activeEl === refs.cancelClearBtn;
+}
+
 export function renderActiveConflictsSection(
     sectionEl: HTMLElement,
     activeConflicts: ReadonlyArray<ActiveConflictItem>,
@@ -313,6 +357,20 @@ export function renderActiveConflictsSection(
         list.scrollTop = options.initialScrollTop;
     }
     return list;
+}
+
+export function renderEmptyHistorySection(container: HTMLElement): void {
+    const emptySection: HTMLElement = container.createDiv({
+        cls: "vaultdav-log-section"
+    });
+    emptySection.createDiv({
+        cls: "vaultdav-log-section-title",
+        text: "Sync history"
+    });
+    emptySection.createDiv({
+        cls: "vaultdav-log-empty",
+        text: "No sync runs recorded yet."
+    });
 }
 
 export function renderRunFilterBar(
@@ -433,6 +491,19 @@ export function renderRunList(
 
     refs.runListEl.scrollTop = prevScrollTop;
     return initialLayout;
+}
+
+export function restoreSearchFocusSnapshot(
+    snapshot: SearchFocusSnapshot | null,
+    runSearchEl: HTMLInputElement | null,
+    eventSearchEl: HTMLInputElement | null
+): void {
+    if (snapshot === null) {
+        return;
+    }
+    const targetInput: HTMLInputElement | null =
+        snapshot.target === "run" ? runSearchEl : eventSearchEl;
+    restoreInputFocusAndSelection(targetInput, snapshot);
 }
 
 export function updateToolbar(

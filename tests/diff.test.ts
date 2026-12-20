@@ -580,4 +580,75 @@ describe("Zero-dependency line diff engine (src/sync/diff.ts)", () => {
             decodeSpy.mockRestore();
         }
     });
+
+    it("preserves UTF-8 BOM bytes in decodeTextIfValid, conflict diffs, and merge drafts", () => {
+        const bomBuffer: ArrayBuffer = fromBytes([
+            0xef, 0xbb, 0xbf, 0x68, 0x65, 0x6c, 0x6c, 0x6f
+        ]);
+        const plainBuffer: ArrayBuffer = encodeUtf8("hello");
+
+        expect(decodeTextIfValid(bomBuffer)).toBe("\uFEFFhello");
+
+        const bomDiff: ConflictDiffResult = analyzeConflictBuffers(
+            bomBuffer,
+            plainBuffer
+        );
+        expect(bomDiff.isTextDiff).toBe(true);
+        if (bomDiff.isTextDiff) {
+            expect(bomDiff.lines).toEqual([
+                {
+                    localLineNumber: 1,
+                    remoteLineNumber: null,
+                    text: "\uFEFFhello",
+                    type: "remove"
+                },
+                {
+                    localLineNumber: null,
+                    remoteLineNumber: 1,
+                    text: "hello",
+                    type: "add"
+                }
+            ]);
+            expect(bomDiff.mergeDraft).toContain("\uFEFFhello");
+        }
+
+        const bothBom: ConflictDiffResult = analyzeConflictBuffers(
+            bomBuffer,
+            fromBytes([
+                0xef, 0xbb, 0xbf, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x0a, 0x72
+            ])
+        );
+        expect(bothBom.isTextDiff).toBe(true);
+        if (bothBom.isTextDiff) {
+            expect(bothBom.mergeDraft.startsWith("\uFEFFhello\n")).toBe(true);
+        }
+    });
+
+    it("short-circuits oversized local line counts before decoding remoteContent and splits lines single-pass without String.prototype.replace", () => {
+        const decodeSpy = vi.spyOn(TextDecoder.prototype, "decode");
+        const replaceSpy = vi.spyOn(String.prototype, "replace");
+        try {
+            expect(splitTextLines("\r")).toEqual(["", ""]);
+            expect(splitTextLines("\n")).toEqual(["", ""]);
+            expect(splitTextLines("\r\n")).toEqual(["", ""]);
+            expect(splitTextLines("a\r\rb")).toEqual(["a", "", "b"]);
+            expect(splitTextLines("a\n\rb")).toEqual(["a", "", "b"]);
+            expect(splitTextLines("a\r")).toEqual(["a", ""]);
+            expect(replaceSpy).toHaveBeenCalledTimes(0);
+
+            const tooManyLocal: ArrayBuffer = encodeUtf8(
+                "x\n".repeat(MAX_DIFF_LINES)
+            );
+            const validRemote: ArrayBuffer = encodeUtf8("remote text");
+            expect(analyzeConflictBuffers(tooManyLocal, validRemote)).toEqual({
+                isTextDiff: false,
+                reason: "too_many_lines"
+            });
+            expect(decodeSpy).toHaveBeenCalledTimes(1);
+            expect(replaceSpy).toHaveBeenCalledTimes(0);
+        } finally {
+            decodeSpy.mockRestore();
+            replaceSpy.mockRestore();
+        }
+    });
 });

@@ -7,6 +7,7 @@ import {
     MAX_SAFE_TIMESTAMP_MS,
     ParentDirEnsurer,
     readBoundedJsonStoreFile,
+    readVersionedJsonStoreRecord,
     resolvePluginStoreFilePath,
     sanitizePositiveTimestamp,
     stripNullPadding,
@@ -389,6 +390,165 @@ describe("sync/storage persistence helpers", () => {
             ).toBe("€".repeat(5));
         } finally {
             errorSpy.mockRestore();
+            warnSpy.mockRestore();
+        }
+    });
+
+    it("handles TOCTOU missing parent folders and non-folder stat types in ensureStoreParentDirectory()", async () => {
+        // 1. Folder vanishes between exists()=true and stat()=null -> falls through to mkdir()
+        const existingDirs: Set<string> = new Set<string>([".obsidian"]);
+        const createdDirs: string[] = [];
+        let vanishedOnce: boolean = false;
+        const toctouAdapter: DataAdapter = {
+            exists: vi.fn(async (targetPath: string): Promise<boolean> => {
+                if (targetPath === ".obsidian/plugins" && !vanishedOnce) {
+                    vanishedOnce = true;
+                    return true;
+                }
+                return existingDirs.has(targetPath);
+            }),
+            mkdir: vi.fn(async (targetPath: string): Promise<void> => {
+                existingDirs.add(targetPath);
+                createdDirs.push(targetPath);
+            }),
+            stat: vi.fn(async (targetPath: string): Promise<Stat | null> => {
+                if (existingDirs.has(targetPath)) {
+                    return { ctime: 0, mtime: 0, size: 0, type: "folder" };
+                }
+                return null;
+            })
+        } as unknown as DataAdapter;
+
+        await ensureStoreParentDirectory(
+            toctouAdapter,
+            ".obsidian/plugins/vaultdav/sync-state.json"
+        );
+        expect(createdDirs).toEqual([
+            ".obsidian/plugins",
+            ".obsidian/plugins/vaultdav"
+        ]);
+
+        // 2. Catch path after mkdir() error: exists()=true then vanishes before stat()=null -> rethrows err and does NOT cache ensured
+        let catchExistsCalls: number = 0;
+        const catchAdapter: DataAdapter = {
+            exists: vi.fn(async (targetPath: string): Promise<boolean> => {
+                if (targetPath === ".obsidian") {
+                    catchExistsCalls += 1;
+                    // 1st call: initial check -> false; 2nd call: catch check -> true; 3rd call: isFileMissing -> false
+                    return catchExistsCalls === 2;
+                }
+                return false;
+            }),
+            mkdir: vi.fn(async (): Promise<void> => {
+                throw new Error("EACCES: mkdir race");
+            }),
+            stat: vi.fn(async (): Promise<Stat | null> => null)
+        } as unknown as DataAdapter;
+        const ensurer: ParentDirEnsurer = new ParentDirEnsurer(
+            catchAdapter,
+            ".obsidian/sync-state.json"
+        );
+        await expect(ensurer.ensure()).rejects.toThrow("EACCES: mkdir race");
+        // Verify ensured was NOT cached as true
+        catchExistsCalls = 0;
+        await expect(ensurer.ensure()).rejects.toThrow("EACCES: mkdir race");
+
+        // 3. Rejects non-folder stat types other than "file" (for example "symlink")
+        const symlinkAdapter: DataAdapter = {
+            exists: vi.fn(async (): Promise<boolean> => true),
+            mkdir: vi.fn(async (): Promise<void> => undefined),
+            stat: vi.fn(
+                async (targetPath: string): Promise<Stat | null> =>
+                    targetPath === ".obsidian/plugins"
+                        ? ({
+                              ctime: 0,
+                              mtime: 0,
+                              size: 0,
+                              type: "symlink"
+                          } as unknown as Stat)
+                        : { ctime: 0, mtime: 0, size: 0, type: "folder" }
+            )
+        } as unknown as DataAdapter;
+        await expect(
+            ensureStoreParentDirectory(
+                symlinkAdapter,
+                ".obsidian/plugins/vaultdav/sync-state.json"
+            )
+        ).rejects.toThrow(/symlink/i);
+    });
+
+    it("loads and validates versioned JSON store records via readVersionedJsonStoreRecord()", async () => {
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+        try {
+            let content: string = JSON.stringify({ data: 42, version: 1 });
+            const adapter: DataAdapter = {
+                exists: vi.fn(async (): Promise<boolean> => true),
+                read: vi.fn(async (): Promise<string> => content)
+            } as unknown as DataAdapter;
+
+            expect(
+                await readVersionedJsonStoreRecord(
+                    adapter,
+                    ".obsidian/plugins/vaultdav/sync-state.json",
+                    1024,
+                    1,
+                    "sync state"
+                )
+            ).toEqual({ data: 42, version: 1 });
+
+            // Omitted version remains accepted
+            content = JSON.stringify({ data: 7 });
+            expect(
+                await readVersionedJsonStoreRecord(
+                    adapter,
+                    ".obsidian/plugins/vaultdav/sync-state.json",
+                    1024,
+                    1,
+                    "sync state"
+                )
+            ).toEqual({ data: 7 });
+
+            // Corrupt JSON returns null and warns
+            content = "{not-json";
+            expect(
+                await readVersionedJsonStoreRecord(
+                    adapter,
+                    ".obsidian/plugins/vaultdav/sync-state.json",
+                    1024,
+                    1,
+                    "sync state"
+                )
+            ).toBeNull();
+            expect(warnSpy).toHaveBeenCalled();
+
+            // Non-plain-object JSON returns null
+            content = "[1,2,3]";
+            expect(
+                await readVersionedJsonStoreRecord(
+                    adapter,
+                    ".obsidian/plugins/vaultdav/sync-state.json",
+                    1024,
+                    1,
+                    "sync state"
+                )
+            ).toBeNull();
+
+            // Unsupported schema version returns null and warns
+            warnSpy.mockClear();
+            content = JSON.stringify({ data: 1, version: 2 });
+            expect(
+                await readVersionedJsonStoreRecord(
+                    adapter,
+                    ".obsidian/plugins/vaultdav/sync-state.json",
+                    1024,
+                    1,
+                    "sync state"
+                )
+            ).toBeNull();
+            expect(warnSpy).toHaveBeenCalled();
+        } finally {
             warnSpy.mockRestore();
         }
     });

@@ -1,5 +1,6 @@
 import type { App } from "obsidian";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { log } from "../src/log";
 import { MAX_DIFF_LINES, MAX_DIFF_TEXT_BYTES } from "../src/sync/diff";
 import type {
     ConflictModalContext,
@@ -817,5 +818,92 @@ describe("ConflictResolutionModal and resolveConflictModal", () => {
 
         controller.abort();
         expect(closeSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("returns encoded ArrayBuffer directly without extra copy when tightly sized, falls back cleanly on subarray views, preserves diffEl tabindex=0 on pager exhaustion, and guards open() failure", async () => {
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+        const app: App = createMockApp();
+
+        // 1. Tightly-sized Uint8Array from TextEncoder is returned zero-copy
+        const backing: Uint8Array<ArrayBuffer> = new Uint8Array([0x6f, 0x6b]);
+        const fastPromise: Promise<ConflictResolutionDecision> =
+            resolveConflictModal(app, createTextContext());
+        const encodeSpy = vi
+            .spyOn(TextEncoder.prototype, "encode")
+            .mockReturnValueOnce(backing);
+        MockSetting.instances[0]?.buttons[3]?.buttonEl.click();
+        const fastDecision: ConflictResolutionDecision = await fastPromise;
+        expect(fastDecision.choice).toBe("merge");
+        expect(fastDecision.mergedContent).toBe(backing.buffer);
+
+        // 2. Subarray view falls back to a tightly-sized ArrayBuffer copy
+        const full: Uint8Array<ArrayBuffer> = new Uint8Array([
+            0x00, 0x00, 0x61, 0x62, 0x63, 0x00
+        ]);
+        const sliceView: Uint8Array<ArrayBuffer> = full.subarray(2, 5);
+        const slicePromise: Promise<ConflictResolutionDecision> =
+            resolveConflictModal(app, createTextContext());
+        encodeSpy.mockReturnValueOnce(sliceView);
+        MockSetting.instances[1]?.buttons[3]?.buttonEl.click();
+        const sliceDecision: ConflictResolutionDecision = await slicePromise;
+        expect(sliceDecision.choice).toBe("merge");
+        expect(sliceDecision.mergedContent).toBeInstanceOf(ArrayBuffer);
+        expect(sliceDecision.mergedContent).not.toBe(full.buffer);
+        expect(sliceDecision.mergedContent?.byteLength).toBe(3);
+        expect(decodeUtf8(sliceDecision.mergedContent)).toBe("abc");
+        encodeSpy.mockRestore();
+
+        // 3. Exhausting diff pager preserves diffEl tabindex="0"
+        const linesLocal: string = Array.from(
+            { length: 350 },
+            (_u: unknown, i: number): string => `line-${i}`
+        ).join("\n");
+        const linesRemote: string = Array.from(
+            { length: 350 },
+            (_u: unknown, i: number): string =>
+                i === 0 ? "changed-0" : `line-${i}`
+        ).join("\n");
+        const pagedModal: ConflictResolutionModal = new ConflictResolutionModal(
+            app,
+            createTextContext({
+                localContent: encodeUtf8(linesLocal),
+                remoteContent: encodeUtf8(linesRemote)
+            }),
+            vi.fn()
+        );
+        document.body.appendChild(pagedModal.contentEl);
+        try {
+            pagedModal.open();
+            const diffEl: HTMLElement | null =
+                pagedModal.contentEl.querySelector(".vaultdav-conflict-diff");
+            const moreBtn: HTMLButtonElement | null =
+                pagedModal.contentEl.querySelector(
+                    ".vaultdav-conflict-diff-pager button"
+                );
+            moreBtn?.focus();
+            moreBtn?.click();
+            expect(diffEl?.getAttribute("tabindex")).toBe("0");
+            expect(activeDocument.activeElement).toBe(diffEl);
+        } finally {
+            pagedModal.close();
+            pagedModal.contentEl.remove();
+        }
+
+        // 4. Synchronous open() failure resolves fallback keep_both and detaches abort listener
+        const failCtrl: AbortController = new AbortController();
+        const removeSpy = vi.spyOn(failCtrl.signal, "removeEventListener");
+        const throwOpenSpy = vi
+            .spyOn(MockModal.prototype, "open")
+            .mockImplementation((): void => {
+                throw new Error("conflict open failed");
+            });
+        await expect(
+            resolveConflictModal(app, createTextContext(), failCtrl.signal)
+        ).resolves.toEqual({ choice: "keep_both" });
+        expect(errorSpy).toHaveBeenCalled();
+        expect(removeSpy).toHaveBeenCalledTimes(1);
+        throwOpenSpy.mockRestore();
     });
 });

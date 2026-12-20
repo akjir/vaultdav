@@ -1,13 +1,10 @@
-import { log } from "../log";
 import { sanitizeSyncDirection } from "../settings_schema";
 import {
     type CompiledIgnoreRule,
     type ConfigSyncOptions,
-    isSyncCancelledError,
     type LocalItem,
     type MassDeletionSummary,
     type RemoteItem,
-    type RemoteQuotaInfo,
     type SyncAction,
     type SyncDirection,
     type SyncLogEvent,
@@ -28,12 +25,12 @@ import {
     isMetadataEqual,
     isRemoteModified,
     isSignalAborted,
-    resolveLocalFsPath,
     resolveMaxFileSizeBytes
 } from "./engine_helpers";
 import { reconcileDirectoryEtags } from "./etag_pruner";
 import { createEmptyRunSummary } from "./history";
 import {
+    buildPlanExecutionIndexes,
     executeDirCreationPhase,
     executeDirDeletionPhase,
     executeFileDeletionPhase,
@@ -43,6 +40,10 @@ import {
     type PlanExecutorRuntime
 } from "./plan_phases";
 import { evaluateMassDeletionRisk } from "./planner";
+import {
+    checkUploadQuotaWarning,
+    type QuotaWarningCheckResult
+} from "./preview";
 import type { SyncStateStore } from "./state";
 import { addSafeNonNegativeInt } from "./storage";
 import { enforceMassDeletionGuard } from "./transfers";
@@ -68,16 +69,11 @@ export async function executePlan(
     customMatchers?: ReadonlyArray<CompiledIgnoreRule>
 ): Promise<SyncResult> {
     const now: number =
-        Number.isFinite(plan.timestamp) && plan.timestamp > 0
-            ? plan.timestamp
-            : 0;
+        Number.isFinite(plan.timestamp) && plan.timestamp > 0 ? plan.timestamp : 0;
     const syncDirection: SyncDirection = sanitizeSyncDirection(
         runtime.settings.syncDirection
     );
-    const effectivePlan: SyncPlan = normalizePlanForSyncDirection(
-        plan,
-        syncDirection
-    );
+    const effectivePlan: SyncPlan = normalizePlanForSyncDirection(plan, syncDirection);
     const indexes: PlanExecutionIndexes = buildPlanExecutionIndexes(
         effectivePlan,
         localItems,
@@ -121,15 +117,15 @@ export async function executePlan(
         return result;
     }
 
-    const totalTrackedFiles: number = countTrackedFilesInStore(
-        runtime.stateStore,
-        runtime.configDirLower,
-        customMatchers,
-        resolveMaxFileSizeBytes(runtime.settings.maxFileSizeMB),
-        runtime.configSyncOptions
-    );
-    const massDeletionRisk: MassDeletionSummary | null =
-        evaluateMassDeletionRisk(
+    if (hasPlannedFileDeletion(effectivePlan.actions)) {
+        const totalTrackedFiles: number = countTrackedFilesInStore(
+            runtime.stateStore,
+            runtime.configDirLower,
+            customMatchers,
+            resolveMaxFileSizeBytes(runtime.settings.maxFileSizeMB),
+            runtime.configSyncOptions
+        );
+        const massDeletionRisk: MassDeletionSummary | null = evaluateMassDeletionRisk(
             effectivePlan,
             totalTrackedFiles,
             runtime.settings,
@@ -137,25 +133,31 @@ export async function executePlan(
             customMatchers,
             runtime.configSyncOptions
         );
-    if (massDeletionRisk !== null) {
-        const guardOutcome: "aborted" | "allow" | "cancelled" =
-            await enforceMassDeletionGuard(
-                runtime.confirmMassDeletion,
-                massDeletionRisk,
-                result,
-                signal
-            );
-        if (guardOutcome !== "allow") {
-            return result;
+        if (massDeletionRisk !== null) {
+            const guardOutcome: "aborted" | "allow" | "cancelled" =
+                await enforceMassDeletionGuard(
+                    runtime.confirmMassDeletion,
+                    massDeletionRisk,
+                    result,
+                    signal
+                );
+            if (guardOutcome !== "allow") {
+                return result;
+            }
         }
     }
 
     const protectedDeleteDirsLower: Set<string> = new Set<string>();
     const taintedDirsLower: Set<string> = new Set<string>();
+    const flushedDirsLower: Set<string> = new Set<string>();
     const deletedRemotePathsLower: Set<string> = new Set<string>();
 
     const saveStateCheckpoint = async (): Promise<void> => {
-        flushTaintedDirectoryEtags(runtime.stateStore, taintedDirsLower);
+        flushTaintedDirectoryEtags(
+            runtime.stateStore,
+            taintedDirsLower,
+            flushedDirsLower
+        );
         await runtime.stateStore.save();
     };
 
@@ -260,10 +262,7 @@ export async function executePlan(
         return result;
     }
 
-    if (
-        resolveClientCapabilities(runtime.client)
-            .supportsRecursiveCollectionEtag
-    ) {
+    if (resolveClientCapabilities(runtime.client).supportsRecursiveCollectionEtag) {
         await reconcileDirectoryEtags(
             runtime.stateStore,
             runtime.configDirLower,
@@ -400,167 +399,6 @@ function bucketAndPreparePlanActions(
     };
 }
 
-function buildPlanExecutionIndexes(
-    plan: SyncPlan,
-    localItems: ReadonlyArray<LocalItem>,
-    remoteItems: ReadonlyArray<RemoteItem>,
-    configDirLower: string,
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
-    configSyncOptions?: ConfigSyncOptions
-): PlanExecutionIndexes {
-    const localMap: Map<string, LocalItem> = new Map<string, LocalItem>();
-    const localLowerMap: Map<string, LocalItem> = new Map<string, LocalItem>();
-    const localDirFsPathByLower: Map<string, string> = new Map<
-        string,
-        string
-    >();
-    for (const item of localItems) {
-        const norm: string = util.normalizeVaultPath(item.path);
-        if (norm === "") {
-            continue;
-        }
-        localMap.set(norm, item);
-        const lower: string = norm.toLowerCase();
-        if (!localLowerMap.has(lower)) {
-            localLowerMap.set(lower, item);
-        }
-        const itemFsPath: string = resolveLocalFsPath(norm, item);
-        const normLevels: string[] = util.getNormalizedFolderLevels(
-            norm,
-            item.isDirectory
-        );
-        const fsParts: string[] = itemFsPath.split("/");
-        const useFsParts: boolean =
-            !itemFsPath.includes("\\") &&
-            fsParts.length === util.countNormalizedPathDepth(norm);
-        for (let i: number = 0; i < normLevels.length; i += 1) {
-            const normFolder: string | undefined = normLevels[i];
-            if (normFolder === undefined) {
-                continue;
-            }
-            const lowerFolder: string = normFolder.toLowerCase();
-            if (!localDirFsPathByLower.has(lowerFolder)) {
-                localDirFsPathByLower.set(
-                    lowerFolder,
-                    useFsParts ? fsParts.slice(0, i + 1).join("/") : normFolder
-                );
-            }
-        }
-    }
-
-    const remoteMap: Map<string, RemoteItem> = new Map<string, RemoteItem>();
-    const remoteLowerMap: Map<string, RemoteItem> = new Map<
-        string,
-        RemoteItem
-    >();
-    const remoteDirCasingByLower: Map<string, string> = new Map<
-        string,
-        string
-    >();
-    for (const item of remoteItems) {
-        const norm: string = util.normalizeVaultPath(item.path);
-        if (norm === "") {
-            continue;
-        }
-        remoteMap.set(norm, item);
-        const lower: string = norm.toLowerCase();
-        if (!remoteLowerMap.has(lower)) {
-            remoteLowerMap.set(lower, item);
-        }
-        for (const folderLevel of util.getNormalizedFolderLevels(
-            norm,
-            item.isDirectory
-        )) {
-            const lowerFolder: string = folderLevel.toLowerCase();
-            if (!remoteDirCasingByLower.has(lowerFolder)) {
-                remoteDirCasingByLower.set(lowerFolder, folderLevel);
-            }
-        }
-    }
-
-    for (const action of plan.actions) {
-        const normActionPath: string = util.normalizeVaultPath(action.path);
-        if (normActionPath === "") {
-            continue;
-        }
-        const lowerActionPath: string = normActionPath.toLowerCase();
-        if (!localMap.has(normActionPath)) {
-            const matchedLocal: LocalItem | undefined =
-                localLowerMap.get(lowerActionPath);
-            if (matchedLocal !== undefined) {
-                localMap.set(normActionPath, matchedLocal);
-            }
-        }
-        if (!remoteMap.has(normActionPath)) {
-            const matchedRemote: RemoteItem | undefined =
-                remoteLowerMap.get(lowerActionPath);
-            if (matchedRemote !== undefined) {
-                remoteMap.set(normActionPath, matchedRemote);
-            }
-        }
-        if (
-            action.type !== "rename_local" ||
-            typeof action.oldPath !== "string" ||
-            action.oldPath === ""
-        ) {
-            continue;
-        }
-        const normOldPath: string = util.normalizeVaultPath(action.oldPath);
-        if (normOldPath !== "" && !localMap.has(normOldPath)) {
-            const matchedOldLocal: LocalItem | undefined = localLowerMap.get(
-                normOldPath.toLowerCase()
-            );
-            if (matchedOldLocal !== undefined) {
-                localMap.set(normOldPath, matchedOldLocal);
-            }
-        }
-    }
-
-    const planReservedConflictPaths: Set<string> = new Set<string>();
-    const existingPaths: Set<string> = new Set<string>([
-        ...localMap.keys(),
-        ...remoteMap.keys()
-    ]);
-    const existingPathsLower: Set<string> = new Set<string>();
-    for (const existingPath of existingPaths) {
-        existingPathsLower.add(existingPath.toLowerCase());
-    }
-    for (const action of plan.actions) {
-        if (action.conflictCopyPath === undefined) {
-            continue;
-        }
-        const normalizedConflict: string = util.normalizeVaultPath(
-            action.conflictCopyPath
-        );
-        const lowerConflict: string = normalizedConflict.toLowerCase();
-        if (
-            normalizedConflict !== "" &&
-            !util.isExcludedNormalizedPath(
-                normalizedConflict,
-                configDirLower,
-                customMatchers,
-                configSyncOptions
-            ) &&
-            !existingPathsLower.has(lowerConflict)
-        ) {
-            existingPaths.add(normalizedConflict);
-            existingPathsLower.add(lowerConflict);
-            planReservedConflictPaths.add(normalizedConflict);
-        }
-    }
-
-    return {
-        existingPaths,
-        existingPathsLower,
-        localDirFsPathByLower,
-        localLowerMap,
-        localMap,
-        planReservedConflictPaths,
-        remoteDirCasingByLower,
-        remoteMap
-    };
-}
-
 function computePlannedUploadBytes(
     transfers: ReadonlyArray<SyncAction>,
     localMap: ReadonlyMap<string, LocalItem>,
@@ -599,6 +437,18 @@ function computePlannedUploadBytes(
         totalBytes = addSafeNonNegativeInt(totalBytes, localItem.size);
     }
     return totalBytes;
+}
+
+function hasPlannedFileDeletion(actions: ReadonlyArray<SyncAction>): boolean {
+    for (const action of actions) {
+        if (
+            !action.isDirectory &&
+            (action.type === "delete_local" || action.type === "delete_remote")
+        ) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function normalizePlanForSyncDirection(
@@ -713,12 +563,15 @@ function refreshNoopStateRecord(
     if (!needsRefresh) {
         return false;
     }
+    const persistedEtag: string = isDir
+        ? ""
+        : normalizedRemoteEtag || util.normalizeEtag(existing?.etag);
     const persistedRemoteFileId: string | undefined = isDir
         ? undefined
         : (normalizedRemoteFileId ??
           util.normalizeRemoteFileId(existing?.remoteFileId));
     stateStore.upsertRecord({
-        etag: normalizedRemoteEtag,
+        etag: persistedEtag,
         isDirectory: isDir,
         lastSyncTime: now,
         localMtime: util.toSecondPrecision(local.mtime),
@@ -738,36 +591,17 @@ async function warnIfUploadExceedsQuota(
     result: SyncResult,
     signal?: AbortSignal
 ): Promise<boolean> {
-    if (
-        plannedUploadBytes <= 0 ||
-        !resolveClientCapabilities(runtime.client).supportsQuota ||
-        typeof runtime.client.getQuota !== "function"
-    ) {
-        return false;
-    }
-    let quota: RemoteQuotaInfo | null = null;
-    try {
-        quota = await runtime.client.getQuota(signal);
-    } catch (err: unknown) {
-        if (isSyncCancelledError(err) || isSignalAborted(signal)) {
-            return true;
-        }
-        log.debug("Pre-upload quota check failed:", err);
-        return false;
-    }
-    if (isSignalAborted(signal)) {
+    const quotaCheck: QuotaWarningCheckResult = await checkUploadQuotaWarning(
+        runtime.client,
+        plannedUploadBytes,
+        "Pre-upload",
+        signal
+    );
+    if (quotaCheck.cancelled) {
         return true;
     }
-    if (
-        quota !== null &&
-        quota.availableBytes !== null &&
-        Number.isFinite(quota.availableBytes) &&
-        quota.availableBytes >= 0 &&
-        plannedUploadBytes > quota.availableBytes
-    ) {
-        const message: string = `Planned upload size exceeds reported Nextcloud available quota (${util.formatByteSize(plannedUploadBytes)} planned, ${util.formatByteSize(quota.availableBytes)} available).`;
-        log.warn(message);
-        result.events.push({ kind: "warning", message });
+    if (quotaCheck.warning !== null) {
+        result.events.push(quotaCheck.warning);
         result.summary.warnings += 1;
     }
     return false;

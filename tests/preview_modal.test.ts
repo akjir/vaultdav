@@ -1,5 +1,6 @@
 import type { App } from "obsidian";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { log } from "../src/log";
 import type { SyncPreviewItem, SyncPreviewSummary } from "../src/types";
 import {
     openSyncPreviewModal,
@@ -615,6 +616,119 @@ describe("SyncPreviewModal and openSyncPreviewModal", () => {
         expect(removeListenerSpy).toHaveBeenCalledWith(
             "abort",
             expect.any(Function)
+        );
+    });
+
+    it("materializes rows lazily per page across category boundaries, preserves listEl tabindex=0 on pager exhaustion, and guards openSyncPreviewModal against deferred abort and throwing open()", async () => {
+        const { util } = await import("../src/utilities");
+        const app: App = createMockApp();
+
+        const uploads: SyncPreviewItem[] = Array.from(
+            { length: 80 },
+            (_u: unknown, idx: number): SyncPreviewItem => ({
+                isDirectory: false,
+                path: `up-${idx + 1}.md`,
+                size: 100 + idx,
+                type: "upload"
+            })
+        );
+        const downloads: SyncPreviewItem[] = Array.from(
+            { length: 70 },
+            (_u: unknown, idx: number): SyncPreviewItem => ({
+                isDirectory: false,
+                path: `down-${idx + 1}.md`,
+                size: 200 + idx,
+                type: "download"
+            })
+        );
+
+        const formatSizeSpy = vi.spyOn(util, "formatByteSize");
+        const modal: SyncPreviewModal = new SyncPreviewModal(
+            app,
+            createPreviewSummary({
+                downloads,
+                estimatedDownloadBytes: 0,
+                estimatedUploadBytes: 0,
+                uploads
+            }),
+            vi.fn()
+        );
+        document.body.appendChild(modal.containerEl);
+        try {
+            modal.open();
+            // Lazy open: only the first page (50 items) should format byte sizes, not all 150
+            expect(formatSizeSpy).toHaveBeenCalledTimes(PREVIEW_PAGE_SIZE);
+
+            const moreBtn: HTMLButtonElement | null =
+                modal.contentEl.querySelector(".vaultdav-preview-more-btn");
+            expect(moreBtn).not.toBeNull();
+
+            // Page 2 spans uploads [50..79] (30 items) + downloads [0..19] (20 items)
+            moreBtn?.click();
+            expect(formatSizeSpy).toHaveBeenCalledTimes(PREVIEW_PAGE_SIZE * 2);
+            const rowsAfterPage2: HTMLElement[] = Array.from(
+                modal.contentEl.querySelectorAll(".vaultdav-preview-row")
+            );
+            expect(rowsAfterPage2.length).toBe(100);
+            expect(
+                rowsAfterPage2[79]?.querySelector(".vaultdav-preview-path")
+                    ?.textContent
+            ).toBe("up-80.md");
+            expect(
+                rowsAfterPage2[80]?.querySelector(".vaultdav-preview-path")
+                    ?.textContent
+            ).toBe("down-1.md");
+            expect(
+                rowsAfterPage2[99]?.querySelector(".vaultdav-preview-path")
+                    ?.textContent
+            ).toBe("down-20.md");
+
+            // Page 3 exhausts remaining 50 downloads and preserves listEl tabindex="0"
+            moreBtn?.focus();
+            moreBtn?.click();
+            expect(formatSizeSpy).toHaveBeenCalledTimes(150);
+            const listEl: HTMLElement | null = modal.contentEl.querySelector(
+                ".vaultdav-preview-list"
+            );
+            expect(listEl?.getAttribute("tabindex")).toBe("0");
+            expect(activeDocument.activeElement).toBe(listEl);
+        } finally {
+            modal.close();
+            modal.containerEl.remove();
+        }
+
+        // openSyncPreviewModal handles synchronous open() throw cleanly
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+        const throwCtrl: AbortController = new AbortController();
+        const removeSpy = vi.spyOn(throwCtrl.signal, "removeEventListener");
+        const throwOpenSpy = vi
+            .spyOn(MockModal.prototype, "open")
+            .mockImplementation((): void => {
+                throw new Error("preview open failed");
+            });
+        await expect(
+            openSyncPreviewModal(app, createPreviewSummary(), throwCtrl.signal)
+        ).resolves.toBe(false);
+        expect(errorSpy).toHaveBeenCalled();
+        expect(removeSpy).toHaveBeenCalledTimes(1);
+        throwOpenSpy.mockRestore();
+
+        // Verify flexbox horizontal-overflow CSS guards in styles.css
+        const fsModuleName: string = "node:fs";
+        const fs = (await import(fsModuleName)) as {
+            readFileSync: (p: string, enc: "utf-8") => string;
+        };
+        const cssText: string = fs.readFileSync("styles.css", "utf-8");
+        expect(cssText).toMatch(
+            /\.vaultdav-folder-browser-error\s*\{[^}]*\bmin-width\s*:\s*0\b/
+        );
+        expect(cssText).toMatch(
+            /\.vaultdav-folder-browser-error-text\s*\{[^}]*\bmax-width\s*:\s*100%/
+        );
+        expect(cssText).toMatch(
+            /\.vaultdav-preview-meta\s*\{[^}]*\bmax-width\s*:\s*100%/
         );
     });
 });

@@ -18,6 +18,12 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - Modularize WebDAV server target handling internally while preserving existing Nextcloud synchronization behavior and settings compatibility.
 
+### Fixed
+- Harden Nextcloud URL validation, browser sign-in subpath scoping, secret redaction against control-character and URL fragment leaks, credential rollback on save failures, and WebDAV response namespace and byte-range integrity checks.
+- Fix real-time rename ordering and case-only, type-change, or fallback rename edge cases, protect local files, conflict copies, and nested configuration folder ancestors against concurrent or unintended changes, preserve UTF-8 BOM markers in merged diffs, and fix weak ETag pruning and folder creation races.
+- Prevent dropped real-time changes, lost app-resume cooldowns, and concurrent conflict edits during sync-index resets, cancel active browser sign-in when editing the server URL, and fix unload, history-clearing, and dialog cleanup edge cases.
+- Reduce peak memory use and redundant disk, keychain, and vault scans across full and real-time synchronization, large transfers, conflict resolution, dry-run preview, folder browsing, and sync log filtering while preserving keyboard focus and wrapping long file paths cleanly.
+
 ## [1.6.1] - 2026-12-13
 
 ### Fixed

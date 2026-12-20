@@ -53,7 +53,17 @@ run_obsidian_eslint_scan() {
     TMP_REPO="$(mktemp -d "${TMPDIR:-/tmp}/vaultdav-repo-XXXXXX")"
     TMP_TOOLS="$(mktemp -d "${TMPDIR:-/tmp}/vaultdav-eslint-XXXXXX")"
 
-    tar --exclude='./.git' --exclude='./node_modules/.cache' -cf - . | tar -xf - -C "$TMP_REPO"
+    tar \
+        --exclude='./.git' \
+        --exclude='./node_modules' \
+        --exclude='./main.js' \
+        --exclude='./dist' \
+        --exclude='./build' \
+        --exclude='./coverage' \
+        -cf - . | tar -xf - -C "$TMP_REPO"
+    if [[ -d "$ROOT_DIR/node_modules" ]]; then
+        ln -s "$ROOT_DIR/node_modules" "$TMP_REPO/node_modules"
+    fi
     npm --prefix "$TMP_TOOLS" install --no-save --no-audit --no-fund \
         eslint@9 \
         typescript@5.9 \

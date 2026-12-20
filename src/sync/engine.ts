@@ -5,15 +5,12 @@ import {
     type ConfigSyncOptions,
     type ConflictOutcome,
     type ConflictResolutionHandler,
-    isSyncCancelledError,
     type LocalItem,
     type MassDeletionConfirmHandler,
     type ProgressReporter,
     type QueuedVaultEvent,
     type RemoteItem,
-    type RemoteWalkOptions,
     type SyncAction,
-    SyncCancelledError,
     type SyncDirection,
     type SyncLogEvent,
     type SyncPlan,
@@ -22,17 +19,11 @@ import {
     type SyncRunOptions,
     type SyncStateData,
     type SyncStateRecord,
-    type VaultDavSettings,
-    type WebDavTargetId
+    type VaultDavSettings
 } from "../types";
 import { util } from "../utilities";
 import type { WebDavClient } from "../webdav/client";
-import {
-    DEFAULT_WEBDAV_TARGET_ID,
-    resolveClientCapabilities,
-    resolveClientTargetId,
-    sanitizeWebDavTargetId
-} from "../webdav/targets/registry";
+import { DEFAULT_WEBDAV_TARGET_ID } from "../webdav/targets/registry";
 import {
     type ConflictContext,
     ConflictPromptQueue,
@@ -45,9 +36,7 @@ import {
     isMetadataEqual,
     isRemoteModified,
     MIN_TRACKED_FILES_FOR_PERCENT_GUARD,
-    normalizeRemoteTargetKey,
     resolveMaxFileSizeBytes,
-    resolveMaxFileSizeMB,
     type SyncTransferExecutors,
     TRANSFER_CONCURRENCY
 } from "./engine_helpers";
@@ -68,8 +57,12 @@ import {
 import { buildSyncPlan, evaluateMassDeletionRisk } from "./planner";
 import {
     buildSyncPreviewSummary,
+    evaluateWalkPruningEligibility,
+    type ParallelWalkResult,
+    runParallelWalks,
     runSyncPreview,
-    type SyncPreviewRuntime
+    type SyncPreviewRuntime,
+    type WalkPruningEligibility
 } from "./preview";
 import type { SyncStateStore } from "./state";
 import {
@@ -467,183 +460,65 @@ export class SyncEngine {
         const stateData: SyncStateData = await this.stateStore.load();
         util.throwIfAborted(signal);
 
-        const currentTarget: string =
-            typeof this.client.getRemoteTarget === "function"
-                ? this.client.getRemoteTarget()
-                : "";
-        const previousTarget: string =
-            typeof stateData.remoteTarget === "string"
-                ? stateData.remoteTarget
-                : "";
-        const currentTargetId: WebDavTargetId = resolveClientTargetId(
-            this.client
-        );
-        const previousTargetId: WebDavTargetId = sanitizeWebDavTargetId(
-            stateData.remoteTargetId
-        );
-        const hasMatchingTarget: boolean =
-            currentTarget !== "" &&
-            previousTarget !== "" &&
-            previousTargetId === currentTargetId &&
-            normalizeRemoteTargetKey(previousTarget) ===
-                normalizeRemoteTargetKey(currentTarget);
-        const currentIgnoreSig: string = util.computeIgnoreRulesSignature(
+        const eligibility: WalkPruningEligibility =
+            evaluateWalkPruningEligibility(
+                this.client,
+                stateData,
+                customMatchers,
+                this.configSyncOptions,
+                this.settings.maxFileSizeMB,
+                forceFullWalk
+            );
+
+        const walkResult: ParallelWalkResult = await runParallelWalks({
+            client: this.client,
+            configDir: this.configDir,
+            configSyncOptions: this.configSyncOptions,
             customMatchers,
-            this.configSyncOptions
-        );
-        const previousIgnoreSig: string =
-            typeof stateData.ignoreRulesSignature === "string"
-                ? stateData.ignoreRulesSignature
-                : "";
-        const hasMatchingIgnoreRules: boolean =
-            previousIgnoreSig === currentIgnoreSig;
-        const currentMaxFileSizeMB: number = resolveMaxFileSizeMB(
-            this.settings.maxFileSizeMB
-        );
-        const previousMaxFileSizeMB: number =
-            typeof stateData.maxFileSizeMB === "number"
-                ? stateData.maxFileSizeMB
-                : 0;
-        const hasMatchingMaxFileSize: boolean =
-            previousMaxFileSizeMB === currentMaxFileSizeMB;
-        const shouldAttemptPruning: boolean =
-            !forceFullWalk &&
-            resolveClientCapabilities(this.client)
-                .supportsRecursiveCollectionEtag &&
-            hasMatchingTarget &&
-            hasMatchingIgnoreRules &&
-            hasMatchingMaxFileSize &&
-            stateData.syncsSinceFullWalk !== undefined &&
-            stateData.syncsSinceFullWalk < FULL_WALK_CADENCE - 1;
-
-        const walkController: AbortController = new AbortController();
-        const onParentAbort = (): void => {
-            walkController.abort();
-        };
-        if (signal !== undefined) {
-            if (signal.aborted) {
-                walkController.abort();
-            } else {
-                signal.addEventListener("abort", onParentAbort, { once: true });
-            }
-        }
-        const walkSignal: AbortSignal = walkController.signal;
-
-        const localWalkWarnings: SyncLogEvent[] = [];
-        const remoteWalkWarnings: SyncLogEvent[] = [];
-        let fellBackToFullWalk: boolean = false;
-        const walkOptions: RemoteWalkOptions = shouldAttemptPruning
-            ? {
-                  canPruneDirectory: createDirectoryPruner(
-                      stateData.records,
-                      this.configDir,
-                      customMatchers,
-                      this.configSyncOptions
-                  ),
-                  configSyncOptions: this.configSyncOptions,
-                  ...(customMatchers.length > 0
-                      ? { customIgnoreMatchers: customMatchers }
-                      : {}),
-                  onFullWalkFallback: (): void => {
-                      fellBackToFullWalk = true;
-                  },
-                  signal: walkSignal,
-                  warnings: remoteWalkWarnings
-              }
-            : {
-                  configSyncOptions: this.configSyncOptions,
-                  ...(customMatchers.length > 0
-                      ? { customIgnoreMatchers: customMatchers }
-                      : {}),
-                  signal: walkSignal,
-                  warnings: remoteWalkWarnings
-              };
-
-        let remoteResult: PromiseSettledResult<RemoteItem[]> = {
-            reason: undefined,
-            status: "rejected"
-        };
-        let localResult: PromiseSettledResult<LocalItem[]> = {
-            reason: undefined,
-            status: "rejected"
-        };
-        try {
-            const remoteWalkPromise: Promise<RemoteItem[]> = this.client
-                .walkRemote(walkOptions)
-                .catch((err: unknown): never => {
-                    walkController.abort();
-                    throw err;
-                });
-            const localWalkPromise: Promise<LocalItem[]> = this.walkLocal(
-                localWalkWarnings,
-                walkSignal,
-                customMatchers
-            ).catch((err: unknown): never => {
-                walkController.abort();
-                throw err;
-            });
-            [remoteResult, localResult] = await Promise.allSettled([
-                remoteWalkPromise,
-                localWalkPromise
-            ]);
-        } finally {
-            signal?.removeEventListener("abort", onParentAbort);
-        }
-
-        if (signal?.aborted === true) {
-            throw new SyncCancelledError();
-        }
-        if (
-            remoteResult.status === "rejected" &&
-            !isSyncCancelledError(remoteResult.reason)
-        ) {
-            throw remoteResult.reason;
-        }
-        if (
-            localResult.status === "rejected" &&
-            !isSyncCancelledError(localResult.reason)
-        ) {
-            throw localResult.reason;
-        }
-        if (
-            remoteResult.status === "rejected" ||
-            localResult.status === "rejected"
-        ) {
-            throw new SyncCancelledError();
-        }
-
-        const remoteItems: RemoteItem[] = remoteResult.value;
-        const localItems: LocalItem[] = localResult.value;
+            shouldAttemptPruning: eligibility.shouldAttemptPruning,
+            signal,
+            stateRecords: stateData.records,
+            walkLocal: (
+                warnings?: SyncLogEvent[],
+                walkSignal?: AbortSignal,
+                matchers?: ReadonlyArray<CompiledIgnoreRule>,
+                maxItems?: number
+            ): Promise<LocalItem[]> =>
+                this.walkLocal(warnings, walkSignal, matchers, maxItems)
+        });
         util.throwIfAborted(signal);
-        walkWarnings.push(...localWalkWarnings, ...remoteWalkWarnings);
+        walkWarnings.push(
+            ...walkResult.localWalkWarnings,
+            ...walkResult.remoteWalkWarnings
+        );
 
         let effectiveRecords: Record<string, SyncStateRecord> =
             stateData.records;
         let shouldPersistTarget: boolean = false;
 
-        if (currentTarget !== "") {
+        if (eligibility.currentTarget !== "") {
             if (
                 handleRemoteTargetDrift(
                     this.stateStore,
-                    previousTarget,
-                    currentTarget,
+                    eligibility.previousTarget,
+                    eligibility.currentTarget,
                     walkWarnings,
-                    previousTargetId,
-                    currentTargetId
+                    eligibility.previousTargetId,
+                    eligibility.currentTargetId
                 )
             ) {
                 effectiveRecords = {};
                 shouldPersistTarget = true;
-            } else if (previousTarget === "") {
-                this.stateStore.setRemoteTarget(currentTarget);
-                this.stateStore.setRemoteTargetId(currentTargetId);
+            } else if (eligibility.previousTarget === "") {
+                this.stateStore.setRemoteTarget(eligibility.currentTarget);
+                this.stateStore.setRemoteTargetId(eligibility.currentTargetId);
                 shouldPersistTarget = true;
             }
         }
 
         const plan: SyncPlan = buildSyncPlan(
-            localItems,
-            remoteItems,
+            walkResult.localItems,
+            walkResult.remoteItems,
             effectiveRecords,
             Date.now(),
             this.configDir,
@@ -654,14 +529,17 @@ export class SyncEngine {
         );
         const result: SyncResult = await this.executePlan(
             plan,
-            localItems,
-            remoteItems,
+            walkResult.localItems,
+            walkResult.remoteItems,
             walkWarnings,
             signal,
             customMatchers
         );
         if (result.aborted === true) {
-            if (currentTarget !== "" && previousTarget === "") {
+            if (
+                eligibility.currentTarget !== "" &&
+                eligibility.previousTarget === ""
+            ) {
                 this.stateStore.setRemoteTarget("");
                 this.stateStore.setRemoteTargetId(DEFAULT_WEBDAV_TARGET_ID);
             }
@@ -669,9 +547,10 @@ export class SyncEngine {
         }
 
         let shouldSaveFinalState: boolean = shouldPersistTarget;
-        if (currentTarget !== "" && result.cancelled !== true) {
+        if (eligibility.currentTarget !== "" && result.cancelled !== true) {
             const performedFullWalk: boolean =
-                !shouldAttemptPruning || fellBackToFullWalk;
+                !eligibility.shouldAttemptPruning ||
+                walkResult.fellBackToFullWalk;
             const previousCount: number | undefined =
                 this.stateStore.getSyncsSinceFullWalk();
             const storedIgnoreSig: string =
@@ -681,8 +560,12 @@ export class SyncEngine {
             if (performedFullWalk) {
                 if (result.errors.length === 0) {
                     this.stateStore.setSyncsSinceFullWalk(0);
-                    this.stateStore.setIgnoreRulesSignature(currentIgnoreSig);
-                    this.stateStore.setMaxFileSizeMB(currentMaxFileSizeMB);
+                    this.stateStore.setIgnoreRulesSignature(
+                        eligibility.currentIgnoreSig
+                    );
+                    this.stateStore.setMaxFileSizeMB(
+                        eligibility.currentMaxFileSizeMB
+                    );
                 }
             } else {
                 this.stateStore.setSyncsSinceFullWalk(

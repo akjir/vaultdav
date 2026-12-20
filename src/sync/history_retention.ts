@@ -3,20 +3,13 @@ import {
     MAX_SYNC_LOG_RETENTION_DAYS,
     MIN_SYNC_LOG_RETENTION_DAYS
 } from "../settings_schema";
-import type { SyncRunRecord } from "../types";
+import type { SyncLogEvent, SyncRunRecord } from "../types";
 import {
     bucketEventsByPriority,
-    capRunEvents,
-    cloneLogEvent,
     cloneRunRecord,
-    createEmptyRunSummary,
     CURRENT_HISTORY_VERSION,
     drainPriorityBuckets,
-    isCriticalRun,
-    isNoopRun,
-    MAX_EVENT_MESSAGE_LENGTH,
-    MAX_EVENTS_PER_RUN,
-    sanitizeRunRecord
+    isCriticalRun
 } from "./history_sanitize";
 import {
     addSafeNonNegativeInt,
@@ -24,27 +17,15 @@ import {
     measureUtf8ByteLength
 } from "./storage";
 
-export {
-    capRunEvents,
-    cloneLogEvent,
-    cloneRunRecord,
-    createEmptyRunSummary,
-    CURRENT_HISTORY_VERSION,
-    isCriticalRun,
-    isNoopRun,
-    MAX_EVENT_MESSAGE_LENGTH,
-    MAX_EVENTS_PER_RUN,
-    sanitizeRunRecord
-};
+export interface PrunedHistoryResult {
+    runs: SyncRunRecord[];
+    serialized: string;
+}
 
 export const DEFAULT_HISTORY_RETENTION_DAYS: number =
     DEFAULT_SETTINGS.syncLogRetentionDays;
-export const MAX_HISTORY_BYTES: number = 1024 * 1024;
-export const MAX_HISTORY_FILE_BYTES: number = MAX_HISTORY_BYTES * 4;
-export const MAX_HISTORY_RETENTION_DAYS: number = MAX_SYNC_LOG_RETENTION_DAYS;
+export const MAX_HISTORY_FILE_BYTES: number = 4 * 1024 * 1024;
 export const MAX_HISTORY_RUNS: number = 100;
-export const MIN_HISTORY_RETENTION_DAYS: number = MIN_SYNC_LOG_RETENTION_DAYS;
-export const MS_PER_DAY: number = 86_400_000;
 
 const HISTORY_ENVELOPE_BYTES: number = measureUtf8ByteLength(
     JSON.stringify({
@@ -52,6 +33,10 @@ const HISTORY_ENVELOPE_BYTES: number = measureUtf8ByteLength(
         version: CURRENT_HISTORY_VERSION
     })
 );
+const MAX_HISTORY_BYTES: number = 1024 * 1024;
+const MAX_HISTORY_RETENTION_DAYS: number = MAX_SYNC_LOG_RETENTION_DAYS;
+const MIN_HISTORY_RETENTION_DAYS: number = MIN_SYNC_LOG_RETENTION_DAYS;
+const MS_PER_DAY: number = 86_400_000;
 
 export function computeRetentionCutoffMs(
     now: number,
@@ -74,111 +59,42 @@ export function pruneHistoryRuns(
     maxRuns: number = MAX_HISTORY_RUNS,
     maxBytes: number = MAX_HISTORY_BYTES
 ): SyncRunRecord[] {
-    const safeMaxRuns: number =
-        Number.isFinite(maxRuns) && maxRuns >= 1
-            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(maxRuns))
-            : MAX_HISTORY_RUNS;
-    const safeMaxBytes: number =
-        Number.isFinite(maxBytes) && maxBytes >= 1024
-            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(maxBytes))
-            : MAX_HISTORY_BYTES;
-    const cutoffMs: number = computeRetentionCutoffMs(now, retentionDays);
-
-    let selected: SyncRunRecord[] = [];
-    for (const run of runs) {
-        if (cutoffMs > 0 && run.finishedAt > 0 && run.finishedAt < cutoffMs) {
-            continue;
-        }
-        selected.push(run);
-    }
-
-    selected.sort(compareRunsNewestFirst);
-
-    if (selected.length > safeMaxRuns) {
-        let toEvict: number = selected.length - safeMaxRuns;
-        selected = evictRunsCriticalPreserving(
-            selected,
-            0,
-            (): boolean => toEvict > 0,
-            (): void => {
-                toEvict -= 1;
-            }
-        );
-    }
-
-    if (selected.length === 0) {
-        return [];
-    }
-
-    let working: SyncRunRecord[] = selected.map((run: SyncRunRecord) =>
-        cloneRunRecord(run)
-    );
-    const runBytes: number[] = working.map((run: SyncRunRecord) =>
-        measureRunBytes(run)
-    );
-    let totalBytes: number = measureRunsTotalBytes(runBytes);
-    if (totalBytes <= safeMaxBytes) {
-        return working;
-    }
-
-    totalBytes = compactOldestRuns(
-        working,
-        runBytes,
-        totalBytes,
-        safeMaxBytes,
-        true
-    );
-    if (totalBytes <= safeMaxBytes) {
-        return working;
-    }
-
-    totalBytes = compactOldestRuns(
-        working,
-        runBytes,
-        totalBytes,
-        safeMaxBytes,
+    return pruneHistoryRunsCore(
+        runs,
+        now,
+        retentionDays,
+        maxRuns,
+        maxBytes,
+        true,
         false
-    );
-    if (totalBytes <= safeMaxBytes) {
-        return working;
-    }
-
-    if (working.length > 1 && totalBytes > safeMaxBytes) {
-        working = evictRunsCriticalPreserving(
-            working,
-            1,
-            (): boolean => totalBytes > safeMaxBytes,
-            (index: number): void => {
-                totalBytes -= (runBytes[index] ?? 0) + 1;
-            }
-        );
-    }
-
-    const latest: SyncRunRecord | undefined = working[0];
-    if (latest !== undefined && totalBytes > safeMaxBytes) {
-        trimLatestRunToByteBudget(latest, safeMaxBytes);
-    }
-
-    return working;
+    ).runs;
 }
 
-export function sanitizeRetentionDays(value: unknown): number {
-    if (
-        typeof value === "number" &&
-        Number.isFinite(value) &&
-        value >= MIN_HISTORY_RETENTION_DAYS
-    ) {
-        return Math.min(MAX_HISTORY_RETENTION_DAYS, Math.floor(value));
-    }
-    return DEFAULT_HISTORY_RETENTION_DAYS;
+export function pruneHistoryRunsForStore(
+    runs: ReadonlyArray<SyncRunRecord>,
+    now: number,
+    retentionDays: number = DEFAULT_HISTORY_RETENTION_DAYS,
+    includeSerialized: boolean = false
+): PrunedHistoryResult {
+    return pruneHistoryRunsCore(
+        runs,
+        now,
+        retentionDays,
+        MAX_HISTORY_RUNS,
+        MAX_HISTORY_BYTES,
+        false,
+        includeSerialized
+    );
 }
 
 function compactOldestRuns(
     working: SyncRunRecord[],
+    runJson: string[],
     runBytes: number[],
     totalBytes: number,
     safeMaxBytes: number,
-    onlyNonCritical: boolean
+    onlyNonCritical: boolean,
+    copyOnWrite: boolean
 ): number {
     let currentBytes: number = totalBytes;
     for (let i: number = working.length - 1; i >= 1; i -= 1) {
@@ -191,13 +107,17 @@ function compactOldestRuns(
             continue;
         }
         const oldBytes: number = runBytes[i] ?? 0;
-        run.omittedEvents = addSafeNonNegativeInt(
-            run.omittedEvents,
-            run.events.length
+        const target: SyncRunRecord = copyOnWrite ? { ...run } : run;
+        target.omittedEvents = addSafeNonNegativeInt(
+            target.omittedEvents,
+            target.events.length
         );
-        run.events = [];
-        run.detailsPruned = true;
-        const newBytes: number = measureRunBytes(run);
+        target.events = [];
+        target.detailsPruned = true;
+        working[i] = target;
+        const newJson: string = JSON.stringify(target);
+        const newBytes: number = measureUtf8ByteLength(newJson);
+        runJson[i] = newJson;
         runBytes[i] = newBytes;
         currentBytes += newBytes - oldBytes;
         if (currentBytes <= safeMaxBytes) {
@@ -218,12 +138,12 @@ function compareRunsNewestFirst(a: SyncRunRecord, b: SyncRunRecord): number {
     return bStart - aStart;
 }
 
-function evictRunsCriticalPreserving(
-    working: SyncRunRecord[],
+function computeEvictedRunFlags(
+    working: ReadonlyArray<SyncRunRecord>,
     minIndex: number,
     shouldContinue: () => boolean,
     onEvict: (index: number) => void
-): SyncRunRecord[] {
+): Uint8Array {
     const evicted: Uint8Array = new Uint8Array(working.length);
     for (
         let i: number = working.length - 1;
@@ -246,18 +166,21 @@ function evictRunsCriticalPreserving(
             onEvict(i);
         }
     }
-    const retained: SyncRunRecord[] = [];
-    for (let i: number = 0; i < working.length; i += 1) {
-        const run: SyncRunRecord | undefined = working[i];
-        if (evicted[i] === 0 && run !== undefined) {
-            retained.push(run);
+    return evicted;
+}
+
+function filterRetainedItems<T>(
+    items: ReadonlyArray<T>,
+    evicted: Uint8Array
+): T[] {
+    const retained: T[] = [];
+    for (let i: number = 0; i < items.length; i += 1) {
+        const item: T | undefined = items[i];
+        if (evicted[i] === 0 && item !== undefined) {
+            retained.push(item);
         }
     }
     return retained;
-}
-
-function measureRunBytes(run: SyncRunRecord): number {
-    return measureUtf8ByteLength(JSON.stringify(run));
 }
 
 function measureRunsTotalBytes(runBytes: ReadonlyArray<number>): number {
@@ -271,28 +194,188 @@ function measureRunsTotalBytes(runBytes: ReadonlyArray<number>): number {
     return total;
 }
 
+function pruneHistoryRunsCore(
+    runs: ReadonlyArray<SyncRunRecord>,
+    now: number,
+    retentionDays: number,
+    maxRuns: number,
+    maxBytes: number,
+    cloneAllOutputs: boolean,
+    includeSerialized: boolean
+): PrunedHistoryResult {
+    const safeMaxRuns: number =
+        Number.isFinite(maxRuns) && maxRuns >= 1
+            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(maxRuns))
+            : MAX_HISTORY_RUNS;
+    const safeMaxBytes: number =
+        Number.isFinite(maxBytes) && maxBytes >= 1024
+            ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(maxBytes))
+            : MAX_HISTORY_BYTES;
+    const cutoffMs: number = computeRetentionCutoffMs(now, retentionDays);
+
+    let selected: SyncRunRecord[] = [];
+    for (const run of runs) {
+        if (cutoffMs > 0 && run.finishedAt > 0 && run.finishedAt < cutoffMs) {
+            continue;
+        }
+        selected.push(run);
+    }
+
+    selected.sort(compareRunsNewestFirst);
+
+    if (selected.length > safeMaxRuns) {
+        let toEvict: number = selected.length - safeMaxRuns;
+        const evictedFlags: Uint8Array = computeEvictedRunFlags(
+            selected,
+            0,
+            (): boolean => toEvict > 0,
+            (): void => {
+                toEvict -= 1;
+            }
+        );
+        selected = filterRetainedItems(selected, evictedFlags);
+    }
+
+    if (selected.length === 0) {
+        return {
+            runs: [],
+            serialized: includeSerialized
+                ? `{"runs":[],"version":${CURRENT_HISTORY_VERSION}}`
+                : ""
+        };
+    }
+
+    let working: SyncRunRecord[] = cloneAllOutputs
+        ? selected.map((run: SyncRunRecord) => cloneRunRecord(run))
+        : selected;
+    let runJson: string[] = new Array<string>(working.length);
+    const runBytes: number[] = new Array<number>(working.length);
+    for (let i: number = 0; i < working.length; i += 1) {
+        const run: SyncRunRecord | undefined = working[i];
+        const json: string = run !== undefined ? JSON.stringify(run) : "";
+        runJson[i] = json;
+        runBytes[i] = measureUtf8ByteLength(json);
+    }
+
+    let totalBytes: number = measureRunsTotalBytes(runBytes);
+    if (totalBytes > safeMaxBytes) {
+        totalBytes = compactOldestRuns(
+            working,
+            runJson,
+            runBytes,
+            totalBytes,
+            safeMaxBytes,
+            true,
+            !cloneAllOutputs
+        );
+    }
+    if (totalBytes > safeMaxBytes) {
+        totalBytes = compactOldestRuns(
+            working,
+            runJson,
+            runBytes,
+            totalBytes,
+            safeMaxBytes,
+            false,
+            !cloneAllOutputs
+        );
+    }
+    if (working.length > 1 && totalBytes > safeMaxBytes) {
+        const evictedFlags: Uint8Array = computeEvictedRunFlags(
+            working,
+            1,
+            (): boolean => totalBytes > safeMaxBytes,
+            (index: number): void => {
+                totalBytes -= (runBytes[index] ?? 0) + 1;
+            }
+        );
+        working = filterRetainedItems(working, evictedFlags);
+        runJson = filterRetainedItems(runJson, evictedFlags);
+    }
+
+    const latest: SyncRunRecord | undefined = working[0];
+    if (latest !== undefined && totalBytes > safeMaxBytes) {
+        const targetLatest: SyncRunRecord = cloneAllOutputs
+            ? latest
+            : { ...latest };
+        runJson[0] = trimLatestRunToByteBudget(targetLatest, safeMaxBytes);
+        working[0] = targetLatest;
+    }
+
+    return {
+        runs: working,
+        serialized: includeSerialized
+            ? `{"runs":[${runJson.join(",")}],"version":${CURRENT_HISTORY_VERSION}}`
+            : ""
+    };
+}
+
+function sanitizeRetentionDays(value: unknown): number {
+    if (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        value >= MIN_HISTORY_RETENTION_DAYS
+    ) {
+        return Math.min(MAX_HISTORY_RETENTION_DAYS, Math.floor(value));
+    }
+    return DEFAULT_HISTORY_RETENTION_DAYS;
+}
+
 function trimLatestRunToByteBudget(
     latest: SyncRunRecord,
     safeMaxBytes: number
-): void {
-    latest.events = drainPriorityBuckets(
+): string {
+    const prioritized: SyncLogEvent[] = drainPriorityBuckets(
         bucketEventsByPriority(latest.events, latest.events.length, false),
         latest.events.length
     );
-    let totalBytes: number = HISTORY_ENVELOPE_BYTES + measureRunBytes(latest);
-    while (latest.events.length > 0 && totalBytes > safeMaxBytes) {
-        const dropCount: number = Math.max(
-            1,
-            Math.floor(latest.events.length / 2)
-        );
-        latest.events.splice(latest.events.length - dropCount, dropCount);
-        latest.omittedEvents = addSafeNonNegativeInt(
-            latest.omittedEvents,
-            dropCount
-        );
-        if (latest.events.length === 0) {
-            latest.detailsPruned = true;
-        }
-        totalBytes = HISTORY_ENVELOPE_BYTES + measureRunBytes(latest);
+    const originalCount: number = prioritized.length;
+    if (originalCount === 0) {
+        return JSON.stringify(latest);
     }
+    const baseOmittedEvents: number = latest.omittedEvents;
+    const baseDetailsPruned: boolean = latest.detailsPruned;
+
+    let low: number = 0;
+    let high: number = originalCount;
+    let bestEvents: SyncLogEvent[] = [];
+    let bestJson: string = "";
+
+    while (low < high) {
+        const mid: number = Math.floor((low + high + 1) / 2);
+        const candidateEvents: SyncLogEvent[] = prioritized.slice(0, mid);
+        latest.events = candidateEvents;
+        latest.omittedEvents = addSafeNonNegativeInt(
+            baseOmittedEvents,
+            originalCount - mid
+        );
+        latest.detailsPruned = baseDetailsPruned;
+        const candidateJson: string = JSON.stringify(latest);
+        const candidateBytes: number =
+            HISTORY_ENVELOPE_BYTES + measureUtf8ByteLength(candidateJson);
+        if (candidateBytes <= safeMaxBytes) {
+            low = mid;
+            bestEvents = candidateEvents;
+            bestJson = candidateJson;
+        } else {
+            high = mid - 1;
+        }
+    }
+
+    if (low > 0) {
+        latest.events = bestEvents;
+        latest.omittedEvents = addSafeNonNegativeInt(
+            baseOmittedEvents,
+            originalCount - low
+        );
+        latest.detailsPruned = baseDetailsPruned;
+        return bestJson;
+    }
+    latest.events = [];
+    latest.omittedEvents = addSafeNonNegativeInt(
+        baseOmittedEvents,
+        originalCount
+    );
+    latest.detailsPruned = true;
+    return JSON.stringify(latest);
 }

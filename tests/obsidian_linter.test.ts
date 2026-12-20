@@ -14,6 +14,17 @@ interface CommandMetadata {
     hasHotkeys: boolean;
 }
 
+interface CssRuleBlock {
+    body: string;
+    selector: string;
+}
+
+interface CssRulesModule {
+    checkCssRules: (rootDir: string, errors: string[]) => void;
+    collectCssSelectorClasses: (strippedCss: string) => Set<string>;
+    extractCssRuleBlocks: (strippedCss: string) => CssRuleBlock[];
+}
+
 interface ExtractedJsResult {
     blockStrippedText: string;
     codeText: string;
@@ -41,13 +52,32 @@ interface RulesUtilsModule {
 interface SourceFileEntry {
     content: string;
     relativePath: string;
+    scanned: ExtractedJsResult;
 }
 
-const ADD_COMMAND_BLOCK_NAME_REGEX: RegExp = /\bname\s*:\s*["']([^"']+)["']/;
-const ADD_COMMAND_ID_REGEX: RegExp = /\bid\s*:\s*["']([^"']+)["']/;
+interface StatementPrefixResult {
+    codePrefix: string;
+    maskedPrefix: string;
+}
+
+const STATIC_STRING_CAPTURE: string =
+    '(?:"((?:[^"\\\\\\n]|\\\\.)+)"|\'((?:[^\'\\\\\\n]|\\\\.)+)\'|`((?:[^`\\\\$\\n]|\\\\.|\\$(?!\\{))+)`)';
+const STATIC_STRING_NONCAPTURE: string =
+    '(?:"(?:[^"\\\\\\n]|\\\\.)+"|\'(?:[^\'\\\\\\n]|\\\\.)+\'|`(?:[^`\\\\$\\n]|\\\\.|\\$(?!\\{))+`)';
+
+const ADD_COMMAND_BLOCK_NAME_REGEX: RegExp = new RegExp(
+    `\\bname\\s*:\\s*${STATIC_STRING_CAPTURE}`
+);
+const ADD_COMMAND_ID_REGEX: RegExp = new RegExp(
+    `\\bid\\s*:\\s*${STATIC_STRING_CAPTURE}`
+);
 const ADD_COMMAND_OPEN_REGEX: RegExp = /\.addCommand\s*\(\s*\{/g;
-const ADD_RIBBON_ICON_REGEX: RegExp =
-    /\.addRibbonIcon\(\s*["'][^"']+["']\s*,\s*["']([^"']+)["']/g;
+const ADD_EVENT_LISTENER_CALL_REGEX: RegExp =
+    /(?:^|[^.\w$])((?:this\.)?[A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*addEventListener\s*\(/g;
+const ADD_RIBBON_ICON_REGEX: RegExp = new RegExp(
+    `\\.addRibbonIcon\\(\\s*${STATIC_STRING_NONCAPTURE}\\s*,\\s*${STATIC_STRING_CAPTURE}`,
+    "g"
+);
 const ALLOWED_CAPITALIZED_WORDS: ReadonlySet<string> = new Set<string>([
     "HTTP",
     "MB",
@@ -55,107 +85,131 @@ const ALLOWED_CAPITALIZED_WORDS: ReadonlySet<string> = new Set<string>([
     "URL",
     "WebDAV"
 ]);
+const ARIA_LABEL_ATTR_NAME_REGEX: RegExp = /^aria-label(?:ledby)?$/i;
 const ASCII_PRINTABLE_REGEX: RegExp = /^[\x20-\x7e]+$/;
 const ASSIGNED_INPUT_VAR_REGEX: RegExp =
     /(?:(?:const|let)\s+)?(?:this\.)?([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=]+)?\s*=\s*[^=]*$/;
-const BARE_TIMER_CALL_REGEX: RegExp =
-    /(?:^|[^.\w])(?:setTimeout|clearTimeout|setInterval|clearInterval)\s*\(/;
-const CHAINED_ARIA_LABEL_REGEX: RegExp =
-    /^\s*(?:\.[A-Za-z_$][A-Za-z0-9_$]*\([^;]*\))*\s*\.setAttr(?:ibute)?\s*\(\s*["']aria-label(?:ledby)?["']\s*,/;
-const CHAINED_LABEL_RECEIVER_REGEX: RegExp =
-    /\.createEl\s*\(\s*["']label["']\s*(?:,[\s\S]*?)?\)\s*$/;
-const CLICK_LISTENER_VAR_REGEX: RegExp =
-    /\b([A-Za-z_$][A-Za-z0-9_$]*)\.addEventListener\(\s*["']click["']/g;
+const ASSIGNED_TARGET_VAR_REGEX: RegExp =
+    /(?:(?:const|let)\s+)?((?:this\.)?[A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=]+)?\s*=\s*[^=]*$/;
+const ATTR_OBJECT_OPEN_REGEX: RegExp = /\battr\s*:\s*\{/g;
+const BOX_SHADOW_NONE_DECL_REGEX: RegExp = /\bbox-shadow\s*:\s*none\b/i;
+const CHAINED_METHOD_CALL_REGEX: RegExp =
+    /^\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/;
 const CONFIGURE_SEARCH_INPUT_BODY_REGEX: RegExp =
     /\bfunction\s+configureSearchInput\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\b[^{]*\{/;
 const CONFLICT_MODAL_CONTEXT_LABEL_EXPR_REGEX: RegExp =
     /\b(?:keepBothLabel|keepLocalLabel|keepRemoteLabel|localLabel|remoteLabel|title)\s*:\s*([^,}]+)/g;
-const CONFLICT_MODAL_DEFAULT_LABEL_REGEX: RegExp =
-    /\bconst\s+DEFAULT_(?:KEEP_BOTH_LABEL|KEEP_LOCAL_LABEL|KEEP_REMOTE_LABEL|LOCAL_LABEL|REMOTE_LABEL|TITLE)\s*:\s*string\s*=\s*["']([^"']+)["']/g;
-const CONTROL_CHAR_REGEX_LITERAL: RegExp =
-    /\/[^\n/]*(?:\\x(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])|\\u00(?:0[0-9a-fA-F]|1[0-9a-fA-F]|7[fF])|\\c[A-Za-z])[^\n/]*\//;
+const CONFLICT_MODAL_DEFAULT_LABEL_REGEX: RegExp = new RegExp(
+    `\\bconst\\s+DEFAULT_(?:KEEP_BOTH_LABEL|KEEP_LOCAL_LABEL|KEEP_REMOTE_LABEL|LOCAL_LABEL|REMOTE_LABEL|TITLE)\\s*:\\s*string\\s*=\\s*${STATIC_STRING_CAPTURE}`,
+    "g"
+);
 const CREATE_BUTTON_TEXT_EXPR_REGEX: RegExp =
-    /\.createEl\(\s*["']button["']\s*,\s*\{[^{}]*\btext\s*:\s*([^,}]+)/g;
-const CREATE_INPUT_EL_REGEX: RegExp =
-    /\.createEl\s*\(\s*["'](input|textarea)["']/g;
-const CREATE_LABEL_FOR_ATTR_REGEX: RegExp =
-    /\battr\s*:\s*\{[\s\S]*?(?:["']for["']|\bfor)\s*:\s*["']([^"']+)["']/;
-const CREATE_LABEL_OPEN_REGEX: RegExp = /\.createEl\s*\(\s*["']label["']/g;
-const CREATE_NON_BUTTON_CHAIN_CLICK_REGEX: RegExp =
-    /\.(?:createDiv|createSpan|createEl\(\s*["'](?:div|span)["'])\b[^;]*\.addEventListener\(\s*["']click["']/;
-const CREATE_NON_BUTTON_VAR_REGEX: RegExp =
-    /\b(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:\s*[^=]+)?\s*=\s*[^;]*\.(?:createDiv\s*\(|createSpan\s*\(|createEl\(\s*["'](?:div|span)["'])/g;
-const CSS_BOX_SHADOW_NONE_REGEX: RegExp = /\bbox-shadow\s*:\s*none\b/i;
-const CSS_CLASS_TOKEN_REGEX: RegExp = /\.(vaultdav-[a-z0-9-]+)\b/g;
+    /\.createEl\(\s*["'`]button["'`]\s*,\s*\{[^{}]*\btext\s*:\s*([^,}]+)/g;
+const CREATE_EL_CALL_REGEX: RegExp = /\.createEl\s*\(/g;
+const CREATE_EL_SUFFIX_REGEX: RegExp = /\.createEl\s*$/;
 const CSS_CONFLICT_DIFF_GRID_REGEX: RegExp =
     /\.vaultdav-conflict-diff-line\s*\{[^}]*grid-template-columns\s*:\s*([0-9.]+)ch\s+([0-9.]+)ch\b/;
-const CSS_FOCUS_VISIBLE_CLASS_REGEX: RegExp =
-    /\.(vaultdav-[a-z0-9-]+)(?:[.:[\]a-zA-Z0-9_-]*):focus-visible\b/g;
-const CSS_HAS_PSEUDO_REGEX: RegExp = /:has\s*\(/i;
-const CSS_RULE_BLOCK_REGEX: RegExp = /([^{}@]+)\{([^{}]+)\}/g;
-const DEPRECATED_BUTTON_SET_WARNING_REGEX: RegExp = /\.setWarning\(\s*\)/;
 const DIRECT_CALL_SET_HEADING_REGEX: RegExp =
     /(?:(?:^|[;={(\n])\s*|\breturn\s+)[A-Za-z_$][A-Za-z0-9_$]*\([^)]*\)\s*\.\s*setHeading\s*\(/;
 const DOLLAR_REGEX: RegExp = /\$/g;
-const EXPLICIT_ANY_REGEX: RegExp =
-    /(:\s*any\b|\bas\s+any\b|<any\b|,\s*any\b|\bany\s*\[\])/;
-const FORBIDDEN_CONSOLE_REGEX: RegExp = /\bconsole\.(log|info)\s*\(/;
-const FORBIDDEN_DETACH_LEAVES_REGEX: RegExp = /\bdetachLeavesOfType\s*\(/;
-const FORBIDDEN_DOM_HTML_REGEX: RegExp = /\.(innerHTML|outerHTML|insertAdjacentHTML)\b/;
-const FORBIDDEN_GLOBAL_DOCUMENT_REGEX: RegExp =
-    /(?:^|[^.\w$])document\b|\b(?:window|globalThis)\.document\b/;
-const FORBIDDEN_GLOBAL_NETWORK_REGEX: RegExp = /\b(fetch\s*\(|XMLHttpRequest\b)/;
-const FORBIDDEN_INLINE_STYLE_REGEX: RegExp =
-    /(\.style(?:\.[a-zA-Z_$][a-zA-Z0-9_$]*\s*=|\.(?:setProperty|cssText)\b)|\.setAttribute\(\s*["']style["']|\.setAttr\(\s*["']style["']|\.setCssStyles\s*\(|\battr\s*:\s*\{[^}]*\bstyle\s*:)/;
-const FORBIDDEN_NATIVE_DOM_CREATE_REGEX: RegExp =
-    /\.(?:createElement(?:NS)?|createDocumentFragment)\s*\(/;
-const FORBIDDEN_NODE_IMPORT_REGEX: RegExp =
-    /from\s+["'](node:|fs\b|path\b|http\b|https\b|crypto\b)/;
-const FORBIDDEN_PLATFORM_REGEX: RegExp = /\bnavigator\.(platform|userAgent)\b/;
 const GET_SETTING_DEFINITIONS_OPEN_REGEX: RegExp =
-    /\bgetSettingDefinitions\s*\([^)]*\)[^{]*\{/;
-const HARDCODED_CONFIG_DIR_REGEX: RegExp = /\.obsidian\b/i;
+    /\b(?:build|get)SettingDefinitions\s*\([^)]*\)[^{]*\{/;
 const HOTKEYS_PROP_REGEX: RegExp = /\bhotkeys\s*:/;
-const INLINE_ARIA_LABEL_ATTR_REGEX: RegExp =
-    /\battr\s*:\s*\{[\s\S]*?["']aria-label(?:ledby)?["']\s*:/;
-const INLINE_ID_ATTR_REGEX: RegExp =
-    /\battr\s*:\s*\{[\s\S]*?(?:["']id["']|\bid)\s*:\s*["']([^"']+)["']/;
-const LABEL_HTML_FOR_ASSIGN_REGEX: RegExp =
-    /\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(?:htmlFor\s*=\s*|setAttr(?:ibute)?\s*\(\s*["']for["']\s*,\s*)["']([^"']+)["']/g;
-const LOG_NOTIFY_REGEX: RegExp = /\blog\.notify\(\s*["']([^"']+)["']/g;
-const LOOKBEHIND_REGEX: RegExp = /\(\?<[=!]/;
-const MANUAL_HEADING_REGEX: RegExp = /\.createEl\(\s*["']h[1-6]["']/;
-const NEW_NOTICE_LITERAL_REGEX: RegExp =
-    /\bnew\s+Notice\s*\(\s*["']([^"']+)["']/g;
+const INLINE_ARIA_KEY_REGEX: RegExp =
+    /(?:^|[,{])\s*["'`]aria-label(?:ledby)?["'`]\s*:/i;
+const INLINE_FOR_KEY_REGEX: RegExp = new RegExp(
+    `(?:^|[,{])\\s*(?:["'\`]for["'\`]|\\bfor)\\s*:\\s*${STATIC_STRING_CAPTURE}`,
+    "i"
+);
+const INLINE_ID_KEY_REGEX: RegExp = new RegExp(
+    `(?:^|[,{])\\s*(?:["'\`]id["'\`]|\\bid)\\s*:\\s*${STATIC_STRING_CAPTURE}`,
+    "i"
+);
+const LABEL_PROP_CALL_REGEX: RegExp =
+    /(?:^|[^.\w$])(?:this\.)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*(?:(htmlFor)\s*=|(setAttr(?:ibute)?)\s*\()/g;
+const LEADING_STATIC_STRING_REGEX: RegExp = new RegExp(
+    `^\\s*${STATIC_STRING_CAPTURE}`
+);
+const LOG_NOTIFY_REGEX: RegExp = new RegExp(
+    `\\blog\\.notify\\(\\s*${STATIC_STRING_CAPTURE}`,
+    "g"
+);
+const MANUAL_HEADING_REGEX: RegExp = /\.createEl\s*\(\s*["'`]h[1-6]["'`]/i;
+const NEW_NOTICE_LITERAL_REGEX: RegExp = new RegExp(
+    `\\bnew\\s+Notice\\s*\\(\\s*${STATIC_STRING_CAPTURE}`,
+    "g"
+);
 const NON_ALPHA_STRIP_REGEX: RegExp = /^[^A-Za-z]+|[^A-Za-z]+$/g;
-const ONUNLOAD_BLOCK_REGEX: RegExp = /onunload\s*\([^)]*\)[^{]*\{([\s\S]*?)\n {4}\}/;
-const OPEN_EXTERNAL_URL_NOTICE_REGEX: RegExp =
-    /\.openExternalUrl\(\s*[^,]+,\s*["'][^"']+["']\s*,\s*["']([^"']+)["']\s*\)/g;
+const NON_BUTTON_CREATE_CALL_REGEX: RegExp =
+    /\.(createDiv|createSpan|createEl)\s*\(/g;
+const ON_CLICK_EVENT_CALL_REGEX: RegExp =
+    /(?:^|[^.\w$])((?:this\.)?[A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*onClickEvent\s*\(/g;
+const OPEN_EXTERNAL_URL_NOTICE_REGEX: RegExp = new RegExp(
+    `\\.openExternalUrl\\(\\s*[^,]+,\\s*${STATIC_STRING_NONCAPTURE}\\s*,\\s*${STATIC_STRING_CAPTURE}\\s*\\)`,
+    "g"
+);
 const PLACEHOLDER_SKIP_REGEX: RegExp = /^(https?:\/\/|\d+$|x+-x+)/i;
-const PROBLEMATIC_HEADING_REGEX: RegExp = /\b(vaultdav|settings?|general|options?)\b/i;
-const QUOTED_STRING_LITERAL_REGEX: RegExp = /["']([^"']+)["']/g;
+const PROBLEMATIC_HEADING_REGEX: RegExp =
+    /\b(vaultdav|settings?|general|options?)\b/i;
+const QUOTED_STRING_LITERAL_REGEX: RegExp = new RegExp(
+    STATIC_STRING_CAPTURE,
+    "g"
+);
 const RECEIVER_IDENT_REGEX: RegExp = /(?:this\.)?([A-Za-z_$][A-Za-z0-9_$]*)\s*$/;
-const REPORT_PROGRESS_REGEX: RegExp =
-    /\.reportProgress\(\s*["']([^"']+)["']\s*\)/g;
-const SET_BUTTON_TEXT_REGEX: RegExp = /\.setButtonText\(\s*["']([^"']+)["']\s*\)/g;
-const SET_DESC_REGEX: RegExp = /\.setDesc\(\s*["']([^"']+)["']\s*\)/g;
-const SET_HEADING_REGEX: RegExp = /\.setHeading\(\s*["']([^"']+)["']\s*\)/g;
-const SET_NAME_REGEX: RegExp = /\.setName\(\s*["']([^"']+)["']\s*\)/g;
-const SET_PLACEHOLDER_REGEX: RegExp = /\.setPlaceholder\(\s*["']([^"']+)["']\s*\)/g;
-const SET_TITLE_REGEX: RegExp = /\.setTitle\(\s*["']([^"']+)["']\s*\)/g;
-const SETTING_DEF_DESC_REGEX: RegExp = /\bdesc:\s*["']([^"']+)["']/g;
-const SETTING_DEF_HEADING_REGEX: RegExp = /\bheading:\s*["']([^"']+)["']/g;
-const SETTING_DEF_NAME_REGEX: RegExp = /\bname:\s*["']([^"']+)["']/g;
+const REGISTER_DOM_EVENT_CALL_REGEX: RegExp =
+    /\bregisterDomEvent\s*\(\s*((?:this\.)?[A-Za-z_$][A-Za-z0-9_$]*)\s*,/g;
+const REPORT_PROGRESS_REGEX: RegExp = new RegExp(
+    `\\.reportProgress\\(\\s*${STATIC_STRING_CAPTURE}\\s*\\)`,
+    "g"
+);
+const SET_BUTTON_TEXT_REGEX: RegExp = new RegExp(
+    `\\.setButtonText\\(\\s*${STATIC_STRING_CAPTURE}\\s*\\)`,
+    "g"
+);
+const SET_DESC_REGEX: RegExp = new RegExp(
+    `\\.setDesc\\(\\s*${STATIC_STRING_CAPTURE}\\s*\\)`,
+    "g"
+);
+const SET_HEADING_REGEX: RegExp = new RegExp(
+    `\\.setHeading\\(\\s*${STATIC_STRING_CAPTURE}\\s*\\)`,
+    "g"
+);
+const SET_HEADING_ZERO_ARG_REGEX: RegExp = /\.setHeading\s*\(\s*\)/g;
+const SET_NAME_REGEX: RegExp = new RegExp(
+    `\\.setName\\(\\s*${STATIC_STRING_CAPTURE}\\s*\\)`,
+    "g"
+);
+const SET_PLACEHOLDER_REGEX: RegExp = new RegExp(
+    `\\.setPlaceholder\\(\\s*${STATIC_STRING_CAPTURE}\\s*\\)`,
+    "g"
+);
+const SET_TITLE_REGEX: RegExp = new RegExp(
+    `\\.setTitle\\(\\s*${STATIC_STRING_CAPTURE}\\s*\\)`,
+    "g"
+);
+const SETTING_DEF_DESC_REGEX: RegExp = new RegExp(
+    `\\bdesc\\s*:\\s*${STATIC_STRING_CAPTURE}`,
+    "g"
+);
+const SETTING_DEF_HEADING_REGEX: RegExp = new RegExp(
+    `\\bheading\\s*:\\s*${STATIC_STRING_CAPTURE}`,
+    "g"
+);
+const SETTING_DEF_NAME_REGEX: RegExp = new RegExp(
+    `\\bname\\s*:\\s*${STATIC_STRING_CAPTURE}`,
+    "g"
+);
+const SETTING_DEF_OPTION_VALUE_REGEX: RegExp = new RegExp(
+    `(?:[A-Za-z0-9_$]+|${STATIC_STRING_NONCAPTURE})\\s*:\\s*${STATIC_STRING_CAPTURE}`,
+    "g"
+);
 const SETTING_DEF_OPTIONS_OPEN_REGEX: RegExp = /\boptions\s*:\s*\{/g;
-const SETTING_DEF_OPTION_VALUE_REGEX: RegExp =
-    /(?:[A-Za-z0-9_$]+|["'][^"']+["'])\s*:\s*["']([^"']+)["']/g;
-const SETTING_DEF_PLACEHOLDER_REGEX: RegExp =
-    /\bplaceholder\s*:\s*["']([^"']+)["']/g;
-const SRC_VAULTDAV_CLASS_TOKEN_REGEX: RegExp = /\b(vaultdav-[a-z0-9-]+)\b/g;
-const SUPPRESSION_DIRECTIVE_REGEX: RegExp =
-    /(?:@ts-(?:ignore|expect-error|nocheck)\b|\beslint-disable\b)/;
-const TFILE_TFOLDER_CAST_REGEX: RegExp = /\bas\s+T(?:File|Folder)\b/;
-const WHILE_TRUE_REGEX: RegExp = /\bwhile\s*\(\s*true\s*\)/;
+const SETTING_DEF_PLACEHOLDER_REGEX: RegExp = new RegExp(
+    `\\bplaceholder\\s*:\\s*${STATIC_STRING_CAPTURE}`,
+    "g"
+);
+const SRC_VAULTDAV_CLASS_TOKEN_REGEX: RegExp =
+    /(?:^|[^a-zA-Z0-9_-])(vaultdav-[a-z0-9-]+)(?=$|[^a-zA-Z0-9_-])/g;
 const WHITESPACE_SPLIT_REGEX: RegExp = /\s+/;
 
 function collectLabelReferences(scanned: ExtractedJsResult): LabelReferences {
@@ -164,43 +218,75 @@ function collectLabelReferences(scanned: ExtractedJsResult): LabelReferences {
     const code: string = scanned.codeText;
     const masked: string = scanned.maskedCodeText;
 
-    CREATE_LABEL_OPEN_REGEX.lastIndex = 0;
-    let match: RegExpExecArray | null = CREATE_LABEL_OPEN_REGEX.exec(code);
+    CREATE_EL_CALL_REGEX.lastIndex = 0;
+    let match: RegExpExecArray | null = CREATE_EL_CALL_REGEX.exec(masked);
     while (match !== null) {
-        if (masked.slice(match.index, match.index + 9) === ".createEl") {
-            const stmtPrefix: string = getStatementPrefix(code, match.index);
-            const varMatch: RegExpExecArray | null =
-                ASSIGNED_INPUT_VAR_REGEX.exec(stmtPrefix);
-            const labelVar: string = varMatch?.[1] ?? "";
-            if (labelVar !== "") {
-                labelVars.add(labelVar);
-            }
-            const openParen: number = masked.indexOf("(", match.index);
-            const callBlock: BalancedBlockResult | null =
-                openParen !== -1
-                    ? extractBalancedBlock(code, masked, openParen, "(", ")")
-                    : null;
-            const forMatch: RegExpExecArray | null =
-                callBlock !== null
-                    ? CREATE_LABEL_FOR_ATTR_REGEX.exec(callBlock.codeContent)
-                    : null;
-            if (forMatch !== null && (forMatch[1] ?? "") !== "") {
-                labelForIds.add(forMatch[1] ?? "");
+        const openParen: number = match.index + match[0].length - 1;
+        const callBlock: BalancedBlockResult | null = extractBalancedBlock(
+            code,
+            masked,
+            openParen,
+            "(",
+            ")"
+        );
+        if (callBlock !== null) {
+            const tag: string = readLeadingStaticString(callBlock.codeContent);
+            if (tag.toLowerCase() === "label") {
+                const stmtPrefix: StatementPrefixResult = getStatementPrefix(
+                    code,
+                    masked,
+                    match.index
+                );
+                const varMatch: RegExpExecArray | null =
+                    ASSIGNED_INPUT_VAR_REGEX.exec(stmtPrefix.maskedPrefix);
+                const labelVar: string = varMatch?.[1] ?? "";
+                if (labelVar !== "") {
+                    labelVars.add(labelVar);
+                }
+                const forId: string = readAttrObjectStringValue(
+                    callBlock,
+                    INLINE_FOR_KEY_REGEX
+                );
+                if (forId !== "") {
+                    labelForIds.add(forId);
+                }
             }
         }
-        match = CREATE_LABEL_OPEN_REGEX.exec(code);
+        match = CREATE_EL_CALL_REGEX.exec(masked);
     }
 
-    LABEL_HTML_FOR_ASSIGN_REGEX.lastIndex = 0;
-    let forAssignMatch: RegExpExecArray | null =
-        LABEL_HTML_FOR_ASSIGN_REGEX.exec(code);
-    while (forAssignMatch !== null) {
-        const targetVar: string = forAssignMatch[1] ?? "";
-        const forId: string = forAssignMatch[2] ?? "";
-        if (labelVars.has(targetVar) && forId !== "") {
-            labelForIds.add(forId);
+    LABEL_PROP_CALL_REGEX.lastIndex = 0;
+    let propMatch: RegExpExecArray | null = LABEL_PROP_CALL_REGEX.exec(masked);
+    while (propMatch !== null) {
+        const targetVar: string = propMatch[1] ?? "";
+        if (labelVars.has(targetVar)) {
+            if (propMatch[2] === "htmlFor") {
+                const rhsStart: number = propMatch.index + propMatch[0].length;
+                const forId: string = readLeadingStaticString(
+                    code.slice(rhsStart)
+                );
+                if (forId !== "") {
+                    labelForIds.add(forId);
+                }
+            } else if (propMatch[3] !== undefined) {
+                const openParen: number =
+                    propMatch.index + propMatch[0].length - 1;
+                const args: BalancedBlockResult | null = extractBalancedBlock(
+                    code,
+                    masked,
+                    openParen,
+                    "(",
+                    ")"
+                );
+                if (args !== null) {
+                    const pair: [string, string] = readTwoStaticStringArgs(args);
+                    if (pair[0].toLowerCase() === "for" && pair[1] !== "") {
+                        labelForIds.add(pair[1]);
+                    }
+                }
+            }
         }
-        forAssignMatch = LABEL_HTML_FOR_ASSIGN_REGEX.exec(code);
+        propMatch = LABEL_PROP_CALL_REGEX.exec(masked);
     }
 
     return { labelForIds, labelVars };
@@ -208,6 +294,7 @@ function collectLabelReferences(scanned: ExtractedJsResult): LabelReferences {
 
 function collectSourceFiles(
     fs: NodeFsModule,
+    utils: RulesUtilsModule,
     dirPath: string,
     prefix: string = ""
 ): SourceFileEntry[] {
@@ -218,22 +305,20 @@ function collectSourceFiles(
         const fullPath: string = `${dirPath}/${entry}`;
         const relPath: string = prefix === "" ? entry : `${prefix}/${entry}`;
         if (fs.statSync(fullPath).isDirectory()) {
-            collected.push(...collectSourceFiles(fs, fullPath, relPath));
+            collected.push(...collectSourceFiles(fs, utils, fullPath, relPath));
         } else if (entry.endsWith(".ts")) {
+            const content: string = fs.readFileSync(fullPath, "utf-8");
             collected.push({
-                content: fs.readFileSync(fullPath, "utf-8"),
-                relativePath: `src/${relPath}`
+                content,
+                relativePath: `src/${relPath}`,
+                scanned: utils.extractJsCommentsAndCode(content)
             });
         }
     }
     return collected;
 }
 
-function extractAddCommandBlocks(
-    source: string,
-    utils: RulesUtilsModule
-): CommandMetadata[] {
-    const scanned: ExtractedJsResult = utils.extractJsCommentsAndCode(source);
+function extractAddCommandBlocks(scanned: ExtractedJsResult): CommandMetadata[] {
     const results: CommandMetadata[] = [];
     ADD_COMMAND_OPEN_REGEX.lastIndex = 0;
     let match: RegExpExecArray | null = ADD_COMMAND_OPEN_REGEX.exec(
@@ -258,8 +343,8 @@ function extractAddCommandBlocks(
             const nameMatch: RegExpExecArray | null =
                 ADD_COMMAND_BLOCK_NAME_REGEX.exec(topLevel);
             results.push({
-                commandId: idMatch?.[1] ?? "",
-                commandName: nameMatch?.[1] ?? "",
+                commandId: readCapturedString(idMatch),
+                commandName: readCapturedString(nameMatch),
                 hasHotkeys: HOTKEYS_PROP_REGEX.test(topLevel)
             });
         }
@@ -297,11 +382,59 @@ function extractBalancedBlock(
     return null;
 }
 
+function extractHeadingLiterals(scanned: ExtractedJsResult): string[] {
+    const headings: string[] = [];
+    const code: string = scanned.codeText;
+    const masked: string = scanned.maskedCodeText;
+
+    for (const headingRegex of [SET_HEADING_REGEX, SETTING_DEF_HEADING_REGEX]) {
+        headingRegex.lastIndex = 0;
+        let match: RegExpExecArray | null = headingRegex.exec(code);
+        while (match !== null) {
+            const heading: string = readCapturedString(match);
+            if (heading !== "") {
+                headings.push(heading);
+            }
+            match = headingRegex.exec(code);
+        }
+    }
+
+    SET_HEADING_ZERO_ARG_REGEX.lastIndex = 0;
+    let zeroArgMatch: RegExpExecArray | null =
+        SET_HEADING_ZERO_ARG_REGEX.exec(masked);
+    while (zeroArgMatch !== null) {
+        const stmtPrefix: StatementPrefixResult = getStatementPrefix(
+            code,
+            masked,
+            zeroArgMatch.index
+        );
+        const afterCall: number =
+            zeroArgMatch.index + zeroArgMatch[0].length;
+        const nextSemi: number = masked.indexOf(";", afterCall);
+        const stmtTail: string = code.slice(
+            afterCall,
+            nextSemi !== -1 ? nextSemi : code.length
+        );
+        const fullStmtCode: string = `${stmtPrefix.codePrefix}${stmtTail}`;
+        SET_NAME_REGEX.lastIndex = 0;
+        let nameMatch: RegExpExecArray | null =
+            SET_NAME_REGEX.exec(fullStmtCode);
+        while (nameMatch !== null) {
+            const heading: string = readCapturedString(nameMatch);
+            if (heading !== "") {
+                headings.push(heading);
+            }
+            nameMatch = SET_NAME_REGEX.exec(fullStmtCode);
+        }
+        zeroArgMatch = SET_HEADING_ZERO_ARG_REGEX.exec(masked);
+    }
+
+    return headings;
+}
+
 function extractSettingDefinitionsBody(
-    source: string,
-    utils: RulesUtilsModule
+    scanned: ExtractedJsResult
 ): BalancedBlockResult | null {
-    const scanned: ExtractedJsResult = utils.extractJsCommentsAndCode(source);
     const match: RegExpExecArray | null =
         GET_SETTING_DEFINITIONS_OPEN_REGEX.exec(scanned.maskedCodeText);
     if (match === null) {
@@ -337,7 +470,7 @@ function extractSettingOptionLabels(defsBody: BalancedBlockResult): string[] {
             let valueMatch: RegExpExecArray | null =
                 SETTING_DEF_OPTION_VALUE_REGEX.exec(optionsBlock.codeContent);
             while (valueMatch !== null) {
-                const label: string = valueMatch[1] ?? "";
+                const label: string = readCapturedString(valueMatch);
                 if (label !== "") {
                     labels.push(label);
                 }
@@ -360,7 +493,7 @@ function extractSettingPlaceholders(defsBody: BalancedBlockResult): string[] {
         defsBody.codeContent
     );
     while (match !== null) {
-        const placeholder: string = match[1] ?? "";
+        const placeholder: string = readCapturedString(match);
         if (placeholder !== "" && !PLACEHOLDER_SKIP_REGEX.test(placeholder)) {
             placeholders.push(placeholder);
         }
@@ -369,58 +502,113 @@ function extractSettingPlaceholders(defsBody: BalancedBlockResult): string[] {
     return placeholders;
 }
 
-function findClickableNonButtonTargets(source: string): string[] {
+function findClickableNonButtonTargets(scanned: ExtractedJsResult): string[] {
     const violations: string[] = [];
-    if (CREATE_NON_BUTTON_CHAIN_CLICK_REGEX.test(source)) {
-        violations.push("chained div/span click listener");
-    }
-    const nonButtonVars: Set<string> = new Set<string>();
-    CREATE_NON_BUTTON_VAR_REGEX.lastIndex = 0;
-    let varMatch: RegExpExecArray | null =
-        CREATE_NON_BUTTON_VAR_REGEX.exec(source);
-    while (varMatch !== null) {
-        const varName: string = varMatch[1] ?? "";
-        if (varName !== "") {
-            nonButtonVars.add(varName);
+    const nonButtonTargets: Set<string> = new Set<string>();
+    const code: string = scanned.codeText;
+    const masked: string = scanned.maskedCodeText;
+
+    NON_BUTTON_CREATE_CALL_REGEX.lastIndex = 0;
+    let createMatch: RegExpExecArray | null =
+        NON_BUTTON_CREATE_CALL_REGEX.exec(masked);
+    while (createMatch !== null) {
+        const methodName: string = createMatch[1] ?? "";
+        const openParen: number = createMatch.index + createMatch[0].length - 1;
+        const callBlock: BalancedBlockResult | null = extractBalancedBlock(
+            code,
+            masked,
+            openParen,
+            "(",
+            ")"
+        );
+        const isNonButton: boolean =
+            methodName !== "createEl" ||
+            (callBlock !== null &&
+                isDivOrSpanTag(readLeadingStaticString(callBlock.codeContent)));
+        if (isNonButton && callBlock !== null) {
+            if (hasChainedClickListener(code, masked, callBlock.endIndex + 1)) {
+                violations.push("chained div/span click listener");
+            }
+            const stmtPrefix: StatementPrefixResult = getStatementPrefix(
+                code,
+                masked,
+                createMatch.index
+            );
+            const varMatch: RegExpExecArray | null =
+                ASSIGNED_TARGET_VAR_REGEX.exec(stmtPrefix.maskedPrefix);
+            const targetName: string = varMatch?.[1] ?? "";
+            if (targetName !== "") {
+                nonButtonTargets.add(targetName);
+            }
         }
-        varMatch = CREATE_NON_BUTTON_VAR_REGEX.exec(source);
+        createMatch = NON_BUTTON_CREATE_CALL_REGEX.exec(masked);
     }
-    CLICK_LISTENER_VAR_REGEX.lastIndex = 0;
-    let clickMatch: RegExpExecArray | null =
-        CLICK_LISTENER_VAR_REGEX.exec(source);
-    while (clickMatch !== null) {
-        const targetVar: string = clickMatch[1] ?? "";
-        if (nonButtonVars.has(targetVar)) {
-            violations.push(targetVar);
+
+    ADD_EVENT_LISTENER_CALL_REGEX.lastIndex = 0;
+    let addListenerMatch: RegExpExecArray | null =
+        ADD_EVENT_LISTENER_CALL_REGEX.exec(masked);
+    while (addListenerMatch !== null) {
+        const targetName: string = addListenerMatch[1] ?? "";
+        if (nonButtonTargets.has(targetName)) {
+            const openParen: number =
+                addListenerMatch.index + addListenerMatch[0].length - 1;
+            const args: BalancedBlockResult | null = extractBalancedBlock(
+                code,
+                masked,
+                openParen,
+                "(",
+                ")"
+            );
+            if (
+                args !== null &&
+                readLeadingStaticString(args.codeContent).toLowerCase() ===
+                    "click"
+            ) {
+                violations.push(targetName);
+            }
         }
-        clickMatch = CLICK_LISTENER_VAR_REGEX.exec(source);
+        addListenerMatch = ADD_EVENT_LISTENER_CALL_REGEX.exec(masked);
     }
+
+    ON_CLICK_EVENT_CALL_REGEX.lastIndex = 0;
+    let onClickMatch: RegExpExecArray | null =
+        ON_CLICK_EVENT_CALL_REGEX.exec(masked);
+    while (onClickMatch !== null) {
+        const targetName: string = onClickMatch[1] ?? "";
+        if (nonButtonTargets.has(targetName)) {
+            violations.push(targetName);
+        }
+        onClickMatch = ON_CLICK_EVENT_CALL_REGEX.exec(masked);
+    }
+
+    REGISTER_DOM_EVENT_CALL_REGEX.lastIndex = 0;
+    let regMatch: RegExpExecArray | null =
+        REGISTER_DOM_EVENT_CALL_REGEX.exec(masked);
+    while (regMatch !== null) {
+        const targetName: string = regMatch[1] ?? "";
+        if (nonButtonTargets.has(targetName)) {
+            const eventArgStart: number = regMatch.index + regMatch[0].length;
+            const eventName: string = readLeadingStaticString(
+                code.slice(eventArgStart)
+            );
+            if (eventName.toLowerCase() === "click") {
+                violations.push(targetName);
+            }
+        }
+        regMatch = REGISTER_DOM_EVENT_CALL_REGEX.exec(masked);
+    }
+
     return violations;
 }
 
 function findDeadCssClasses(
-    cssText: string,
-    srcContents: ReadonlyArray<string>,
-    utils: RulesUtilsModule
+    strippedCss: string,
+    strippedSources: ReadonlyArray<string>,
+    cssRules: CssRulesModule
 ): string[] {
-    const strippedCss: string = utils.stripCssCommentsPreservingNewlines(cssText);
-    const allStrippedSrc: string = srcContents
-        .map((content: string): string =>
-            utils.stripCommentsPreservingNewlines(content)
-        )
-        .join("\n");
-
-    const cssClasses: Set<string> = new Set<string>();
-    CSS_CLASS_TOKEN_REGEX.lastIndex = 0;
-    let classMatch: RegExpExecArray | null = CSS_CLASS_TOKEN_REGEX.exec(strippedCss);
-    while (classMatch !== null) {
-        const className: string = classMatch[1] ?? "";
-        if (className !== "") {
-            cssClasses.add(className);
-        }
-        classMatch = CSS_CLASS_TOKEN_REGEX.exec(strippedCss);
-    }
-
+    const cssClasses: Set<string> =
+        cssRules.collectCssSelectorClasses(strippedCss);
+    const allStrippedSrc: string = strippedSources.join("\n");
     const referencedClasses: Set<string> = new Set<string>();
     SRC_VAULTDAV_CLASS_TOKEN_REGEX.lastIndex = 0;
     let srcClassMatch: RegExpExecArray | null =
@@ -461,134 +649,346 @@ function findEnclosingBlockEnd(
     return maskedCodeText.length;
 }
 
-function findUnlabeledInputElements(
-    source: string,
-    utils: RulesUtilsModule
-): string[] {
-    const scanned: ExtractedJsResult = utils.extractJsCommentsAndCode(source);
+function findManualHeadingCalls(scanned: ExtractedJsResult): boolean {
+    const code: string = scanned.codeText;
+    const masked: string = scanned.maskedCodeText;
+    CREATE_EL_CALL_REGEX.lastIndex = 0;
+    let match: RegExpExecArray | null = CREATE_EL_CALL_REGEX.exec(masked);
+    while (match !== null) {
+        const snippet: string = code.slice(match.index, match.index + 32);
+        if (MANUAL_HEADING_REGEX.test(snippet)) {
+            return true;
+        }
+        match = CREATE_EL_CALL_REGEX.exec(masked);
+    }
+    return false;
+}
+
+function findMatchingOpenParenBackward(
+    masked: string,
+    closeParenIndex: number
+): number {
+    if (masked[closeParenIndex] !== ")") {
+        return -1;
+    }
+    let depth: number = 0;
+    for (let i: number = closeParenIndex; i >= 0; i -= 1) {
+        const ch: string = masked[i] ?? "";
+        if (ch === ")") {
+            depth += 1;
+        } else if (ch === "(") {
+            depth -= 1;
+            if (depth === 0) {
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+function findUnlabeledInputElements(scanned: ExtractedJsResult): string[] {
     const code: string = scanned.codeText;
     const masked: string = scanned.maskedCodeText;
     const labels: LabelReferences = collectLabelReferences(scanned);
     const violations: string[] = [];
 
-    CREATE_INPUT_EL_REGEX.lastIndex = 0;
-    let match: RegExpExecArray | null = CREATE_INPUT_EL_REGEX.exec(code);
+    CREATE_EL_CALL_REGEX.lastIndex = 0;
+    let match: RegExpExecArray | null = CREATE_EL_CALL_REGEX.exec(masked);
     while (match !== null) {
-        if (masked.slice(match.index, match.index + 9) === ".createEl") {
-            const tag: string = match[1] ?? "input";
-            const violation: string | null = inspectSingleInputCreation(
-                code,
-                masked,
-                match.index,
-                match[0].length,
-                tag,
-                labels
-            );
-            if (violation !== null) {
-                violations.push(violation);
+        const openParen: number = match.index + match[0].length - 1;
+        const callBlock: BalancedBlockResult | null = extractBalancedBlock(
+            code,
+            masked,
+            openParen,
+            "(",
+            ")"
+        );
+        if (callBlock !== null) {
+            const tag: string = readLeadingStaticString(
+                callBlock.codeContent
+            ).toLowerCase();
+            if (tag === "input" || tag === "textarea") {
+                const violation: string | null = inspectSingleInputCreation(
+                    code,
+                    masked,
+                    match.index,
+                    callBlock,
+                    tag,
+                    labels
+                );
+                if (violation !== null) {
+                    violations.push(violation);
+                }
             }
         }
-        match = CREATE_INPUT_EL_REGEX.exec(code);
+        match = CREATE_EL_CALL_REGEX.exec(masked);
     }
     return violations;
 }
 
-function getStatementPrefix(code: string, targetIndex: number): string {
+function getStatementPrefix(
+    code: string,
+    masked: string,
+    targetIndex: number
+): StatementPrefixResult {
     let start: number = targetIndex;
+    let parenDepth: number = 0;
+    let braceDepth: number = 0;
+
     while (start > 0) {
-        const prev: string = code[start - 1] ?? "";
-        if (prev === ";" || prev === "{" || prev === "}") {
+        const prev: string = masked[start - 1] ?? "";
+        if (prev === ")") {
+            parenDepth += 1;
+        } else if (prev === "(") {
+            if (parenDepth === 0) {
+                break;
+            }
+            parenDepth -= 1;
+        } else if (prev === "}") {
+            if (parenDepth === 0 && braceDepth === 0) {
+                break;
+            }
+            braceDepth += 1;
+        } else if (prev === "{") {
+            if (braceDepth === 0) {
+                break;
+            }
+            braceDepth -= 1;
+        } else if (prev === ";" && parenDepth === 0 && braceDepth === 0) {
             break;
         }
         start -= 1;
     }
-    return code.slice(start, targetIndex);
+
+    return {
+        codePrefix: code.slice(start, targetIndex),
+        maskedPrefix: masked.slice(start, targetIndex)
+    };
 }
 
 function hasAssignedInputLabel(
-    argsText: string,
-    remainingScope: string,
+    callBlock: BalancedBlockResult,
+    remainingCode: string,
+    remainingMasked: string,
     varName: string,
     labelForIds: ReadonlySet<string>
 ): boolean {
     const escapedVar: string = varName.replace(DOLLAR_REGEX, "\\$");
-    const varAriaAttrRegex: RegExp = new RegExp(
-        `(?:^|[^.\\w$])(?:this\\.)?${escapedVar}\\s*\\.\\s*(?:setAttr(?:ibute)?\\s*\\(\\s*["']aria-label(?:ledby)?["']\\s*,|ariaLabel\\s*=)`
-    );
-    if (varAriaAttrRegex.test(remainingScope)) {
-        return true;
-    }
     const helperCallRegex: RegExp = new RegExp(
         `\\bconfigureSearchInput\\s*\\(\\s*(?:this\\.)?${escapedVar}\\s*,`
     );
-    if (helperCallRegex.test(remainingScope)) {
+    if (helperCallRegex.test(remainingMasked)) {
         return true;
     }
-    if (labelForIds.size === 0) {
-        return false;
+
+    if (labelForIds.size > 0) {
+        const inlineId: string = readAttrObjectStringValue(
+            callBlock,
+            INLINE_ID_KEY_REGEX
+        );
+        if (inlineId !== "" && labelForIds.has(inlineId)) {
+            return true;
+        }
     }
-    const inlineIdMatch: RegExpExecArray | null =
-        INLINE_ID_ATTR_REGEX.exec(argsText);
-    if (inlineIdMatch !== null && labelForIds.has(inlineIdMatch[1] ?? "")) {
-        return true;
-    }
-    const varIdRegex: RegExp = new RegExp(
-        `(?:^|[^.\\w$])(?:this\\.)?${escapedVar}\\s*\\.\\s*(?:id\\s*=\\s*|setAttr(?:ibute)?\\s*\\(\\s*["']id["']\\s*,\\s*)["']([^"']+)["']`
+
+    const memberRegex: RegExp = new RegExp(
+        `(?:^|[^.\\w$])(?:this\\.)?${escapedVar}\\s*\\.\\s*(?:(ariaLabel)\\s*=|(setAttr(?:ibute)?)\\s*\\(|(id)\\s*=)`,
+        "g"
     );
-    const varIdMatch: RegExpExecArray | null = varIdRegex.exec(remainingScope);
-    return varIdMatch !== null && labelForIds.has(varIdMatch[1] ?? "");
+    let memberMatch: RegExpExecArray | null = memberRegex.exec(remainingMasked);
+    while (memberMatch !== null) {
+        if (memberMatch[1] === "ariaLabel") {
+            return true;
+        }
+        if (memberMatch[2] !== undefined) {
+            const openParen: number =
+                memberMatch.index + memberMatch[0].length - 1;
+            const args: BalancedBlockResult | null = extractBalancedBlock(
+                remainingCode,
+                remainingMasked,
+                openParen,
+                "(",
+                ")"
+            );
+            if (args !== null) {
+                const pair: [string, string] = readTwoStaticStringArgs(args);
+                if (ARIA_LABEL_ATTR_NAME_REGEX.test(pair[0])) {
+                    return true;
+                }
+                if (
+                    pair[0].toLowerCase() === "id" &&
+                    labelForIds.has(pair[1])
+                ) {
+                    return true;
+                }
+            }
+        } else if (memberMatch[3] === "id" && labelForIds.size > 0) {
+            const rhsStart: number = memberMatch.index + memberMatch[0].length;
+            const idVal: string = readLeadingStaticString(
+                remainingCode.slice(rhsStart)
+            );
+            if (idVal !== "" && labelForIds.has(idVal)) {
+                return true;
+            }
+        }
+        memberMatch = memberRegex.exec(remainingMasked);
+    }
+
+    return false;
+}
+
+function hasChainedAriaLabel(
+    code: string,
+    masked: string,
+    afterCallIndex: number
+): boolean {
+    const nextSemi: number = masked.indexOf(";", afterCallIndex);
+    const limit: number = nextSemi !== -1 ? nextSemi : masked.length;
+    let pos: number = afterCallIndex;
+
+    while (pos < limit) {
+        const chainMatch: RegExpExecArray | null =
+            CHAINED_METHOD_CALL_REGEX.exec(masked.slice(pos, limit));
+        if (chainMatch === null) {
+            break;
+        }
+        const methodName: string = chainMatch[1] ?? "";
+        const openParen: number = pos + chainMatch[0].length - 1;
+        const args: BalancedBlockResult | null = extractBalancedBlock(
+            code,
+            masked,
+            openParen,
+            "(",
+            ")"
+        );
+        if (args === null) {
+            break;
+        }
+        if (methodName === "setAttr" || methodName === "setAttribute") {
+            const attrName: string = readLeadingStaticString(args.codeContent);
+            if (ARIA_LABEL_ATTR_NAME_REGEX.test(attrName)) {
+                return true;
+            }
+        }
+        pos = args.endIndex + 1;
+    }
+    return false;
+}
+
+function hasChainedClickListener(
+    code: string,
+    masked: string,
+    afterCallIndex: number
+): boolean {
+    const nextSemi: number = masked.indexOf(";", afterCallIndex);
+    const limit: number = nextSemi !== -1 ? nextSemi : masked.length;
+    let pos: number = afterCallIndex;
+
+    while (pos < limit) {
+        const chainMatch: RegExpExecArray | null =
+            CHAINED_METHOD_CALL_REGEX.exec(masked.slice(pos, limit));
+        if (chainMatch === null) {
+            break;
+        }
+        const methodName: string = chainMatch[1] ?? "";
+        const openParen: number = pos + chainMatch[0].length - 1;
+        const args: BalancedBlockResult | null = extractBalancedBlock(
+            code,
+            masked,
+            openParen,
+            "(",
+            ")"
+        );
+        if (args === null) {
+            break;
+        }
+        if (methodName === "onClickEvent") {
+            return true;
+        }
+        if (
+            methodName === "addEventListener" &&
+            readLeadingStaticString(args.codeContent).toLowerCase() === "click"
+        ) {
+            return true;
+        }
+        pos = args.endIndex + 1;
+    }
+    return false;
+}
+
+function hasInlineAriaLabelAttr(callBlock: BalancedBlockResult): boolean {
+    ATTR_OBJECT_OPEN_REGEX.lastIndex = 0;
+    let attrMatch: RegExpExecArray | null = ATTR_OBJECT_OPEN_REGEX.exec(
+        callBlock.maskedContent
+    );
+    while (attrMatch !== null) {
+        const openBrace: number = attrMatch.index + attrMatch[0].length - 1;
+        const attrBlock: BalancedBlockResult | null = extractBalancedBlock(
+            callBlock.codeContent,
+            callBlock.maskedContent,
+            openBrace,
+            "{",
+            "}"
+        );
+        if (attrBlock !== null) {
+            const topLevel: string = maskNestedBraceBlocks(
+                attrBlock.codeContent,
+                attrBlock.maskedContent
+            );
+            if (INLINE_ARIA_KEY_REGEX.test(topLevel)) {
+                return true;
+            }
+        }
+        attrMatch = ATTR_OBJECT_OPEN_REGEX.exec(callBlock.maskedContent);
+    }
+    return false;
 }
 
 function inspectSingleInputCreation(
     code: string,
     masked: string,
     matchIndex: number,
-    matchLength: number,
+    callBlock: BalancedBlockResult,
     tag: string,
     labels: LabelReferences
 ): string | null {
-    const openParen: number = masked.indexOf("(", matchIndex);
-    const callBlock: BalancedBlockResult | null =
-        openParen !== -1
-            ? extractBalancedBlock(code, masked, openParen, "(", ")")
-            : null;
-    const argsText: string = callBlock?.codeContent ?? "";
-    const afterCallIndex: number =
-        callBlock !== null ? callBlock.endIndex + 1 : matchIndex + matchLength;
-
-    if (INLINE_ARIA_LABEL_ATTR_REGEX.test(argsText)) {
+    const afterCallIndex: number = callBlock.endIndex + 1;
+    if (hasInlineAriaLabelAttr(callBlock)) {
         return null;
     }
-    const nextSemi: number = code.indexOf(";", afterCallIndex);
-    const chainTail: string = code.slice(
-        afterCallIndex,
-        nextSemi !== -1 ? nextSemi : code.length
+    if (hasChainedAriaLabel(code, masked, afterCallIndex)) {
+        return null;
+    }
+    const stmtPrefix: StatementPrefixResult = getStatementPrefix(
+        code,
+        masked,
+        matchIndex
     );
-    if (CHAINED_ARIA_LABEL_REGEX.test(chainTail)) {
-        return null;
-    }
-    const stmtPrefix: string = getStatementPrefix(code, matchIndex);
-    const receiverMatch: RegExpExecArray | null =
-        RECEIVER_IDENT_REGEX.exec(stmtPrefix);
+    const receiverMatch: RegExpExecArray | null = RECEIVER_IDENT_REGEX.exec(
+        stmtPrefix.maskedPrefix
+    );
     const receiverIdent: string = receiverMatch?.[1] ?? "";
     if (
         (receiverIdent !== "" && labels.labelVars.has(receiverIdent)) ||
-        CHAINED_LABEL_RECEIVER_REGEX.test(stmtPrefix)
+        isChainedLabelReceiver(stmtPrefix)
     ) {
         return null;
     }
-    const varMatch: RegExpExecArray | null =
-        ASSIGNED_INPUT_VAR_REGEX.exec(stmtPrefix);
+    const varMatch: RegExpExecArray | null = ASSIGNED_INPUT_VAR_REGEX.exec(
+        stmtPrefix.maskedPrefix
+    );
     const varName: string = varMatch?.[1] ?? "";
     if (varName === "") {
         return `unlabeled <${tag}>`;
     }
     const blockEnd: number = findEnclosingBlockEnd(masked, afterCallIndex);
-    const remainingScope: string = code.slice(afterCallIndex, blockEnd);
+    const remainingCode: string = code.slice(afterCallIndex, blockEnd);
+    const remainingMasked: string = masked.slice(afterCallIndex, blockEnd);
     if (
         hasAssignedInputLabel(
-            argsText,
-            remainingScope,
+            callBlock,
+            remainingCode,
+            remainingMasked,
             varName,
             labels.labelForIds
         )
@@ -598,6 +998,31 @@ function inspectSingleInputCreation(
     return `unlabeled <${tag}> '${varName}'`;
 }
 
+function isChainedLabelReceiver(stmtPrefix: StatementPrefixResult): boolean {
+    const trimmedMasked: string = stmtPrefix.maskedPrefix.trimEnd();
+    if (!trimmedMasked.endsWith(")")) {
+        return false;
+    }
+    const closeIdx: number = trimmedMasked.length - 1;
+    const openIdx: number = findMatchingOpenParenBackward(
+        trimmedMasked,
+        closeIdx
+    );
+    if (openIdx === -1) {
+        return false;
+    }
+    if (!CREATE_EL_SUFFIX_REGEX.test(trimmedMasked.slice(0, openIdx))) {
+        return false;
+    }
+    const argsCode: string = stmtPrefix.codePrefix.slice(openIdx + 1, closeIdx);
+    return readLeadingStaticString(argsCode).toLowerCase() === "label";
+}
+
+function isDivOrSpanTag(tag: string): boolean {
+    const lower: string = tag.toLowerCase();
+    return lower === "div" || lower === "span";
+}
+
 function isSentenceCase(label: string): boolean {
     const trimmed: string = label.trim();
     if (trimmed === "") {
@@ -605,60 +1030,178 @@ function isSentenceCase(label: string): boolean {
     }
     const words: string[] = trimmed.split(WHITESPACE_SPLIT_REGEX);
     const firstWord: string = (words[0] ?? "").replace(NON_ALPHA_STRIP_REGEX, "");
-    const firstChar: string = firstWord[0] ?? "";
-    if (firstChar === "" || firstChar !== firstChar.toUpperCase()) {
+    if (firstWord === "") {
         return false;
+    }
+    if (!ALLOWED_CAPITALIZED_WORDS.has(firstWord)) {
+        const firstSegments: string[] = firstWord.split("-");
+        const leadSegment: string = (firstSegments[0] ?? "").replace(
+            NON_ALPHA_STRIP_REGEX,
+            ""
+        );
+        if (leadSegment === "") {
+            return false;
+        }
+        if (!ALLOWED_CAPITALIZED_WORDS.has(leadSegment)) {
+            const firstChar: string = leadSegment[0] ?? "";
+            if (firstChar === "" || firstChar === firstChar.toLowerCase()) {
+                return false;
+            }
+            const remainder: string = leadSegment.slice(1);
+            if (remainder !== remainder.toLowerCase()) {
+                return false;
+            }
+        }
+        for (let i: number = 1; i < firstSegments.length; i += 1) {
+            const segment: string = (firstSegments[i] ?? "").replace(
+                NON_ALPHA_STRIP_REGEX,
+                ""
+            );
+            if (segment === "" || ALLOWED_CAPITALIZED_WORDS.has(segment)) {
+                continue;
+            }
+            if (segment !== segment.toLowerCase()) {
+                return false;
+            }
+        }
     }
 
     for (let i: number = 1; i < words.length; i += 1) {
-        const rawWord: string = words[i] ?? "";
-        const cleaned: string = rawWord.replace(NON_ALPHA_STRIP_REGEX, "");
-        if (cleaned === "") {
+        const cleaned: string = (words[i] ?? "").replace(
+            NON_ALPHA_STRIP_REGEX,
+            ""
+        );
+        if (cleaned === "" || ALLOWED_CAPITALIZED_WORDS.has(cleaned)) {
             continue;
         }
-        if (ALLOWED_CAPITALIZED_WORDS.has(cleaned)) {
-            continue;
-        }
-        const initial: string = cleaned[0] ?? "";
-        if (initial !== initial.toLowerCase()) {
-            return false;
+        for (const rawSegment of cleaned.split("-")) {
+            const segment: string = rawSegment.replace(
+                NON_ALPHA_STRIP_REGEX,
+                ""
+            );
+            if (segment === "" || ALLOWED_CAPITALIZED_WORDS.has(segment)) {
+                continue;
+            }
+            if (segment !== segment.toLowerCase()) {
+                return false;
+            }
         }
     }
     return true;
 }
 
 function maskNestedBraceBlocks(codeContent: string, maskedContent: string): string {
-    let result: string = "";
+    const chunks: string[] = [];
     let depth: number = 0;
     for (let i: number = 0; i < maskedContent.length; i += 1) {
         const ch: string = maskedContent[i] ?? "";
         if (ch === "{") {
-            result += depth === 0 ? "{" : " ";
+            chunks.push(depth === 0 ? "{" : " ");
             depth += 1;
             continue;
         }
         if (ch === "}") {
             depth = Math.max(0, depth - 1);
-            result += depth === 0 ? "}" : " ";
+            chunks.push(depth === 0 ? "}" : " ");
             continue;
         }
-        result += depth === 0 ? (codeContent[i] ?? "") : " ";
+        chunks.push(depth === 0 ? (codeContent[i] ?? "") : " ");
     }
-    return result;
+    return chunks.join("");
+}
+
+function readAttrObjectStringValue(
+    callBlock: BalancedBlockResult,
+    keyRegex: RegExp
+): string {
+    ATTR_OBJECT_OPEN_REGEX.lastIndex = 0;
+    let attrMatch: RegExpExecArray | null = ATTR_OBJECT_OPEN_REGEX.exec(
+        callBlock.maskedContent
+    );
+    while (attrMatch !== null) {
+        const openBrace: number = attrMatch.index + attrMatch[0].length - 1;
+        const attrBlock: BalancedBlockResult | null = extractBalancedBlock(
+            callBlock.codeContent,
+            callBlock.maskedContent,
+            openBrace,
+            "{",
+            "}"
+        );
+        if (attrBlock !== null) {
+            const topLevel: string = maskNestedBraceBlocks(
+                attrBlock.codeContent,
+                attrBlock.maskedContent
+            );
+            const valueMatch: RegExpExecArray | null = keyRegex.exec(topLevel);
+            const value: string = readCapturedString(valueMatch);
+            if (value !== "") {
+                return value;
+            }
+        }
+        attrMatch = ATTR_OBJECT_OPEN_REGEX.exec(callBlock.maskedContent);
+    }
+    return "";
+}
+
+function readCapturedString(
+    match: RegExpExecArray | null,
+    startGroup: number = 1
+): string {
+    if (match === null) {
+        return "";
+    }
+    return (
+        match[startGroup] ??
+        match[startGroup + 1] ??
+        match[startGroup + 2] ??
+        ""
+    );
+}
+
+function readLeadingStaticString(text: string): string {
+    return readCapturedString(LEADING_STATIC_STRING_REGEX.exec(text));
+}
+
+function readTwoStaticStringArgs(args: BalancedBlockResult): [string, string] {
+    let depth: number = 0;
+    let commaIndex: number = -1;
+    for (let i: number = 0; i < args.maskedContent.length; i += 1) {
+        const ch: string = args.maskedContent[i] ?? "";
+        if (ch === "(" || ch === "{" || ch === "[") {
+            depth += 1;
+        } else if (ch === ")" || ch === "}" || ch === "]") {
+            depth = Math.max(0, depth - 1);
+        } else if (ch === "," && depth === 0) {
+            commaIndex = i;
+            break;
+        }
+    }
+    if (commaIndex === -1) {
+        return [readLeadingStaticString(args.codeContent), ""];
+    }
+    return [
+        readLeadingStaticString(args.codeContent.slice(0, commaIndex)),
+        readLeadingStaticString(args.codeContent.slice(commaIndex + 1))
+    ];
 }
 
 describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () => {
+    let cssRules: CssRulesModule | null = null;
     let rulesUtils: RulesUtilsModule | null = null;
     let sourceFiles: SourceFileEntry[] = [];
-    let stylesCssContent: string = "";
+    let strippedStylesCss: string = "";
 
     beforeAll(async () => {
         const fsModuleName: string = "node:fs";
+        const cssModulePath: string = "../scripts/rules/css.mjs";
         const utilsModulePath: string = "../scripts/rules/utils.mjs";
         const fs: NodeFsModule = (await import(fsModuleName)) as NodeFsModule;
+        cssRules = (await import(cssModulePath)) as CssRulesModule;
         rulesUtils = (await import(utilsModulePath)) as RulesUtilsModule;
-        sourceFiles = collectSourceFiles(fs, "src");
-        stylesCssContent = fs.readFileSync("styles.css", "utf-8");
+        sourceFiles = collectSourceFiles(fs, rulesUtils, "src");
+        strippedStylesCss = rulesUtils.stripCssCommentsPreservingNewlines(
+            fs.readFileSync("styles.css", "utf-8")
+        );
     });
 
     it("loads all TypeScript source files from src/", () => {
@@ -762,62 +1305,28 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         }
     });
 
-    it("prohibits innerHTML, outerHTML, insertAdjacentHTML, and inline style assignments (no-inner-html, no-static-styles-assignment)", () => {
-        expect(FORBIDDEN_INLINE_STYLE_REGEX.test("el.style.color = 'red';")).toBe(true);
-        expect(
-            FORBIDDEN_INLINE_STYLE_REGEX.test("el.style.setProperty('--x', '1');")
-        ).toBe(true);
-        expect(
-            FORBIDDEN_INLINE_STYLE_REGEX.test("el.setCssStyles({ margin: '0' });")
-        ).toBe(true);
-        expect(
-            FORBIDDEN_INLINE_STYLE_REGEX.test(
-                "el.createEl('div', { attr: { style: 'color: red' } });"
-            )
-        ).toBe(true);
-        expect(
-            FORBIDDEN_INLINE_STYLE_REGEX.test("el.classList.add('vaultdav-box');")
-        ).toBe(false);
-        for (const file of sourceFiles) {
-            expect(
-                FORBIDDEN_DOM_HTML_REGEX.test(file.content),
-                `${file.relativePath} must not use innerHTML, outerHTML, or insertAdjacentHTML`
-            ).toBe(false);
-            expect(
-                FORBIDDEN_INLINE_STYLE_REGEX.test(file.content),
-                `${file.relativePath} must not assign inline styles (use CSS classes in styles.css)`
-            ).toBe(false);
-        }
-    });
-
-    it("keeps styles.css classes synchronized with src/ and enforces :focus-visible parity for box-shadow resets", () => {
+    it("keeps styles.css classes synchronized with src/ and verifies :focus-visible parity and diff grid widths", () => {
         expect(rulesUtils).not.toBeNull();
-        if (rulesUtils === null) {
+        expect(cssRules).not.toBeNull();
+        if (rulesUtils === null || cssRules === null) {
             return;
         }
         expect(
             findDeadCssClasses(
-                ".vaultdav-ghost { color: var(--text-normal); }\n.vaultdav-live { color: var(--text-normal); }",
+                rulesUtils.stripCssCommentsPreservingNewlines(
+                    '.vaultdav-ghost { color: var(--text-normal); }\n.vaultdav-live { content: ".vaultdav-in-content"; color: var(--text-normal); }'
+                ),
                 [
-                    '// .vaultdav-ghost\n/* vaultdav-ghost */\nel.addClass("vaultdav-live");'
+                    rulesUtils.stripCommentsPreservingNewlines(
+                        '// .vaultdav-ghost\n/* vaultdav-ghost */\nconst cssVar = "--vaultdav-ghost";\nconst attr = "data-vaultdav-ghost";\nel.addClass("vaultdav-live");'
+                    )
                 ],
-                rulesUtils
+                cssRules
             )
         ).toEqual(["vaultdav-ghost"]);
 
-        const strippedCss: string =
-            rulesUtils.stripCssCommentsPreservingNewlines(stylesCssContent);
-
-        const cssClasses: Set<string> = new Set<string>();
-        CSS_CLASS_TOKEN_REGEX.lastIndex = 0;
-        let classMatch: RegExpExecArray | null = CSS_CLASS_TOKEN_REGEX.exec(strippedCss);
-        while (classMatch !== null) {
-            const className: string = classMatch[1] ?? "";
-            if (className !== "") {
-                cssClasses.add(className);
-            }
-            classMatch = CSS_CLASS_TOKEN_REGEX.exec(strippedCss);
-        }
+        const cssClasses: Set<string> =
+            cssRules.collectCssSelectorClasses(strippedStylesCss);
         expect(cssClasses.size).toBeGreaterThanOrEqual(69);
         expect(cssClasses.has("vaultdav-status-paused")).toBe(true);
         expect(cssClasses.has("vaultdav-conflict-modal-shell")).toBe(true);
@@ -879,60 +1388,35 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(cssClasses.has("vaultdav-preview-pagination-count")).toBe(true);
         expect(cssClasses.has("vaultdav-preview-more-btn")).toBe(true);
         expect(cssClasses.has("vaultdav-preview-actions")).toBe(true);
+
         const deadClasses: string[] = findDeadCssClasses(
-            stylesCssContent,
-            sourceFiles.map((file: SourceFileEntry): string => file.content),
-            rulesUtils
+            strippedStylesCss,
+            sourceFiles.map(
+                (file: SourceFileEntry): string => file.scanned.codeText
+            ),
+            cssRules
         );
         expect(
             deadClasses,
             `styles.css defines dead class(es) not referenced in non-comment src/: ${deadClasses.join(", ")}`
         ).toEqual([]);
 
-        const focusVisibleClasses: Set<string> = new Set<string>();
-        CSS_FOCUS_VISIBLE_CLASS_REGEX.lastIndex = 0;
-        let focusMatch: RegExpExecArray | null =
-            CSS_FOCUS_VISIBLE_CLASS_REGEX.exec(strippedCss);
-        while (focusMatch !== null) {
-            const className: string = focusMatch[1] ?? "";
-            if (className !== "") {
-                focusVisibleClasses.add(className);
-            }
-            focusMatch = CSS_FOCUS_VISIBLE_CLASS_REGEX.exec(strippedCss);
-        }
-
-        const resetShadowClasses: Set<string> = new Set<string>();
-        CSS_RULE_BLOCK_REGEX.lastIndex = 0;
-        let ruleMatch: RegExpExecArray | null = CSS_RULE_BLOCK_REGEX.exec(strippedCss);
-        while (ruleMatch !== null) {
-            const selectorHeader: string = ruleMatch[1] ?? "";
-            const body: string = ruleMatch[2] ?? "";
-            if (CSS_BOX_SHADOW_NONE_REGEX.test(body)) {
-                CSS_CLASS_TOKEN_REGEX.lastIndex = 0;
-                let resetClassMatch: RegExpExecArray | null =
-                    CSS_CLASS_TOKEN_REGEX.exec(selectorHeader);
-                while (resetClassMatch !== null) {
-                    const className: string = resetClassMatch[1] ?? "";
-                    if (className !== "") {
-                        resetShadowClasses.add(className);
-                    }
-                    resetClassMatch = CSS_CLASS_TOKEN_REGEX.exec(selectorHeader);
-                }
-            }
-            ruleMatch = CSS_RULE_BLOCK_REGEX.exec(strippedCss);
-        }
-
-        expect(resetShadowClasses.size).toBeGreaterThanOrEqual(3);
-        for (const className of resetShadowClasses) {
-            expect(
-                focusVisibleClasses.has(className),
-                `styles.css resets box-shadow on '.${className}' without a matching :focus-visible rule`
-            ).toBe(true);
-        }
+        const liveCssErrors: string[] = [];
+        cssRules.checkCssRules(".", liveCssErrors);
+        expect(
+            liveCssErrors,
+            `styles.css failed CSS scoping and :focus-visible parity checks: ${liveCssErrors.join("; ")}`
+        ).toEqual([]);
+        const shadowResetRules: CssRuleBlock[] = cssRules
+            .extractCssRuleBlocks(strippedStylesCss)
+            .filter((rule: CssRuleBlock): boolean =>
+                BOX_SHADOW_NONE_DECL_REGEX.test(rule.body)
+            );
+        expect(shadowResetRules.length).toBeGreaterThanOrEqual(3);
 
         const minLineNumCh: number = String(MAX_DIFF_LINES).length;
         const diffGridMatch: RegExpExecArray | null =
-            CSS_CONFLICT_DIFF_GRID_REGEX.exec(strippedCss);
+            CSS_CONFLICT_DIFF_GRID_REGEX.exec(strippedStylesCss);
         expect(
             diffGridMatch,
             "styles.css must define .vaultdav-conflict-diff-line line-number ch columns"
@@ -945,36 +1429,22 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             Number.parseFloat(diffGridMatch?.[2] ?? "0"),
             `remote line-number column must fit ${MAX_DIFF_LINES} (>= ${minLineNumCh}ch)`
         ).toBeGreaterThanOrEqual(minLineNumCh);
-        expect(
-            CSS_HAS_PSEUDO_REGEX.test(strippedCss),
-            "styles.css must not use :has() selectors (toggle explicit state classes instead)"
-        ).toBe(false);
     });
 
     it("protects sync log cards against flex shrink overflow, mobile button specificity overrides, and fixed run-list height caps", () => {
-        expect(rulesUtils).not.toBeNull();
-        if (rulesUtils === null) {
+        expect(cssRules).not.toBeNull();
+        if (cssRules === null) {
             return;
         }
-        const strippedCss: string =
-            rulesUtils.stripCssCommentsPreservingNewlines(stylesCssContent);
-        const rules: Array<{ body: string; selector: string }> = [];
-        CSS_RULE_BLOCK_REGEX.lastIndex = 0;
-        let match: RegExpExecArray | null = CSS_RULE_BLOCK_REGEX.exec(strippedCss);
-        while (match !== null) {
-            rules.push({
-                body: match[2] ?? "",
-                selector: (match[1] ?? "").trim()
-            });
-            match = CSS_RULE_BLOCK_REGEX.exec(strippedCss);
-        }
+        const rules: CssRuleBlock[] =
+            cssRules.extractCssRuleBlocks(strippedStylesCss);
 
         const hasDeclaration = (
             selectorNeedle: string,
             declarationRegex: RegExp
         ): boolean =>
             rules.some(
-                (rule: { body: string; selector: string }): boolean =>
+                (rule: CssRuleBlock): boolean =>
                     rule.selector.includes(selectorNeedle) &&
                     declarationRegex.test(rule.body)
             );
@@ -984,35 +1454,35 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 '.vaultdav-log-run-item[type="button"]',
                 /\bflex-shrink\s*:\s*0\b/
             ),
-            ".vaultdav-log-run-item[type=\"button\"] must set flex-shrink: 0 so coarse-pointer min-height never squashes cards"
+            '.vaultdav-log-run-item[type="button"] must set flex-shrink: 0 so coarse-pointer min-height never squashes cards'
         ).toBe(true);
         expect(
             hasDeclaration(
                 '.vaultdav-log-run-item[type="button"]',
                 /\bheight\s*:\s*auto\b/
             ),
-            ".vaultdav-log-run-item[type=\"button\"] must set height: auto at >= (0,2,0) specificity to beat Obsidian mobile button rules"
+            '.vaultdav-log-run-item[type="button"] must set height: auto at >= (0,2,0) specificity to beat Obsidian mobile button rules'
         ).toBe(true);
         expect(
             hasDeclaration(
                 '.vaultdav-log-chip[type="button"]',
                 /\bheight\s*:\s*auto\b/
             ),
-            ".vaultdav-log-chip[type=\"button\"] must set height: auto at >= (0,2,0) specificity"
+            '.vaultdav-log-chip[type="button"] must set height: auto at >= (0,2,0) specificity'
         ).toBe(true);
         expect(
             hasDeclaration(
                 '.vaultdav-log-mini-btn[type="button"]',
                 /\bheight\s*:\s*auto\b/
             ),
-            ".vaultdav-log-mini-btn[type=\"button\"] must set height: auto at >= (0,2,0) specificity"
+            '.vaultdav-log-mini-btn[type="button"] must set height: auto at >= (0,2,0) specificity'
         ).toBe(true);
         expect(
             hasDeclaration(
                 '.vaultdav-log-path-link[type="button"]',
                 /\bheight\s*:\s*auto\b/
             ),
-            ".vaultdav-log-path-link[type=\"button\"] must set height: auto at >= (0,2,0) specificity"
+            '.vaultdav-log-path-link[type="button"] must set height: auto at >= (0,2,0) specificity'
         ).toBe(true);
         expect(
             hasDeclaration(".vaultdav-log-date-group", /\bflex-shrink\s*:\s*0\b/),
@@ -1023,7 +1493,10 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             ".vaultdav-log-event-row must set flex-shrink: 0"
         ).toBe(true);
         expect(
-            hasDeclaration(".vaultdav-log-conflict-item", /\bflex-shrink\s*:\s*0\b/),
+            hasDeclaration(
+                ".vaultdav-log-conflict-item",
+                /\bflex-shrink\s*:\s*0\b/
+            ),
             ".vaultdav-log-conflict-item must set flex-shrink: 0"
         ).toBe(true);
         expect(
@@ -1100,11 +1573,11 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             ".vaultdav-log-workspace-grid.is-has-multi-events must preserve wide-grid multi-event min-height without :has()"
         ).toBe(true);
 
-        const coarseMediaIndex: number = strippedCss.indexOf(
+        const coarseMediaIndex: number = strippedStylesCss.indexOf(
             "@media (pointer: coarse)"
         );
         expect(coarseMediaIndex).toBeGreaterThan(-1);
-        const coarseMediaCss: string = strippedCss.slice(coarseMediaIndex);
+        const coarseMediaCss: string = strippedStylesCss.slice(coarseMediaIndex);
         expect(coarseMediaCss).toContain('.vaultdav-log-run-item[type="button"]');
         expect(coarseMediaCss).toContain('.vaultdav-log-chip[type="button"]');
         expect(coarseMediaCss).toContain('.vaultdav-log-mini-btn[type="button"]');
@@ -1116,77 +1589,158 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(coarseMediaCss).toContain(".vaultdav-preview-actions button");
     });
 
-    it("enforces accessible labels on UI inputs and native button click handlers in src/ui/", () => {
+    it("enforces accessible labels on UI inputs and native button click handlers across src/", () => {
         expect(rulesUtils).not.toBeNull();
         if (rulesUtils === null) {
             return;
         }
+        const scan = (src: string): ExtractedJsResult =>
+            rulesUtils!.extractJsCommentsAndCode(src);
+
         expect(
             findClickableNonButtonTargets(
-                'const row = el.createDiv({ cls: "vaultdav-x" });\nrow.addEventListener("click", fn);'
+                scan(
+                    'const row = el.createDiv({ cls: "vaultdav-x" });\nrow.addEventListener("click", fn);'
+                )
             )
         ).toEqual(["row"]);
         expect(
             findClickableNonButtonTargets(
-                'el.createSpan({ cls: "vaultdav-x" }).addEventListener("click", fn);'
+                scan(
+                    'const row = el.createDiv({ cls: "vaultdav-x" });\nthis.registerDomEvent(row, "click", fn);'
+                )
+            )
+        ).toEqual(["row"]);
+        expect(
+            findClickableNonButtonTargets(
+                scan(
+                    'const row = el.createDiv({ cls: "vaultdav-x" });\nrow.onClickEvent(fn);'
+                )
+            )
+        ).toEqual(["row"]);
+        expect(
+            findClickableNonButtonTargets(
+                scan(
+                    'this.rowEl = el.createDiv({ cls: "vaultdav-x" });\nthis.rowEl.addEventListener("click", fn);'
+                )
+            )
+        ).toEqual(["this.rowEl"]);
+        expect(
+            findClickableNonButtonTargets(
+                scan(
+                    'el.createSpan({ cls: "vaultdav-x" }).addEventListener("click", fn);'
+                )
             )
         ).toEqual(["chained div/span click listener"]);
         expect(
             findClickableNonButtonTargets(
-                'const btn = el.createEl("button", { cls: "vaultdav-x" });\nbtn.addEventListener("click", fn);'
+                scan(
+                    'el.createEl(`div`, { cls: "vaultdav-x" }).onClickEvent(fn);'
+                )
+            )
+        ).toEqual(["chained div/span click listener"]);
+        expect(
+            findClickableNonButtonTargets(
+                scan(
+                    'const row = el.createDiv({ cls: "vaultdav-x" });\n// row.addEventListener("click", fn);\nconst msg = \'row.addEventListener("click", fn)\';'
+                )
+            )
+        ).toEqual([]);
+        expect(
+            findClickableNonButtonTargets(
+                scan(
+                    'const btn = el.createEl("button", { cls: "vaultdav-x" });\nbtn.addEventListener("click", fn);'
+                )
             )
         ).toEqual([]);
 
         expect(
             findUnlabeledInputElements(
-                [
-                    'const btnA = el.createEl("button", { text: "Go" });',
-                    'btnA.setAttribute("aria-label", "Go now");',
-                    'const btnB = el.createEl("button", { text: "Stop" });',
-                    'btnB.setAttribute("aria-label", "Stop now");',
-                    'const search = el.createEl("input", { cls: "vaultdav-x" });'
-                ].join("\n"),
-                rulesUtils
+                scan(
+                    [
+                        'el.createEl("label", { text: "Name; (foo)" }).createEl("input", { cls: "vaultdav-x" });',
+                        'el.createEl("input").setAttr("data-x", "a;b").setAttr("aria-label", "Search");'
+                    ].join("\n")
+                )
+            )
+        ).toEqual([]);
+        expect(
+            findUnlabeledInputElements(
+                scan(
+                    [
+                        'const inp = el.createEl("input", { cls: "vaultdav-x" });',
+                        'const fake = \'inp.setAttribute("aria-label", "Fake")\';',
+                        "void fake;"
+                    ].join("\n")
+                )
+            )
+        ).toEqual(["unlabeled <input> 'inp'"]);
+        expect(
+            findUnlabeledInputElements(
+                scan(
+                    [
+                        'const lbl = el.createEl("label", { text: "Wrap" });',
+                        'const fake = \'lbl.htmlFor = "field-id"\';',
+                        'const inp = el.createEl("input", { attr: { id: "field-id" } });',
+                        "void lbl; void fake; void inp;"
+                    ].join("\n")
+                )
+            )
+        ).toEqual(["unlabeled <input> 'inp'"]);
+        expect(
+            findUnlabeledInputElements(
+                scan(
+                    [
+                        'const btnA = el.createEl("button", { text: "Go" });',
+                        'btnA.setAttribute("aria-label", "Go now");',
+                        'const btnB = el.createEl("button", { text: "Stop" });',
+                        'btnB.setAttribute("aria-label", "Stop now");',
+                        'const search = el.createEl("input", { cls: "vaultdav-x" });'
+                    ].join("\n")
+                )
             )
         ).toEqual(["unlabeled <input> 'search'"]);
         expect(
             findUnlabeledInputElements(
-                [
-                    'const btn = el.createEl("button", { text: "Go" });',
-                    'btn.setAttribute("aria-label", "Go now");',
-                    'el.createEl("textarea", { cls: "vaultdav-x" });'
-                ].join("\n"),
-                rulesUtils
+                scan(
+                    [
+                        'const btn = el.createEl("button", { text: "Go" });',
+                        'btn.setAttribute("aria-label", "Go now");',
+                        'el.createEl("textarea", { cls: "vaultdav-x" });'
+                    ].join("\n")
+                )
             )
         ).toEqual(["unlabeled <textarea>"]);
         expect(
             findUnlabeledInputElements(
-                [
-                    'function first() {',
-                    '    const input = el.createEl("input", { cls: "vaultdav-x" });',
-                    '    input.setAttribute("aria-label", "First");',
-                    "}",
-                    "function second() {",
-                    '    const input = el.createEl("input", { cls: "vaultdav-x" });',
-                    '    // input.setAttribute("aria-label", "Commented out");',
-                    "}"
-                ].join("\n"),
-                rulesUtils
+                scan(
+                    [
+                        "function first() {",
+                        '    const input = el.createEl("input", { cls: "vaultdav-x" });',
+                        '    input.setAttribute("aria-label", "First");',
+                        "}",
+                        "function second() {",
+                        '    const input = el.createEl("input", { cls: "vaultdav-x" });',
+                        '    // input.setAttribute("aria-label", "Commented out");',
+                        "}"
+                    ].join("\n")
+                )
             )
         ).toEqual(["unlabeled <input> 'input'"]);
         expect(
             findUnlabeledInputElements(
-                [
-                    'el.createEl("input", { attr: { "aria-label": "Inline" } });',
-                    'const area = el.createEl("textarea", { cls: "vaultdav-x" });',
-                    'area.setAttribute("aria-label", "Area");',
-                    'const lbl = el.createEl("label", { text: "Wrap" });',
-                    'lbl.createEl("input", { cls: "vaultdav-x" });',
-                    'el.createEl("label", { attr: { for: "field-id" }, text: "For" });',
-                    'const linked = el.createEl("input", { attr: { id: "field-id" } });',
-                    "void linked;"
-                ].join("\n"),
-                rulesUtils
+                scan(
+                    [
+                        'el.createEl("input", { attr: { "aria-label": "Inline" } });',
+                        'const area = el.createEl("textarea", { cls: "vaultdav-x" });',
+                        'area.setAttribute("aria-label", "Area");',
+                        'const lbl = el.createEl("label", { text: "Wrap" });',
+                        'lbl.createEl("input", { cls: "vaultdav-x" });',
+                        'el.createEl("label", { attr: { for: "field-id" }, text: "For" });',
+                        'const linked = el.createEl("input", { attr: { id: "field-id" } });',
+                        "void linked;"
+                    ].join("\n")
+                )
             )
         ).toEqual([]);
 
@@ -1195,8 +1749,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 file.relativePath === "src/ui/ui_utils.ts"
         );
         expect(uiUtilsFile).toBeDefined();
-        const uiUtilsScanned: ExtractedJsResult =
-            rulesUtils.extractJsCommentsAndCode(uiUtilsFile?.content ?? "");
+        const uiUtilsScanned: ExtractedJsResult = uiUtilsFile!.scanned;
         const configureMatch: RegExpExecArray | null =
             CONFIGURE_SEARCH_INPUT_BODY_REGEX.exec(uiUtilsScanned.maskedCodeText);
         expect(configureMatch).not.toBeNull();
@@ -1219,24 +1772,51 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             "configureSearchInput must set aria-label on its input parameter"
         ).toBe(true);
 
-        const uiFiles: SourceFileEntry[] = sourceFiles.filter(
-            (file: SourceFileEntry): boolean =>
-                file.relativePath.startsWith("src/ui/")
-        );
-        expect(uiFiles.length).toBeGreaterThanOrEqual(1);
-        for (const file of uiFiles) {
+        for (const file of sourceFiles) {
             expect(
-                findUnlabeledInputElements(file.content, rulesUtils),
+                findUnlabeledInputElements(file.scanned),
                 `${file.relativePath} contains unlabeled <input> or <textarea> elements`
             ).toEqual([]);
             expect(
-                findClickableNonButtonTargets(file.content),
+                findClickableNonButtonTargets(file.scanned),
                 `${file.relativePath} must attach click listeners to native <button> elements rather than div/span`
             ).toEqual([]);
         }
     });
 
     it("prohibits manual HTML heading elements and problematic settings headings (settings-tab/*)", () => {
+        expect(rulesUtils).not.toBeNull();
+        if (rulesUtils === null) {
+            return;
+        }
+        const scan = (src: string): ExtractedJsResult =>
+            rulesUtils!.extractJsCommentsAndCode(src);
+
+        expect(
+            findManualHeadingCalls(scan('el.createEl("H2", { text: "Title" })'))
+        ).toBe(true);
+        expect(
+            findManualHeadingCalls(scan("el.createEl(`h2`, { text: 'Title' })"))
+        ).toBe(true);
+        expect(
+            findManualHeadingCalls(
+                scan('// el.createEl("h2")\nconst note = \'el.createEl("H2")\';')
+            )
+        ).toBe(false);
+        const zeroArgHeadings: string[] = extractHeadingLiterals(
+            scan('new Setting(el).setName("General settings").setHeading();')
+        );
+        expect(zeroArgHeadings).toEqual(["General settings"]);
+        expect(PROBLEMATIC_HEADING_REGEX.test(zeroArgHeadings[0] ?? "")).toBe(
+            true
+        );
+        expect(
+            extractHeadingLiterals(
+                scan(
+                    'new Setting(el)\n    .setName("VaultDAV options")\n    .setHeading();'
+                )
+            )
+        ).toEqual(["VaultDAV options"]);
         expect(
             DIRECT_CALL_SET_HEADING_REGEX.test(
                 '        createSettingGroup(containerEl)\n            .setHeading("Advanced sync")'
@@ -1244,7 +1824,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         ).toBe(true);
         expect(
             DIRECT_CALL_SET_HEADING_REGEX.test(
-                '        new Setting(containerEl).setName(text).setHeading();'
+                "        new Setting(containerEl).setName(text).setHeading();"
             )
         ).toBe(false);
         expect(
@@ -1252,163 +1832,36 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 '        advancedGroup\n            .setHeading("Advanced sync")'
             )
         ).toBe(false);
+
         for (const file of sourceFiles) {
             expect(
-                MANUAL_HEADING_REGEX.test(file.content),
+                findManualHeadingCalls(file.scanned),
                 `${file.relativePath} must not create manual h1-h6 elements`
             ).toBe(false);
             expect(
-                DIRECT_CALL_SET_HEADING_REGEX.test(file.content),
+                DIRECT_CALL_SET_HEADING_REGEX.test(file.scanned.maskedCodeText),
                 `${file.relativePath} must not chain .setHeading() directly on a function call`
             ).toBe(false);
-            for (const headingRegex of [SET_HEADING_REGEX, SETTING_DEF_HEADING_REGEX]) {
-                headingRegex.lastIndex = 0;
-                let match: RegExpExecArray | null = headingRegex.exec(file.content);
-                while (match !== null) {
-                    const heading: string = match[1] ?? "";
-                    expect(
-                        PROBLEMATIC_HEADING_REGEX.test(heading),
-                        `${file.relativePath} contains problematic settings heading: "${heading}"`
-                    ).toBe(false);
-                    match = headingRegex.exec(file.content);
-                }
-            }
-        }
-    });
-
-    it("enforces window-prefixed timers, activeDocument, and Obsidian DOM builders in src/ (prefer-window-timers, prefer-active-doc, prefer-create-el)", () => {
-        expect(BARE_TIMER_CALL_REGEX.test("setTimeout(resolve, 10);")).toBe(true);
-        expect(BARE_TIMER_CALL_REGEX.test("clearTimeout(timerId);")).toBe(true);
-        expect(BARE_TIMER_CALL_REGEX.test("window.setTimeout(resolve, 10);")).toBe(false);
-        expect(BARE_TIMER_CALL_REGEX.test("window.clearTimeout(timerId);")).toBe(false);
-        expect(
-            FORBIDDEN_NATIVE_DOM_CREATE_REGEX.test('doc.createElement("div")')
-        ).toBe(true);
-        expect(
-            FORBIDDEN_NATIVE_DOM_CREATE_REGEX.test('doc.createElementNS("http://www.w3.org/2000/svg", "svg")')
-        ).toBe(true);
-        expect(
-            FORBIDDEN_NATIVE_DOM_CREATE_REGEX.test("doc.createDocumentFragment()")
-        ).toBe(true);
-        expect(
-            FORBIDDEN_NATIVE_DOM_CREATE_REGEX.test("createFragment((fragment) => fragment.createDiv())")
-        ).toBe(false);
-        expect(
-            FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test(
-                'child.registerDomEvent(document, "visibilitychange", fn);'
-            )
-        ).toBe(true);
-        expect(
-            FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test("window.document.visibilityState")
-        ).toBe(true);
-        expect(
-            FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test("globalThis.document")
-        ).toBe(true);
-        expect(
-            FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test(
-                'child.registerDomEvent(activeDocument, "visibilitychange", fn);'
-            )
-        ).toBe(false);
-        expect(
-            FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test("parent.documentElement")
-        ).toBe(false);
-        for (const file of sourceFiles) {
-            expect(
-                BARE_TIMER_CALL_REGEX.test(file.content),
-                `${file.relativePath} must use window.setTimeout/clearTimeout/setInterval/clearInterval`
-            ).toBe(false);
-            expect(
-                FORBIDDEN_GLOBAL_DOCUMENT_REGEX.test(file.content),
-                `${file.relativePath} must use activeDocument instead of document (obsidianmd/prefer-active-doc)`
-            ).toBe(false);
-            expect(
-                FORBIDDEN_NATIVE_DOM_CREATE_REGEX.test(file.content),
-                `${file.relativePath} must use Obsidian DOM helpers instead of native createElement/createDocumentFragment (obsidianmd/prefer-create-el)`
-            ).toBe(false);
-        }
-    });
-
-    it("prohibits detachLeavesOfType across src/ (detach-leaves)", () => {
-        expect(rulesUtils).not.toBeNull();
-        if (rulesUtils === null) {
-            return;
-        }
-        for (const file of sourceFiles) {
-            const stripped: string = rulesUtils.stripCommentsPreservingNewlines(
-                file.content
-            );
-            expect(
-                FORBIDDEN_DETACH_LEAVES_REGEX.test(stripped),
-                `${file.relativePath} must not call detachLeavesOfType`
-            ).toBe(false);
-            const match: RegExpExecArray | null =
-                ONUNLOAD_BLOCK_REGEX.exec(stripped);
-            if (match !== null) {
-                const body: string = match[1] ?? "";
+            for (const heading of extractHeadingLiterals(file.scanned)) {
                 expect(
-                    body.includes("detachLeavesOfType"),
-                    `${file.relativePath} must not call detachLeavesOfType in onunload`
+                    PROBLEMATIC_HEADING_REGEX.test(heading),
+                    `${file.relativePath} contains problematic settings heading: "${heading}"`
                 ).toBe(false);
             }
-        }
-    });
-
-    it("prohibits Node.js builtin imports, global fetch/XMLHttpRequest, and navigator platform sniffing", () => {
-        for (const file of sourceFiles) {
-            expect(
-                FORBIDDEN_NODE_IMPORT_REGEX.test(file.content),
-                `${file.relativePath} must not import Node.js builtins`
-            ).toBe(false);
-            expect(
-                FORBIDDEN_GLOBAL_NETWORK_REGEX.test(file.content),
-                `${file.relativePath} must not use fetch or XMLHttpRequest`
-            ).toBe(false);
-            expect(
-                FORBIDDEN_PLATFORM_REGEX.test(file.content),
-                `${file.relativePath} must not use navigator.platform or navigator.userAgent`
-            ).toBe(false);
-        }
-    });
-
-    it("prohibits hardcoded .obsidian paths, control-char regexes, console.log/info, while(true), regex lookbehinds, and TFile/TFolder casts", () => {
-        expect(TFILE_TFOLDER_CAST_REGEX.test("(file as TFolder).children")).toBe(
-            true
-        );
-        expect(TFILE_TFOLDER_CAST_REGEX.test("candidate as TFile")).toBe(true);
-        expect(TFILE_TFOLDER_CAST_REGEX.test("candidate instanceof TFolder")).toBe(
-            false
-        );
-        for (const file of sourceFiles) {
-            expect(
-                HARDCODED_CONFIG_DIR_REGEX.test(file.content),
-                `${file.relativePath} must not hardcode .obsidian paths (use Vault#configDir)`
-            ).toBe(false);
-            expect(
-                CONTROL_CHAR_REGEX_LITERAL.test(file.content),
-                `${file.relativePath} must not use control-char regex literals (no-control-regex)`
-            ).toBe(false);
-            expect(
-                FORBIDDEN_CONSOLE_REGEX.test(file.content),
-                `${file.relativePath} must not call console.log or console.info (no-console)`
-            ).toBe(false);
-            expect(
-                WHILE_TRUE_REGEX.test(file.content),
-                `${file.relativePath} must not use while (true) (no-constant-condition)`
-            ).toBe(false);
-            expect(
-                LOOKBEHIND_REGEX.test(file.content),
-                `${file.relativePath} must not use regex lookbehind (regex-lookbehind)`
-            ).toBe(false);
-            expect(
-                TFILE_TFOLDER_CAST_REGEX.test(file.content),
-                `${file.relativePath} must not cast to TFile or TFolder (obsidianmd/no-tfile-tfolder-cast)`
-            ).toBe(false);
         }
     });
 
     it("enforces Obsidian 1.13.2 declarative settings without pre-1.13.2 fallbacks and stores secrets outside data.json", () => {
         const settingsFile: SourceFileEntry | undefined = sourceFiles.find(
             (file: SourceFileEntry): boolean => file.relativePath === "src/settings.ts"
+        );
+        const settingsDefinitionsFile: SourceFileEntry | undefined = sourceFiles.find(
+            (file: SourceFileEntry): boolean =>
+                file.relativePath === "src/settings_definitions.ts"
+        );
+        const settingsControlsFile: SourceFileEntry | undefined = sourceFiles.find(
+            (file: SourceFileEntry): boolean =>
+                file.relativePath === "src/settings_controls.ts"
         );
         const mainFile: SourceFileEntry | undefined = sourceFiles.find(
             (file: SourceFileEntry): boolean => file.relativePath === "src/main.ts"
@@ -1429,12 +1882,20 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 file.relativePath === "src/utilities.ts"
         );
         expect(settingsFile).toBeDefined();
+        expect(settingsDefinitionsFile).toBeDefined();
+        expect(settingsControlsFile).toBeDefined();
         expect(mainFile).toBeDefined();
         expect(typesFile).toBeDefined();
         expect(engineFile).toBeDefined();
         expect(localFsFile).toBeDefined();
         expect(utilitiesFile).toBeDefined();
         const settingsContent: string = settingsFile?.content ?? "";
+        const settingsDefinitionsContent: string =
+            settingsDefinitionsFile?.content ?? "";
+        const settingsControlsContent: string =
+            settingsControlsFile?.content ?? "";
+        const declarativeSettingsContent: string = `${settingsContent}\n${settingsDefinitionsContent}`;
+        const allSettingsUiContent: string = `${declarativeSettingsContent}\n${settingsControlsContent}`;
         const mainContent: string = mainFile?.content ?? "";
         const typesContent: string = typesFile?.content ?? "";
         const engineContent: string = engineFile?.content ?? "";
@@ -1445,15 +1906,17 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(settingsContent).toContain(
             "public getSettingDefinitions(): SettingDefinitionItem[]"
         );
-        expect(settingsContent).toContain('type: "secret"');
-        expect(settingsContent).toContain('type: "textarea"');
-        expect(settingsContent).not.toContain("public display(");
-        expect(settingsContent).not.toContain("super.getSettingDefinitions");
-        expect(settingsContent).not.toContain("this.display()");
-        expect(settingsContent).not.toContain("SecretComponent");
-        expect(settingsContent).not.toContain("SettingGroup");
-        expect(settingsContent).not.toContain("requireApiVersion");
-        expect(settingsContent).not.toMatch(/inputEl\.type\s*=\s*["']password["']/);
+        expect(declarativeSettingsContent).toContain('type: "secret"');
+        expect(declarativeSettingsContent).toContain('type: "textarea"');
+        expect(allSettingsUiContent).not.toContain("public display(");
+        expect(allSettingsUiContent).not.toContain("super.getSettingDefinitions");
+        expect(allSettingsUiContent).not.toContain("this.display()");
+        expect(allSettingsUiContent).not.toContain("SecretComponent");
+        expect(allSettingsUiContent).not.toContain("SettingGroup");
+        expect(allSettingsUiContent).not.toContain("requireApiVersion");
+        expect(allSettingsUiContent).not.toMatch(
+            /inputEl\.type\s*=\s*["']password["']/
+        );
         expect(mainContent).toContain("secretStorage");
         expect(mainContent).toContain("fileManager");
         expect(mainContent).not.toContain("requireApiVersion");
@@ -1471,22 +1934,6 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         const settingsInterfaceBody: string = settingsInterfaceMatch?.[1] ?? "";
         expect(settingsInterfaceBody).toContain("appPasswordSecret: string;");
         expect(settingsInterfaceBody).not.toMatch(/\bappPassword\s*:/);
-
-        expect(
-            DEPRECATED_BUTTON_SET_WARNING_REGEX.test("button.setWarning()")
-        ).toBe(true);
-        expect(
-            DEPRECATED_BUTTON_SET_WARNING_REGEX.test("menuItem.setWarning(true)")
-        ).toBe(false);
-        expect(
-            DEPRECATED_BUTTON_SET_WARNING_REGEX.test("button.setDestructive()")
-        ).toBe(false);
-        for (const file of sourceFiles) {
-            expect(
-                DEPRECATED_BUTTON_SET_WARNING_REGEX.test(file.content),
-                `${file.relativePath} must use setDestructive() instead of deprecated ButtonComponent.setWarning()`
-            ).toBe(false);
-        }
     });
 
     it("enforces command ID, command name, and no-default-hotkeys rules (commands/*)", () => {
@@ -1495,17 +1942,18 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             return;
         }
         const nestedSafeCommands: CommandMetadata[] = extractAddCommandBlocks(
-            [
-                "this.addCommand({",
-                "    callback: () => {",
-                '        const note = "})"; // })',
-                '        helper({ a: 1, id: "vaultdav-inner", name: "VaultDAV Inner" });',
-                "    },",
-                '    id: "sync-now",',
-                '    name: "Synchronize now"',
-                "});"
-            ].join("\n"),
-            rulesUtils
+            rulesUtils.extractJsCommentsAndCode(
+                [
+                    "this.addCommand({",
+                    "    callback: () => {",
+                    '        const note = "})"; // })',
+                    '        helper({ a: 1, id: "vaultdav-inner", name: "VaultDAV Inner" });',
+                    "    },",
+                    '    id: "sync-now",',
+                    '    name: "Synchronize now"',
+                    "});"
+                ].join("\n")
+            )
         );
         expect(nestedSafeCommands).toEqual([
             {
@@ -1515,17 +1963,18 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             }
         ]);
         const nestedBadCommands: CommandMetadata[] = extractAddCommandBlocks(
-            [
-                "this.addCommand({",
-                "    callback: () => {",
-                "        helper({ a: 1 });",
-                "    },",
-                '    hotkeys: [{ key: "S", modifiers: ["Mod"] }],',
-                '    id: "vaultdav-sync",',
-                '    name: "VaultDAV Sync"',
-                "});"
-            ].join("\n"),
-            rulesUtils
+            rulesUtils.extractJsCommentsAndCode(
+                [
+                    "this.addCommand({",
+                    "    callback: () => {",
+                    "        helper({ a: 1 });",
+                    "    },",
+                    '    hotkeys: [{ key: "S", modifiers: ["Mod"] }],',
+                    '    id: "vaultdav-sync",',
+                    '    name: "VaultDAV Sync"',
+                    "});"
+                ].join("\n")
+            )
         );
         expect(nestedBadCommands).toEqual([
             {
@@ -1538,8 +1987,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         const commandIds: string[] = [];
         for (const file of sourceFiles) {
             const commands: CommandMetadata[] = extractAddCommandBlocks(
-                file.content,
-                rulesUtils
+                file.scanned
             );
             for (const command of commands) {
                 commandIds.push(command.commandId);
@@ -1564,19 +2012,6 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(commandIds).toContain("preview-sync");
     });
 
-    it("prohibits explicit any types and suppression directives in src/", () => {
-        for (const file of sourceFiles) {
-            expect(
-                EXPLICIT_ANY_REGEX.test(file.content),
-                `${file.relativePath} must not use explicit any`
-            ).toBe(false);
-            expect(
-                SUPPRESSION_DIRECTIVE_REGEX.test(file.content),
-                `${file.relativePath} must not use TypeScript or ESLint suppression directives`
-            ).toBe(false);
-        }
-    });
-
     it("enforces strict Obsidian Sentence case on UI literals (ui/sentence-case)", () => {
         expect(rulesUtils).not.toBeNull();
         if (rulesUtils === null) {
@@ -1588,12 +2023,16 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(isSentenceCase("Test connection")).toBe(true);
         expect(isSentenceCase("Testing...")).toBe(true);
         expect(isSentenceCase("Synchronize with Nextcloud")).toBe(true);
-        expect(isSentenceCase("Nextcloud app password for HTTP basic authentication.")).toBe(
-            true
-        );
-        expect(isSentenceCase("Configure server URL, username, and app password first.")).toBe(
-            true
-        );
+        expect(
+            isSentenceCase("Nextcloud app password for HTTP basic authentication.")
+        ).toBe(true);
+        expect(
+            isSentenceCase(
+                "Configure server URL, username, and app password first."
+            )
+        ).toBe(true);
+        expect(isSentenceCase("Can't connect to server.")).toBe(true);
+        expect(isSentenceCase("Real-time sync")).toBe(true);
         expect(isSentenceCase("App Password")).toBe(false);
         expect(isSentenceCase("Remote Base Directory")).toBe(false);
         expect(isSentenceCase("Sync Interval")).toBe(false);
@@ -1601,34 +2040,45 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(isSentenceCase("Test Connection")).toBe(false);
         expect(isSentenceCase("VaultDAV: Synchronize now")).toBe(false);
         expect(isSentenceCase("Open VaultDAV log")).toBe(false);
-        expect(isSentenceCase("Nextcloud app password for HTTP Basic authentication.")).toBe(
-            false
-        );
-        expect(isSentenceCase("Configure Server URL, Username, and App Password first.")).toBe(
-            false
-        );
+        expect(
+            isSentenceCase("Nextcloud app password for HTTP Basic authentication.")
+        ).toBe(false);
+        expect(
+            isSentenceCase(
+                "Configure Server URL, Username, and App Password first."
+            )
+        ).toBe(false);
+        expect(isSentenceCase("SYNC now")).toBe(false);
+        expect(isSentenceCase("VaultDAV sync")).toBe(false);
+        expect(isSentenceCase("ALLCAPS heading")).toBe(false);
+        expect(isSentenceCase("Sync with nextCloud")).toBe(false);
+        expect(isSentenceCase("Enable autoSync")).toBe(false);
+        expect(isSentenceCase("Enable auto-Sync")).toBe(false);
+        expect(isSentenceCase("Can't Connect To Server.")).toBe(false);
 
         const syntheticDefsBody: BalancedBlockResult | null =
             extractSettingDefinitionsBody(
-                [
-                    "class DemoTab {",
-                    "    public getSettingDefinitions() {",
-                    "        return [{",
-                    "            control: {",
-                    '                options: { a: "Keep Both Now", b: "Newest wins" },',
-                    '                placeholder: "Enter Server URL"',
-                    "            }",
-                    "        }];",
-                    "    }",
-                    "}"
-                ].join("\n"),
-                rulesUtils
+                rulesUtils.extractJsCommentsAndCode(
+                    [
+                        "class DemoTab {",
+                        "    public getSettingDefinitions() {",
+                        "        return [{",
+                        "            control: {",
+                        '                options: { a: "Keep Both Now", b: "Newest wins", c: `Can\'t Sync Now` },',
+                        '                placeholder: "Enter Server URL"',
+                        "            }",
+                        "        }];",
+                        "    }",
+                        "}"
+                    ].join("\n")
+                )
             );
         expect(syntheticDefsBody).not.toBeNull();
         if (syntheticDefsBody !== null) {
             expect(extractSettingOptionLabels(syntheticDefsBody)).toEqual([
                 "Keep Both Now",
-                "Newest wins"
+                "Newest wins",
+                "Can't Sync Now"
             ]);
             expect(isSentenceCase("Keep Both Now")).toBe(false);
             expect(extractSettingPlaceholders(syntheticDefsBody)).toEqual([
@@ -1639,8 +2089,20 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         NEW_NOTICE_LITERAL_REGEX.lastIndex = 0;
         const badNoticeMatch: RegExpExecArray | null =
             NEW_NOTICE_LITERAL_REGEX.exec('new Notice("Sync Failed Now.");');
-        expect(badNoticeMatch?.[1]).toBe("Sync Failed Now.");
-        expect(isSentenceCase(badNoticeMatch?.[1] ?? "")).toBe(false);
+        expect(readCapturedString(badNoticeMatch)).toBe("Sync Failed Now.");
+        expect(isSentenceCase(readCapturedString(badNoticeMatch))).toBe(false);
+        NEW_NOTICE_LITERAL_REGEX.lastIndex = 0;
+        const apostropheMatch: RegExpExecArray | null =
+            NEW_NOTICE_LITERAL_REGEX.exec(
+                'new Notice("Can\'t Connect To Server.");'
+            );
+        expect(readCapturedString(apostropheMatch)).toBe(
+            "Can't Connect To Server."
+        );
+        NEW_NOTICE_LITERAL_REGEX.lastIndex = 0;
+        const templateNoticeMatch: RegExpExecArray | null =
+            NEW_NOTICE_LITERAL_REGEX.exec("new Notice(`Sync Failed Now.`);");
+        expect(readCapturedString(templateNoticeMatch)).toBe("Sync Failed Now.");
 
         const uiLiteralRegexes: ReadonlyArray<RegExp> = [
             ADD_RIBBON_ICON_REGEX,
@@ -1664,12 +2126,8 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         ];
         const extractedLiterals: string[] = [];
         for (const file of sourceFiles) {
-            const strippedSource: string =
-                rulesUtils.stripCommentsPreservingNewlines(file.content);
-            for (const command of extractAddCommandBlocks(
-                file.content,
-                rulesUtils
-            )) {
+            const strippedSource: string = file.scanned.codeText;
+            for (const command of extractAddCommandBlocks(file.scanned)) {
                 if (command.commandName !== "") {
                     extractedLiterals.push(command.commandName);
                     expect(
@@ -1679,7 +2137,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 }
             }
             const defsBody: BalancedBlockResult | null =
-                extractSettingDefinitionsBody(file.content, rulesUtils);
+                extractSettingDefinitionsBody(file.scanned);
             if (defsBody !== null) {
                 for (const optionLabel of extractSettingOptionLabels(defsBody)) {
                     extractedLiterals.push(optionLabel);
@@ -1688,7 +2146,9 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                         `${file.relativePath} contains non-Sentence-case dropdown option: "${optionLabel}"`
                     ).toBe(true);
                 }
-                for (const defPlaceholder of extractSettingPlaceholders(defsBody)) {
+                for (const defPlaceholder of extractSettingPlaceholders(
+                    defsBody
+                )) {
                     extractedLiterals.push(defPlaceholder);
                     expect(
                         isSentenceCase(defPlaceholder),
@@ -1700,7 +2160,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
                 regex.lastIndex = 0;
                 let match: RegExpExecArray | null = regex.exec(strippedSource);
                 while (match !== null) {
-                    const literal: string = match[1] ?? "";
+                    const literal: string = readCapturedString(match);
                     extractedLiterals.push(literal);
                     expect(
                         isSentenceCase(literal),
@@ -1711,16 +2171,15 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             }
             for (const exprRegex of uiExpressionRegexes) {
                 exprRegex.lastIndex = 0;
-                let exprMatch: RegExpExecArray | null = exprRegex.exec(
-                    strippedSource
-                );
+                let exprMatch: RegExpExecArray | null =
+                    exprRegex.exec(strippedSource);
                 while (exprMatch !== null) {
                     const expression: string = exprMatch[1] ?? "";
                     QUOTED_STRING_LITERAL_REGEX.lastIndex = 0;
                     let literalMatch: RegExpExecArray | null =
                         QUOTED_STRING_LITERAL_REGEX.exec(expression);
                     while (literalMatch !== null) {
-                        const literal: string = literalMatch[1] ?? "";
+                        const literal: string = readCapturedString(literalMatch);
                         extractedLiterals.push(literal);
                         expect(
                             isSentenceCase(literal),
@@ -1736,7 +2195,8 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             let placeholderMatch: RegExpExecArray | null =
                 SET_PLACEHOLDER_REGEX.exec(strippedSource);
             while (placeholderMatch !== null) {
-                const placeholder: string = placeholderMatch[1] ?? "";
+                const placeholder: string =
+                    readCapturedString(placeholderMatch);
                 if (!PLACEHOLDER_SKIP_REGEX.test(placeholder)) {
                     extractedLiterals.push(placeholder);
                     expect(

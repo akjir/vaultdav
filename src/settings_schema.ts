@@ -52,21 +52,24 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
         url: "",
         username: ""
     });
+export const MAX_APP_PASSWORD_LENGTH: number = 4096;
 export const MAX_MASS_DELETE_FILE_THRESHOLD: number = 10000;
 export const MAX_MASS_DELETE_PERCENT_THRESHOLD: number = 100;
 export const MAX_REALTIME_DEBOUNCE_SECONDS: number = 300;
 export const MAX_RESUME_SYNC_COOLDOWN_SECONDS: number = 3600;
 export const MAX_SECRET_ID_LENGTH: number = 64;
+export const MAX_SERVER_URL_LENGTH: number = 2048;
 export const MAX_STARTUP_SYNC_DELAY_SECONDS: number = 300;
 export const MAX_SYNC_INTERVAL_MINUTES: number = 10080;
 export const MAX_SYNC_LOG_RETENTION_DAYS: number = 365;
+export const MAX_USERNAME_LENGTH: number = 256;
 export const MAX_USER_FILE_SIZE_MB: number = 1024;
 export const MIN_REALTIME_DEBOUNCE_SECONDS: number = 1;
 export const MIN_RESUME_SYNC_COOLDOWN_SECONDS: number = 15;
 export const MIN_STARTUP_SYNC_DELAY_SECONDS: number = 0;
 export const MIN_SYNC_LOG_RETENTION_DAYS: number = 1;
 
-const BARE_URL_USERINFO_REGEX: RegExp = /^[^/?#\\]+@/;
+const BARE_URL_USERINFO_REGEX: RegExp = /^[^/?#]*@/;
 const HIGH_SURROGATE_MAX: number = 0xdbff;
 const HIGH_SURROGATE_MIN: number = 0xd800;
 const HTTP_URL_USERINFO_REGEX: RegExp = /^(https?:\/\/)[^/\s?#\\]+@/i;
@@ -74,7 +77,7 @@ const LOW_SURROGATE_MAX: number = 0xdfff;
 const LOW_SURROGATE_MIN: number = 0xdc00;
 const QUERY_OR_HASH_REGEX: RegExp = /[?#]/;
 const SECRET_ID_REGEX: RegExp = /^[a-z0-9-]+$/;
-const URL_USERINFO_REGEX: RegExp = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#\\]+@/i;
+const URL_USERINFO_REGEX: RegExp = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*@/i;
 
 function clampIntSetting(
     value: unknown,
@@ -154,7 +157,10 @@ export function resolveWebDavUrlPreview(
                 : "Enter server URL to preview the WebDAV URL."
         };
     }
-    if (util.hasControlChars(rawUrl)) {
+    if (
+        trimmedUrl.length > MAX_SERVER_URL_LENGTH ||
+        util.hasControlChars(rawUrl)
+    ) {
         return {
             isError: true,
             isReady: false,
@@ -169,6 +175,17 @@ export function resolveWebDavUrlPreview(
     try {
         normalizedUrl = util.normalizeServerUrl(
             strippedUrl,
+            `${target.displayName} server`
+        );
+        if (normalizedUrl.length > MAX_SERVER_URL_LENGTH) {
+            return {
+                isError: true,
+                isReady: false,
+                text: "Enter a valid server URL (http:// or https://)."
+            };
+        }
+        util.assertSafeRawServerPathname(
+            normalizedUrl,
             `${target.displayName} server`
         );
     } catch (err: unknown) {
@@ -268,7 +285,11 @@ export function sanitizeAppPassword(value: string): string {
     if (util.hasControlChars(value)) {
         return "";
     }
-    return value.trim();
+    const trimmed: string = value.trim();
+    if (trimmed === "" || trimmed.length > MAX_APP_PASSWORD_LENGTH) {
+        return "";
+    }
+    return trimmed;
 }
 
 function sanitizeBoolean(value: unknown): boolean {
@@ -444,12 +465,17 @@ export function sanitizeServerUrl(value: string): string {
         return "";
     }
     const trimmed: string = value.trim();
-    if (trimmed === "") {
+    if (trimmed === "" || trimmed.length > MAX_SERVER_URL_LENGTH) {
         return "";
     }
     const stripped: string = trimmed.replace(HTTP_URL_USERINFO_REGEX, "$1");
     try {
-        return util.normalizeServerUrl(stripped);
+        const normalized: string = util.normalizeServerUrl(stripped);
+        if (normalized.length > MAX_SERVER_URL_LENGTH) {
+            return "";
+        }
+        util.assertSafeRawServerPathname(normalized);
+        return normalized;
     } catch {
         return "";
     }
@@ -619,5 +645,9 @@ export function sanitizeSyncOnStartup(value: unknown): boolean {
 }
 
 export function sanitizeUsername(value: string): string {
-    return util.normalizeUsername(value) ?? "";
+    const normalized: string | null = util.normalizeUsername(value);
+    if (normalized === null || normalized.length > MAX_USERNAME_LENGTH) {
+        return "";
+    }
+    return normalized;
 }

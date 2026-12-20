@@ -33,6 +33,11 @@ export interface SyncResultRecordContext {
     readonly setStatusBarError: (message: string) => void;
 }
 
+interface ConfigFailureNotificationDecision {
+    nextState: AutoConfigFailureState | null;
+    shouldNotify: boolean;
+}
+
 export function buildSyncRunRecord(
     id: string,
     trigger: SyncRunTrigger,
@@ -55,21 +60,6 @@ export function buildSyncRunRecord(
         summary,
         trigger
     };
-}
-
-export function createFallbackSummary(result: SyncResult): SyncRunSummary {
-    if (result.summary !== undefined) {
-        return { ...result.summary };
-    }
-    const summary: SyncRunSummary = createEmptyRunSummary();
-    summary.conflictsResolved = result.conflictsResolved;
-    summary.deletedLocal = result.deletedLocal;
-    summary.deletedRemote = result.deletedRemote;
-    summary.downloaded = result.downloaded;
-    summary.errors = result.errors.length;
-    summary.renamedLocal = getRenamedLocalCount(result);
-    summary.uploaded = result.uploaded;
-    return summary;
 }
 
 export async function handleCompletedSyncResult(
@@ -225,16 +215,62 @@ export async function handleSyncRunError(
     return true;
 }
 
-export function hasVisibleSyncChanges(result: SyncResult): boolean {
-    return (
-        (Number.isFinite(result.uploaded) && result.uploaded > 0) ||
-        (Number.isFinite(result.downloaded) && result.downloaded > 0) ||
-        (Number.isFinite(result.conflictsResolved) &&
-            result.conflictsResolved > 0) ||
-        (Number.isFinite(result.deletedLocal) && result.deletedLocal > 0) ||
-        (Number.isFinite(result.deletedRemote) && result.deletedRemote > 0) ||
-        getRenamedLocalCount(result) > 0
-    );
+export function notifyAutoOrManualConfigFailure(
+    trigger: SyncRunTrigger,
+    failureState: AutoConfigFailureState,
+    lastAutoConfigFailureState: AutoConfigFailureState | null
+): AutoConfigFailureState | null {
+    switch (failureState) {
+        case "missing_secret_storage": {
+            const decision: ConfigFailureNotificationDecision =
+                shouldNotifyConfigFailure(
+                    trigger,
+                    failureState,
+                    lastAutoConfigFailureState,
+                    "Skipping auto-sync: secret storage is unavailable."
+                );
+            if (decision.shouldNotify) {
+                log.notify(
+                    "Obsidian 1.13.2 or newer is required for secure password storage."
+                );
+            }
+            return decision.nextState;
+        }
+        case "unconfigured": {
+            const decision: ConfigFailureNotificationDecision =
+                shouldNotifyConfigFailure(
+                    trigger,
+                    failureState,
+                    lastAutoConfigFailureState,
+                    "Skipping auto-sync: plugin is not configured."
+                );
+            if (decision.shouldNotify) {
+                log.notify(
+                    "Configure Nextcloud WebDAV settings before syncing."
+                );
+            }
+            return decision.nextState;
+        }
+        case "missing_app_password": {
+            const decision: ConfigFailureNotificationDecision =
+                shouldNotifyConfigFailure(
+                    trigger,
+                    failureState,
+                    lastAutoConfigFailureState,
+                    "Skipping auto-sync: app password secret is missing."
+                );
+            if (decision.shouldNotify) {
+                log.notify(
+                    "App password secret was not found in secret storage."
+                );
+            }
+            return decision.nextState;
+        }
+        default: {
+            const exhaustive: never = failureState;
+            return exhaustive;
+        }
+    }
 }
 
 export function notifyTestConnectionFailureState(
@@ -305,6 +341,21 @@ export function notifyTestConnectionResult(
     return false;
 }
 
+function createFallbackSummary(result: SyncResult): SyncRunSummary {
+    if (result.summary !== undefined) {
+        return { ...result.summary };
+    }
+    const summary: SyncRunSummary = createEmptyRunSummary();
+    summary.conflictsResolved = result.conflictsResolved;
+    summary.deletedLocal = result.deletedLocal;
+    summary.deletedRemote = result.deletedRemote;
+    summary.downloaded = result.downloaded;
+    summary.errors = result.errors.length;
+    summary.renamedLocal = getRenamedLocalCount(result);
+    summary.uploaded = result.uploaded;
+    return summary;
+}
+
 function getRenamedLocalCount(result: SyncResult): number {
     if (
         typeof result.renamedLocal === "number" &&
@@ -322,6 +373,18 @@ function getRenamedLocalCount(result: SyncResult): number {
         return Math.floor(summaryCount);
     }
     return 0;
+}
+
+function hasVisibleSyncChanges(result: SyncResult): boolean {
+    return (
+        (Number.isFinite(result.uploaded) && result.uploaded > 0) ||
+        (Number.isFinite(result.downloaded) && result.downloaded > 0) ||
+        (Number.isFinite(result.conflictsResolved) &&
+            result.conflictsResolved > 0) ||
+        (Number.isFinite(result.deletedLocal) && result.deletedLocal > 0) ||
+        (Number.isFinite(result.deletedRemote) && result.deletedRemote > 0) ||
+        getRenamedLocalCount(result) > 0
+    );
 }
 
 function notifyCancelledSyncResult(
@@ -348,4 +411,29 @@ function notifyCancelledSyncResult(
         return;
     }
     log.notify("Sync cancelled.");
+}
+
+function shouldNotifyConfigFailure(
+    trigger: SyncRunTrigger,
+    state: AutoConfigFailureState,
+    lastAutoConfigFailureState: AutoConfigFailureState | null,
+    debugMessage: string
+): ConfigFailureNotificationDecision {
+    if (trigger === "manual") {
+        return {
+            nextState: lastAutoConfigFailureState,
+            shouldNotify: true
+        };
+    }
+    if (lastAutoConfigFailureState === state) {
+        log.debug(debugMessage);
+        return {
+            nextState: lastAutoConfigFailureState,
+            shouldNotify: false
+        };
+    }
+    return {
+        nextState: state,
+        shouldNotify: true
+    };
 }

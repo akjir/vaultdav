@@ -1,97 +1,106 @@
 import {
-    Component,
+    type Component,
     ItemView,
     type TAbstractFile,
-    type TFile,
     type WorkspaceLeaf
 } from "obsidian";
 import { log } from "../log";
-import type VaultDavPlugin from "../main";
-import type { ActiveConflictItem, SyncRunRecord } from "../types";
-import { util } from "../utilities";
+import type {
+    ActiveConflictItem,
+    SyncPreviewSummary,
+    SyncResult,
+    SyncRunOptions,
+    SyncRunRecord,
+    SyncRunTrigger,
+    VaultDavSettings
+} from "../types";
 import { renderRunDetails, type RunDetailsRefs } from "./sync_log_details_panel";
 import {
-    formatRunSummaryMarkdown,
-    MAX_MARKDOWN_CONFLICTS,
-    MAX_MARKDOWN_EVENTS
-} from "./sync_log_markdown";
-import {
     buildRunSearchHaystack,
-    buildSummaryPills,
-    calculateTotalTransferBytes,
-    collectActiveConflicts,
-    CONFLICT_MARKER_REGEX,
     CONFLICT_PAGE_SIZE,
     EVENT_PAGE_SIZE,
-    formatDateGroupLabel,
-    formatDuration,
-    formatTimeOfDay,
-    getCompactRunSummaryText,
-    isVaultFileHandle,
-    matchesEventFilter,
+    findSelectedRun,
     matchesRunFilter,
-    normalizeVisibleVaultPath,
-    resolveRunTransferBytes,
+    resolveNextSelectedRunId,
     RUN_PAGE_SIZE,
-    type SummaryPillSpec,
+    shouldAutoFollowLatestRun,
     SYNC_LOG_VIEW_TYPE,
     type SyncLogFilter,
-    type SyncRunFilter,
-    type TransferByteTotals
+    type SyncRunFilter
 } from "./sync_log_model";
 import {
+    captureSearchFocusSnapshot,
     createRunHistorySection,
     createToolbar,
+    isToolbarClearConfirmFocused,
     renderActiveConflictsSection,
+    renderEmptyHistorySection,
     renderRunFilterBar,
     renderRunList,
+    restoreSearchFocusSnapshot,
     type RunHistorySectionRefs,
     type RunListLayoutState,
+    type SearchFocusSnapshot,
     type ToolbarFocusTarget,
     type ToolbarRefs,
     type ToolbarState,
     updateToolbar
 } from "./sync_log_panels";
 import {
+    copyRunSummaryToClipboard,
+    createVaultConflictListenerComponent,
+    getActiveVaultConflicts,
+    isOpenableVaultPath,
+    isTrackedConflictPath,
+    openVaultPath
+} from "./sync_log_vault";
+import {
     type ChipButtonEntry,
     clearElement,
-    formatTimestamp,
-    type InputSelectionSnapshot,
-    restoreInputFocusAndSelection,
     updateChipButtonStates
 } from "./ui_utils";
 
 export {
-    buildSummaryPills,
     calculateTotalTransferBytes,
+    formatDateGroupLabel,
+    formatDuration,
+    formatTimeOfDay
+} from "./sync_log_format";
+export { formatRunSummaryMarkdown } from "./sync_log_markdown";
+export {
     collectActiveConflicts,
     CONFLICT_PAGE_SIZE,
     EVENT_PAGE_SIZE,
-    formatDateGroupLabel,
-    formatDuration,
-    formatRunSummaryMarkdown,
-    formatTimeOfDay,
-    formatTimestamp,
-    getCompactRunSummaryText,
     matchesEventFilter,
     matchesRunFilter,
-    MAX_MARKDOWN_CONFLICTS,
-    MAX_MARKDOWN_EVENTS,
-    resolveRunTransferBytes,
     RUN_PAGE_SIZE,
-    type SummaryPillSpec,
-    SYNC_LOG_VIEW_TYPE,
-    type SyncLogFilter,
-    type SyncRunFilter,
-    type TransferByteTotals
-};
+    SYNC_LOG_VIEW_TYPE
+} from "./sync_log_model";
+export { formatTimestamp } from "./ui_utils";
 
-interface SearchFocusSnapshot extends InputSelectionSnapshot {
-    target: "event" | "run";
+export interface SyncLogViewPluginHost {
+    cancelActiveSync?: () => void;
+    clearSyncHistory: () => Promise<void>;
+    ensureSyncHistoryLoaded?: () => Promise<SyncRunRecord[] | void>;
+    getSyncHistoryRuns: () => SyncRunRecord[];
+    isAutoSyncPausedState?: () => boolean;
+    isCancellingSync?: () => boolean;
+    isPreviewingSyncState?: () => boolean;
+    isResolvingConflictState?: () => boolean;
+    isSyncing: boolean;
+    isUnloadedState?: () => boolean;
+    loadSyncHistory: () => Promise<SyncRunRecord[]>;
+    previewSync?: () => Promise<SyncPreviewSummary | null>;
+    resolveActiveConflict?: (item: ActiveConflictItem) => Promise<boolean>;
+    setAutoSyncPaused?: (paused: boolean) => void;
+    settings?: VaultDavSettings;
+    triggerSync: (
+        trigger?: SyncRunTrigger,
+        options?: SyncRunOptions
+    ) => Promise<SyncResult | null>;
 }
 
 const CONFLICT_REFRESH_DEBOUNCE_MS: number = 250;
-const LINKTEXT_META_REGEX: RegExp = /[#|[\]]/;
 
 export class SyncLogView extends ItemView {
     private activeConflictsCache: ActiveConflictItem[] = [];
@@ -113,7 +122,7 @@ export class SyncLogView extends ItemView {
     private isViewOpen: boolean = false;
     private lastLatestRunId: string | null = null;
     private lifecycleVersion: number = 0;
-    private readonly plugin: VaultDavPlugin;
+    private readonly plugin: SyncLogViewPluginHost;
     private renderedDetailsRunId: string | null = null;
     private readonly runButtonMap: Map<string, HTMLButtonElement> = new Map();
     private runFilterChipButtons: ChipButtonEntry<SyncRunFilter>[] = [];
@@ -129,7 +138,7 @@ export class SyncLogView extends ItemView {
     private visibleRunLimit: number = RUN_PAGE_SIZE;
     private workspaceGridEl: HTMLElement | null = null;
 
-    public constructor(leaf: WorkspaceLeaf, plugin: VaultDavPlugin) {
+    public constructor(leaf: WorkspaceLeaf, plugin: SyncLogViewPluginHost) {
         super(leaf);
         this.plugin = plugin;
     }
@@ -139,29 +148,6 @@ export class SyncLogView extends ItemView {
             this.workspaceGridEl.classList.toggle("is-has-runs", layoutState.hasRuns);
             this.workspaceGridEl.classList.toggle("is-has-multi-runs", layoutState.hasMultiRuns);
         }
-    }
-
-    private captureSearchFocusState(): SearchFocusSnapshot | null {
-        if (typeof activeDocument === "undefined" || activeDocument.activeElement === null) {
-            return null;
-        }
-        const activeEl: Element = activeDocument.activeElement;
-        const runSearchEl: HTMLInputElement | null = this.runHistoryRefs?.runSearchInputEl ?? null;
-        if (runSearchEl !== null && activeEl === runSearchEl) {
-            return {
-                selectionEnd: runSearchEl.selectionEnd,
-                selectionStart: runSearchEl.selectionStart,
-                target: "run"
-            };
-        }
-        if (this.eventSearchInputEl !== null && activeEl === this.eventSearchInputEl) {
-            return {
-                selectionEnd: this.eventSearchInputEl.selectionEnd,
-                selectionStart: this.eventSearchInputEl.selectionStart,
-                target: "event"
-            };
-        }
-        return null;
     }
 
     private clearConflictRefreshTimer(): void {
@@ -187,17 +173,6 @@ export class SyncLogView extends ItemView {
         this.workspaceGridEl = null;
     }
 
-    private getActiveConflicts(): ActiveConflictItem[] {
-        if (typeof this.app.vault.getFiles !== "function") {
-            return [];
-        }
-        return collectActiveConflicts(this.app.vault.getFiles(), this.getConfigDir());
-    }
-
-    private getConfigDir(): string {
-        return typeof this.app.vault?.configDir === "string" ? this.app.vault.configDir : "";
-    }
-
     public getDisplayText(): string {
         return "Sync log";
     }
@@ -214,21 +189,6 @@ export class SyncLogView extends ItemView {
         const built: string = buildRunSearchHaystack(run);
         this.runSearchHaystacks.set(run, built);
         return built;
-    }
-
-    private getSelectedRun(runs: ReadonlyArray<SyncRunRecord>): SyncRunRecord | null {
-        if (runs.length === 0) {
-            return null;
-        }
-        if (this.selectedRunId !== null) {
-            const matched: SyncRunRecord | undefined = runs.find(
-                (run: SyncRunRecord) => run.id === this.selectedRunId
-            );
-            if (matched !== undefined) {
-                return matched;
-            }
-        }
-        return runs[0] ?? null;
     }
 
     private getToolbarState(): ToolbarState {
@@ -253,7 +213,11 @@ export class SyncLogView extends ItemView {
     }
 
     private async handleClearHistory(): Promise<void> {
-        if (this.isClearingHistory || !this.isViewOpen) {
+        if (
+            this.isClearingHistory ||
+            !this.isViewOpen ||
+            this.plugin.isUnloadedState?.() === true
+        ) {
             return;
         }
         const clearVersion: number = this.lifecycleVersion;
@@ -262,104 +226,40 @@ export class SyncLogView extends ItemView {
         try {
             await this.plugin.clearSyncHistory();
         } catch (err: unknown) {
+            const isActiveView: boolean =
+                this.isViewOpen && this.lifecycleVersion === clearVersion;
+            if (this.plugin.isUnloadedState?.() === true) {
+                if (isActiveView) {
+                    this.isClearingHistory = false;
+                    this.confirmingClear = false;
+                }
+                return;
+            }
             log.warn("Failed to clear sync history:", err);
             log.notify("Failed to clear sync history.");
-            if (this.isViewOpen && this.lifecycleVersion === clearVersion) {
+            if (isActiveView) {
+                const focusTarget: ToolbarFocusTarget | undefined =
+                    isToolbarClearConfirmFocused(this.toolbarRefs)
+                        ? "clear_history"
+                        : undefined;
                 this.isClearingHistory = false;
                 this.confirmingClear = false;
-                this.syncToolbarState();
+                this.syncToolbarState(focusTarget);
             }
             return;
         }
         if (!this.isViewOpen || this.lifecycleVersion !== clearVersion) {
             return;
         }
+        if (this.plugin.isUnloadedState?.() === true) {
+            this.isClearingHistory = false;
+            this.confirmingClear = false;
+            return;
+        }
         if (this.isClearingHistory) {
             this.resetForHistoryClear();
         }
         log.notify("Sync history cleared.");
-    }
-
-    private async handleCopySummary(
-        run: SyncRunRecord | null,
-        activeConflicts: ReadonlyArray<ActiveConflictItem>
-    ): Promise<void> {
-        const text: string = formatRunSummaryMarkdown(
-            run,
-            activeConflicts,
-            this.getConfigDir(),
-            util.sanitizeConfigSyncOptions(this.plugin?.settings)
-        );
-        if (
-            typeof navigator !== "undefined" &&
-            navigator.clipboard !== undefined &&
-            typeof navigator.clipboard.writeText === "function"
-        ) {
-            try {
-                await navigator.clipboard.writeText(text);
-                log.notify("Sync summary copied to clipboard.");
-                return;
-            } catch (err: unknown) {
-                log.warn("Failed to copy sync summary to clipboard:", err);
-            }
-        }
-        log.notify("Clipboard is unavailable on this device.");
-    }
-
-    private async handleOpenVaultPath(path: string): Promise<void> {
-        const normalized: string | null = normalizeVisibleVaultPath(path, this.getConfigDir());
-        if (normalized === null) {
-            return;
-        }
-        const file: TFile | null = this.resolveVaultFile(normalized);
-        if (file === null) {
-            log.notify("File no longer exists in vault.");
-            return;
-        }
-        try {
-            if (this.app.workspace === undefined) {
-                return;
-            }
-            if (typeof this.app.workspace.getLeaf === "function") {
-                const leaf: WorkspaceLeaf | null = this.app.workspace.getLeaf(false);
-                if (leaf !== null && typeof leaf.openFile === "function") {
-                    await leaf.openFile(file);
-                    return;
-                }
-            }
-            if (typeof this.app.workspace.openLinkText === "function") {
-                if (LINKTEXT_META_REGEX.test(normalized)) {
-                    log.notify("Cannot open file path safely in this workspace.");
-                    return;
-                }
-                await this.app.workspace.openLinkText(normalized, "", false);
-            }
-        } catch (err: unknown) {
-            log.warn("Failed to open vault file:", err);
-            log.notify("Failed to open file in vault.");
-        }
-    }
-
-    private async handlePreviewSync(): Promise<void> {
-        if (typeof this.plugin.previewSync !== "function") {
-            return;
-        }
-        try {
-            await this.plugin.previewSync();
-        } catch (err: unknown) {
-            log.warn("Failed to preview sync changes:", err);
-        }
-    }
-
-    private async handleResolveConflict(item: ActiveConflictItem): Promise<void> {
-        if (typeof this.plugin.resolveActiveConflict !== "function") {
-            return;
-        }
-        try {
-            await this.plugin.resolveActiveConflict(item);
-        } catch (err: unknown) {
-            log.warn("Failed to resolve active conflict:", err);
-        }
     }
 
     private handleSelectRun(runId: string): void {
@@ -374,9 +274,7 @@ export class SyncLogView extends ItemView {
             }
         }
         this.selectedRunId = runId;
-        this.activeEventFilter = "all";
-        this.eventSearchQuery = "";
-        this.visibleEventLimit = EVENT_PAGE_SIZE;
+        this.resetEventInspectionState();
         const nextBtn: HTMLButtonElement | undefined = this.runButtonMap.get(runId);
         if (nextBtn !== undefined) {
             nextBtn.classList.add("is-selected");
@@ -385,19 +283,14 @@ export class SyncLogView extends ItemView {
         this.renderDetailsSection();
     }
 
-    private async handleTriggerSync(): Promise<void> {
-        try {
-            await this.plugin.triggerSync("manual");
-        } catch (err: unknown) {
-            log.warn("Failed to trigger manual sync:", err);
-        }
-    }
-
     private handleVaultConflictEvent(file: TAbstractFile, oldPath?: string): void {
         if (!this.isViewOpen || !this.hasLoadedInitialHistory) {
             return;
         }
-        if (!this.isTrackedConflictPath(file?.path) && !this.isTrackedConflictPath(oldPath)) {
+        if (
+            !isTrackedConflictPath(this.app, file?.path) &&
+            !isTrackedConflictPath(this.app, oldPath)
+        ) {
             return;
         }
         this.scheduleActiveConflictsRefresh();
@@ -412,33 +305,11 @@ export class SyncLogView extends ItemView {
         );
     }
 
-    private isOpenableVaultPath(path: string): boolean {
-        return normalizeVisibleVaultPath(path, this.getConfigDir()) !== null;
-    }
-
     private isPreviewingSync(): boolean {
         return (
             typeof this.plugin.isPreviewingSyncState === "function" &&
             this.plugin.isPreviewingSyncState()
         );
-    }
-
-    private isTrackedConflictPath(candidatePath: unknown): boolean {
-        if (
-            typeof candidatePath !== "string" ||
-            candidatePath === "" ||
-            !CONFLICT_MARKER_REGEX.test(candidatePath)
-        ) {
-            return false;
-        }
-        const configDir: string = this.getConfigDir();
-        const normalized: string | null = normalizeVisibleVaultPath(candidatePath, configDir);
-        if (normalized === null) {
-            return false;
-        }
-        const parsed: { originalPath: string; timestampUtc: string } | null =
-            util.parseConflictCopyPath(normalized);
-        return parsed !== null && !util.isExcludedPath(parsed.originalPath, configDir);
     }
 
     public async onClose(): Promise<void> {
@@ -463,13 +334,16 @@ export class SyncLogView extends ItemView {
     }
 
     public async onOpen(): Promise<void> {
+        this.clearConflictRefreshTimer();
         this.isViewOpen = true;
         this.hasLoadedInitialHistory = false;
         this.lifecycleVersion += 1;
         const openVersion: number = this.lifecycleVersion;
         this.contentEl.classList.add("vaultdav-log");
         try {
-            await this.plugin.loadSyncHistory();
+            await (this.plugin.ensureSyncHistoryLoaded !== undefined
+                ? this.plugin.ensureSyncHistoryLoaded()
+                : this.plugin.loadSyncHistory());
         } catch (err: unknown) {
             log.warn("Failed to load sync history:", err);
         }
@@ -479,6 +353,14 @@ export class SyncLogView extends ItemView {
         this.hasLoadedInitialHistory = true;
         this.registerVaultConflictListeners();
         this.render();
+    }
+
+    public onunload(): void {
+        this.isViewOpen = false;
+        this.hasLoadedInitialHistory = false;
+        this.lifecycleVersion += 1;
+        this.vaultEventsComponent = null;
+        this.clearConflictRefreshTimer();
     }
 
     public refresh(): void {
@@ -497,38 +379,32 @@ export class SyncLogView extends ItemView {
     }
 
     private registerVaultConflictListeners(): void {
-        if (
-            this.vaultEventsComponent !== null ||
-            this.app.vault === undefined ||
-            this.app.vault === null ||
-            typeof this.app.vault.on !== "function"
-        ) {
+        if (this.vaultEventsComponent !== null) {
             return;
         }
-        const child: Component = new Component();
+        const child: Component | null = createVaultConflictListenerComponent(
+            this.app,
+            (file: TAbstractFile, oldPath?: string): void => {
+                this.handleVaultConflictEvent(file, oldPath);
+            },
+            (): void => {
+                this.clearConflictRefreshTimer();
+            }
+        );
+        if (child === null) {
+            return;
+        }
         child.load();
         this.addChild(child);
         this.vaultEventsComponent = child;
-        child.registerEvent(
-            this.app.vault.on("create", (file: TAbstractFile): void => {
-                this.handleVaultConflictEvent(file);
-            })
-        );
-        child.registerEvent(
-            this.app.vault.on("delete", (file: TAbstractFile): void => {
-                this.handleVaultConflictEvent(file);
-            })
-        );
-        child.registerEvent(
-            this.app.vault.on("rename", (file: TAbstractFile, oldPath: string): void => {
-                this.handleVaultConflictEvent(file, oldPath);
-            })
-        );
     }
 
     private render(): void {
         const container: HTMLElement = this.contentEl;
-        const savedSearchFocus: SearchFocusSnapshot | null = this.captureSearchFocusState();
+        const savedSearchFocus: SearchFocusSnapshot | null = captureSearchFocusSnapshot(
+            this.runHistoryRefs?.runSearchInputEl ?? null,
+            this.eventSearchInputEl
+        );
         const savedConflictListScrollTop: number = this.conflictListEl?.scrollTop ?? 0;
         const savedRunListScrollTop: number = this.runHistoryRefs?.runListEl.scrollTop ?? 0;
         const savedEventsScrollTop: number = this.eventsListEl?.scrollTop ?? 0;
@@ -541,32 +417,33 @@ export class SyncLogView extends ItemView {
 
         const runs: SyncRunRecord[] = this.plugin.getSyncHistoryRuns();
         this.runsCache = runs;
-        this.activeConflictsCache = this.getActiveConflicts();
+        this.activeConflictsCache = getActiveVaultConflicts(this.app);
         this.runSearchHaystacks.clear();
         if (runs.length === 0) {
             this.confirmingClear = false;
         }
 
-        const newestRun: SyncRunRecord | undefined = runs[0];
-        const newestRunId: string | null = newestRun?.id ?? null;
+        const newestRunId: string | null = runs[0]?.id ?? null;
         const queryLower: string = this.runSearchQuery.trim().toLowerCase();
         if (
-            newestRun !== undefined &&
             newestRunId !== null &&
-            this.lastLatestRunId !== null &&
-            newestRunId !== this.lastLatestRunId &&
-            this.selectedRunId === this.lastLatestRunId &&
-            matchesRunFilter(
-                newestRun,
-                this.activeRunFilter,
+            shouldAutoFollowLatestRun({
+                activeEventFilter: this.activeEventFilter,
+                activeRunFilter: this.activeRunFilter,
+                eventSearchQuery: this.eventSearchQuery,
+                getHaystack:
+                    queryLower !== ""
+                        ? (run: SyncRunRecord): string => this.getRunSearchHaystack(run)
+                        : undefined,
+                isEventSearchFocused: savedSearchFocus?.target === "event",
+                lastLatestRunId: this.lastLatestRunId,
                 queryLower,
-                queryLower !== "" ? this.getRunSearchHaystack(newestRun) : undefined
-            )
+                runs,
+                selectedRunId: this.selectedRunId
+            })
         ) {
             this.selectedRunId = newestRunId;
-            this.activeEventFilter = "all";
-            this.eventSearchQuery = "";
-            this.visibleEventLimit = EVENT_PAGE_SIZE;
+            this.resetEventInspectionState();
         }
         this.lastLatestRunId = newestRunId;
 
@@ -575,9 +452,7 @@ export class SyncLogView extends ItemView {
         this.renderActiveConflictsPanel(savedConflictListScrollTop);
 
         if (runs.length === 0) {
-            const emptySection: HTMLElement = container.createDiv({ cls: "vaultdav-log-section" });
-            emptySection.createDiv({ cls: "vaultdav-log-section-title", text: "Sync history" });
-            emptySection.createDiv({ cls: "vaultdav-log-empty", text: "No sync runs recorded yet." });
+            renderEmptyHistorySection(container);
             this.filteredRunsCache = [];
             this.selectedRunId = null;
             container.scrollTop = savedContentScrollTop;
@@ -619,13 +494,11 @@ export class SyncLogView extends ItemView {
                 ? savedEventsScrollTop
                 : undefined;
         this.updateRunListView(false, savedRunListScrollTop, initialEventsScrollTop);
-        if (savedSearchFocus !== null) {
-            const targetInput: HTMLInputElement | null =
-                savedSearchFocus.target === "run"
-                    ? (this.runHistoryRefs?.runSearchInputEl ?? null)
-                    : this.eventSearchInputEl;
-            restoreInputFocusAndSelection(targetInput, savedSearchFocus);
-        }
+        restoreSearchFocusSnapshot(
+            savedSearchFocus,
+            this.runHistoryRefs?.runSearchInputEl ?? null,
+            this.eventSearchInputEl
+        );
         container.scrollTop = savedContentScrollTop;
     }
 
@@ -642,10 +515,16 @@ export class SyncLogView extends ItemView {
                 initialScrollTop: preservedScrollTop,
                 isResolveDisabled: (): boolean => this.isConflictResolutionDisabled(),
                 onOpenPath: (path: string): void => {
-                    void this.handleOpenVaultPath(path);
+                    void openVaultPath(this.app, path);
                 },
                 onResolveConflict: (item: ActiveConflictItem): void => {
-                    void this.handleResolveConflict(item);
+                    const resolveConflict = this.plugin.resolveActiveConflict;
+                    if (typeof resolveConflict === "function") {
+                        void this.runHostAction(
+                            (): Promise<boolean> => resolveConflict.call(this.plugin, item),
+                            "Failed to resolve active conflict:"
+                        );
+                    }
                 },
                 onShowMore: (): void => {
                     this.visibleConflictLimit += CONFLICT_PAGE_SIZE;
@@ -661,22 +540,30 @@ export class SyncLogView extends ItemView {
         if (this.detailsSectionEl === null) {
             return;
         }
-        const selectedRun: SyncRunRecord | null = this.getSelectedRun(this.filteredRunsCache);
+        const selectedRun: SyncRunRecord | null = findSelectedRun(
+            this.filteredRunsCache,
+            this.selectedRunId
+        );
         const detailsRefs: RunDetailsRefs = renderRunDetails(this.detailsSectionEl, selectedRun, {
             getActiveFilter: (): SyncLogFilter => this.activeEventFilter,
             getSearchQuery: (): string => this.eventSearchQuery,
             getVisibleEventLimit: (): number => this.visibleEventLimit,
             initialEventsScrollTop,
-            isOpenableVaultPath: (path: string): boolean => this.isOpenableVaultPath(path),
+            isOpenableVaultPath: (path: string): boolean => isOpenableVaultPath(this.app, path),
             onCopySummary: (run: SyncRunRecord): void => {
-                void this.handleCopySummary(run, this.activeConflictsCache);
+                void copyRunSummaryToClipboard(
+                    this.app,
+                    run,
+                    this.activeConflictsCache,
+                    this.plugin?.settings
+                );
             },
             onFilterChange: (filter: SyncLogFilter): void => {
                 this.activeEventFilter = filter;
                 this.visibleEventLimit = EVENT_PAGE_SIZE;
             },
             onOpenPath: (path: string): void => {
-                void this.handleOpenVaultPath(path);
+                void openVaultPath(this.app, path);
             },
             onSearchChange: (query: string): void => {
                 this.eventSearchQuery = query;
@@ -741,7 +628,13 @@ export class SyncLogView extends ItemView {
                 void this.handleClearHistory();
             },
             onPreviewSync: (): void => {
-                void this.handlePreviewSync();
+                const previewSync = this.plugin.previewSync;
+                if (typeof previewSync === "function") {
+                    void this.runHostAction(
+                        (): Promise<SyncPreviewSummary | null> => previewSync.call(this.plugin),
+                        "Failed to preview sync changes:"
+                    );
+                }
             },
             onRefresh: (): void => {
                 this.render();
@@ -759,10 +652,19 @@ export class SyncLogView extends ItemView {
                 }
             },
             onTriggerSync: (): void => {
-                void this.handleTriggerSync();
+                void this.runHostAction(
+                    (): Promise<SyncResult | null> => this.plugin.triggerSync("manual"),
+                    "Failed to trigger manual sync:"
+                );
             }
         });
         this.syncToolbarState();
+    }
+
+    private resetEventInspectionState(): void {
+        this.activeEventFilter = "all";
+        this.eventSearchQuery = "";
+        this.visibleEventLimit = EVENT_PAGE_SIZE;
     }
 
     public resetForHistoryClear(): void {
@@ -772,41 +674,23 @@ export class SyncLogView extends ItemView {
         this.lastLatestRunId = null;
         this.activeRunFilter = "all";
         this.runSearchQuery = "";
-        this.activeEventFilter = "all";
-        this.eventSearchQuery = "";
+        this.resetEventInspectionState();
         this.visibleConflictLimit = CONFLICT_PAGE_SIZE;
-        this.visibleEventLimit = EVENT_PAGE_SIZE;
         this.visibleRunLimit = RUN_PAGE_SIZE;
         if (this.isViewOpen && this.hasLoadedInitialHistory) {
             this.render();
         }
     }
 
-    private resolveVaultFile(normalized: string): TFile | null {
-        const configDir: string = this.getConfigDir();
-        if (util.isExcludedPath(normalized, configDir)) {
-            return null;
+    private async runHostAction(
+        action: () => Promise<unknown>,
+        errorMessage: string
+    ): Promise<void> {
+        try {
+            await action();
+        } catch (err: unknown) {
+            log.warn(errorMessage, err);
         }
-        let candidate: TAbstractFile | null = null;
-        if (typeof this.app.vault.getFileByPath === "function") {
-            candidate = this.app.vault.getFileByPath(normalized);
-        } else if (typeof this.app.vault.getAbstractFileByPath === "function") {
-            candidate = this.app.vault.getAbstractFileByPath(normalized);
-        } else {
-            return null;
-        }
-        if (!isVaultFileHandle(candidate)) {
-            return null;
-        }
-        const candidateNormalized: string = util.normalizeVaultPath(candidate.path);
-        if (
-            candidateNormalized === "" ||
-            candidateNormalized !== normalized ||
-            util.isExcludedPath(candidateNormalized, configDir)
-        ) {
-            return null;
-        }
-        return candidate;
     }
 
     private scheduleActiveConflictsRefresh(): void {
@@ -821,7 +705,7 @@ export class SyncLogView extends ItemView {
             ) {
                 return;
             }
-            this.activeConflictsCache = this.getActiveConflicts();
+            this.activeConflictsCache = getActiveVaultConflicts(this.app);
             this.renderActiveConflictsPanel();
         }, CONFLICT_REFRESH_DEBOUNCE_MS);
     }
@@ -846,38 +730,24 @@ export class SyncLogView extends ItemView {
         initialEventsScrollTop?: number
     ): void {
         const queryLower: string = this.runSearchQuery.trim().toLowerCase();
-        this.filteredRunsCache = this.runsCache.filter((run: SyncRunRecord): boolean =>
-            matchesRunFilter(
-                run,
-                this.activeRunFilter,
-                queryLower,
-                queryLower !== "" ? this.getRunSearchHaystack(run) : undefined
-            )
+        const getHaystack: ((run: SyncRunRecord) => string) | undefined =
+            queryLower !== ""
+                ? (run: SyncRunRecord): string => this.getRunSearchHaystack(run)
+                : undefined;
+        this.filteredRunsCache = this.runsCache.filter(
+            (run: SyncRunRecord): boolean =>
+                matchesRunFilter(run, this.activeRunFilter, queryLower, getHaystack)
         );
 
         const prevSelectedId: string | null = this.selectedRunId;
-        if (this.filteredRunsCache.length === 0) {
-            this.selectedRunId = null;
-        } else if (resetScroll) {
-            const visibleSlice: SyncRunRecord[] = this.filteredRunsCache.slice(
-                0,
-                this.visibleRunLimit
-            );
-            const stillVisible: boolean =
-                this.selectedRunId !== null &&
-                visibleSlice.some((run: SyncRunRecord) => run.id === this.selectedRunId);
-            if (!stillVisible) {
-                this.selectedRunId = this.filteredRunsCache[0]?.id ?? null;
-            }
-        } else {
-            const matched: SyncRunRecord | null = this.getSelectedRun(this.filteredRunsCache);
-            this.selectedRunId = matched?.id ?? null;
-        }
-
+        this.selectedRunId = resolveNextSelectedRunId(
+            this.filteredRunsCache,
+            this.selectedRunId,
+            resetScroll,
+            this.visibleRunLimit
+        );
         if (this.selectedRunId !== prevSelectedId) {
-            this.activeEventFilter = "all";
-            this.eventSearchQuery = "";
-            this.visibleEventLimit = EVENT_PAGE_SIZE;
+            this.resetEventInspectionState();
         }
 
         this.renderHistoryList(!resetScroll, initialRunListScrollTop);

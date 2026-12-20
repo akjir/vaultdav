@@ -85,10 +85,6 @@ export class ActiveConflictResolver {
             case "keep_remote": {
                 if (loaded.conflictContent !== undefined) {
                     contentToWrite = loaded.conflictContent;
-                    verifyConflictBeforeWrite = {
-                        initialStat: loaded.conflictStat,
-                        path: normalizedConflict
-                    };
                 } else {
                     const lazyRead: LazyConflictContentResult =
                         await readLazyConflictContent(
@@ -102,6 +98,10 @@ export class ActiveConflictResolver {
                     }
                     contentToWrite = lazyRead.content;
                 }
+                verifyConflictBeforeWrite = {
+                    initialStat: loaded.conflictStat,
+                    path: normalizedConflict
+                };
                 break;
             }
             case "merge":
@@ -175,6 +175,10 @@ export class ActiveConflictResolver {
         }
         if (this.host.isPreviewingSync?.() === true) {
             log.notify("Close the sync preview before resolving conflicts.");
+            return false;
+        }
+        if (this.host.isResettingSyncIndex?.() === true) {
+            log.notify("Local sync index reset is in progress.");
             return false;
         }
         if (this.resolvingConflict) {
@@ -287,6 +291,10 @@ export class ActiveConflictResolver {
         }
         if (this.host.isPreviewingSync?.() === true) {
             log.notify("Close the sync preview before resolving conflicts.");
+            return { needsRefresh: false, outcome: "skipped" };
+        }
+        if (this.host.isResettingSyncIndex?.() === true) {
+            log.notify("Local sync index reset is in progress.");
             return { needsRefresh: false, outcome: "skipped" };
         }
 
@@ -423,6 +431,7 @@ export class ActiveConflictResolver {
                         this.host.isUnloaded() ||
                         this.host.isSyncing() ||
                         this.host.isPreviewingSync?.() === true ||
+                        this.host.isResettingSyncIndex?.() === true ||
                         this.host.getLifecycleVersion() !== sessionVersion
                     ) {
                         break;

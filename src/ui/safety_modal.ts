@@ -1,7 +1,11 @@
-import { type App, Setting } from "obsidian";
+import { type App, type ButtonComponent, Setting } from "obsidian";
 import { redactSensitiveText } from "../log";
 import type { MassDeletionSummary } from "../types";
-import { AbortableModal } from "./ui_utils";
+import {
+    AbortableModal,
+    focusElementIfPossible,
+    openAbortableModal
+} from "./ui_utils";
 
 export const MAX_PREVIEW_PATHS: number = 20;
 
@@ -10,19 +14,11 @@ export function confirmMassDeletionModal(
     summary: MassDeletionSummary,
     signal?: AbortSignal
 ): Promise<boolean> {
-    if (signal?.aborted === true) {
-        return Promise.resolve(false);
-    }
-    return new Promise<boolean>(
-        (resolve: (confirmed: boolean) => void): void => {
-            const modal: MassDeletionModal = new MassDeletionModal(
-                app,
-                summary,
-                resolve,
-                signal
-            );
-            modal.open();
-        }
+    return openAbortableModal<boolean>(
+        (resolve: (confirmed: boolean) => void) =>
+            new MassDeletionModal(app, summary, resolve, signal),
+        false,
+        signal
     );
 }
 
@@ -30,18 +26,11 @@ export function confirmResetSyncIndexModal(
     app: App,
     signal?: AbortSignal
 ): Promise<boolean> {
-    if (signal?.aborted === true) {
-        return Promise.resolve(false);
-    }
-    return new Promise<boolean>(
-        (resolve: (confirmed: boolean) => void): void => {
-            const modal: ResetSyncIndexModal = new ResetSyncIndexModal(
-                app,
-                resolve,
-                signal
-            );
-            modal.open();
-        }
+    return openAbortableModal<boolean>(
+        (resolve: (confirmed: boolean) => void) =>
+            new ResetSyncIndexModal(app, resolve, signal),
+        false,
+        signal
     );
 }
 
@@ -75,6 +64,25 @@ function formatDeletionPercentage(percentage: number): string {
         return "0";
     }
     return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function renderDestructiveActionBar(
+    containerEl: HTMLElement,
+    onCancel: () => void,
+    onConfirm: () => void,
+    configureConfirmButton: (button: ButtonComponent) => ButtonComponent
+): void {
+    const focusTargets: HTMLButtonElement[] = [];
+    const actionsSetting: Setting = new Setting(containerEl);
+    actionsSetting.settingEl.classList.add("vaultdav-safety-actions");
+    actionsSetting.addButton((button: ButtonComponent): ButtonComponent => {
+        focusTargets.push(button.buttonEl);
+        return button.setButtonText("Cancel").onClick(onCancel);
+    });
+    actionsSetting.addButton((button: ButtonComponent): ButtonComponent =>
+        configureConfirmButton(button).setDestructive().onClick(onConfirm)
+    );
+    focusElementIfPossible(focusTargets[0] ?? null);
 }
 
 function sanitizeNonNegativeInt(value: number): number {
@@ -144,31 +152,17 @@ export class MassDeletionModal extends AbortableModal<boolean> {
             });
         }
 
-        const focusTargets: HTMLButtonElement[] = [];
-        const actionsSetting: Setting = new Setting(this.contentEl);
-        actionsSetting.settingEl.classList.add("vaultdav-safety-actions");
-        actionsSetting.addButton((button) => {
-            focusTargets.push(button.buttonEl);
-            return button.setButtonText("Cancel").onClick((): void => {
+        renderDestructiveActionBar(
+            this.contentEl,
+            (): void => {
                 this.settleAndClose(false);
-            });
-        });
-        actionsSetting.addButton((button) =>
-            button
-                .setButtonText("Delete files")
-                .setDestructive()
-                .onClick((): void => {
-                    this.settleAndClose(true);
-                })
+            },
+            (): void => {
+                this.settleAndClose(true);
+            },
+            (button: ButtonComponent): ButtonComponent =>
+                button.setButtonText("Delete files")
         );
-
-        const cancelButtonEl: HTMLButtonElement | undefined = focusTargets[0];
-        if (
-            cancelButtonEl !== undefined &&
-            typeof cancelButtonEl.focus === "function"
-        ) {
-            cancelButtonEl.focus();
-        }
     }
 }
 
@@ -198,30 +192,16 @@ export class ResetSyncIndexModal extends AbortableModal<boolean> {
             text: "The next sync will run a full scan and reconcile existing files."
         });
 
-        const focusTargets: HTMLButtonElement[] = [];
-        const actionsSetting: Setting = new Setting(this.contentEl);
-        actionsSetting.settingEl.classList.add("vaultdav-safety-actions");
-        actionsSetting.addButton((button) => {
-            focusTargets.push(button.buttonEl);
-            return button.setButtonText("Cancel").onClick((): void => {
+        renderDestructiveActionBar(
+            this.contentEl,
+            (): void => {
                 this.settleAndClose(false);
-            });
-        });
-        actionsSetting.addButton((button) =>
-            button
-                .setButtonText("Reset index")
-                .setDestructive()
-                .onClick((): void => {
-                    this.settleAndClose(true);
-                })
+            },
+            (): void => {
+                this.settleAndClose(true);
+            },
+            (button: ButtonComponent): ButtonComponent =>
+                button.setButtonText("Reset index")
         );
-
-        const cancelButtonEl: HTMLButtonElement | undefined = focusTargets[0];
-        if (
-            cancelButtonEl !== undefined &&
-            typeof cancelButtonEl.focus === "function"
-        ) {
-            cancelButtonEl.focus();
-        }
     }
 }

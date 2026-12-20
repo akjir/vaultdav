@@ -1,6 +1,6 @@
 ---
 name: code-audit-optimize
-description: Evidence-driven multi-domain audit, hardening, efficiency, and token optimization workflow (`/audit-optimize [scope] [--report-only]`).
+description: Multi-domain audit, hardening, efficiency, and token optimization (`/audit-optimize [scope] [--report-only]`).
 ---
 
 # Code Audit, Hardening, and Optimization Strategy (`/audit-optimize`)

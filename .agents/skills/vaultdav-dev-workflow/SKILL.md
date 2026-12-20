@@ -1,6 +1,6 @@
 ---
 name: vaultdav-dev-workflow
-description: Runs VaultDAV TDD, build, verification loop, and CHANGELOG.md updates for code, style, script, or test edits.
+description: TDD, build, verify loop, and CHANGELOG.md updates for code, style, script, or test edits.
 ---
 
 # VaultDAV Development Workflow

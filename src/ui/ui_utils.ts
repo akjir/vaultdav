@@ -12,11 +12,24 @@ export interface InputSelectionSnapshot {
     selectionStart: number | null;
 }
 
+export interface PagerClassNames {
+    readonly buttonCls?: string;
+    readonly countCls?: string;
+    readonly pagerCls?: string;
+}
+
 export interface PagerRefs {
     countEl: HTMLSpanElement;
     moreBtn: HTMLButtonElement;
     pagerEl: HTMLElement;
 }
+
+const DEFAULT_PAGER_CLASSES: Readonly<Required<PagerClassNames>> =
+    Object.freeze({
+        buttonCls: "vaultdav-log-mini-btn",
+        countCls: "vaultdav-log-meta",
+        pagerCls: "vaultdav-log-pagination"
+    });
 
 export function clearElement(el: HTMLElement): void {
     if (typeof el.empty === "function") {
@@ -24,22 +37,6 @@ export function clearElement(el: HTMLElement): void {
     } else {
         el.replaceChildren();
     }
-}
-
-export function configureSearchInput(
-    inputEl: HTMLInputElement,
-    label: string,
-    value: string
-): void {
-    inputEl.type = "search";
-    inputEl.autocapitalize = "none";
-    inputEl.setAttribute("autocapitalize", "none");
-    inputEl.setAttribute("autocorrect", "off");
-    inputEl.autocomplete = "off";
-    inputEl.spellcheck = false;
-    inputEl.placeholder = label;
-    inputEl.setAttribute("aria-label", label);
-    inputEl.value = value;
 }
 
 export function createSearchInput(
@@ -73,6 +70,74 @@ export function formatTimestamp(timestampMs: number): string {
     return `${yyyy}-${mm}-${dd} ${hh}:${min}:${ss}`;
 }
 
+export function openAbortableModal<T>(
+    createModal: (onResolve: (result: T) => void) => AbortableModal<T>,
+    fallbackValue: T,
+    signal?: AbortSignal,
+    rethrowOpenError: boolean = false
+): Promise<T> {
+    if (signal?.aborted === true) {
+        return Promise.resolve(fallbackValue);
+    }
+    return new Promise<T>(
+        (
+            resolve: (result: T) => void,
+            reject: (reason?: unknown) => void
+        ): void => {
+            let modal: AbortableModal<T> | null = null;
+            try {
+                modal = createModal(resolve);
+            } catch (err: unknown) {
+                if (rethrowOpenError) {
+                    reject(
+                        err instanceof Error
+                            ? err
+                            : new Error("Failed to create modal.")
+                    );
+                    return;
+                }
+                log.error("Failed to create modal:", err);
+                resolve(fallbackValue);
+                return;
+            }
+            AbortableModal.launch(
+                modal,
+                rethrowOpenError
+                    ? (err: unknown): void => {
+                        reject(
+                            err instanceof Error
+                                ? err
+                                : new Error("Failed to open modal.")
+                        );
+                    }
+                    : undefined
+            );
+        }
+    );
+}
+
+export function openExternalUrl(url: string): boolean {
+    if (typeof url !== "string" || url === "" || hasUnsafeUrlChars(url)) {
+        return false;
+    }
+    try {
+        const parsed: URL = new URL(url);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+            return false;
+        }
+        if (
+            typeof window !== "undefined" &&
+            typeof window.open === "function"
+        ) {
+            window.open(url, "_blank", "noopener,noreferrer");
+            return true;
+        }
+    } catch {
+        return false;
+    }
+    return false;
+}
+
 export function parseSafeDate(timestampMs: number): Date | null {
     if (
         !Number.isFinite(timestampMs) ||
@@ -88,32 +153,26 @@ export function parseSafeDate(timestampMs: number): Date | null {
     return date;
 }
 
-export function removePagerPreservingFocus(
-    pager: PagerRefs,
-    fallbackTarget: HTMLElement | null
-): void {
-    if (
-        typeof activeDocument !== "undefined" &&
-        activeDocument.activeElement === pager.moreBtn
-    ) {
-        focusElementIfPossible(fallbackTarget);
-    }
-    pager.pagerEl.remove();
-}
-
 export function renderPager(
     container: HTMLElement,
     summaryText: string,
     buttonText: string,
-    onMore: () => void
+    onMore: () => void,
+    classes?: PagerClassNames
 ): PagerRefs {
-    const pagerEl: HTMLElement = container.createDiv({ cls: "vaultdav-log-pagination" });
-    const countEl: HTMLSpanElement = pagerEl.createSpan({
-        cls: "vaultdav-log-meta",
-        text: summaryText
-    });
+    const pagerCls: string =
+        classes?.pagerCls ?? DEFAULT_PAGER_CLASSES.pagerCls;
+    const countCls: string =
+        classes?.countCls ?? DEFAULT_PAGER_CLASSES.countCls;
+    const buttonCls: string =
+        classes?.buttonCls ?? DEFAULT_PAGER_CLASSES.buttonCls;
+    const pagerEl: HTMLElement = container.createDiv({ cls: pagerCls });
+    const countEl: HTMLSpanElement =
+        countCls !== ""
+            ? pagerEl.createSpan({ cls: countCls, text: summaryText })
+            : pagerEl.createSpan({ text: summaryText });
     const moreBtn: HTMLButtonElement = pagerEl.createEl("button", {
-        cls: "vaultdav-log-mini-btn",
+        cls: buttonCls,
         text: buttonText
     });
     moreBtn.type = "button";
@@ -171,15 +230,58 @@ export function updateOrExhaustPager(
         pager.moreBtn.textContent = buttonText;
         return pager;
     }
-    if (firstNewFocusable === null) {
+    if (
+        firstNewFocusable === null &&
+        !fallbackContainer.hasAttribute("tabindex")
+    ) {
         fallbackContainer.setAttribute("tabindex", "-1");
     }
     removePagerPreservingFocus(pager, firstNewFocusable ?? fallbackContainer);
     return null;
 }
 
+function configureSearchInput(
+    inputEl: HTMLInputElement,
+    label: string,
+    value: string
+): void {
+    inputEl.type = "search";
+    inputEl.autocapitalize = "none";
+    inputEl.setAttribute("autocapitalize", "none");
+    inputEl.setAttribute("autocorrect", "off");
+    inputEl.autocomplete = "off";
+    inputEl.spellcheck = false;
+    inputEl.placeholder = label;
+    inputEl.setAttribute("aria-label", label);
+    inputEl.value = value;
+}
+
+function hasUnsafeUrlChars(value: string): boolean {
+    for (let i: number = 0; i < value.length; i += 1) {
+        const code: number = value.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function removePagerPreservingFocus(
+    pager: PagerRefs,
+    fallbackTarget: HTMLElement | null
+): void {
+    if (
+        typeof activeDocument !== "undefined" &&
+        activeDocument.activeElement === pager.moreBtn
+    ) {
+        focusElementIfPossible(fallbackTarget);
+    }
+    pager.pagerEl.remove();
+}
+
 export abstract class AbortableModal<T> extends Modal {
     private abortHandler: (() => void) | null = null;
+    private cleanedUp: boolean = false;
     private readonly fallbackValue: T;
     private readonly onResolve: (result: T) => void;
     private settled: boolean = false;
@@ -197,6 +299,24 @@ export abstract class AbortableModal<T> extends Modal {
         this.signal = signal;
     }
 
+    private attachAbortListener(): void {
+        if (this.settled || this.signal === undefined) {
+            return;
+        }
+        if (this.signal.aborted) {
+            this.handleAbort();
+            return;
+        }
+        if (this.abortHandler !== null) {
+            return;
+        }
+        const onAbort = (): void => {
+            this.handleAbort();
+        };
+        this.abortHandler = onAbort;
+        this.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
     protected abstract cleanupOnClose(): void;
 
     protected detachAbortListener(): void {
@@ -206,43 +326,77 @@ export abstract class AbortableModal<T> extends Modal {
         }
     }
 
+    private handleAbort(): void {
+        this.settleAndClose(this.fallbackValue);
+    }
+
+    public static launch<T>(
+        modal: AbortableModal<T>,
+        onOpenError?: (err: unknown) => void
+    ): void {
+        modal.attachAbortListener();
+        if (modal.settled || modal.signal?.aborted === true) {
+            return;
+        }
+        try {
+            modal.open();
+        } catch (err: unknown) {
+            if (onOpenError !== undefined) {
+                modal.settled = true;
+                modal.detachAbortListener();
+                modal.safeClose();
+                modal.runCleanup();
+                onOpenError(err);
+                return;
+            }
+            log.error("Failed to open modal:", err);
+            modal.handleAbort();
+        }
+    }
+
     public onClose(): void {
         this.detachAbortListener();
-        this.cleanupOnClose();
-        clearElement(this.contentEl);
+        this.runCleanup();
         this.settle(this.fallbackValue);
     }
 
     public onOpen(): void {
-        this.detachAbortListener();
-        if (this.signal?.aborted === true) {
-            this.settle(this.fallbackValue);
-            this.safeClose();
+        if (this.settled || this.signal?.aborted === true) {
+            this.handleAbort();
             return;
         }
-        if (this.signal !== undefined) {
-            const handleAbort = (): void => {
-                this.detachAbortListener();
-                this.settle(this.fallbackValue);
-                this.safeClose();
-            };
-            this.abortHandler = handleAbort;
-            this.signal.addEventListener("abort", handleAbort, { once: true });
+        this.cleanedUp = false;
+        this.attachAbortListener();
+        if (this.settled) {
+            return;
         }
         try {
             clearElement(this.contentEl);
             this.renderContent();
         } catch (err: unknown) {
             log.error("Failed to render modal:", err);
-            this.detachAbortListener();
-            this.cleanupOnClose();
-            clearElement(this.contentEl);
-            this.settle(this.fallbackValue);
-            this.safeClose();
+            this.handleAbort();
         }
     }
 
     protected abstract renderContent(): void;
+
+    private runCleanup(): void {
+        if (this.cleanedUp) {
+            return;
+        }
+        this.cleanedUp = true;
+        try {
+            this.cleanupOnClose();
+        } catch (err: unknown) {
+            log.warn("Failed to clean up modal:", err);
+        }
+        try {
+            clearElement(this.contentEl);
+        } catch (err: unknown) {
+            log.warn("Failed to clear modal content:", err);
+        }
+    }
 
     private safeClose(): void {
         try {
@@ -262,7 +416,11 @@ export abstract class AbortableModal<T> extends Modal {
 
     protected settleAndClose(result: T): void {
         this.detachAbortListener();
-        this.settle(result);
-        this.safeClose();
+        try {
+            this.settle(result);
+        } finally {
+            this.safeClose();
+            this.runCleanup();
+        }
     }
 }

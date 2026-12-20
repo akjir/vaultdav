@@ -7,6 +7,7 @@ import {
     type MassDeletionSummary,
     type QueuedVaultEvent,
     type SyncAction,
+    SyncCancelledError,
     type SyncLogEvent,
     type SyncPlan,
     type SyncResult,
@@ -36,16 +37,20 @@ import { createEmptyRunSummary } from "./history";
 import { evaluateMassDeletionRisk } from "./planner";
 import type { SyncStateMetadata, SyncStateStore } from "./state";
 import {
-    executeTargetedCaseOnlyDirDelete,
-    executeTargetedCreateOrModify,
-    executeTargetedDelete,
     recordTargetedError,
+    seedRemoteDirCasingFromBatch,
     taintTargetedCancelPaths,
     type TargetedSyncContext,
     type TargetedSyncRuntime
+} from "./targeted_context";
+import {
+    executeTargetedCaseOnlyDirDelete,
+    executeTargetedCreateOrModify,
+    executeTargetedDelete
 } from "./targeted_events";
 import {
     filterTargetedEvents,
+    type MovedDirPrefix,
     orderPhase1DirectoryEvents,
     partitionPhase2FileWaves,
     remapMovedPath,
@@ -94,8 +99,7 @@ export async function runTargetedSync(
 
     if (
         events.length === 0 ||
-        sanitizeSyncDirection(runtime.settings.syncDirection) ===
-            "download_only"
+        sanitizeSyncDirection(runtime.settings.syncDirection) === "download_only"
     ) {
         return result;
     }
@@ -107,10 +111,7 @@ export async function runTargetedSync(
     const ignoreWarnings: SyncLogEvent[] = [];
     let customMatchers: ReadonlyArray<CompiledIgnoreRule> = [];
     try {
-        customMatchers = await runtime.loadCustomIgnoreMatchers(
-            ignoreWarnings,
-            signal
-        );
+        customMatchers = await runtime.loadCustomIgnoreMatchers(ignoreWarnings, signal);
         util.throwIfAborted(signal);
     } catch (err: unknown) {
         if (isSyncCancelledError(err) || isSignalAborted(signal)) {
@@ -173,9 +174,7 @@ export async function runTargetedSync(
         typeof stateMetadata.remoteTarget === "string"
             ? stateMetadata.remoteTarget
             : "";
-    const currentTargetId: WebDavTargetId = resolveClientTargetId(
-        runtime.client
-    );
+    const currentTargetId: WebDavTargetId = resolveClientTargetId(runtime.client);
     const previousTargetId: WebDavTargetId = sanitizeWebDavTargetId(
         stateMetadata.remoteTargetId
     );
@@ -212,19 +211,18 @@ export async function runTargetedSync(
         throw err;
     }
 
-    const maxFileSizeBytes: number = resolveMaxFileSizeBytes(
-        runtime.settings.maxFileSizeMB
-    );
-    const totalTrackedFiles: number = countTrackedFilesInStore(
-        runtime.stateStore,
-        runtime.configDirLower,
-        customMatchers,
-        maxFileSizeBytes,
-        runtime.configSyncOptions
-    );
+    const maxFileSizeBytes: number = resolveMaxFileSizeBytes(runtime.settings.maxFileSizeMB);
+    let totalTrackedFiles: number | null = null;
     const plannedFileDeletePathsLower: Set<string> = new Set<string>();
     let allowMassDeletion: boolean = false;
     if (effectivePhase3FileDeletes.length > 0) {
+        totalTrackedFiles = countTrackedFilesInStore(
+            runtime.stateStore,
+            runtime.configDirLower,
+            customMatchers,
+            maxFileSizeBytes,
+            runtime.configSyncOptions
+        );
         const targetedDeletePlan: SyncPlan = buildTargetedDeletePlan(
             runtime.stateStore,
             effectivePhase3FileDeletes,
@@ -232,24 +230,18 @@ export async function runTargetedSync(
             maxFileSizeBytes
         );
         for (const deleteAction of targetedDeletePlan.actions) {
-            if (
-                !deleteAction.isDirectory &&
-                deleteAction.type === "delete_remote"
-            ) {
-                plannedFileDeletePathsLower.add(
-                    deleteAction.path.toLowerCase()
-                );
+            if (!deleteAction.isDirectory && deleteAction.type === "delete_remote") {
+                plannedFileDeletePathsLower.add(deleteAction.path.toLowerCase());
             }
         }
-        const massDeletionRisk: MassDeletionSummary | null =
-            evaluateMassDeletionRisk(
-                targetedDeletePlan,
-                totalTrackedFiles,
-                runtime.settings,
-                runtime.configDir,
-                customMatchers,
-                runtime.configSyncOptions
-            );
+        const massDeletionRisk: MassDeletionSummary | null = evaluateMassDeletionRisk(
+            targetedDeletePlan,
+            totalTrackedFiles,
+            runtime.settings,
+            runtime.configDir,
+            customMatchers,
+            runtime.configSyncOptions
+        );
         if (massDeletionRisk !== null) {
             const guardOutcome: "aborted" | "allow" | "cancelled" =
                 await enforceMassDeletionGuard(
@@ -270,28 +262,6 @@ export async function runTargetedSync(
         runtime.stateStore.setRemoteTargetId(currentTargetId);
     }
 
-    const remoteDirCasingByLower: Map<string, string> = new Map<
-        string,
-        string
-    >();
-    runtime.stateStore.forEachRecord(
-        (record: Readonly<SyncStateRecord>): void => {
-            if (record.isDirectory) {
-                remoteDirCasingByLower.set(
-                    record.path.toLowerCase(),
-                    record.path
-                );
-            }
-        }
-    );
-
-    let phase1DirRenameCount: number = 0;
-    for (const dirEvent of phase1DirEvents) {
-        if (dirEvent.type === "rename") {
-            phase1DirRenameCount += 1;
-        }
-    }
-
     const ctx: TargetedSyncContext = {
         allowMassDeletion,
         batchPaths,
@@ -303,13 +273,13 @@ export async function runTargetedSync(
         fallbackDeleteDirs: [],
         listedConflictParentsLower: new Map<string, Promise<void>>(),
         maxFileSizeBytes,
+        migratedDirRenameCount: 0,
         movedDirPrefixes: [],
         now,
         oversizedTracker: util.createSkippedPathWarningTracker(),
-        phase1DirRenameCount,
         plannedFileDeletePathsLower,
         protectedDeleteDirsLower: new Set<string>(),
-        remoteDirCasingByLower,
+        remoteDirCasingByLower: seedRemoteDirCasingFromBatch(batchPaths, runtime.stateStore),
         remoteModifiedDeleteTracker: util.createSkippedPathWarningTracker(),
         result,
         runtime,
@@ -329,25 +299,11 @@ export async function runTargetedSync(
         ctx,
         cancelled
     );
-    cancelled = await runTargetedPhase2Files(
-        activePhase2FileEvents,
-        ctx,
-        cancelled
-    );
-    cancelled = await runTargetedPhase3FileDeletes(
-        effectivePhase3FileDeletes,
-        ctx,
-        cancelled
-    );
-    cancelled = await runTargetedPhase4DirDeletes(
-        phase4DirDeletes,
-        ctx,
-        cancelled
-    );
+    cancelled = await runTargetedPhase2Files(activePhase2FileEvents, ctx, cancelled);
+    cancelled = await runTargetedPhase3FileDeletes(effectivePhase3FileDeletes, ctx, cancelled);
+    cancelled = await runTargetedPhase4DirDeletes(phase4DirDeletes, ctx, cancelled);
 
-    if (
-        appendOversizedSummaryWarning(ctx.oversizedTracker, ctx.result.events)
-    ) {
+    if (appendOversizedSummaryWarning(ctx.oversizedTracker, ctx.result.events)) {
         ctx.result.summary.warnings += 1;
     }
     if (
@@ -361,10 +317,7 @@ export async function runTargetedSync(
     if (ctx.typeConflictTracker.omitted > 0) {
         const summaryMsg: string = `Skipped ${ctx.typeConflictTracker.omitted} additional path type conflict warning(s).`;
         log.warn(summaryMsg);
-        ctx.result.events.push({
-            kind: "warning",
-            message: summaryMsg
-        });
+        ctx.result.events.push({ kind: "warning", message: summaryMsg });
         ctx.result.summary.warnings += 1;
     }
     flushTaintedDirectoryEtags(runtime.stateStore, ctx.taintedDirsLower);
@@ -373,6 +326,30 @@ export async function runTargetedSync(
         result.cancelled = true;
     }
     return result;
+}
+
+function addRegularDirDeleteEntry(
+    dedupedRegular: Map<string, Phase4DirDeleteTask>,
+    entry: TargetedDirDeleteEntry,
+    movedDirPrefixes: ReadonlyArray<MovedDirPrefix>,
+    afterPrefixIndex: number
+): void {
+    const remappedPath: string = remapMovedPath(
+        entry.path,
+        movedDirPrefixes,
+        afterPrefixIndex
+    );
+    const lower: string = remappedPath.toLowerCase();
+    if (dedupedRegular.has(lower)) {
+        return;
+    }
+    dedupedRegular.set(lower, {
+        caseOnly: false,
+        ...(remappedPath === entry.path && entry.fsPath !== undefined
+            ? { fsPath: entry.fsPath }
+            : {}),
+        path: remappedPath
+    });
 }
 
 function buildPhase4DirDeleteTasks(
@@ -389,39 +366,15 @@ function buildPhase4DirDeleteTasks(
     >();
 
     for (const entry of phase4DirDeletes) {
-        const remappedPath: string = remapMovedPath(
-            entry.path,
-            ctx.movedDirPrefixes
-        );
-        const lower: string = remappedPath.toLowerCase();
-        if (!dedupedRegular.has(lower)) {
-            const task: Phase4DirDeleteTask = {
-                caseOnly: false,
-                path: remappedPath
-            };
-            if (remappedPath === entry.path && entry.fsPath !== undefined) {
-                task.fsPath = entry.fsPath;
-            }
-            dedupedRegular.set(lower, task);
-        }
+        addRegularDirDeleteEntry(dedupedRegular, entry, ctx.movedDirPrefixes, 0);
     }
     for (const entry of ctx.fallbackDeleteDirs) {
-        const remappedPath: string = remapMovedPath(
-            entry.path,
+        addRegularDirDeleteEntry(
+            dedupedRegular,
+            entry,
             ctx.movedDirPrefixes,
             entry.afterPrefixIndex
         );
-        const lower: string = remappedPath.toLowerCase();
-        if (!dedupedRegular.has(lower)) {
-            const task: Phase4DirDeleteTask = {
-                caseOnly: false,
-                path: remappedPath
-            };
-            if (remappedPath === entry.path && entry.fsPath !== undefined) {
-                task.fsPath = entry.fsPath;
-            }
-            dedupedRegular.set(lower, task);
-        }
     }
     for (const entry of ctx.fallbackCaseOnlyDeleteDirs) {
         const remappedPath: string = remapMovedPath(
@@ -429,14 +382,8 @@ function buildPhase4DirDeleteTasks(
             ctx.movedDirPrefixes,
             entry.afterPrefixIndex
         );
-        if (
-            !dedupedRegular.has(remappedPath.toLowerCase()) &&
-            !dedupedCaseOnly.has(remappedPath)
-        ) {
-            dedupedCaseOnly.set(remappedPath, {
-                caseOnly: true,
-                path: remappedPath
-            });
+        if (!dedupedRegular.has(remappedPath.toLowerCase()) && !dedupedCaseOnly.has(remappedPath)) {
+            dedupedCaseOnly.set(remappedPath, { caseOnly: true, path: remappedPath });
         }
     }
 
@@ -444,17 +391,14 @@ function buildPhase4DirDeleteTasks(
         ...dedupedRegular.values(),
         ...dedupedCaseOnly.values()
     ];
-    combined.sort(
-        (a: Phase4DirDeleteTask, b: Phase4DirDeleteTask): number => {
-            const depthDiff: number =
-                util.countNormalizedPathDepth(b.path) -
-                util.countNormalizedPathDepth(a.path);
-            if (depthDiff !== 0) {
-                return depthDiff;
-            }
-            return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+    combined.sort((a: Phase4DirDeleteTask, b: Phase4DirDeleteTask): number => {
+        const depthDiff: number =
+            util.countNormalizedPathDepth(b.path) - util.countNormalizedPathDepth(a.path);
+        if (depthDiff !== 0) {
+            return depthDiff;
         }
-    );
+        return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+    });
     return combined;
 }
 
@@ -475,8 +419,7 @@ function buildTargetedDeletePlan(
         if (seenLower.has(lowerPath)) {
             continue;
         }
-        const record: SyncStateRecord | undefined =
-            stateStore.getRecord(normalizedPath);
+        const record: SyncStateRecord | undefined = stateStore.getRecord(normalizedPath);
         if (
             record === undefined ||
             record.isDirectory ||
@@ -485,18 +428,35 @@ function buildTargetedDeletePlan(
             continue;
         }
         seenLower.add(lowerPath);
-        actions.push({
-            depth: 0,
-            isDirectory: false,
-            path: normalizedPath,
-            type: "delete_remote"
-        });
+        actions.push({ depth: 0, isDirectory: false, path: normalizedPath, type: "delete_remote" });
     }
-    return {
-        actions,
-        timestamp,
-        warnings: []
-    };
+    return { actions, timestamp, warnings: [] };
+}
+
+function deduplicatePhase3FileDeletes(
+    effectivePhase3FileDeletes: ReadonlyArray<TargetedSyncEvent>,
+    movedDirPrefixes: ReadonlyArray<MovedDirPrefix>
+): TargetedDirDeleteEntry[] {
+    const dedupedDeletes: Map<string, TargetedDirDeleteEntry> = new Map<
+        string,
+        TargetedDirDeleteEntry
+    >();
+    for (const deleteEvent of effectivePhase3FileDeletes) {
+        const effectiveDeletePath: string = remapMovedPath(deleteEvent.path, movedDirPrefixes);
+        const lowerPath: string = effectiveDeletePath.toLowerCase();
+        const effectiveFsPath: string | undefined =
+            effectiveDeletePath === deleteEvent.path ? deleteEvent.fsPath : undefined;
+        const existing: TargetedDirDeleteEntry | undefined = dedupedDeletes.get(lowerPath);
+        if (existing === undefined) {
+            dedupedDeletes.set(lowerPath, {
+                ...(effectiveFsPath !== undefined ? { fsPath: effectiveFsPath } : {}),
+                path: effectiveDeletePath
+            });
+        } else if (existing.fsPath === undefined && effectiveFsPath !== undefined) {
+            existing.fsPath = effectiveFsPath;
+        }
+    }
+    return Array.from(dedupedDeletes.values());
 }
 
 async function partitionDegradedFileRenames(
@@ -515,37 +475,28 @@ async function partitionDegradedFileRenames(
         };
     }
     const activePhase2FileEvents: TargetedSyncEvent[] = [];
-    const effectivePhase3FileDeletes: TargetedSyncEvent[] = [
-        ...phase3FileDeletes
-    ];
+    const effectivePhase3FileDeletes: TargetedSyncEvent[] = [...phase3FileDeletes];
     for (const fileEvent of phase2FileEvents) {
         util.throwIfAborted(signal);
         if (fileEvent.type === "rename" && fileEvent.oldPath !== undefined) {
-            let destExists: boolean = await runtime.vault.adapter.exists(
-                fileEvent.path
-            );
+            let destExists: boolean = await runtime.vault.adapter.exists(fileEvent.path);
             util.throwIfAborted(signal);
             if (
                 !destExists &&
                 fileEvent.fsPath !== undefined &&
                 fileEvent.fsPath !== fileEvent.path
             ) {
-                destExists = await runtime.vault.adapter.exists(
-                    fileEvent.fsPath
-                );
+                destExists = await runtime.vault.adapter.exists(fileEvent.fsPath);
                 util.throwIfAborted(signal);
             }
             if (!destExists) {
-                const deleteEvt: TargetedSyncEvent = {
+                effectivePhase3FileDeletes.push({
+                    ...(fileEvent.oldFsPath !== undefined ? { fsPath: fileEvent.oldFsPath } : {}),
                     isDirectory: false,
                     path: fileEvent.oldPath,
                     timestamp: fileEvent.timestamp,
                     type: "delete"
-                };
-                if (fileEvent.oldFsPath !== undefined) {
-                    deleteEvt.fsPath = fileEvent.oldFsPath;
-                }
-                effectivePhase3FileDeletes.push(deleteEvt);
+                });
                 continue;
             }
         }
@@ -561,11 +512,7 @@ async function runTargetedPhase1Dirs(
 ): Promise<boolean> {
     let cancelled: boolean = initialCancelled;
     for (const dirEvent of orderedPhase1Dirs) {
-        if (
-            cancelled ||
-            isResultAborted(ctx.result) ||
-            isSignalAborted(ctx.signal)
-        ) {
+        if (cancelled || isResultAborted(ctx.result) || isSignalAborted(ctx.signal)) {
             if (isSignalAborted(ctx.signal)) {
                 cancelled = true;
             }
@@ -583,15 +530,10 @@ async function runTargetedPhase1Dirs(
                     }
                 );
             } else {
-                await executeTargetedCreateOrModify(
-                    dirEvent.path,
-                    1,
-                    ctx,
-                    dirEvent.fsPath
-                );
+                await executeTargetedCreateOrModify(dirEvent.path, 1, ctx, dirEvent.fsPath);
             }
         } catch (err: unknown) {
-            if (isSyncCancelledError(err)) {
+            if (isSyncCancelledError(err) || isSignalAborted(ctx.signal)) {
                 taintTargetedCancelPaths(
                     ctx,
                     dirEvent.path,
@@ -602,13 +544,7 @@ async function runTargetedPhase1Dirs(
                 cancelled = true;
                 break;
             }
-            recordTargetedError(
-                dirEvent.path,
-                true,
-                err,
-                ctx,
-                effectiveOldPath
-            );
+            recordTargetedError(dirEvent.path, true, err, ctx, effectiveOldPath);
         }
     }
     return cancelled;
@@ -626,7 +562,7 @@ async function runTargetedPhase2Files(
         isSignalAborted(ctx.signal) ||
         activePhase2FileEvents.length === 0
     ) {
-        return cancelled;
+        return cancelled || isSignalAborted(ctx.signal);
     }
     const phase2Waves: TargetedSyncEvent[][] = partitionPhase2FileWaves(
         activePhase2FileEvents,
@@ -634,11 +570,7 @@ async function runTargetedPhase2Files(
     );
     let nextFileIndex: number = 1;
     for (const wave of phase2Waves) {
-        if (
-            cancelled ||
-            isResultAborted(ctx.result) ||
-            isSignalAborted(ctx.signal)
-        ) {
+        if (cancelled || isResultAborted(ctx.result) || isSignalAborted(ctx.signal)) {
             if (isSignalAborted(ctx.signal)) {
                 cancelled = true;
             }
@@ -647,22 +579,13 @@ async function runTargetedPhase2Files(
         const waveStartIndex: number = nextFileIndex;
         nextFileIndex += wave.length;
         const fileTasks: Array<() => Promise<void>> = wave.map(
-            (fileEvent: TargetedSyncEvent, index: number) =>
-                (): Promise<void> =>
-                    executeTargetedFileEvent(
-                        fileEvent,
-                        waveStartIndex + index,
-                        ctx
-                    )
+            (fileEvent: TargetedSyncEvent, index: number) => (): Promise<void> =>
+                executeTargetedFileEvent(fileEvent, waveStartIndex + index, ctx)
         );
         try {
-            await util.runConcurrent(
-                fileTasks,
-                TRANSFER_CONCURRENCY,
-                ctx.signal
-            );
+            await util.runConcurrent(fileTasks, TRANSFER_CONCURRENCY, ctx.signal);
         } catch (err: unknown) {
-            if (isSyncCancelledError(err)) {
+            if (isSyncCancelledError(err) || isSignalAborted(ctx.signal)) {
                 cancelled = true;
                 break;
             }
@@ -684,51 +607,30 @@ async function runTargetedPhase3FileDeletes(
         isSignalAborted(ctx.signal) ||
         effectivePhase3FileDeletes.length === 0
     ) {
-        return cancelled;
+        return cancelled || isSignalAborted(ctx.signal);
     }
-    const deleteTasks: Array<() => Promise<void>> =
-        effectivePhase3FileDeletes.map(
-            (deleteEvent: TargetedSyncEvent, index: number) =>
-                async (): Promise<void> => {
-                    const effectiveDeletePath: string = remapMovedPath(
-                        deleteEvent.path,
-                        ctx.movedDirPrefixes
-                    );
-                    const effectiveFsPath: string | undefined =
-                        effectiveDeletePath === deleteEvent.path
-                            ? deleteEvent.fsPath
-                            : undefined;
-                    try {
-                        util.throwIfAborted(ctx.signal);
-                        await executeTargetedDelete(
-                            effectiveDeletePath,
-                            false,
-                            index + 1,
-                            ctx,
-                            effectiveFsPath
-                        );
-                    } catch (err: unknown) {
-                        if (isSyncCancelledError(err)) {
-                            addTaintedDirectoryChain(
-                                ctx.taintedDirsLower,
-                                effectiveDeletePath,
-                                false
-                            );
-                            throw err;
-                        }
-                        recordTargetedError(
-                            effectiveDeletePath,
-                            false,
-                            err,
-                            ctx
-                        );
-                    }
+    const deleteEntries: TargetedDirDeleteEntry[] = deduplicatePhase3FileDeletes(
+        effectivePhase3FileDeletes,
+        ctx.movedDirPrefixes
+    );
+    const deleteTasks: Array<() => Promise<void>> = deleteEntries.map(
+        (entry: TargetedDirDeleteEntry, index: number) => async (): Promise<void> => {
+            try {
+                util.throwIfAborted(ctx.signal);
+                await executeTargetedDelete(entry.path, false, index + 1, ctx, entry.fsPath);
+            } catch (err: unknown) {
+                if (isSyncCancelledError(err) || isSignalAborted(ctx.signal)) {
+                    addTaintedDirectoryChain(ctx.taintedDirsLower, entry.path, false);
+                    throw isSyncCancelledError(err) ? err : new SyncCancelledError();
                 }
-        );
+                recordTargetedError(entry.path, false, err, ctx);
+            }
+        }
+    );
     try {
         await util.runConcurrent(deleteTasks, TRANSFER_CONCURRENCY, ctx.signal);
     } catch (err: unknown) {
-        if (isSyncCancelledError(err)) {
+        if (isSyncCancelledError(err) || isSignalAborted(ctx.signal)) {
             cancelled = true;
         } else {
             throw err;
@@ -743,23 +645,12 @@ async function runTargetedPhase4DirDeletes(
     initialCancelled: boolean
 ): Promise<boolean> {
     let cancelled: boolean = initialCancelled;
-    if (
-        cancelled ||
-        isResultAborted(ctx.result) ||
-        isSignalAborted(ctx.signal)
-    ) {
-        return cancelled;
+    if (cancelled || isResultAborted(ctx.result) || isSignalAborted(ctx.signal)) {
+        return cancelled || isSignalAborted(ctx.signal);
     }
-    const tasks: Phase4DirDeleteTask[] = buildPhase4DirDeleteTasks(
-        phase4DirDeletes,
-        ctx
-    );
+    const tasks: Phase4DirDeleteTask[] = buildPhase4DirDeleteTasks(phase4DirDeletes, ctx);
     for (const task of tasks) {
-        if (
-            cancelled ||
-            isResultAborted(ctx.result) ||
-            isSignalAborted(ctx.signal)
-        ) {
+        if (cancelled || isResultAborted(ctx.result) || isSignalAborted(ctx.signal)) {
             if (isSignalAborted(ctx.signal)) {
                 cancelled = true;
             }
@@ -769,16 +660,10 @@ async function runTargetedPhase4DirDeletes(
             if (task.caseOnly) {
                 await executeTargetedCaseOnlyDirDelete(task.path, ctx);
             } else {
-                await executeTargetedDelete(
-                    task.path,
-                    true,
-                    1,
-                    ctx,
-                    task.fsPath
-                );
+                await executeTargetedDelete(task.path, true, 1, ctx, task.fsPath);
             }
         } catch (err: unknown) {
-            if (isSyncCancelledError(err)) {
+            if (isSyncCancelledError(err) || isSignalAborted(ctx.signal)) {
                 addTaintedDirectoryChain(ctx.taintedDirsLower, task.path, true);
                 cancelled = true;
                 break;

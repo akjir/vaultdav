@@ -17,7 +17,7 @@ import {
     resolveUploadMtime,
     type WebDavTransferContext
 } from "../transfers";
-import { buildPropfindBody } from "../xml_parser";
+import { buildPropfindBody, getElementLocalName } from "../xml_dom";
 import type {
     ResolvedWebDavEndpoint,
     WebDavTarget,
@@ -29,6 +29,7 @@ const CHUNK_CLEANUP_TIMEOUT_MS: number = 10000;
 const CHUNK_INDEX_PAD_LENGTH: number = 16;
 const CHUNK_UPLOAD_TIMEOUT_MS: number = 60000;
 const FILES_DAV_MARKER: string = "/remote.php/dav/files/";
+const MAX_MKCOL_COLLISION_ATTEMPTS: number = 2;
 const MAX_WEB_UI_URL_INPUT_LENGTH: number = 4_096;
 const NEXTCLOUD_CAPABILITIES: Readonly<WebDavTargetCapabilities> =
     Object.freeze<WebDavTargetCapabilities>({
@@ -53,44 +54,6 @@ const NUMERIC_REMOTE_FILE_ID_REGEX: RegExp = /^[1-9]\d{0,31}$/;
 const OWNCLOUD_NAMESPACE_URI: string = "http://owncloud.org/ns";
 const PLACEHOLDER_DAV_SUFFIX: string = "/remote.php/dav/files/user";
 const UPLOADS_DAV_MARKER: string = "/remote.php/dav/uploads/";
-
-function assertSafeRawServerPathname(normalizedUrl: string): void {
-    const schemeSep: number = normalizedUrl.indexOf("://");
-    if (schemeSep === -1) {
-        throw new Error("Invalid Nextcloud server URL");
-    }
-    const afterScheme: string = normalizedUrl.slice(schemeSep + 3);
-    const slashIndex: number = afterScheme.indexOf("/");
-    if (slashIndex === -1) {
-        return;
-    }
-    const rawPathname: string = afterScheme.slice(slashIndex);
-    for (const segment of rawPathname.split("/")) {
-        if (segment === "") {
-            continue;
-        }
-        const trimmedRaw: string = segment.trim();
-        if (trimmedRaw === "." || trimmedRaw === "..") {
-            throw new Error("Invalid Nextcloud server URL");
-        }
-        let decoded: string = "";
-        try {
-            decoded = decodeURIComponent(segment);
-        } catch {
-            throw new Error("Invalid Nextcloud server URL");
-        }
-        const trimmedDecoded: string = decoded.trim();
-        if (
-            trimmedDecoded === "." ||
-            trimmedDecoded === ".." ||
-            util.hasControlChars(decoded) ||
-            decoded.includes("/") ||
-            decoded.includes("\\")
-        ) {
-            throw new Error("Invalid Nextcloud server URL");
-        }
-    }
-}
 
 function assertValidWebFileUrl(
     candidate: string,
@@ -145,7 +108,7 @@ function buildNextcloudWebFileUrl(
         serverUrl,
         "Nextcloud server"
     );
-    assertSafeRawServerPathname(normalizedServer);
+    util.assertSafeRawServerPathname(normalizedServer, "Nextcloud server");
     const davRootUrl: string = util.buildNextcloudWebDavBaseUrl(
         normalizedServer,
         "user",
@@ -230,6 +193,46 @@ async function cleanupTransferDir(
     }
 }
 
+async function createTransferDir(
+    ctx: WebDavTransferContext,
+    uploadsRootUrl: string,
+    normalizedPath: string,
+    totalLengthHeaders: Record<string, string>,
+    signal?: AbortSignal
+): Promise<string> {
+    for (
+        let mkcolAttempt: number = 0;
+        mkcolAttempt < MAX_MKCOL_COLLISION_ATTEMPTS;
+        mkcolAttempt += 1
+    ) {
+        util.throwIfAborted(signal);
+        const transferId: string = generateTransferId();
+        const transferDirUrl: string = `${uploadsRootUrl}/${transferId}`;
+        const mkcolResp: RequestUrlResponse = await ctx.requestWithRetry(
+            {
+                headers: totalLengthHeaders,
+                method: "MKCOL",
+                path: normalizedPath,
+                signal,
+                timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS
+            },
+            true,
+            transferDirUrl
+        );
+        if (mkcolResp.status === 201) {
+            return transferDirUrl;
+        }
+        if (
+            mkcolResp.status === 405 &&
+            mkcolAttempt + 1 < MAX_MKCOL_COLLISION_ATTEMPTS
+        ) {
+            continue;
+        }
+        throw formatStatusError("MKCOL", normalizedPath, mkcolResp.status);
+    }
+    throw formatStatusError("MKCOL", normalizedPath, 405);
+}
+
 function extractNextcloudRemoteProps(
     propElements: ReadonlyArray<Element>
 ): ExtractedTargetRemoteProps | undefined {
@@ -240,7 +243,7 @@ function extractNextcloudRemoteProps(
             if (
                 child === undefined ||
                 child.namespaceURI !== OWNCLOUD_NAMESPACE_URI ||
-                getChildLocalName(child) !== "fileid"
+                getElementLocalName(child) !== "fileid"
             ) {
                 continue;
             }
@@ -256,48 +259,64 @@ function extractNextcloudRemoteProps(
 }
 
 function generateTransferId(): string {
-    if (
-        typeof crypto !== "undefined" &&
-        typeof crypto.randomUUID === "function"
-    ) {
-        return crypto.randomUUID();
+    if (typeof crypto !== "undefined") {
+        if (typeof crypto.randomUUID === "function") {
+            return crypto.randomUUID();
+        }
+        if (typeof crypto.getRandomValues === "function") {
+            const bytes: Uint8Array = new Uint8Array(16);
+            crypto.getRandomValues(bytes);
+            let hex: string = "";
+            for (let i: number = 0; i < bytes.length; i += 1) {
+                hex += (bytes[i] ?? 0).toString(16).padStart(2, "0");
+            }
+            return hex;
+        }
     }
     const randomSuffix: string = Math.floor(Math.random() * 1e9).toString(36);
     return `${Date.now()}-${randomSuffix}`;
 }
 
-function getChildLocalName(element: Element): string {
-    const rawTag: string = (element.localName || element.tagName).toLowerCase();
-    const colonIndex: number = rawTag.indexOf(":");
-    return colonIndex === -1 ? rawTag : rawTag.slice(colonIndex + 1);
-}
-
 function resolveNextcloudEndpoint(
     input: WebDavTargetEndpointInput
 ): ResolvedWebDavEndpoint {
-    const rootUrl: string = util.buildNextcloudWebDavBaseUrl(
+    const normalizedServer: string = util.normalizeServerUrl(
         input.url,
+        "Nextcloud server"
+    );
+    util.assertSafeRawServerPathname(normalizedServer, "Nextcloud server");
+    const rootUrl: string = util.buildNextcloudWebDavBaseUrl(
+        normalizedServer,
         input.username,
         ""
     );
     const baseUrl: string = util.buildNextcloudWebDavBaseUrl(
-        input.url,
+        normalizedServer,
         input.username,
         input.remoteBaseDir
     );
     const markerIndex: number = rootUrl.lastIndexOf(FILES_DAV_MARKER);
-    const uploadsRootUrl: string =
-        markerIndex !== -1
-            ? `${rootUrl.slice(0, markerIndex)}${UPLOADS_DAV_MARKER}${rootUrl.slice(markerIndex + FILES_DAV_MARKER.length)}`
-            : `${rootUrl}/uploads`;
+    if (markerIndex === -1) {
+        throw new Error("Invalid Nextcloud server URL");
+    }
+    const instanceBaseUrl: string = rootUrl.slice(0, markerIndex);
+    const prefixSegments: string[] = util.assertSafeRawServerPathname(
+        instanceBaseUrl,
+        "Nextcloud server"
+    );
+    const scopePrefix: ReadonlyArray<string> | undefined =
+        prefixSegments.length > 0 ? prefixSegments : undefined;
+    const uploadsRootUrl: string = `${instanceBaseUrl}${UPLOADS_DAV_MARKER}${rootUrl.slice(markerIndex + FILES_DAV_MARKER.length)}`;
     const expectedOrigin: string = new URL(rootUrl).origin;
     const rootScope: NextcloudWebDavScope | null = util.createWebDavScope(
         input.username,
-        ""
+        "",
+        scopePrefix
     );
     const baseScope: NextcloudWebDavScope | null = util.createWebDavScope(
         input.username,
-        input.remoteBaseDir
+        input.remoteBaseDir,
+        scopePrefix
     );
     if (rootScope === null || baseScope === null) {
         throw new Error("Invalid Nextcloud server URL");
@@ -339,24 +358,13 @@ async function uploadNextcloudFileChunked(
         "OC-Total-Length": totalLengthHeader
     };
 
-    util.throwIfAborted(signal);
-    const transferId: string = generateTransferId();
-    const transferDirUrl: string = `${uploadsRootUrl}/${transferId}`;
-
-    const mkcolResp: RequestUrlResponse = await ctx.requestWithRetry(
-        {
-            headers: totalLengthHeaders,
-            method: "MKCOL",
-            path: normalizedPath,
-            signal,
-            timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS
-        },
-        true,
-        transferDirUrl
+    const transferDirUrl: string = await createTransferDir(
+        ctx,
+        uploadsRootUrl,
+        normalizedPath,
+        totalLengthHeaders,
+        signal
     );
-    if (mkcolResp.status !== 201 && mkcolResp.status !== 405) {
-        throw formatStatusError("MKCOL", normalizedPath, mkcolResp.status);
-    }
 
     const chunkSizeBytes: number = getChunkSizeBytes(ctx.chunkSizeMB);
     const totalChunks: number =
@@ -374,7 +382,10 @@ async function uploadNextcloudFileChunked(
             util.throwIfAborted(signal);
             const start: number = chunkIndex * chunkSizeBytes;
             const end: number = Math.min(start + chunkSizeBytes, totalBytes);
-            const chunkBuffer: ArrayBuffer = content.slice(start, end);
+            const chunkBuffer: ArrayBuffer =
+                start === 0 && end === totalBytes
+                    ? content
+                    : content.slice(start, end);
             const paddedIndex: string = String(chunkIndex + 1).padStart(
                 CHUNK_INDEX_PAD_LENGTH,
                 "0"

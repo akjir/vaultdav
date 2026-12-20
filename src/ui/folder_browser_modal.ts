@@ -1,11 +1,12 @@
 import { type App, type ButtonComponent, Setting } from "obsidian";
-import { redactSensitiveText } from "../log";
-import { isSyncCancelledError, type RemoteItem } from "../types";
+import { log, redactSensitiveText } from "../log";
+import type { RemoteItem } from "../types";
 import { util } from "../utilities";
 import {
     AbortableModal,
     clearElement,
-    focusElementIfPossible
+    focusElementIfPossible,
+    openAbortableModal
 } from "./ui_utils";
 
 export interface RemoteDirectoryBrowserClient {
@@ -15,8 +16,14 @@ export interface RemoteDirectoryBrowserClient {
     ) => Promise<RemoteItem[]>;
 }
 
+interface BrowseDirectoryEntry {
+    readonly displayName: string;
+    readonly normalizedPath: string;
+}
+
 export const MAX_BROWSE_RENDERED_DIRECTORIES: number = 500;
 
+const DEFAULT_LOAD_ERROR_MESSAGE: string = "Could not load remote folders.";
 const NOT_FOUND_STATUS_REGEX: RegExp = /\((?:HTTP\s+)?404(?:\s+[^)]*)?\)\s*$/i;
 
 export function browseRemoteFolderModal(
@@ -26,46 +33,94 @@ export function browseRemoteFolderModal(
     configDir: string,
     signal?: AbortSignal
 ): Promise<string | null> {
-    if (signal?.aborted === true) {
-        return Promise.resolve(null);
-    }
-    return new Promise<string | null>(
-        (resolve: (selected: string | null) => void): void => {
-            const modal: RemoteFolderBrowserModal =
-                new RemoteFolderBrowserModal(
-                    app,
-                    client,
-                    initialPath,
-                    configDir,
-                    resolve,
-                    signal
-                );
-            modal.open();
+    return openAbortableModal<string | null>(
+        (resolve: (selected: string | null) => void) =>
+            new RemoteFolderBrowserModal(
+                app,
+                client,
+                initialPath,
+                configDir,
+                resolve,
+                signal
+            ),
+        null,
+        signal,
+        true
+    );
+}
+
+function formatBrowseLoadError(err: unknown): string {
+    try {
+        if (err instanceof Error) {
+            const message: string =
+                typeof err.message === "string" ? err.message.trim() : "";
+            return message !== ""
+                ? redactSensitiveText(message)
+                : DEFAULT_LOAD_ERROR_MESSAGE;
         }
-    );
+        if (
+            typeof err === "string" ||
+            typeof err === "number" ||
+            typeof err === "boolean"
+        ) {
+            const text: string = String(err).trim();
+            return text !== ""
+                ? redactSensitiveText(text)
+                : DEFAULT_LOAD_ERROR_MESSAGE;
+        }
+        return DEFAULT_LOAD_ERROR_MESSAGE;
+    } catch {
+        return DEFAULT_LOAD_ERROR_MESSAGE;
+    }
 }
 
-function getFolderDisplayName(folderPath: string): string {
-    const normalized: string = util.normalizeVaultPath(folderPath);
-    const lastSlash: number = normalized.lastIndexOf("/");
-    return lastSlash === -1 ? normalized : normalized.slice(lastSlash + 1);
+function getNormalizedDisplayName(normalizedPath: string): string {
+    const lastSlash: number = normalizedPath.lastIndexOf("/");
+    return lastSlash === -1
+        ? normalizedPath
+        : normalizedPath.slice(lastSlash + 1);
 }
 
-function isSafeBrowseFolderPath(path: string, configDir: string): boolean {
-    const normalized: string = util.normalizeVaultPath(path);
+function isNotFoundBrowseError(err: unknown): boolean {
+    if (!(err instanceof Error)) {
+        return false;
+    }
+    try {
+        return (
+            typeof err.message === "string" &&
+            NOT_FOUND_STATUS_REGEX.test(err.message)
+        );
+    } catch {
+        return false;
+    }
+}
+
+function isSafeNormalizedBrowsePath(
+    normalizedPath: string,
+    configDirLower: string | null
+): boolean {
     return (
-        normalized !== "" &&
-        !util.isExcludedPath(normalized, configDir) &&
-        util.countNormalizedPathDepth(normalized) <= util.MAX_WALK_DEPTH
+        normalizedPath !== "" &&
+        configDirLower !== null &&
+        !util.isExcludedNormalizedPath(normalizedPath, configDirLower) &&
+        util.countNormalizedPathDepth(normalizedPath) <= util.MAX_WALK_DEPTH
     );
+}
+
+function normalizeConfigDirLower(configDir: string): string | null {
+    if (configDir === "") {
+        return "";
+    }
+    const normalized: string = util.normalizeVaultPath(configDir).toLowerCase();
+    return normalized === "" ? null : normalized;
 }
 
 function sanitizeInitialBrowsePath(
     initialPath: string,
-    configDir: string
+    configDirLower: string | null
 ): string {
     const normalized: string = util.normalizeVaultPath(initialPath);
-    if (!isSafeBrowseFolderPath(normalized, configDir)) {
+    if (!isSafeNormalizedBrowsePath(normalized, configDirLower)) {
         return "";
     }
     return normalized;
@@ -76,9 +131,9 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
     private activeNavController: AbortController | null = null;
     private breadcrumbsEl: HTMLDivElement | null = null;
     private readonly client: RemoteDirectoryBrowserClient;
-    private readonly configDir: string;
+    private readonly configDirLower: string | null;
     private currentPath: string = "";
-    private directories: RemoteItem[] = [];
+    private directories: BrowseDirectoryEntry[] = [];
     private readonly externalSignal: AbortSignal | undefined;
     private readonly initialPath: string;
     private isClosed: boolean = false;
@@ -99,7 +154,7 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
         super(app, null, onResolve, signal);
         this.client = client;
         this.initialPath = initialPath;
-        this.configDir = configDir;
+        this.configDirLower = normalizeConfigDirLower(configDir);
         this.externalSignal = signal;
     }
 
@@ -107,7 +162,14 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
         if (this.activeExternalAbortDetach !== null) {
             const detach: () => void = this.activeExternalAbortDetach;
             this.activeExternalAbortDetach = null;
-            detach();
+            try {
+                detach();
+            } catch (err: unknown) {
+                log.warn(
+                    "Failed to detach folder browser abort listener:",
+                    err
+                );
+            }
         }
         if (this.activeNavController === null) {
             return;
@@ -115,8 +177,39 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
         const controller: AbortController = this.activeNavController;
         this.activeNavController = null;
         if (!controller.signal.aborted) {
-            controller.abort();
+            try {
+                controller.abort();
+            } catch (err: unknown) {
+                log.warn("Failed to abort folder browser navigation:", err);
+            }
         }
+    }
+
+    private attachExternalAbortForwarder(
+        externalSignal: AbortSignal,
+        navController: AbortController
+    ): () => void {
+        const onExternalAbort = (): void => {
+            if (!navController.signal.aborted) {
+                navController.abort();
+            }
+        };
+        let detached: boolean = false;
+        const detach = (): void => {
+            if (detached) {
+                return;
+            }
+            detached = true;
+            externalSignal.removeEventListener("abort", onExternalAbort);
+            if (this.activeExternalAbortDetach === detach) {
+                this.activeExternalAbortDetach = null;
+            }
+        };
+        this.activeExternalAbortDetach = detach;
+        externalSignal.addEventListener("abort", onExternalAbort, {
+            once: true
+        });
+        return detach;
     }
 
     private canSelectCurrentFolder(): boolean {
@@ -127,7 +220,10 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
         ) {
             return false;
         }
-        return isSafeBrowseFolderPath(this.currentPath, this.configDir);
+        return isSafeNormalizedBrowsePath(
+            this.currentPath,
+            this.configDirLower
+        );
     }
 
     protected cleanupOnClose(): void {
@@ -148,11 +244,54 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
         const normalizedPath: string = util.normalizeVaultPath(
             this.currentPath
         );
-        if (!isSafeBrowseFolderPath(normalizedPath, this.configDir)) {
+        if (!isSafeNormalizedBrowsePath(normalizedPath, this.configDirLower)) {
             this.updateSelectButtonState();
             return;
         }
         this.settleAndClose(normalizedPath);
+    }
+
+    private filterBrowseDirectories(
+        listed: ReadonlyArray<RemoteItem>
+    ): BrowseDirectoryEntry[] {
+        const entries: BrowseDirectoryEntry[] = [];
+        for (const item of listed) {
+            if (!item.isDirectory) {
+                continue;
+            }
+            const normalizedPath: string = util.normalizeVaultPath(item.path);
+            if (
+                !isSafeNormalizedBrowsePath(normalizedPath, this.configDirLower)
+            ) {
+                continue;
+            }
+            entries.push({
+                displayName: getNormalizedDisplayName(normalizedPath),
+                normalizedPath
+            });
+        }
+        return entries;
+    }
+
+    private hasFocusedNavigationControl(): boolean {
+        if (typeof activeDocument === "undefined") {
+            return false;
+        }
+        const activeEl: Element | null = activeDocument.activeElement;
+        if (activeEl === null) {
+            return false;
+        }
+        if (
+            this.breadcrumbsEl !== null &&
+            this.breadcrumbsEl.contains(activeEl)
+        ) {
+            return true;
+        }
+        return (
+            this.listEl !== null &&
+            activeEl !== this.listEl &&
+            this.listEl.contains(activeEl)
+        );
     }
 
     private isExternalAborted(): boolean {
@@ -167,44 +306,31 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
             return;
         }
         this.abortActiveNavigation();
+        if (this.isClosed || this.isExternalAborted()) {
+            return;
+        }
         this.requestVersion += 1;
         const version: number = this.requestVersion;
         const navController: AbortController = new AbortController();
-        this.activeNavController = navController;
-
         let detachExternalAbort: (() => void) | null = null;
-        if (this.externalSignal !== undefined) {
-            const externalSignal: AbortSignal = this.externalSignal;
-            const onExternalAbort = (): void => {
-                if (!navController.signal.aborted) {
-                    navController.abort();
-                }
-            };
-            let detached: boolean = false;
-            detachExternalAbort = (): void => {
-                if (detached) {
-                    return;
-                }
-                detached = true;
-                externalSignal.removeEventListener("abort", onExternalAbort);
-                if (this.activeExternalAbortDetach === detachExternalAbort) {
-                    this.activeExternalAbortDetach = null;
-                }
-            };
-            this.activeExternalAbortDetach = detachExternalAbort;
-            externalSignal.addEventListener("abort", onExternalAbort, {
-                once: true
-            });
-        }
-
-        this.currentPath = targetPath;
-        this.directories = [];
-        this.isLoading = true;
-        this.loadError = null;
-        this.renderState();
-
         let shouldFallbackToRoot: boolean = false;
+
         try {
+            this.activeNavController = navController;
+            if (this.externalSignal !== undefined) {
+                detachExternalAbort = this.attachExternalAbortForwarder(
+                    this.externalSignal,
+                    navController
+                );
+            }
+
+            const directoryChanged: boolean = this.currentPath !== targetPath;
+            this.currentPath = targetPath;
+            this.directories = [];
+            this.isLoading = true;
+            this.loadError = null;
+            this.renderState(directoryChanged);
+
             const listed: RemoteItem[] = await this.client.listDirectories(
                 targetPath,
                 navController.signal
@@ -217,49 +343,43 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
             ) {
                 return;
             }
-            this.directories = listed.filter(
-                (item: RemoteItem): boolean =>
-                    item.isDirectory &&
-                    isSafeBrowseFolderPath(item.path, this.configDir)
-            );
+            this.directories = this.filterBrowseDirectories(listed);
             this.isLoading = false;
             this.loadError = null;
-            this.renderState();
+            this.renderState(directoryChanged);
         } catch (err: unknown) {
             if (
                 this.isClosed ||
                 version !== this.requestVersion ||
                 navController.signal.aborted ||
-                this.isExternalAborted() ||
-                isSyncCancelledError(err)
+                this.isExternalAborted()
             ) {
                 return;
             }
             if (
                 allowNotFoundFallback &&
                 targetPath !== "" &&
-                err instanceof Error &&
-                NOT_FOUND_STATUS_REGEX.test(err.message)
+                isNotFoundBrowseError(err)
             ) {
                 shouldFallbackToRoot = true;
             } else {
-                const rawMessage: string =
-                    err instanceof Error
-                        ? err.message.trim()
-                        : String(err).trim();
                 this.isLoading = false;
-                this.loadError =
-                    rawMessage !== ""
-                        ? redactSensitiveText(rawMessage)
-                        : "Could not load remote folders.";
-                this.renderState();
+                this.loadError = formatBrowseLoadError(err);
+                this.safeRenderState(false);
             }
         } finally {
             if (this.activeNavController === navController) {
                 this.activeNavController = null;
             }
             if (detachExternalAbort !== null) {
-                detachExternalAbort();
+                try {
+                    detachExternalAbort();
+                } catch (err: unknown) {
+                    log.warn(
+                        "Failed to detach folder browser abort listener:",
+                        err
+                    );
+                }
             }
         }
 
@@ -268,16 +388,20 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
         }
     }
 
-    private navigateTo(targetPath: string): void {
-        if (targetPath === "") {
+    private navigateTo(normalizedTargetPath: string): void {
+        if (normalizedTargetPath === "") {
             void this.loadDirectory("", false);
             return;
         }
-        const normalized: string = util.normalizeVaultPath(targetPath);
-        if (!isSafeBrowseFolderPath(normalized, this.configDir)) {
+        if (
+            !isSafeNormalizedBrowsePath(
+                normalizedTargetPath,
+                this.configDirLower
+            )
+        ) {
             return;
         }
-        void this.loadDirectory(normalized, false);
+        void this.loadDirectory(normalizedTargetPath, false);
     }
 
     private renderBreadcrumbs(): void {
@@ -377,12 +501,12 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
 
         const startPath: string = sanitizeInitialBrowsePath(
             this.initialPath,
-            this.configDir
+            this.configDirLower
         );
         void this.loadDirectory(startPath, startPath !== "");
     }
 
-    private renderDirectoryList(): void {
+    private renderDirectoryList(resetScroll: boolean): void {
         const listEl: HTMLDivElement | null = this.listEl;
         if (listEl === null) {
             return;
@@ -402,6 +526,9 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
             });
         }
         this.renderListBody(listEl);
+        if (resetScroll) {
+            listEl.scrollTop = 0;
+        }
     }
 
     private renderListBody(listEl: HTMLDivElement): void {
@@ -438,20 +565,18 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
             });
             return;
         }
-        const visibleDirs: ReadonlyArray<RemoteItem> = this.directories.slice(
-            0,
-            MAX_BROWSE_RENDERED_DIRECTORIES
-        );
+        const visibleDirs: ReadonlyArray<BrowseDirectoryEntry> =
+            this.directories.slice(0, MAX_BROWSE_RENDERED_DIRECTORIES);
         const fragment: DocumentFragment = createFragment(
             (frag: DocumentFragment): void => {
                 for (const dir of visibleDirs) {
                     const itemBtn: HTMLButtonElement = frag.createEl("button", {
                         cls: "vaultdav-folder-browser-item",
-                        text: getFolderDisplayName(dir.path)
+                        text: dir.displayName
                     });
                     itemBtn.type = "button";
                     itemBtn.addEventListener("click", (): void => {
-                        this.navigateTo(dir.path);
+                        this.navigateTo(dir.normalizedPath);
                     });
                 }
             }
@@ -465,10 +590,22 @@ export class RemoteFolderBrowserModal extends AbortableModal<string | null> {
         }
     }
 
-    private renderState(): void {
+    private renderState(resetScroll: boolean): void {
+        const restoreFocusToList: boolean = this.hasFocusedNavigationControl();
         this.renderBreadcrumbs();
-        this.renderDirectoryList();
+        this.renderDirectoryList(resetScroll);
         this.updateSelectButtonState();
+        if (restoreFocusToList) {
+            focusElementIfPossible(this.listEl);
+        }
+    }
+
+    private safeRenderState(resetScroll: boolean): void {
+        try {
+            this.renderState(resetScroll);
+        } catch (renderErr: unknown) {
+            log.error("Failed to render remote folder browser:", renderErr);
+        }
     }
 
     private updateSelectButtonState(): void {

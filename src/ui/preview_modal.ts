@@ -12,12 +12,33 @@ import {
     type ChipButtonEntry,
     clearElement,
     focusElementIfPossible,
-    updateChipButtonStates
+    openAbortableModal,
+    type PagerClassNames,
+    type PagerRefs,
+    renderPager,
+    updateChipButtonStates,
+    updateOrExhaustPager
 } from "./ui_utils";
 
 interface PreviewBadgeSpec {
     readonly cls: string;
     readonly label: string;
+}
+
+type PreviewCategoryBucket =
+    | {
+          readonly items: ReadonlyArray<SyncPreviewItem>;
+          readonly kind: "action";
+      }
+    | {
+          readonly items: ReadonlyArray<SyncLogEvent>;
+          readonly kind: "warning";
+      };
+
+interface PreviewCumulativeSlot {
+    readonly bucket: PreviewCategoryBucket;
+    readonly endOffset: number;
+    readonly startOffset: number;
 }
 
 type PreviewFilterCategory =
@@ -35,7 +56,6 @@ type PreviewFilterId = "all" | PreviewFilterCategory;
 interface PreviewRowEntry {
     readonly badgeCls: string;
     readonly badgeLabel: string;
-    readonly category: PreviewFilterCategory;
     readonly metaText: string;
     readonly primaryText: string;
 }
@@ -98,6 +118,12 @@ const CATEGORY_CHIP_SPECS: ReadonlyArray<
     { id: "folders", label: "Folders" },
     { id: "warnings", label: "Warnings" }
 ]);
+
+const PREVIEW_PAGER_CLASSES: Readonly<PagerClassNames> = Object.freeze({
+    buttonCls: "vaultdav-preview-more-btn",
+    countCls: "vaultdav-preview-pagination-count",
+    pagerCls: "vaultdav-preview-pagination"
+});
 
 const SUMMARY_PILL_SPECS: ReadonlyArray<SummaryPillSpec> = Object.freeze([
     {
@@ -163,44 +189,61 @@ export function openSyncPreviewModal(
     summary: SyncPreviewSummary,
     signal?: AbortSignal
 ): Promise<boolean> {
-    if (signal?.aborted === true) {
-        return Promise.resolve(false);
-    }
-    return new Promise<boolean>(
-        (resolve: (shouldApply: boolean) => void): void => {
-            const modal: SyncPreviewModal = new SyncPreviewModal(
-                app,
-                summary,
-                resolve,
-                signal
-            );
-            modal.open();
-        }
+    return openAbortableModal<boolean>(
+        (resolve: (shouldApply: boolean) => void) =>
+            new SyncPreviewModal(app, summary, resolve, signal),
+        false,
+        signal
     );
 }
 
-function appendCategoryRows(
-    items: ReadonlyArray<SyncPreviewItem>,
-    category: PreviewFilterCategory,
-    allRows: PreviewRowEntry[],
-    rowsByCategory: Map<PreviewFilterCategory, PreviewRowEntry[]>
+function appendBucketSliceToFragment(
+    frag: DocumentFragment,
+    bucket: PreviewCategoryBucket,
+    startIndex: number,
+    endIndex: number
 ): void {
-    if (items.length === 0) {
+    if (bucket.kind === "warning") {
+        for (let i: number = startIndex; i < endIndex; i += 1) {
+            const warning: SyncLogEvent | undefined = bucket.items[i];
+            if (warning !== undefined) {
+                appendPreviewRowToFragment(frag, buildWarningRowEntry(warning));
+            }
+        }
         return;
     }
-    const bucket: PreviewRowEntry[] = [];
-    for (const item of items) {
-        const entry: PreviewRowEntry = buildActionRowEntry(item, category);
-        bucket.push(entry);
-        allRows.push(entry);
+    for (let i: number = startIndex; i < endIndex; i += 1) {
+        const item: SyncPreviewItem | undefined = bucket.items[i];
+        if (item !== undefined) {
+            appendPreviewRowToFragment(frag, buildActionRowEntry(item));
+        }
     }
-    rowsByCategory.set(category, bucket);
 }
 
-function buildActionRowEntry(
-    item: SyncPreviewItem,
-    category: PreviewFilterCategory
-): PreviewRowEntry {
+function appendPreviewRowToFragment(
+    frag: DocumentFragment,
+    entry: PreviewRowEntry
+): void {
+    const rowEl: HTMLDivElement = frag.createDiv({
+        cls: "vaultdav-preview-row"
+    });
+    rowEl.createSpan({
+        cls: `vaultdav-preview-badge ${entry.badgeCls}`,
+        text: entry.badgeLabel
+    });
+    rowEl.createSpan({
+        cls: "vaultdav-preview-path",
+        text: entry.primaryText
+    });
+    if (entry.metaText !== "") {
+        rowEl.createSpan({
+            cls: "vaultdav-preview-meta",
+            text: entry.metaText
+        });
+    }
+}
+
+function buildActionRowEntry(item: SyncPreviewItem): PreviewRowEntry {
     const spec: PreviewBadgeSpec = ACTION_BADGE_SPECS[item.type];
     const primaryText: string =
         item.type === "rename_local" &&
@@ -221,42 +264,63 @@ function buildActionRowEntry(
     return {
         badgeCls: spec.cls,
         badgeLabel: spec.label,
-        category,
         metaText,
         primaryText
     };
 }
 
-function buildPreviewRowsFragment(
-    rows: ReadonlyArray<PreviewRowEntry>,
+function buildAllRowsFragment(
+    slots: ReadonlyArray<PreviewCumulativeSlot>,
     startIndex: number,
     endIndex: number
 ): DocumentFragment {
     return createFragment((frag: DocumentFragment): void => {
-        for (let i: number = startIndex; i < endIndex; i += 1) {
-            const entry: PreviewRowEntry | undefined = rows[i];
-            if (entry === undefined) {
+        for (const slot of slots) {
+            if (slot.endOffset <= startIndex) {
                 continue;
             }
-            const rowEl: HTMLDivElement = frag.createDiv({
-                cls: "vaultdav-preview-row"
-            });
-            rowEl.createSpan({
-                cls: `vaultdav-preview-badge ${entry.badgeCls}`,
-                text: entry.badgeLabel
-            });
-            rowEl.createSpan({
-                cls: "vaultdav-preview-path",
-                text: entry.primaryText
-            });
-            if (entry.metaText !== "") {
-                rowEl.createSpan({
-                    cls: "vaultdav-preview-meta",
-                    text: entry.metaText
-                });
+            if (slot.startOffset >= endIndex) {
+                break;
             }
+            const localStart: number = Math.max(
+                0,
+                startIndex - slot.startOffset
+            );
+            const localEnd: number = Math.min(
+                slot.bucket.items.length,
+                endIndex - slot.startOffset
+            );
+            appendBucketSliceToFragment(frag, slot.bucket, localStart, localEnd);
         }
     });
+}
+
+function buildCategoryRowsFragment(
+    bucket: PreviewCategoryBucket,
+    startIndex: number,
+    endIndex: number
+): DocumentFragment {
+    return createFragment((frag: DocumentFragment): void => {
+        appendBucketSliceToFragment(frag, bucket, startIndex, endIndex);
+    });
+}
+
+function buildCumulativeSlots(
+    buckets: Readonly<Record<PreviewFilterCategory, PreviewCategoryBucket>>
+): { slots: PreviewCumulativeSlot[]; totalCount: number } {
+    const slots: PreviewCumulativeSlot[] = [];
+    let offset: number = 0;
+    for (const spec of CATEGORY_CHIP_SPECS) {
+        const bucket: PreviewCategoryBucket = buckets[spec.id];
+        const count: number = bucket.items.length;
+        if (count === 0) {
+            continue;
+        }
+        const endOffset: number = offset + count;
+        slots.push({ bucket, endOffset, startOffset: offset });
+        offset = endOffset;
+    }
+    return { slots, totalCount: offset };
 }
 
 function buildWarningRowEntry(warning: SyncLogEvent): PreviewRowEntry {
@@ -282,7 +346,6 @@ function buildWarningRowEntry(warning: SyncLogEvent): PreviewRowEntry {
         return {
             badgeCls: "vaultdav-preview-badge-warning",
             badgeLabel: "Warning",
-            category: "warnings",
             metaText,
             primaryText: redactSensitiveText(rawPath)
         };
@@ -290,11 +353,49 @@ function buildWarningRowEntry(warning: SyncLogEvent): PreviewRowEntry {
     return {
         badgeCls: "vaultdav-preview-badge-warning",
         badgeLabel: "Warning",
-        category: "warnings",
         metaText: formattedSize,
         primaryText:
             rawMessage !== "" ? redactSensitiveText(rawMessage) : "Sync warning"
     };
+}
+
+function createCategoryBuckets(
+    summary: SyncPreviewSummary
+): Readonly<Record<PreviewFilterCategory, PreviewCategoryBucket>> {
+    return Object.freeze({
+        conflicts: {
+            items: summary.conflicts,
+            kind: "action"
+        },
+        delete_local: {
+            items: summary.deleteLocal,
+            kind: "action"
+        },
+        delete_remote: {
+            items: summary.deleteRemote,
+            kind: "action"
+        },
+        downloads: {
+            items: summary.downloads,
+            kind: "action"
+        },
+        folders: {
+            items: summary.foldersToCreate,
+            kind: "action"
+        },
+        renames: {
+            items: summary.renames,
+            kind: "action"
+        },
+        uploads: {
+            items: summary.uploads,
+            kind: "action"
+        },
+        warnings: {
+            items: summary.warnings,
+            kind: "warning"
+        }
+    });
 }
 
 function formatCountLabel(
@@ -312,17 +413,15 @@ function sanitizeNonNegativeInt(value: number): number {
 export class SyncPreviewModal extends AbortableModal<boolean> {
     private actionsEl: HTMLElement | null = null;
     private activeFilter: PreviewFilterId = "all";
-    private allRows: PreviewRowEntry[] = [];
+    private allRowCount: number = 0;
+    private buckets: Readonly<
+        Record<PreviewFilterCategory, PreviewCategoryBucket>
+    > | null = null;
     private chipButtons: ChipButtonEntry<PreviewFilterId>[] = [];
-    private countEl: HTMLSpanElement | null = null;
+    private cumulativeSlots: PreviewCumulativeSlot[] = [];
     private listEl: HTMLDivElement | null = null;
-    private moreBtnEl: HTMLButtonElement | null = null;
-    private paginationEl: HTMLDivElement | null = null;
+    private pager: PagerRefs | null = null;
     private renderedCount: number = 0;
-    private readonly rowsByCategory: Map<
-        PreviewFilterCategory,
-        PreviewRowEntry[]
-    > = new Map<PreviewFilterCategory, PreviewRowEntry[]>();
     private readonly summary: SyncPreviewSummary;
 
     public constructor(
@@ -335,98 +434,67 @@ export class SyncPreviewModal extends AbortableModal<boolean> {
         this.summary = summary;
     }
 
-    private appendNextRowsBatch(rows: ReadonlyArray<PreviewRowEntry>): void {
-        if (this.listEl === null || this.renderedCount >= rows.length) {
+    private appendNextRowsBatch(totalCount: number): void {
+        if (
+            this.listEl === null ||
+            this.buckets === null ||
+            this.renderedCount >= totalCount
+        ) {
             return;
         }
         const nextEnd: number = Math.min(
-            rows.length,
+            totalCount,
             this.renderedCount + PREVIEW_PAGE_SIZE
         );
-        const fragment: DocumentFragment = buildPreviewRowsFragment(
-            rows,
-            this.renderedCount,
-            nextEnd
-        );
+        const fragment: DocumentFragment =
+            this.activeFilter === "all"
+                ? buildAllRowsFragment(
+                      this.cumulativeSlots,
+                      this.renderedCount,
+                      nextEnd
+                  )
+                : buildCategoryRowsFragment(
+                      this.buckets[this.activeFilter],
+                      this.renderedCount,
+                      nextEnd
+                  );
         this.listEl.appendChild(fragment);
         this.renderedCount = nextEnd;
     }
 
-    private buildRowsIndex(): void {
-        this.allRows = [];
-        this.rowsByCategory.clear();
-        appendCategoryRows(
-            this.summary.uploads,
-            "uploads",
-            this.allRows,
-            this.rowsByCategory
-        );
-        appendCategoryRows(
-            this.summary.downloads,
-            "downloads",
-            this.allRows,
-            this.rowsByCategory
-        );
-        appendCategoryRows(
-            this.summary.renames,
-            "renames",
-            this.allRows,
-            this.rowsByCategory
-        );
-        appendCategoryRows(
-            this.summary.conflicts,
-            "conflicts",
-            this.allRows,
-            this.rowsByCategory
-        );
-        appendCategoryRows(
-            this.summary.deleteLocal,
-            "delete_local",
-            this.allRows,
-            this.rowsByCategory
-        );
-        appendCategoryRows(
-            this.summary.deleteRemote,
-            "delete_remote",
-            this.allRows,
-            this.rowsByCategory
-        );
-        appendCategoryRows(
-            this.summary.foldersToCreate,
-            "folders",
-            this.allRows,
-            this.rowsByCategory
-        );
-        if (this.summary.warnings.length > 0) {
-            const warningRows: PreviewRowEntry[] = [];
-            for (const warning of this.summary.warnings) {
-                const entry: PreviewRowEntry = buildWarningRowEntry(warning);
-                warningRows.push(entry);
-                this.allRows.push(entry);
-            }
-            this.rowsByCategory.set("warnings", warningRows);
-        }
+    private buildCategoryIndex(): void {
+        const buckets: Readonly<
+            Record<PreviewFilterCategory, PreviewCategoryBucket>
+        > = createCategoryBuckets(this.summary);
+        const cumulative: {
+            slots: PreviewCumulativeSlot[];
+            totalCount: number;
+        } = buildCumulativeSlots(buckets);
+        this.buckets = buckets;
+        this.cumulativeSlots = cumulative.slots;
+        this.allRowCount = cumulative.totalCount;
     }
 
     protected cleanupOnClose(): void {
         this.modalEl.removeClass("vaultdav-preview-modal-shell");
         this.contentEl.removeClass("vaultdav-preview-modal");
         this.actionsEl = null;
-        this.allRows = [];
+        this.allRowCount = 0;
+        this.buckets = null;
         this.chipButtons = [];
-        this.countEl = null;
+        this.cumulativeSlots = [];
         this.listEl = null;
-        this.moreBtnEl = null;
-        this.paginationEl = null;
+        this.pager = null;
         this.renderedCount = 0;
-        this.rowsByCategory.clear();
     }
 
-    private getActiveRows(): ReadonlyArray<PreviewRowEntry> {
+    private getActiveRowCount(): number {
         if (this.activeFilter === "all") {
-            return this.allRows;
+            return this.allRowCount;
         }
-        return this.rowsByCategory.get(this.activeFilter) ?? [];
+        return this.buckets !== null
+            ? this.buckets[this.activeFilter].items.length
+            : 0;
     }
 
     private getTotalActionCount(): number {
@@ -451,35 +519,28 @@ export class SyncPreviewModal extends AbortableModal<boolean> {
     }
 
     private handleShowMore(): void {
-        const rows: ReadonlyArray<PreviewRowEntry> = this.getActiveRows();
-        this.appendNextRowsBatch(rows);
-        if (this.renderedCount < rows.length) {
-            const remaining: number = rows.length - this.renderedCount;
-            if (this.countEl !== null) {
-                this.countEl.textContent = `Showing ${this.renderedCount} of ${rows.length} items`;
-            }
-            if (this.moreBtnEl !== null) {
-                this.moreBtnEl.textContent = `Show more (${remaining} remaining)`;
-            }
+        const totalCount: number = this.getActiveRowCount();
+        this.appendNextRowsBatch(totalCount);
+        if (this.pager === null || this.listEl === null) {
             return;
         }
-        if (
-            typeof activeDocument !== "undefined" &&
-            this.moreBtnEl !== null &&
-            activeDocument.activeElement === this.moreBtnEl
-        ) {
-            focusElementIfPossible(this.listEl);
-        }
-        this.removePagination();
+        const remaining: number = totalCount - this.renderedCount;
+        this.pager = updateOrExhaustPager(
+            this.pager,
+            this.renderedCount,
+            totalCount,
+            `Showing ${this.renderedCount} of ${totalCount} items`,
+            `Show more (${remaining} remaining)`,
+            null,
+            this.listEl
+        );
     }
 
     private removePagination(): void {
-        if (this.paginationEl !== null) {
-            this.paginationEl.remove();
-            this.paginationEl = null;
+        if (this.pager !== null) {
+            this.pager.pagerEl.remove();
+            this.pager = null;
         }
-        this.countEl = null;
-        this.moreBtnEl = null;
     }
 
     private renderActions(totalActionCount: number): HTMLButtonElement | null {
@@ -513,7 +574,7 @@ export class SyncPreviewModal extends AbortableModal<boolean> {
         this.activeFilter = "all";
         this.chipButtons = [];
         this.renderedCount = 0;
-        this.buildRowsIndex();
+        this.buildCategoryIndex();
 
         const totalActionCount: number = this.getTotalActionCount();
         this.renderContextNotices();
@@ -526,7 +587,7 @@ export class SyncPreviewModal extends AbortableModal<boolean> {
             });
         }
 
-        if (this.allRows.length > 0) {
+        if (this.allRowCount > 0) {
             this.renderFilterChips();
             const listEl: HTMLDivElement = this.contentEl.createDiv({
                 cls: "vaultdav-preview-list"
@@ -582,7 +643,7 @@ export class SyncPreviewModal extends AbortableModal<boolean> {
         });
         const allBtn: HTMLButtonElement = filtersEl.createEl("button", {
             cls: "vaultdav-preview-chip is-active",
-            text: `All (${this.allRows.length})`
+            text: `All (${this.allRowCount})`
         });
         allBtn.type = "button";
         allBtn.setAttribute("aria-pressed", "true");
@@ -592,7 +653,8 @@ export class SyncPreviewModal extends AbortableModal<boolean> {
         this.chipButtons.push({ btn: allBtn, id: "all" });
 
         for (const spec of CATEGORY_CHIP_SPECS) {
-            const count: number = this.rowsByCategory.get(spec.id)?.length ?? 0;
+            const count: number =
+                this.buckets !== null ? this.buckets[spec.id].items.length : 0;
             if (count === 0) {
                 continue;
             }
@@ -619,37 +681,29 @@ export class SyncPreviewModal extends AbortableModal<boolean> {
         this.renderedCount = 0;
         this.removePagination();
 
-        const rows: ReadonlyArray<PreviewRowEntry> = this.getActiveRows();
-        this.appendNextRowsBatch(rows);
+        const totalCount: number = this.getActiveRowCount();
+        this.appendNextRowsBatch(totalCount);
 
-        if (rows.length <= this.renderedCount) {
+        if (totalCount <= this.renderedCount) {
             return;
         }
-        const paginationEl: HTMLDivElement = this.contentEl.createDiv({
-            cls: "vaultdav-preview-pagination"
-        });
+        const remaining: number = totalCount - this.renderedCount;
+        const pager: PagerRefs = renderPager(
+            this.contentEl,
+            `Showing ${this.renderedCount} of ${totalCount} items`,
+            `Show more (${remaining} remaining)`,
+            (): void => {
+                this.handleShowMore();
+            },
+            PREVIEW_PAGER_CLASSES
+        );
         if (
             this.actionsEl !== null &&
             this.actionsEl.parentElement === this.contentEl
         ) {
-            this.contentEl.insertBefore(paginationEl, this.actionsEl);
+            this.contentEl.insertBefore(pager.pagerEl, this.actionsEl);
         }
-        const remaining: number = rows.length - this.renderedCount;
-        const countEl: HTMLSpanElement = paginationEl.createSpan({
-            cls: "vaultdav-preview-pagination-count",
-            text: `Showing ${this.renderedCount} of ${rows.length} items`
-        });
-        const moreBtn: HTMLButtonElement = paginationEl.createEl("button", {
-            cls: "vaultdav-preview-more-btn",
-            text: `Show more (${remaining} remaining)`
-        });
-        moreBtn.type = "button";
-        moreBtn.addEventListener("click", (): void => {
-            this.handleShowMore();
-        });
-        this.paginationEl = paginationEl;
-        this.countEl = countEl;
-        this.moreBtnEl = moreBtn;
+        this.pager = pager;
     }
 
     private renderSummaryPills(): void {

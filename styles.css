@@ -160,7 +160,8 @@
     overflow-wrap: break-word;
 }
 
-.vaultdav-log-badge {
+.vaultdav-log-badge,
+.vaultdav-preview-badge {
     display: inline-flex;
     align-items: center;
     padding: var(--size-2-1) var(--size-4-2);
@@ -173,23 +174,32 @@
     white-space: nowrap;
 }
 
-.vaultdav-log-badge-success {
+.vaultdav-preview-badge {
+    flex-shrink: 0;
+}
+
+.vaultdav-log-badge-success,
+.vaultdav-preview-badge-success {
     color: var(--text-success);
 }
 
-.vaultdav-log-badge-info {
+.vaultdav-log-badge-info,
+.vaultdav-preview-badge-info {
     color: var(--text-accent);
 }
 
-.vaultdav-log-badge-warning {
+.vaultdav-log-badge-warning,
+.vaultdav-preview-badge-warning {
     color: var(--text-warning);
 }
 
-.vaultdav-log-badge-danger {
+.vaultdav-log-badge-danger,
+.vaultdav-preview-badge-danger {
     color: var(--text-error);
 }
 
-.vaultdav-log-badge-muted {
+.vaultdav-log-badge-muted,
+.vaultdav-preview-badge-muted {
     color: var(--text-muted);
 }
 
@@ -326,13 +336,15 @@
     overflow-wrap: break-word;
 }
 
-.vaultdav-log-filters {
+.vaultdav-log-filters,
+.vaultdav-preview-filters {
     display: flex;
     flex-wrap: wrap;
     gap: var(--size-4-1);
 }
 
-.vaultdav-log-chip[type="button"] {
+.vaultdav-log-chip[type="button"],
+.vaultdav-preview-chip[type="button"] {
     font-size: var(--font-ui-smaller);
     padding: var(--size-2-1) var(--size-4-2);
     height: auto;
@@ -345,19 +357,22 @@
     cursor: pointer;
 }
 
-.vaultdav-log-chip[type="button"]:hover {
+.vaultdav-log-chip[type="button"]:hover,
+.vaultdav-preview-chip[type="button"]:hover {
     border-color: var(--background-modifier-border-hover);
     background-color: var(--background-modifier-hover);
     color: var(--text-normal);
 }
 
-.vaultdav-log-chip[type="button"].is-active {
+.vaultdav-log-chip[type="button"].is-active,
+.vaultdav-preview-chip[type="button"].is-active {
     border-color: var(--interactive-accent);
     background-color: var(--interactive-accent);
     color: var(--text-on-accent);
 }
 
-.vaultdav-log-chip[type="button"].is-active:hover {
+.vaultdav-log-chip[type="button"].is-active:hover,
+.vaultdav-preview-chip[type="button"].is-active:hover {
     border-color: var(--interactive-accent-hover);
     background-color: var(--interactive-accent-hover);
     color: var(--text-on-accent);
@@ -450,11 +465,6 @@
 
 .vaultdav-status {
     font-variant-numeric: tabular-nums;
-    cursor: pointer;
-}
-
-.vaultdav-status-error,
-.vaultdav-status-paused {
     cursor: pointer;
 }
 
@@ -851,6 +861,7 @@
     flex-direction: column;
     align-items: flex-start;
     gap: var(--size-4-2);
+    min-width: 0;
     padding: var(--size-4-2);
     border: var(--border-width) solid var(--text-error);
     border-radius: var(--radius-s);
@@ -859,6 +870,7 @@
 
 .vaultdav-folder-browser-error-text {
     margin: 0;
+    max-width: 100%;
     font-size: var(--font-ui-smaller);
     color: var(--text-error);
     text-align: start;
@@ -911,82 +923,11 @@
     font-variant-numeric: tabular-nums;
 }
 
-.vaultdav-preview-badge {
-    display: inline-flex;
-    align-items: center;
-    flex-shrink: 0;
-    padding: var(--size-2-1) var(--size-4-2);
-    border: var(--border-width) solid var(--background-modifier-border);
-    border-radius: var(--radius-s);
-    background-color: var(--background-primary);
-    font-size: var(--font-ui-smaller);
-    font-weight: var(--font-medium);
-    line-height: 1.3;
-    white-space: nowrap;
-}
-
-.vaultdav-preview-badge-success {
-    color: var(--text-success);
-}
-
-.vaultdav-preview-badge-info {
-    color: var(--text-accent);
-}
-
-.vaultdav-preview-badge-warning {
-    color: var(--text-warning);
-}
-
-.vaultdav-preview-badge-danger {
-    color: var(--text-error);
-}
-
-.vaultdav-preview-badge-muted {
-    color: var(--text-muted);
-}
-
 .vaultdav-preview-empty {
     font-size: var(--font-ui-small);
     color: var(--text-muted);
     text-align: start;
     overflow-wrap: break-word;
-}
-
-.vaultdav-preview-filters {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--size-4-1);
-}
-
-.vaultdav-preview-chip[type="button"] {
-    font-size: var(--font-ui-smaller);
-    padding: var(--size-2-1) var(--size-4-2);
-    height: auto;
-    min-height: 24px;
-    border: var(--border-width) solid var(--background-modifier-border);
-    border-radius: var(--radius-s);
-    background-color: var(--background-primary);
-    color: var(--text-muted);
-    box-shadow: none;
-    cursor: pointer;
-}
-
-.vaultdav-preview-chip[type="button"]:hover {
-    border-color: var(--background-modifier-border-hover);
-    background-color: var(--background-modifier-hover);
-    color: var(--text-normal);
-}
-
-.vaultdav-preview-chip[type="button"].is-active {
-    border-color: var(--interactive-accent);
-    background-color: var(--interactive-accent);
-    color: var(--text-on-accent);
-}
-
-.vaultdav-preview-chip[type="button"].is-active:hover {
-    border-color: var(--interactive-accent-hover);
-    background-color: var(--interactive-accent-hover);
-    color: var(--text-on-accent);
 }
 
 .vaultdav-preview-list {
@@ -1027,6 +968,7 @@
 
 .vaultdav-preview-meta {
     min-width: 0;
+    max-width: 100%;
     font-size: var(--font-ui-smaller);
     font-variant-numeric: tabular-nums;
     color: var(--text-muted);

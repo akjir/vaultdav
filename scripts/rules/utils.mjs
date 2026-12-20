@@ -8,34 +8,23 @@ import path from "node:path";
 export const ADVISORY_PROD_LINE_LIMIT = 900;
 export const WHITESPACE_CHAR_REGEX = /\s/;
 
-const REGEX_PREFIX_CHARS = new Set([
-    "",
-    "(",
-    ",",
-    ":",
-    ";",
-    "=",
-    "[",
-    "{",
-    "!",
-    "&",
-    "|",
-    "?",
-    "+",
-    "-",
-    "*",
-    "%",
-    "<",
-    ">",
-    "^",
-    "~"
+const CONTROL_PAREN_KEYWORDS = new Set(["for", "if", "while", "with"]);
+const EXPR_BRACE_PREDECESSORS = new Set(["keyword", "operator"]);
+const REGEX_ALLOWED_TOKENS = new Set([
+    "arrow",
+    "block_close",
+    "control_keyword",
+    "keyword",
+    "operator",
+    "start",
+    "stmt_keyword",
+    "stmt_sep"
 ]);
 const REGEX_PREFIX_KEYWORDS = new Set([
     "await",
     "case",
+    "default",
     "delete",
-    "do",
-    "else",
     "in",
     "instanceof",
     "of",
@@ -52,6 +41,7 @@ const SKIP_DIRS = new Set([
     "dist",
     "node_modules"
 ]);
+const STMT_KEYWORDS = new Set(["do", "else", "finally", "try"]);
 
 export function countLines(text) {
     if (text === "") {
@@ -62,7 +52,19 @@ export function countLines(text) {
 }
 
 export function extractJsCommentsAndCode(rawText) {
-    return scanJsSource(rawText);
+    const result = scanJsSource(rawText, false);
+    let cachedBlockStripped = null;
+    return {
+        get blockStrippedText() {
+            if (cachedBlockStripped === null) {
+                cachedBlockStripped = scanJsSource(rawText, true).blockStrippedText;
+            }
+            return cachedBlockStripped;
+        },
+        codeText: result.codeText,
+        commentLines: result.commentLines,
+        maskedCodeText: result.maskedCodeText
+    };
 }
 
 export function iterWorkspaceFiles(rootDir) {
@@ -92,38 +94,26 @@ export function iterWorkspaceFiles(rootDir) {
 }
 
 export function maskLiteralsForSyntaxCheck(codeText) {
-    return scanJsSource(codeText).maskedCodeText;
+    return scanJsSource(codeText, false).maskedCodeText;
 }
 
 export function stripBlockCommentsPreservingNewlines(text) {
-    return scanJsSource(text).blockStrippedText;
+    return scanJsSource(text, true).blockStrippedText;
 }
 
 export function stripCommentsPreservingNewlines(text) {
-    return scanJsSource(text).codeText;
+    return scanJsSource(text, false).codeText;
 }
 
 export function stripCssCommentsPreservingNewlines(text) {
-    let result = "";
+    const output = createChunkStream();
     let inSingleQuote = false;
     let inDoubleQuote = false;
-    let inBlockComment = false;
     let escaped = false;
 
     for (let i = 0; i < text.length; i += 1) {
         const ch = text[i];
-        if (inBlockComment) {
-            if (ch === "*" && text[i + 1] === "/") {
-                inBlockComment = false;
-                result += "  ";
-                i += 1;
-            } else {
-                result += ch === "\n" ? "\n" : " ";
-            }
-            continue;
-        }
         if (inSingleQuote || inDoubleQuote) {
-            result += ch;
             if (escaped) {
                 escaped = false;
             } else if (ch === "\\") {
@@ -139,9 +129,7 @@ export function stripCssCommentsPreservingNewlines(text) {
             continue;
         }
         if (ch === "/" && text[i + 1] === "*") {
-            inBlockComment = true;
-            result += "  ";
-            i += 1;
+            i = consumeCssBlockComment(output, text, i);
             continue;
         }
         if (ch === "'") {
@@ -149,92 +137,63 @@ export function stripCssCommentsPreservingNewlines(text) {
         } else if (ch === '"') {
             inDoubleQuote = true;
         }
-        result += ch;
     }
 
-    return result;
+    return finishChunkStream(output, text);
 }
 
 export function toPosixPath(filePath) {
     return filePath.split(path.sep).join("/");
 }
 
-function advanceJsBlockComment(state, text, index) {
+function advanceJsCode(state, text, index) {
     const ch = text[index];
-    if (ch === "*" && text[index + 1] === "/") {
-        state.mode = "code";
-        state.blockStripped += "  ";
-        state.code += "  ";
-        state.masked += "  ";
-        state.commentLines[state.lineIndex] += "*/";
-        return index + 1;
+    if (isIdentChar(ch)) {
+        if (state.wordStart === -1) {
+            state.wordStart = index;
+        }
+        return index;
     }
+
+    flushWord(state, text, index);
+
     if (ch === "\n") {
         pushNewline(state);
         return index;
     }
-    state.blockStripped += " ";
-    state.code += " ";
-    state.masked += " ";
-    state.commentLines[state.lineIndex] += ch;
-    return index;
-}
+    if (WHITESPACE_CHAR_REGEX.test(ch)) {
+        return index;
+    }
 
-function advanceJsCode(state, text, index) {
-    const ch = text[index];
     const next = text[index + 1];
-
     if (ch === "/" && next === "/") {
-        flushWord(state);
-        state.mode = "line_comment";
-        state.blockStripped += "//";
-        state.code += "  ";
-        state.masked += "  ";
-        appendCommentPrefix(state, "//");
-        return index + 1;
+        return consumeJsLineComment(state, text, index);
     }
     if (ch === "/" && next === "*") {
-        flushWord(state);
-        state.mode = "block_comment";
-        state.blockStripped += "  ";
-        state.code += "  ";
-        state.masked += "  ";
-        appendCommentPrefix(state, "/*");
-        return index + 1;
+        return consumeJsBlockComment(state, text, index);
     }
-    if (ch === "'" || ch === '"' || ch === "`") {
-        state.mode = ch === "'" ? "single" : ch === '"' ? "double" : "template";
-        state.currentWord = "";
-        state.lastWord = "";
+    if (ch === "'" || ch === '"') {
+        return consumeJsQuoted(state, text, index, ch);
+    }
+    if (ch === "`") {
         state.inProp = false;
-        state.blockStripped += ch;
-        state.code += ch;
-        state.masked += ch;
+        state.mode = "template";
         return index;
     }
-    if (ch === "/" && canStartRegexLiteral(state)) {
-        state.mode = "regex";
-        state.inRegexCharClass = false;
-        state.currentWord = "";
-        state.lastWord = "";
-        state.inProp = false;
-        state.blockStripped += "/";
-        state.code += "/";
-        state.masked += "/";
-        return index;
+    if (ch === "/" && REGEX_ALLOWED_TOKENS.has(state.prevToken)) {
+        return consumeJsRegex(state, text, index);
     }
+    return advanceJsPunctuation(state, ch, next, index);
+}
+
+function advanceJsPunctuation(state, ch, next, index) {
     if (ch === "}" && state.templateBraceStack.length > 0) {
         const topDepth =
             state.templateBraceStack[state.templateBraceStack.length - 1];
         if (topDepth === 0) {
             state.templateBraceStack.pop();
             state.mode = "template";
-            state.currentWord = "";
-            state.lastWord = "";
             state.inProp = false;
-            state.blockStripped += "}";
-            state.code += "}";
-            state.masked += "}";
             return index;
         }
         state.templateBraceStack[state.templateBraceStack.length - 1] =
@@ -243,214 +202,303 @@ function advanceJsCode(state, text, index) {
         state.templateBraceStack[state.templateBraceStack.length - 1] += 1;
     }
 
-    if (ch === "\n") {
-        flushWord(state);
-        pushNewline(state);
+    state.inProp = ch === ".";
+    if (ch === ".") {
+        state.prevToken = "dot";
         return index;
     }
-    state.blockStripped += ch;
-    state.code += ch;
-    state.masked += ch;
-
-    if (WHITESPACE_CHAR_REGEX.test(ch)) {
-        flushWord(state);
-    } else if (isIdentChar(ch)) {
-        state.currentWord += ch;
-        state.lastNonSpace = ch;
-    } else {
-        state.currentWord = "";
-        state.lastWord = "";
-        state.lastNonSpace = ch;
-        state.inProp = ch === ".";
-    }
-    return index;
-}
-
-function advanceJsLineComment(state, ch) {
-    if (ch === "\n") {
-        state.mode = "code";
-        pushNewline(state);
-        return;
-    }
-    state.blockStripped += ch;
-    state.code += " ";
-    state.masked += " ";
-    state.commentLines[state.lineIndex] += ch;
-}
-
-function advanceJsQuoted(state, ch) {
-    if (ch === "\n") {
-        pushNewline(state);
-        if (state.escaped) {
-            state.escaped = false;
-        } else {
-            state.mode = "code";
-            state.lastNonSpace = "";
-            state.lastWord = "";
-        }
-        return;
-    }
-    state.blockStripped += ch;
-    state.code += ch;
-    if (state.escaped) {
-        state.escaped = false;
-        state.masked += " ";
-        return;
-    }
-    if (ch === "\\") {
-        state.escaped = true;
-        state.masked += " ";
-        return;
-    }
-    if (
-        (state.mode === "single" && ch === "'") ||
-        (state.mode === "double" && ch === '"')
-    ) {
-        state.mode = "code";
-        state.masked += ch;
-        state.lastNonSpace = ch;
-        state.lastWord = "";
-        return;
-    }
-    state.masked += " ";
-}
-
-function advanceJsRegex(state, ch) {
-    if (ch === "\n") {
-        state.mode = "code";
-        state.inRegexCharClass = false;
-        state.escaped = false;
-        pushNewline(state);
-        return;
-    }
-    state.blockStripped += ch;
-    state.code += ch;
-    if (state.escaped) {
-        state.escaped = false;
-        state.masked += " ";
-        return;
-    }
-    if (ch === "\\") {
-        state.escaped = true;
-        state.masked += " ";
-        return;
-    }
-    if (ch === "[") {
-        state.inRegexCharClass = true;
-        state.masked += " ";
-        return;
-    }
-    if (ch === "]" && state.inRegexCharClass) {
-        state.inRegexCharClass = false;
-        state.masked += " ";
-        return;
-    }
-    if (ch === "/" && !state.inRegexCharClass) {
-        state.mode = "code";
-        state.masked += "/";
-        state.lastNonSpace = "/";
-        state.lastWord = "";
-        return;
-    }
-    state.masked += " ";
-}
-
-function advanceJsTemplate(state, text, index) {
-    const ch = text[index];
-    if (state.escaped) {
-        state.escaped = false;
-        if (ch === "\n") {
-            pushNewline(state);
-            return index;
-        }
-        state.blockStripped += ch;
-        state.code += ch;
-        state.masked += " ";
-        return index;
-    }
-    if (ch === "\\") {
-        state.escaped = true;
-        state.blockStripped += ch;
-        state.code += ch;
-        state.masked += " ";
-        return index;
-    }
-    if (ch === "`") {
-        state.mode = "code";
-        state.blockStripped += "`";
-        state.code += "`";
-        state.masked += "`";
-        state.lastNonSpace = "`";
-        state.lastWord = "";
-        return index;
-    }
-    if (ch === "$" && text[index + 1] === "{") {
-        state.templateBraceStack.push(0);
-        state.mode = "code";
-        state.blockStripped += "${";
-        state.code += "${";
-        state.masked += "${";
-        state.lastNonSpace = "{";
-        state.lastWord = "";
-        state.currentWord = "";
-        state.inProp = false;
+    if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+        state.prevToken =
+            state.prevToken === "operand" ? "operand" : "operator";
         return index + 1;
     }
-    if (ch === "\n") {
-        pushNewline(state);
+    if (ch === "!" && next !== "=") {
+        state.prevToken =
+            state.prevToken === "operand" ? "operand" : "operator";
         return index;
     }
-    state.blockStripped += ch;
-    state.code += ch;
-    state.masked += " ";
+    if (ch === "=" && next === ">") {
+        state.prevToken = "arrow";
+        return index + 1;
+    }
+    if (ch === "(") {
+        const parenKind =
+            state.prevToken === "control_keyword" ? "control" : "expr";
+        state.parenStack.push(parenKind);
+        state.prevToken = "operator";
+        return index;
+    }
+    if (ch === ")") {
+        const parenKind = state.parenStack.pop();
+        state.prevToken =
+            parenKind === "control" ? "block_close" : "operand";
+        return index;
+    }
+    if (ch === "{") {
+        const braceKind = EXPR_BRACE_PREDECESSORS.has(state.prevToken)
+            ? "expr"
+            : "block";
+        state.braceStack.push(braceKind);
+        state.prevToken = "stmt_sep";
+        return index;
+    }
+    if (ch === "}") {
+        const braceKind = state.braceStack.pop();
+        state.prevToken = braceKind === "expr" ? "operand" : "block_close";
+        return index;
+    }
+    if (ch === "]") {
+        state.prevToken = "operand";
+        return index;
+    }
+    if (ch === ";" || ch === ":") {
+        state.prevToken = "stmt_sep";
+        return index;
+    }
+    state.prevToken = "operator";
     return index;
 }
 
-function appendCommentPrefix(state, token) {
+function appendCommentSegment(state, segment) {
+    if (segment === "") {
+        return;
+    }
     if (state.commentLines[state.lineIndex] !== "") {
         state.commentLines[state.lineIndex] += " ";
     }
-    state.commentLines[state.lineIndex] += token;
+    state.commentLines[state.lineIndex] += segment;
 }
 
-function canStartRegexLiteral(state) {
-    const effectiveWord =
-        state.currentWord !== ""
-            ? state.inProp
-                ? ""
-                : state.currentWord
-            : state.lastWord;
-    return (
-        REGEX_PREFIX_CHARS.has(state.lastNonSpace) ||
-        REGEX_PREFIX_KEYWORDS.has(effectiveWord)
+function consumeCssBlockComment(output, text, index) {
+    let segStart = index;
+    for (let j = index + 2; j < text.length; j += 1) {
+        const ch = text[j];
+        if (ch === "*" && text[j + 1] === "/") {
+            const end = j + 2;
+            replaceChunkRange(output, text, segStart, end, " ".repeat(end - segStart));
+            return j + 1;
+        }
+        if (ch === "\n") {
+            replaceChunkRange(output, text, segStart, j, " ".repeat(j - segStart));
+            segStart = j + 1;
+        }
+    }
+    replaceChunkRange(
+        output,
+        text,
+        segStart,
+        text.length,
+        " ".repeat(text.length - segStart)
     );
+    return text.length - 1;
 }
 
-function createJsScanState() {
+function consumeJsBlockComment(state, text, index) {
+    let segStart = index;
+    for (let j = index + 2; j < text.length; j += 1) {
+        const ch = text[j];
+        if (ch === "*" && text[j + 1] === "/") {
+            const end = j + 2;
+            appendCommentSegment(state, text.slice(segStart, end));
+            maskBlockCommentSpan(state, text, segStart, end);
+            return j + 1;
+        }
+        if (ch === "\n") {
+            appendCommentSegment(state, text.slice(segStart, j));
+            maskBlockCommentSpan(state, text, segStart, j);
+            pushNewline(state);
+            segStart = j + 1;
+        }
+    }
+    appendCommentSegment(state, text.slice(segStart, text.length));
+    maskBlockCommentSpan(state, text, segStart, text.length);
+    return text.length - 1;
+}
+
+function consumeJsLineComment(state, text, index) {
+    let end = index + 2;
+    while (end < text.length && text[end] !== "\n") {
+        end += 1;
+    }
+    appendCommentSegment(state, text.slice(index, end));
+    const spaces = " ".repeat(end - index);
+    replaceChunkRange(state.code, text, index, end, spaces);
+    replaceChunkRange(state.masked, text, index, end, spaces);
+    return end - 1;
+}
+
+function consumeJsQuoted(state, text, index, quoteChar) {
+    state.inProp = false;
+    let maskStart = index + 1;
+    let escaped = false;
+
+    for (let j = index + 1; j < text.length; j += 1) {
+        const ch = text[j];
+        if (ch === "\n") {
+            maskMaskedSpan(state, text, maskStart, j);
+            pushNewline(state);
+            if (escaped) {
+                escaped = false;
+                maskStart = j + 1;
+                continue;
+            }
+            state.prevToken = "start";
+            return j;
+        }
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (ch === "\\") {
+            escaped = true;
+            continue;
+        }
+        if (ch === quoteChar) {
+            maskMaskedSpan(state, text, maskStart, j);
+            state.prevToken = "operand";
+            return j;
+        }
+    }
+    maskMaskedSpan(state, text, maskStart, text.length);
+    state.prevToken = "operand";
+    return text.length - 1;
+}
+
+function consumeJsRegex(state, text, index) {
+    state.inProp = false;
+    const maskStart = index + 1;
+    let escaped = false;
+    let inCharClass = false;
+
+    for (let j = index + 1; j < text.length; j += 1) {
+        const ch = text[j];
+        if (ch === "\n") {
+            maskMaskedSpan(state, text, maskStart, j);
+            pushNewline(state);
+            state.prevToken = "operand";
+            return j;
+        }
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (ch === "\\") {
+            escaped = true;
+            continue;
+        }
+        if (ch === "[") {
+            inCharClass = true;
+            continue;
+        }
+        if (ch === "]" && inCharClass) {
+            inCharClass = false;
+            continue;
+        }
+        if (ch === "/" && !inCharClass) {
+            maskMaskedSpan(state, text, maskStart, j);
+            state.prevToken = "operand";
+            return j;
+        }
+    }
+    maskMaskedSpan(state, text, maskStart, text.length);
+    state.prevToken = "operand";
+    return text.length - 1;
+}
+
+function consumeJsTemplateSegment(state, text, index) {
+    let maskStart = index;
+    let escaped = false;
+
+    for (let j = index; j < text.length; j += 1) {
+        const ch = text[j];
+        if (ch === "\n") {
+            maskMaskedSpan(state, text, maskStart, j);
+            pushNewline(state);
+            escaped = false;
+            maskStart = j + 1;
+            continue;
+        }
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (ch === "\\") {
+            escaped = true;
+            continue;
+        }
+        if (ch === "`") {
+            maskMaskedSpan(state, text, maskStart, j);
+            state.mode = "code";
+            state.prevToken = "operand";
+            return j;
+        }
+        if (ch === "$" && text[j + 1] === "{") {
+            maskMaskedSpan(state, text, maskStart, j);
+            state.templateBraceStack.push(0);
+            state.mode = "code";
+            state.prevToken = "stmt_sep";
+            state.inProp = false;
+            return j + 1;
+        }
+    }
+    maskMaskedSpan(state, text, maskStart, text.length);
+    return text.length - 1;
+}
+
+function createChunkStream() {
+    return { chunks: [], cursor: 0 };
+}
+
+function createJsScanState(includeBlockStripped) {
     return {
-        blockStripped: "",
-        code: "",
+        blockStripped: includeBlockStripped ? createChunkStream() : null,
+        braceStack: [],
+        code: createChunkStream(),
         commentLines: [""],
-        currentWord: "",
-        escaped: false,
         inProp: false,
-        inRegexCharClass: false,
-        lastNonSpace: "",
-        lastWord: "",
         lineIndex: 0,
-        masked: "",
+        masked: createChunkStream(),
         mode: "code",
-        templateBraceStack: []
+        parenStack: [],
+        prevToken: "start",
+        templateBraceStack: [],
+        wordStart: -1
     };
 }
 
-function flushWord(state) {
-    if (state.currentWord === "") {
+function finishChunkStream(stream, text) {
+    if (stream.cursor === 0) {
+        return text;
+    }
+    if (stream.cursor < text.length) {
+        stream.chunks.push(text.slice(stream.cursor));
+    }
+    return stream.chunks.join("");
+}
+
+function flushWord(state, text, endIndex) {
+    if (state.wordStart === -1) {
         return;
     }
-    state.lastWord = state.inProp ? "" : state.currentWord;
-    state.currentWord = "";
-    state.inProp = false;
+    const word = text.slice(state.wordStart, endIndex);
+    state.wordStart = -1;
+    if (state.inProp) {
+        state.inProp = false;
+        state.prevToken = "operand";
+        return;
+    }
+    if (word === "await" && state.prevToken === "control_keyword") {
+        return;
+    }
+    if (CONTROL_PAREN_KEYWORDS.has(word)) {
+        state.prevToken = "control_keyword";
+    } else if (STMT_KEYWORDS.has(word)) {
+        state.prevToken = "stmt_keyword";
+    } else if (REGEX_PREFIX_KEYWORDS.has(word)) {
+        state.prevToken = "keyword";
+    } else {
+        state.prevToken = "operand";
+    }
 }
 
 function isIdentChar(ch) {
@@ -463,37 +511,58 @@ function isIdentChar(ch) {
     );
 }
 
+function maskBlockCommentSpan(state, text, start, end) {
+    if (end <= start) {
+        return;
+    }
+    const spaces = " ".repeat(end - start);
+    replaceChunkRange(state.code, text, start, end, spaces);
+    replaceChunkRange(state.masked, text, start, end, spaces);
+    if (state.blockStripped !== null) {
+        replaceChunkRange(state.blockStripped, text, start, end, spaces);
+    }
+}
+
+function maskMaskedSpan(state, text, start, end) {
+    if (end <= start) {
+        return;
+    }
+    replaceChunkRange(state.masked, text, start, end, " ".repeat(end - start));
+}
+
 function pushNewline(state) {
-    state.blockStripped += "\n";
-    state.code += "\n";
-    state.masked += "\n";
     state.lineIndex += 1;
     state.commentLines.push("");
 }
 
-function scanJsSource(text) {
-    const state = createJsScanState();
+function replaceChunkRange(stream, text, start, end, replacement) {
+    if (start > stream.cursor) {
+        stream.chunks.push(text.slice(stream.cursor, start));
+    }
+    if (replacement !== "") {
+        stream.chunks.push(replacement);
+    }
+    stream.cursor = end;
+}
+
+function scanJsSource(text, includeBlockStripped) {
+    const state = createJsScanState(includeBlockStripped);
 
     for (let i = 0; i < text.length; i += 1) {
         if (state.mode === "code") {
             i = advanceJsCode(state, text, i);
-        } else if (state.mode === "line_comment") {
-            advanceJsLineComment(state, text[i]);
-        } else if (state.mode === "block_comment") {
-            i = advanceJsBlockComment(state, text, i);
-        } else if (state.mode === "single" || state.mode === "double") {
-            advanceJsQuoted(state, text[i]);
-        } else if (state.mode === "template") {
-            i = advanceJsTemplate(state, text, i);
         } else {
-            advanceJsRegex(state, text[i]);
+            i = consumeJsTemplateSegment(state, text, i);
         }
     }
 
     return {
-        blockStrippedText: state.blockStripped,
-        codeText: state.code,
+        blockStrippedText:
+            state.blockStripped !== null
+                ? finishChunkStream(state.blockStripped, text)
+                : "",
+        codeText: finishChunkStream(state.code, text),
         commentLines: state.commentLines,
-        maskedCodeText: state.masked
+        maskedCodeText: finishChunkStream(state.masked, text)
     };
 }

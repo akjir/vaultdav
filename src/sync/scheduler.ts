@@ -30,6 +30,7 @@ export interface SyncSchedulerHost {
     getVault: () => Vault;
     isAutoSyncPaused: () => boolean;
     isPreviewingSync?: () => boolean;
+    isResettingSyncIndex?: () => boolean;
     isResolvingConflict: () => boolean;
     isSyncing: () => boolean;
     isUnloaded: () => boolean;
@@ -41,6 +42,7 @@ export interface SyncSchedulerHost {
 }
 
 interface PendingEligibilityProbe {
+    controller: AbortController;
     promise: Promise<AutoSyncEligibility>;
     version: number;
 }
@@ -83,6 +85,17 @@ export class SyncScheduler {
         this.host = host;
     }
 
+    private abortPendingEligibilityProbe(): void {
+        if (this.pendingEligibilityProbe === null) {
+            return;
+        }
+        const existing: PendingEligibilityProbe = this.pendingEligibilityProbe;
+        this.pendingEligibilityProbe = null;
+        if (!existing.controller.signal.aborted) {
+            existing.controller.abort();
+        }
+    }
+
     public async awaitAutoSyncEligibility(
         skipLogPrefix: string
     ): Promise<boolean> {
@@ -94,9 +107,16 @@ export class SyncScheduler {
         ) {
             probePromise = this.pendingEligibilityProbe.promise;
         } else {
+            this.abortPendingEligibilityProbe();
+            const controller: AbortController = new AbortController();
             const entry: PendingEligibilityProbe = {
+                controller,
                 promise: util
-                    .checkAutoSyncEligibility(this.host.getSettings())
+                    .checkAutoSyncEligibility(
+                        this.host.getSettings(),
+                        undefined,
+                        controller.signal
+                    )
                     .catch(
                         (): AutoSyncEligibility => ({
                             allowed: true,
@@ -120,6 +140,7 @@ export class SyncScheduler {
             this.host.isSyncing() ||
             this.host.isResolvingConflict() ||
             this.host.isPreviewingSync?.() === true ||
+            this.host.isResettingSyncIndex?.() === true ||
             this.host.getLifecycleVersion() !== probeVersion
         ) {
             return false;
@@ -218,13 +239,31 @@ export class SyncScheduler {
         if (targetMinutes > 0) {
             const intervalMs: number = targetMinutes * 60 * 1000;
             const child: Component = new Component();
-            child.load();
-            this.host.addChild(child);
-            const id: number = window.setInterval(() => {
-                void this.host.triggerSync("auto");
-            }, intervalMs);
-            this.autoSyncComponent = child;
-            this.syncIntervalId = child.registerInterval(id);
+            let addedChild: boolean = false;
+            let intervalId: number | null = null;
+            try {
+                child.load();
+                this.host.addChild(child);
+                addedChild = true;
+                intervalId = window.setInterval(() => {
+                    void this.host.triggerSync("auto");
+                }, intervalMs);
+                this.syncIntervalId = child.registerInterval(intervalId);
+                this.autoSyncComponent = child;
+            } catch (err: unknown) {
+                if (intervalId !== null && this.syncIntervalId === null) {
+                    window.clearInterval(intervalId);
+                }
+                this.syncIntervalId = null;
+                this.autoSyncComponent = null;
+                this.activeSyncInterval = 0;
+                if (addedChild) {
+                    this.host.removeChild(child);
+                } else {
+                    child.unload();
+                }
+                throw err;
+            }
         }
     }
 
@@ -269,13 +308,24 @@ export class SyncScheduler {
         const wasReconnectEnabled: boolean = this.activeSyncOnReconnect;
         this.removeLifecycleTriggersComponent();
         const child: Component = new Component();
-        child.load();
-        this.host.addChild(child);
-        if (enableResume) {
-            this.registerResumeDomEvents(child);
-        }
-        if (enableReconnect) {
-            this.registerReconnectDomEvents(child);
+        let addedChild: boolean = false;
+        try {
+            child.load();
+            this.host.addChild(child);
+            addedChild = true;
+            if (enableResume) {
+                this.registerResumeDomEvents(child);
+            }
+            if (enableReconnect) {
+                this.registerReconnectDomEvents(child);
+            }
+        } catch (err: unknown) {
+            if (addedChild) {
+                this.host.removeChild(child);
+            } else {
+                child.unload();
+            }
+            throw err;
         }
         if (enableReconnect && !wasReconnectEnabled) {
             const probe: AutoSyncEligibility | null =
@@ -353,6 +403,7 @@ export class SyncScheduler {
             isFlushDeferred: (): boolean =>
                 this.host.isResolvingConflict() ||
                 this.host.isPreviewingSync?.() === true ||
+                this.host.isResettingSyncIndex?.() === true ||
                 this.isCheckingEligibility(),
             isSyncing: (): boolean => this.host.isSyncing(),
             onFlush: (events: QueuedVaultEvent[]): void => {
@@ -372,57 +423,72 @@ export class SyncScheduler {
             }
         });
         const child: Component = new Component();
-        child.load();
-        this.host.addChild(child);
-        child.registerEvent(
-            vault.on("create", (file: TAbstractFile): void => {
-                if (this.host.isAutoSyncPaused()) {
-                    return;
-                }
-                watcher.enqueueEvent(
-                    "create",
-                    file.path,
-                    file instanceof TFolder
-                );
-            })
-        );
-        child.registerEvent(
-            vault.on("modify", (file: TAbstractFile): void => {
-                if (this.host.isAutoSyncPaused()) {
-                    return;
-                }
-                watcher.enqueueEvent(
-                    "modify",
-                    file.path,
-                    file instanceof TFolder
-                );
-            })
-        );
-        child.registerEvent(
-            vault.on("delete", (file: TAbstractFile): void => {
-                if (this.host.isAutoSyncPaused()) {
-                    return;
-                }
-                watcher.enqueueEvent(
-                    "delete",
-                    file.path,
-                    file instanceof TFolder
-                );
-            })
-        );
-        child.registerEvent(
-            vault.on("rename", (file: TAbstractFile, oldPath: string): void => {
-                if (this.host.isAutoSyncPaused()) {
-                    return;
-                }
-                watcher.enqueueEvent(
+        let addedChild: boolean = false;
+        try {
+            child.load();
+            this.host.addChild(child);
+            addedChild = true;
+            child.registerEvent(
+                vault.on("create", (file: TAbstractFile): void => {
+                    if (this.host.isAutoSyncPaused()) {
+                        return;
+                    }
+                    watcher.enqueueEvent(
+                        "create",
+                        file.path,
+                        file instanceof TFolder
+                    );
+                })
+            );
+            child.registerEvent(
+                vault.on("modify", (file: TAbstractFile): void => {
+                    if (this.host.isAutoSyncPaused()) {
+                        return;
+                    }
+                    watcher.enqueueEvent(
+                        "modify",
+                        file.path,
+                        file instanceof TFolder
+                    );
+                })
+            );
+            child.registerEvent(
+                vault.on("delete", (file: TAbstractFile): void => {
+                    if (this.host.isAutoSyncPaused()) {
+                        return;
+                    }
+                    watcher.enqueueEvent(
+                        "delete",
+                        file.path,
+                        file instanceof TFolder
+                    );
+                })
+            );
+            child.registerEvent(
+                vault.on(
                     "rename",
-                    file.path,
-                    file instanceof TFolder,
-                    oldPath
-                );
-            })
-        );
+                    (file: TAbstractFile, oldPath: string): void => {
+                        if (this.host.isAutoSyncPaused()) {
+                            return;
+                        }
+                        watcher.enqueueEvent(
+                            "rename",
+                            file.path,
+                            file instanceof TFolder,
+                            oldPath
+                        );
+                    }
+                )
+            );
+        } catch (err: unknown) {
+            if (addedChild) {
+                this.host.removeChild(child);
+            } else {
+                child.unload();
+            }
+            watcher.dispose();
+            throw err;
+        }
         this.realtimeWatcher = watcher;
         this.realtimeSyncComponent = child;
         this.activeRealtimeConfigSyncMask = configSyncMask;
@@ -477,6 +543,7 @@ export class SyncScheduler {
             this.host.isSyncing() ||
             this.host.isResolvingConflict() ||
             this.host.isPreviewingSync?.() === true ||
+            this.host.isResettingSyncIndex?.() === true ||
             this.isCheckingEligibility()
         ) {
             return;
@@ -591,7 +658,7 @@ export class SyncScheduler {
 
     public resetOnUnload(): void {
         this.isLayoutReady = false;
-        this.pendingEligibilityProbe = null;
+        this.abortPendingEligibilityProbe();
         this.clearAutoSyncTimer();
         this.clearRealtimeSync();
         this.clearLifecycleTriggers();

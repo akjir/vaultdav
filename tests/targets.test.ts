@@ -1,6 +1,7 @@
 import type { RequestUrlResponse } from "obsidian";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { RemoteItem, WebDavTargetCapabilities, WebDavTargetId } from "../src/types";
+import { util } from "../src/utilities";
 import { NEXTCLOUD_TARGET } from "../src/webdav/targets/nextcloud";
 import {
     DEFAULT_WEBDAV_TARGET_ID,
@@ -521,6 +522,171 @@ describe("WebDAV target registry and descriptors", () => {
                 () => buildUrl("https://cloud.example.com", "Vault", badVaultPath, false),
                 `expected rejection for vaultPath "${badVaultPath}"`
             ).toThrow("Invalid Nextcloud vault path");
+        }
+    });
+
+    it("enforces subpath prefixSegments and raw pathname validation in NEXTCLOUD_TARGET.resolveEndpoint()", () => {
+        const subpathEndpoint: ResolvedWebDavEndpoint = NEXTCLOUD_TARGET.resolveEndpoint({
+            remoteBaseDir: "Vault",
+            url: "https://cloud.example.com/team/nextcloud/",
+            username: "alice"
+        });
+        expect(subpathEndpoint.baseScope.kind).toBe("nextcloud");
+        if (subpathEndpoint.baseScope.kind === "nextcloud") {
+            expect(subpathEndpoint.baseScope.prefixSegments).toEqual([
+                "team",
+                "nextcloud"
+            ]);
+        }
+        expect(
+            util.decodeWebDavHrefWithScope(
+                "/team/nextcloud/remote.php/dav/files/alice/Vault/note.md",
+                subpathEndpoint.baseScope
+            )
+        ).toBe("note.md");
+        expect(
+            util.decodeWebDavHrefWithScope(
+                "/other-tenant/remote.php/dav/files/alice/Vault/note.md",
+                subpathEndpoint.baseScope
+            )
+        ).toBeNull();
+        expect(
+            util.decodeWebDavHrefWithScope(
+                "/remote.php/dav/files/alice/Vault/note.md",
+                subpathEndpoint.baseScope
+            )
+        ).toBeNull();
+
+        for (const badUrl of [
+            "https://cloud.example.com/nextcloud/../escape",
+            "https://cloud.example.com/nextcloud/%2e%2e/escape",
+            "https://cloud.example.com/nextcloud/a%2fb",
+            "https://cloud.example.com/nextcloud/a%5cb",
+            "https://cloud.example.com/nextcloud/a%00b",
+            "https://cloud.example.com/nextcloud/%ZZ"
+        ]) {
+            expect(
+                () =>
+                    NEXTCLOUD_TARGET.resolveEndpoint({
+                        remoteBaseDir: "Vault",
+                        url: badUrl,
+                        username: "alice"
+                    }),
+                `expected resolveEndpoint rejection for ${badUrl}`
+            ).toThrow("Invalid Nextcloud server URL");
+        }
+    });
+
+    it("hardens uploadFileChunked MKCOL 405 retry-once-fail-closed, uses crypto.getRandomValues fallback, and avoids single-chunk copy", async () => {
+        const upload = NEXTCLOUD_TARGET.uploadFileChunked;
+        expect(upload).toBeDefined();
+        if (upload === undefined) {
+            return;
+        }
+
+        // 1. Single-chunk upload passes original ArrayBuffer without extra copy, and retries MKCOL 405 once with fresh transfer ID
+        const payload: ArrayBuffer = new Uint8Array([1, 2, 3, 4]).buffer;
+        const mkcolUrls: string[] = [];
+        let capturedPutBody: ArrayBuffer | string | undefined = undefined;
+        let mkcolCalls: number = 0;
+        const retryCtx: WebDavTransferContext = createStubTransferContext({
+            requestWithRetry: async (options, _isDir, urlOverride): Promise<RequestUrlResponse> => {
+                if (options.method === "MKCOL") {
+                    mkcolCalls += 1;
+                    mkcolUrls.push(urlOverride ?? "");
+                    return {
+                        arrayBuffer: new ArrayBuffer(0),
+                        headers: {},
+                        json: {},
+                        status: mkcolCalls === 1 ? 405 : 201,
+                        text: ""
+                    };
+                }
+                if (options.method === "PUT") {
+                    capturedPutBody = options.body;
+                    return {
+                        arrayBuffer: new ArrayBuffer(0),
+                        headers: {},
+                        json: {},
+                        status: 201,
+                        text: ""
+                    };
+                }
+                return {
+                    arrayBuffer: new ArrayBuffer(0),
+                    headers: { ETag: '"ok-etag"' },
+                    json: {},
+                    status: 201,
+                    text: ""
+                };
+            },
+            uploadsRootUrl: "https://cloud.example.com/remote.php/dav/uploads/alice"
+        });
+        const uploaded: RemoteItem = await upload(retryCtx, "a.bin", payload, 1700000000000);
+        expect(uploaded.etag).toBe("ok-etag");
+        expect(mkcolUrls).toHaveLength(2);
+        expect(mkcolUrls[0]).not.toBe(mkcolUrls[1]);
+        expect(capturedPutBody).toBe(payload);
+
+        // 2. Persistent MKCOL 405 fails closed after single retry without PUT/MOVE/DELETE
+        const persistentMethods: string[] = [];
+        const fail405Ctx: WebDavTransferContext = createStubTransferContext({
+            requestWithRetry: async (options): Promise<RequestUrlResponse> => {
+                persistentMethods.push(options.method);
+                return {
+                    arrayBuffer: new ArrayBuffer(0),
+                    headers: {},
+                    json: {},
+                    status: 405,
+                    text: ""
+                };
+            },
+            uploadsRootUrl: "https://cloud.example.com/remote.php/dav/uploads/alice"
+        });
+        await expect(
+            upload(fail405Ctx, "a.bin", payload, 1700000000000)
+        ).rejects.toThrow("WebDAV MKCOL a.bin failed (HTTP 405)");
+        expect(persistentMethods).toEqual(["MKCOL", "MKCOL"]);
+
+        // 3. Falls back to crypto.getRandomValues when crypto.randomUUID is unavailable
+        const origCrypto: Crypto = globalThis.crypto;
+        const getRandomValuesSpy = vi.fn((arr: Uint8Array): Uint8Array => {
+            arr.fill(0xab);
+            return arr;
+        });
+        Object.defineProperty(globalThis, "crypto", {
+            configurable: true,
+            value: {
+                getRandomValues: getRandomValuesSpy
+            }
+        });
+        try {
+            let observedMkcolUrl: string = "";
+            const fallbackCtx: WebDavTransferContext = createStubTransferContext({
+                requestWithRetry: async (options, _isDir, urlOverride): Promise<RequestUrlResponse> => {
+                    if (options.method === "MKCOL") {
+                        observedMkcolUrl = urlOverride ?? "";
+                    }
+                    return {
+                        arrayBuffer: new ArrayBuffer(0),
+                        headers: { ETag: '"fallback-etag"' },
+                        json: {},
+                        status: 201,
+                        text: ""
+                    };
+                },
+                uploadsRootUrl: "https://cloud.example.com/remote.php/dav/uploads/alice"
+            });
+            await upload(fallbackCtx, "a.bin", payload, 1700000000000);
+            expect(getRandomValuesSpy).toHaveBeenCalledTimes(1);
+            expect(observedMkcolUrl).toBe(
+                `https://cloud.example.com/remote.php/dav/uploads/alice/${"ab".repeat(16)}`
+            );
+        } finally {
+            Object.defineProperty(globalThis, "crypto", {
+                configurable: true,
+                value: origCrypto
+            });
         }
     });
 });

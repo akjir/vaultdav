@@ -3973,4 +3973,746 @@ describe("SyncLogView and formatting helpers", () => {
         await view.onClose();
         await partialView.onClose();
     });
+
+    it("strips control, C1, NEL, and Bidi characters before Markdown redaction, blocks ][[ wikilink bypasses, and normalizes active conflict paths", () => {
+        const run: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    kind: "error",
+                    message:
+                        "Auth Ba\u0000sic dXNlcjpzZWNyZXQ= Bearer\u200e tok-secret-99 https://al\u0007ice:my\u202epass@cloud.example.com/dav Basic\u0085dG9rZW4xMjM="
+                },
+                {
+                    kind: "error",
+                    message:
+                        "Line1\u0085Line2 \u0080\u009f\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069Clean [ref\\][id] and [x][[Target]]",
+                    path: "Notes/a][[Secret.md"
+                }
+            ],
+            id: "run-md-hardening",
+            status: "partial",
+            summary: { ...createEmptyRunSummary(), errors: 2 }
+        });
+        const activeConflicts: ActiveConflictItem[] = [
+            {
+                conflictPath:
+                    "/Notes//Sub\\Item.conflict-20261219-120000.md",
+                mtime: 5000,
+                originalPath: "/Notes//Sub\\Item.md",
+                size: 128,
+                timestampUtc: "2026-12-19 12:00:00 UTC"
+            }
+        ];
+
+        const markdown: string = formatRunSummaryMarkdown(
+            run,
+            activeConflicts,
+            ".obsidian"
+        );
+
+        // Control-character smuggling must not bypass credential redaction
+        expect(markdown).not.toContain("dXNlcjpzZWNyZXQ=");
+        expect(markdown).not.toContain("tok-secret-99");
+        expect(markdown).not.toContain("mypass");
+        expect(markdown).not.toContain("dG9rZW4xMjM=");
+        expect(markdown).toContain("Basic [REDACTED]");
+        expect(markdown).toContain("Bearer [REDACTED]");
+        expect(markdown).toContain("https://[REDACTED]@cloud.example.com/dav");
+
+        // NEL flattens to space and C1/Bidi controls are stripped
+        expect(markdown).toContain("Line1 Line2 Clean");
+        expect(markdown).not.toMatch(/[\u0080-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
+
+        // ][[ wikilink bypass is neutralized while [ref\\][id] preserves contract
+        expect(markdown).toContain("Notes/a\\]\\[\\[Secret.md");
+        expect(markdown).not.toContain("a\\][[Secret");
+        expect(markdown).toContain("[ref\\\\\\][id]");
+        expect(markdown).toContain("[x\\]\\[\\[Target\\]\\]");
+
+        // Active conflicts are normalized once and emitted in normalized form
+        expect(markdown).toContain(
+            "- Notes/Sub/Item.conflict-20261219-120000.md (original: Notes/Sub/Item.md, 2026-12-19 12:00:00 UTC)"
+        );
+        expect(markdown).not.toContain("/Notes//Sub\\Item");
+
+        // Invalid non-empty configDir fails closed for active conflicts
+        const invalidConfigMd: string = formatRunSummaryMarkdown(
+            run,
+            activeConflicts,
+            "../invalid"
+        );
+        expect(invalidConfigMd).not.toContain("## Active conflict copies");
+    });
+
+    it("does not fabricate phantom uploaded bytes on modern one-way conflict runs and skips legacy event scans", () => {
+        let sizeReads: number = 0;
+        const keepBothConflictEvent: SyncLogEvent = {
+            conflictCopyPath: "Notes/Doc.conflict-20261219-120000.md",
+            isDirectory: false,
+            kind: "conflict",
+            path: "Notes/Doc.md",
+            resolution: "keep_both"
+        };
+        Object.defineProperty(keepBothConflictEvent, "size", {
+            enumerable: true,
+            get: (): number => {
+                sizeReads += 1;
+                return 2048;
+            }
+        });
+        const downloadOnlyConflictRun: SyncRunRecord = createSampleRun({
+            events: [keepBothConflictEvent],
+            id: "run-download-only-conflict",
+            summary: {
+                ...createEmptyRunSummary(),
+                bytesDownloaded: 1024,
+                bytesUploaded: 0,
+                conflictsKeepBoth: 1,
+                conflictsResolved: 1,
+                downloaded: 1
+            }
+        });
+
+        expect(calculateTotalTransferBytes([downloadOnlyConflictRun])).toEqual({
+            downloaded: 1024,
+            uploaded: 0
+        });
+        expect(sizeReads).toBe(0);
+
+        const uploadOnlyConflictRun: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "conflict",
+                    path: "Notes/RemoteWin.md",
+                    resolution: "newest_wins_remote",
+                    size: 4096
+                }
+            ],
+            id: "run-upload-only-conflict",
+            summary: {
+                ...createEmptyRunSummary(),
+                bytesDownloaded: 0,
+                bytesUploaded: 512,
+                conflictsNewestWins: 1,
+                conflictsResolved: 1,
+                uploaded: 1
+            }
+        });
+        expect(calculateTotalTransferBytes([uploadOnlyConflictRun])).toEqual({
+            downloaded: 0,
+            uploaded: 512
+        });
+    });
+
+    it("guards unloaded plugin state in handleClearHistory, uses ensureSyncHistoryLoaded when present, and restores focus on clear error", async () => {
+        const notifySpy = vi.spyOn(log, "notify").mockImplementation(() => {});
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation(() => {});
+        const sampleRun: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "upload",
+                    path: "Notes/ClearTarget.md",
+                    size: 64
+                }
+            ],
+            id: "run-clear-guard",
+            summary: { ...createEmptyRunSummary(), bytesUploaded: 64, uploaded: 1 }
+        });
+
+        let unloaded: boolean = false;
+        let resolveClear: (() => void) | null = null;
+        const clearSyncHistorySpy = vi.fn().mockResolvedValue(undefined);
+        const ensureLoadedSpy = vi.fn().mockResolvedValue(undefined);
+        const loadHistorySpy = vi.fn().mockResolvedValue([sampleRun]);
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFiles: (): TFile[] => []
+            },
+            workspace: {
+                getLeaf: vi.fn(),
+                openLinkText: vi.fn()
+            }
+        } as unknown as App;
+        const plugin = {
+            clearSyncHistory: clearSyncHistorySpy,
+            ensureSyncHistoryLoaded: ensureLoadedSpy,
+            getSyncHistoryRuns: (): SyncRunRecord[] => [sampleRun],
+            isSyncing: false,
+            isUnloadedState: (): boolean => unloaded,
+            loadSyncHistory: loadHistorySpy,
+            triggerSync: vi.fn().mockResolvedValue(null)
+        };
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            plugin as unknown as VaultDavPlugin
+        );
+        document.body.appendChild(view.contentEl);
+        try {
+            await view.onOpen();
+            expect(ensureLoadedSpy).toHaveBeenCalledTimes(1);
+            expect(loadHistorySpy).not.toHaveBeenCalled();
+
+            // 1. Error recovery while Confirm clear is focused restores focus to Clear history button
+            clearSyncHistorySpy.mockRejectedValueOnce(new Error("disk error"));
+            const clearBtn: HTMLButtonElement | undefined = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>(
+                    ".vaultdav-log-toolbar button"
+                )
+            ).find((btn: HTMLButtonElement) => btn.textContent === "Clear history");
+            clearBtn?.click();
+            const confirmBtn: HTMLButtonElement | undefined = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>(
+                    ".vaultdav-log-toolbar button"
+                )
+            ).find((btn: HTMLButtonElement) => btn.textContent === "Confirm clear");
+            expect(confirmBtn).toBeDefined();
+            confirmBtn?.focus();
+            expect(activeDocument.activeElement).toBe(confirmBtn);
+            confirmBtn?.click();
+            await Promise.resolve();
+            await Promise.resolve();
+
+            const recoveredClearBtn: HTMLButtonElement | undefined = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>(
+                    ".vaultdav-log-toolbar button"
+                )
+            ).find((btn: HTMLButtonElement) => btn.textContent === "Clear history");
+            expect(recoveredClearBtn).toBeDefined();
+            expect(activeDocument.activeElement).toBe(recoveredClearBtn);
+            expect(warnSpy).toHaveBeenCalled();
+
+            // 1b. Error recovery while Cancel button is focused also restores focus to Clear history
+            clearSyncHistorySpy.mockRejectedValueOnce(new Error("disk error 2"));
+            recoveredClearBtn?.click();
+            const cancelBtnForError: HTMLButtonElement | undefined = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>(
+                    ".vaultdav-log-toolbar button"
+                )
+            ).find((btn: HTMLButtonElement) => btn.textContent === "Cancel");
+            const confirmBtnForCancelFocus: HTMLButtonElement | undefined = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>(
+                    ".vaultdav-log-toolbar button"
+                )
+            ).find((btn: HTMLButtonElement) => btn.textContent === "Confirm clear");
+            expect(cancelBtnForError).toBeDefined();
+            cancelBtnForError?.focus();
+            expect(activeDocument.activeElement).toBe(cancelBtnForError);
+            confirmBtnForCancelFocus?.click();
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(activeDocument.activeElement).toBe(recoveredClearBtn);
+
+            // 2. Unloading mid-clear suppresses false-positive "Sync history cleared." notice and view reset
+            notifySpy.mockClear();
+            clearSyncHistorySpy.mockImplementationOnce(
+                (): Promise<void> =>
+                    new Promise<void>((resolve: () => void) => {
+                        resolveClear = resolve;
+                    })
+            );
+            recoveredClearBtn?.click();
+            const confirmMidUnloadBtn: HTMLButtonElement | undefined = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>(
+                    ".vaultdav-log-toolbar button"
+                )
+            ).find((btn: HTMLButtonElement) => btn.textContent === "Confirm clear");
+            confirmMidUnloadBtn?.click();
+            unloaded = true;
+            if (resolveClear !== null) {
+                (resolveClear as () => void)();
+            }
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(notifySpy).not.toHaveBeenCalledWith("Sync history cleared.");
+
+            // 3. Unloaded before clear starts aborts immediately without calling clearSyncHistory
+            clearSyncHistorySpy.mockClear();
+            notifySpy.mockClear();
+            unloaded = false;
+            view.refresh();
+            const clearBeforeUnloadBtn: HTMLButtonElement | undefined = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>(
+                    ".vaultdav-log-toolbar button"
+                )
+            ).find((btn: HTMLButtonElement) => btn.textContent === "Clear history");
+            clearBeforeUnloadBtn?.click();
+            const confirmBeforeUnloadBtn: HTMLButtonElement | undefined = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>(
+                    ".vaultdav-log-toolbar button"
+                )
+            ).find((btn: HTMLButtonElement) => btn.textContent === "Confirm clear");
+            unloaded = true;
+            confirmBeforeUnloadBtn?.click();
+            await Promise.resolve();
+            expect(clearSyncHistorySpy).not.toHaveBeenCalled();
+            expect(notifySpy).not.toHaveBeenCalledWith("Sync history cleared.");
+        } finally {
+            await view.onClose();
+            view.contentEl.remove();
+        }
+    });
+
+    it("skips auto-follow during refresh() when user is inspecting current run events, searching, or filtering", async () => {
+        const initialRun: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "upload",
+                    path: "Notes/NeedleAlpha.md",
+                    size: 120
+                },
+                {
+                    isDirectory: false,
+                    kind: "error",
+                    message: "HTTP 500",
+                    path: "Notes/ErrorBeta.md"
+                }
+            ],
+            finishedAt: 1_760_000_010_000,
+            id: "run-inspect-1",
+            status: "partial",
+            summary: {
+                ...createEmptyRunSummary(),
+                bytesUploaded: 120,
+                errors: 1,
+                uploaded: 1
+            }
+        });
+        const arrivingRun: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "download",
+                    path: "Notes/FreshRemote.md",
+                    size: 200
+                }
+            ],
+            finishedAt: 1_760_000_020_000,
+            id: "run-inspect-2",
+            summary: {
+                ...createEmptyRunSummary(),
+                bytesDownloaded: 200,
+                downloaded: 1
+            }
+        });
+        const arrivingNoopRun: SyncRunRecord = createSampleRun({
+            events: [],
+            finishedAt: 1_760_000_030_000,
+            id: "run-inspect-3",
+            trigger: "auto"
+        });
+        let currentRuns: SyncRunRecord[] = [initialRun];
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFiles: (): TFile[] => []
+            },
+            workspace: {
+                getLeaf: vi.fn(),
+                openLinkText: vi.fn()
+            }
+        } as unknown as App;
+        const plugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => currentRuns,
+            isSyncing: false,
+            loadSyncHistory: vi.fn(async (): Promise<SyncRunRecord[]> => currentRuns),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            plugin
+        );
+        document.body.appendChild(view.contentEl);
+        try {
+            await view.onOpen();
+
+            // 1. Typing in event search input: background refresh preserves selected run, query, and caret focus
+            const eventSearchBefore: HTMLInputElement | null =
+                view.contentEl.querySelector(".vaultdav-log-search-input");
+            expect(eventSearchBefore).not.toBeNull();
+            if (eventSearchBefore !== null) {
+                eventSearchBefore.value = "Needle";
+                eventSearchBefore.dispatchEvent(new Event("input"));
+                eventSearchBefore.focus();
+                eventSearchBefore.setSelectionRange(2, 6);
+            }
+            currentRuns = [arrivingRun, initialRun];
+            view.refresh();
+
+            const eventSearchAfter: HTMLInputElement | null =
+                view.contentEl.querySelector(".vaultdav-log-search-input");
+            expect(eventSearchAfter?.value).toBe("Needle");
+            expect(activeDocument.activeElement).toBe(eventSearchAfter);
+            expect(eventSearchAfter?.selectionStart).toBe(2);
+            expect(eventSearchAfter?.selectionEnd).toBe(6);
+            expect(view.contentEl.textContent).toContain("Notes/NeedleAlpha.md");
+
+            // 2. Non-default event filter without search focus also skips auto-follow to a new matching run
+            if (eventSearchAfter !== null) {
+                eventSearchAfter.value = "";
+                eventSearchAfter.dispatchEvent(new Event("input"));
+                eventSearchAfter.blur();
+            }
+            const errorsChip: HTMLButtonElement | undefined = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>(
+                    ".vaultdav-log-details-section .vaultdav-log-chip"
+                )
+            ).find((btn: HTMLButtonElement) =>
+                (btn.textContent ?? "").startsWith("Errors")
+            );
+            errorsChip?.click();
+            // Select newest run first so selectedRunId === lastLatestRunId, then apply filter on it
+            const newestBtn: HTMLButtonElement | null =
+                view.contentEl.querySelector(".vaultdav-log-run-item");
+            newestBtn?.click();
+            const downloadsChip: HTMLButtonElement | undefined = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>(
+                    ".vaultdav-log-details-section .vaultdav-log-chip"
+                )
+            ).find((btn: HTMLButtonElement) =>
+                (btn.textContent ?? "").startsWith("Downloads")
+            );
+            downloadsChip?.click();
+
+            currentRuns = [arrivingNoopRun, arrivingRun, initialRun];
+            view.refresh();
+            expect(view.contentEl.textContent).toContain("Notes/FreshRemote.md");
+            expect(
+                view.contentEl.querySelectorAll(".vaultdav-log-event-row").length
+            ).toBe(1);
+        } finally {
+            await view.onClose();
+            view.contentEl.remove();
+        }
+    });
+
+    it("treats clicking an already-active event filter chip as a no-op and clamps non-finite/fractional omittedEvents and collapsedCount", async () => {
+        const events: SyncLogEvent[] = Array.from(
+            { length: EVENT_PAGE_SIZE + 5 },
+            (_u: unknown, i: number): SyncLogEvent => ({
+                isDirectory: false,
+                kind: "upload",
+                path: `Docs/Note-${i}.md`,
+                size: 32
+            })
+        );
+        const pagedRun: SyncRunRecord = createSampleRun({
+            collapsedCount: 3.9,
+            events,
+            finishedAt: 1_760_000_020_000,
+            firstCollapsedAt: 1_760_000_000_000,
+            id: "run-fractional",
+            omittedEvents: 2.7,
+            summary: {
+                ...createEmptyRunSummary(),
+                bytesUploaded: 32 * events.length,
+                uploaded: events.length
+            }
+        });
+        const infiniteRun: SyncRunRecord = createSampleRun({
+            collapsedCount: Number.POSITIVE_INFINITY,
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "upload",
+                    path: "Docs/Inf.md",
+                    size: 16
+                }
+            ],
+            finishedAt: 1_760_000_010_000,
+            firstCollapsedAt: 1_760_000_000_000,
+            id: "run-infinite",
+            omittedEvents: Number.POSITIVE_INFINITY,
+            summary: { ...createEmptyRunSummary(), bytesUploaded: 16, uploaded: 1 }
+        });
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFiles: (): TFile[] => []
+            },
+            workspace: {
+                getLeaf: vi.fn(),
+                openLinkText: vi.fn()
+            }
+        } as unknown as App;
+        const plugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [pagedRun, infiniteRun],
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue([pagedRun, infiniteRun]),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            plugin
+        );
+        await view.onOpen();
+
+        // Fractional counts are floored to integers
+        const detailsEl: HTMLElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-details-section"
+        );
+        expect(detailsEl?.textContent).toContain("3 consecutive no-op checks folded");
+        expect(detailsEl?.textContent).not.toContain("3.9");
+        expect(detailsEl?.textContent).toContain("2 routine event(s) omitted");
+        expect(detailsEl?.textContent).not.toContain("2.7");
+
+        // Expand pagination and scroll, then click already-active "All" chip -> must be a no-op
+        const showMoreBtn: HTMLButtonElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-events .vaultdav-log-pagination button"
+        );
+        showMoreBtn?.click();
+        expect(
+            view.contentEl.querySelectorAll(".vaultdav-log-event-row").length
+        ).toBe(EVENT_PAGE_SIZE + 5);
+        const firstRowBefore: Element | null = view.contentEl.querySelector(
+            ".vaultdav-log-event-row"
+        );
+        const eventsListEl: HTMLElement | null =
+            view.contentEl.querySelector(".vaultdav-log-events");
+        if (eventsListEl !== null) {
+            eventsListEl.scrollTop = 180;
+        }
+        const activeAllChip: HTMLButtonElement | undefined = Array.from(
+            view.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-details-section .vaultdav-log-chip"
+            )
+        ).find((btn: HTMLButtonElement) =>
+            (btn.textContent ?? "").startsWith("All (")
+        );
+        activeAllChip?.click();
+        expect(
+            view.contentEl.querySelectorAll(".vaultdav-log-event-row").length
+        ).toBe(EVENT_PAGE_SIZE + 5);
+        expect(view.contentEl.querySelector(".vaultdav-log-event-row")).toBe(
+            firstRowBefore
+        );
+        expect(eventsListEl?.scrollTop).toBe(180);
+
+        // Non-finite Infinity omittedEvents / collapsedCount never render "Infinity"
+        const runButtons: HTMLButtonElement[] = Array.from(
+            view.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-run-item"
+            )
+        );
+        runButtons[1]?.click();
+        expect(detailsEl?.textContent).not.toContain("Infinity");
+        expect(detailsEl?.textContent).not.toContain("omitted");
+        expect(detailsEl?.textContent).not.toContain("folded");
+
+        await view.onClose();
+    });
+
+    it("clears pending conflict refresh timers when Component unloads without onClose()", async () => {
+        vi.useFakeTimers();
+        try {
+            let createCallback: ((file: TAbstractFile) => void) | null = null;
+            let vaultFiles: TFile[] = [];
+            const getFilesSpy = vi.fn((): TFile[] => vaultFiles);
+            const mockApp: App = {
+                vault: {
+                    configDir: ".obsidian",
+                    getFiles: getFilesSpy,
+                    on: (
+                        eventName: string,
+                        cb: (file: TAbstractFile) => void
+                    ): EventRef => {
+                        if (eventName === "create") {
+                            createCallback = cb;
+                        }
+                        return { off: vi.fn() } as unknown as EventRef;
+                    }
+                },
+                workspace: {
+                    getLeaf: vi.fn(),
+                    openLinkText: vi.fn()
+                }
+            } as unknown as App;
+            const plugin: VaultDavPlugin = {
+                clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+                getSyncHistoryRuns: (): SyncRunRecord[] => [],
+                isSyncing: false,
+                loadSyncHistory: vi.fn().mockResolvedValue([]),
+                triggerSync: vi.fn().mockResolvedValue(null)
+            } as unknown as VaultDavPlugin;
+
+            const view: SyncLogView = new SyncLogView(
+                new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+                plugin
+            );
+            view.load();
+            await view.onOpen();
+            const getFilesCountAtOpen: number = getFilesSpy.mock.calls.length;
+
+            const conflictFile: TFile = createMockTFile(
+                "Notes/Late.conflict-20261219-120000.md",
+                4000,
+                100
+            );
+            vaultFiles = [conflictFile];
+            (createCallback as ((file: TAbstractFile) => void) | null)?.(
+                conflictFile as unknown as TAbstractFile
+            );
+
+            // Unload directly via Component lifecycle without calling onClose()
+            view.unload();
+            vi.advanceTimersByTime(500);
+
+            expect(getFilesSpy.mock.calls.length).toBe(getFilesCountAtOpen);
+            expect(view.contentEl.textContent).not.toContain(
+                "Notes/Late.conflict-20261219-120000.md"
+            );
+
+            // Re-opening via onOpen() clears any pending timer from a prior session
+            let resolveSlowLoad: (() => void) | null = null;
+            (plugin.loadSyncHistory as ReturnType<typeof vi.fn>).mockResolvedValueOnce([]);
+            view.load();
+            await view.onOpen();
+            const countAfterReopen: number = getFilesSpy.mock.calls.length;
+            (createCallback as ((file: TAbstractFile) => void) | null)?.(
+                conflictFile as unknown as TAbstractFile
+            );
+            (plugin.loadSyncHistory as ReturnType<typeof vi.fn>).mockImplementationOnce(
+                (): Promise<SyncRunRecord[]> =>
+                    new Promise<SyncRunRecord[]>((resolve: (runs: SyncRunRecord[]) => void) => {
+                        resolveSlowLoad = (): void => resolve([]);
+                    })
+            );
+            const reopenPromise: Promise<void> = view.onOpen();
+            vi.advanceTimersByTime(500);
+            expect(getFilesSpy.mock.calls.length).toBe(countAfterReopen);
+            if (resolveSlowLoad !== null) {
+                (resolveSlowLoad as () => void)();
+            }
+            await reopenPromise;
+            await view.onClose();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("short-circuits matchesEventFilter fields and skips run haystack evaluation for runs rejected by activeRunFilter", async () => {
+        // 1. matchesEventFilter short-circuits when path matches without touching later fields
+        let secondaryReads: number = 0;
+        const shortCircuitEvent: SyncLogEvent = {
+            isDirectory: false,
+            kind: "upload",
+            path: "Notes/DirectHit.md"
+        };
+        for (const prop of ["oldPath", "conflictCopyPath", "message"] as const) {
+            Object.defineProperty(shortCircuitEvent, prop, {
+                enumerable: true,
+                get: (): string => {
+                    secondaryReads += 1;
+                    return "secondary";
+                }
+            });
+        }
+        expect(matchesEventFilter(shortCircuitEvent, "all", "directhit")).toBe(
+            true
+        );
+        expect(secondaryReads).toBe(0);
+
+        // 1b. matchesRunFilter skips lazy haystack provider when run filter rejects or query is empty
+        let lazyCalls: number = 0;
+        const lazyProvider = (): string => {
+            lazyCalls += 1;
+            return "needle";
+        };
+        const noopCheckRun: SyncRunRecord = createSampleRun({ id: "run-noop-lazy" });
+        expect(matchesRunFilter(noopCheckRun, "issues", "needle", lazyProvider)).toBe(false);
+        expect(matchesRunFilter(noopCheckRun, "all", "", lazyProvider)).toBe(true);
+        expect(lazyCalls).toBe(0);
+        expect(matchesRunFilter(noopCheckRun, "all", "needle", lazyProvider)).toBe(true);
+        expect(lazyCalls).toBe(1);
+
+        // 2. SyncLogView does not evaluate run search haystacks for runs rejected by activeRunFilter ("Issues")
+        let filteredOutMessageReads: number = 0;
+        const filteredOutEvent: SyncLogEvent = {
+            isDirectory: false,
+            kind: "upload",
+            path: "Notes/CleanUpload.md"
+        };
+        Object.defineProperty(filteredOutEvent, "message", {
+            enumerable: true,
+            get: (): string => {
+                filteredOutMessageReads += 1;
+                return "CleanUploadDetail";
+            }
+        });
+        const cleanRun: SyncRunRecord = createSampleRun({
+            events: [filteredOutEvent],
+            finishedAt: 1_760_000_020_000,
+            id: "run-clean",
+            summary: { ...createEmptyRunSummary(), bytesUploaded: 50, uploaded: 1 }
+        });
+        const issueRun: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    kind: "error",
+                    message: "TargetFailureToken",
+                    path: "Notes/Broken.md"
+                }
+            ],
+            finishedAt: 1_760_000_010_000,
+            id: "run-issue",
+            status: "partial",
+            summary: { ...createEmptyRunSummary(), errors: 1 }
+        });
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFiles: (): TFile[] => []
+            },
+            workspace: {
+                getLeaf: vi.fn(),
+                openLinkText: vi.fn()
+            }
+        } as unknown as App;
+        const plugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [cleanRun, issueRun],
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue([cleanRun, issueRun]),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            plugin
+        );
+        await view.onOpen();
+
+        // Select "Issues" run filter first so cleanRun is rejected by category before search runs
+        const issuesChip: HTMLButtonElement | undefined = Array.from(
+            view.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-history-section .vaultdav-log-chip"
+            )
+        ).find((btn: HTMLButtonElement) =>
+            (btn.textContent ?? "").startsWith("Issues")
+        );
+        issuesChip?.click();
+        filteredOutMessageReads = 0;
+
+        const runSearchInput: HTMLInputElement | null =
+            view.contentEl.querySelector(".vaultdav-log-run-search-input");
+        expect(runSearchInput).not.toBeNull();
+        if (runSearchInput !== null) {
+            runSearchInput.value = "TargetFailureToken";
+            runSearchInput.dispatchEvent(new Event("input"));
+        }
+        expect(filteredOutMessageReads).toBe(0);
+        expect(
+            view.contentEl.querySelectorAll(".vaultdav-log-run-item").length
+        ).toBe(1);
+
+        await view.onClose();
+    });
 });

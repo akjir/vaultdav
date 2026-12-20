@@ -12,6 +12,7 @@ import {
     SyncCancelledError
 } from "../src/types";
 import {
+    assertSafeRawServerPathname,
     buildIgnorePatternForPath,
     buildStandardWebDavBaseUrl,
     checkAutoSyncEligibility,
@@ -3693,5 +3694,403 @@ describe("skipped-path diagnostic helpers", () => {
         expect(() =>
             util.buildIgnorePatternForPath("note.md", false, "../bad-config")
         ).toThrow();
+    });
+
+    it("validates raw Nextcloud server pathnames pre-parse, exposes assertSafeRawServerPathname, and collapses duplicate slashes", () => {
+        expect(util.assertSafeRawServerPathname).toBe(assertSafeRawServerPathname);
+
+        expect(
+            assertSafeRawServerPathname("https://cloud.example.com//nextcloud//sub/")
+        ).toEqual(["nextcloud", "sub"]);
+        expect(
+            assertSafeRawServerPathname("https://cloud.example.com")
+        ).toEqual([]);
+        expect(() => assertSafeRawServerPathname("not-a-url")).toThrow(
+            "Invalid Nextcloud server URL"
+        );
+
+        for (const badUrl of [
+            "https://cloud.example.com/.",
+            "https://cloud.example.com/..",
+            "https://cloud.example.com/nc/../secret",
+            "https://cloud.example.com/nc/./secret",
+            "https://cloud.example.com/nc/%2e%2e/secret",
+            "https://cloud.example.com/nc/%2f/secret",
+            "https://cloud.example.com/nc/%5c/secret",
+            "https://cloud.example.com/nc/%ZZ/secret",
+            "https://cloud.example.com/nc/%00/secret",
+            "https://cloud.example.com/nc/bad:seg",
+            "https://cloud.example.com/nc/trailing.",
+            "https://cloud.example.com/nc/__proto__"
+        ]) {
+            expect(
+                () => util.buildNextcloudWebDavBaseUrl(badUrl, "alice", "Vault"),
+                `Nextcloud badUrl ${badUrl}`
+            ).toThrow("Invalid Nextcloud server URL");
+        }
+
+        expect(
+            util.buildNextcloudWebDavBaseUrl(
+                "https://cloud.example.com//nextcloud///sub//",
+                "alice",
+                "Vault"
+            )
+        ).toBe(
+            "https://cloud.example.com/nextcloud/sub/remote.php/dav/files/alice/Vault"
+        );
+        expect(
+            util.buildNextcloudWebDavBaseUrl(
+                "https://cloud.example.com//nc//remote.php//dav//files//alice//",
+                "alice",
+                "Vault"
+            )
+        ).toBe("https://cloud.example.com/nc/remote.php/dav/files/alice/Vault");
+        expect(
+            buildStandardWebDavBaseUrl(
+                "https://dav.example.com//webdav///team///",
+                "Vault"
+            )
+        ).toBe("https://dav.example.com/webdav/team/Vault");
+    });
+
+    it("always protects strict ancestors of a nested configDir in isConfigDirProtectedRootPath regardless of configSyncOptions", () => {
+        expect(
+            isConfigDirProtectedRootPath(
+                "configs",
+                "configs/obsidian",
+                DEFAULT_CONFIG_SYNC_OPTIONS
+            )
+        ).toBe(true);
+        expect(
+            isConfigDirProtectedRootPath("CONFIGS", "configs/obsidian")
+        ).toBe(true);
+        expect(
+            isConfigDirProtectedRootPath(
+                "configs/sub",
+                "configs/sub/obsidian",
+                DEFAULT_CONFIG_SYNC_OPTIONS
+            )
+        ).toBe(true);
+        expect(
+            isConfigDirProtectedRootPath(
+                "configs/obsidian",
+                "configs/obsidian",
+                DEFAULT_CONFIG_SYNC_OPTIONS
+            )
+        ).toBe(false);
+        expect(
+            isConfigDirProtectedRootPath(
+                "config",
+                "configs/obsidian",
+                DEFAULT_CONFIG_SYNC_OPTIONS
+            )
+        ).toBe(false);
+    });
+
+    it("prioritizes SyncCancelledError over earlier worker errors in runConcurrent", async () => {
+        const customCancel: SyncCancelledError = new SyncCancelledError(
+            "Worker cancelled."
+        );
+        let releaseSecond!: () => void;
+        const noSignalPromise: Promise<number[]> = util.runConcurrent(
+            [
+                async (): Promise<number> => {
+                    throw new Error("earlier network error");
+                },
+                async (): Promise<number> => {
+                    await new Promise<void>((resolve) => {
+                        releaseSecond = resolve;
+                    });
+                    throw customCancel;
+                }
+            ],
+            2
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        releaseSecond();
+        await expect(noSignalPromise).rejects.toBe(customCancel);
+
+        const controller: AbortController = new AbortController();
+        const signalCancel: SyncCancelledError = new SyncCancelledError(
+            "Specific cancel instance."
+        );
+        let releaseSignalWorker!: () => void;
+        const withSignalPromise: Promise<number[]> = util.runConcurrent(
+            [
+                async (): Promise<number> => {
+                    throw new Error("earlier error");
+                },
+                async (): Promise<number> => {
+                    await new Promise<void>((resolve) => {
+                        releaseSignalWorker = resolve;
+                    });
+                    throw signalCancel;
+                }
+            ],
+            2,
+            controller.signal
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        controller.abort();
+        releaseSignalWorker();
+        await expect(withSignalPromise).rejects.toBe(signalCancel);
+    });
+
+    it("supports root-mounted absolute WebDAV hrefs without trailing slash and optional NextcloudWebDavScope.prefixSegments", () => {
+        const rootOnlyScope: PrefixWebDavScope | null = createPrefixWebDavScope(
+            "https://dav.example.com",
+            ""
+        );
+        expect(rootOnlyScope).not.toBeNull();
+        if (rootOnlyScope !== null) {
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "https://dav.example.com",
+                    rootOnlyScope,
+                    "https://dav.example.com"
+                )
+            ).toBe("");
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "https://dav.example.com:8443",
+                    rootOnlyScope,
+                    "https://dav.example.com:8443"
+                )
+            ).toBe("");
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "https://evil.example.com",
+                    rootOnlyScope,
+                    "https://dav.example.com"
+                )
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "https://user:pw@dav.example.com",
+                    rootOnlyScope,
+                    "https://dav.example.com"
+                )
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "https://dav.example.com?a=1",
+                    rootOnlyScope,
+                    "https://dav.example.com"
+                )
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "https://dav.example.com#frag",
+                    rootOnlyScope,
+                    "https://dav.example.com"
+                )
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope("https://", rootOnlyScope)
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope("https:///root", rootOnlyScope)
+            ).toBeNull();
+        }
+
+        const prefixedScope: NextcloudWebDavScope | null = createWebDavScope(
+            "alice",
+            "Vault",
+            ["Cafe\u0301", "nextcloud"]
+        );
+        expect(prefixedScope).not.toBeNull();
+        expect(prefixedScope?.prefixSegments).toEqual(["Caf\u00e9", "nextcloud"]);
+        if (prefixedScope !== null) {
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/Caf%C3%A9/nextcloud/remote.php/dav/files/alice/Vault/note.md",
+                    prefixedScope
+                )
+            ).toBe("note.md");
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/remote.php/dav/files/alice/Vault/note.md",
+                    prefixedScope
+                )
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/extra/Caf%C3%A9/nextcloud/remote.php/dav/files/alice/Vault/note.md",
+                    prefixedScope
+                )
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/Caf%C3%A9/Nextcloud/remote.php/dav/files/alice/Vault/note.md",
+                    prefixedScope
+                )
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/Caf%C3%A9/nextcloud/extra/remote.php/dav/files/alice/Vault/note.md",
+                    prefixedScope
+                )
+            ).toBeNull();
+            expect(
+                util.inspectInvalidWebDavHrefWithScope(
+                    "/Caf%C3%A9/nextcloud/remote.php/dav/files/alice/Vault/bad:name.md",
+                    prefixedScope,
+                    ""
+                )
+            ).toBe("bad:name.md");
+            expect(
+                util.inspectInvalidWebDavHrefWithScope(
+                    "/other/remote.php/dav/files/alice/Vault/bad:name.md",
+                    prefixedScope,
+                    ""
+                )
+            ).toBeNull();
+        }
+        expect(createWebDavScope("alice", "Vault", [".."])).toBeNull();
+        expect(createWebDavScope("alice", "Vault", ["a/b"])).toBeNull();
+        expect(createWebDavScope("alice", "Vault", ["bad:seg"])).toBeNull();
+        expect(createWebDavScope("alice", "Vault", [""])).toBeNull();
+    });
+
+    it("cancels hung battery probes via optional AbortSignal and cleans up listeners in checkAutoSyncEligibility", async () => {
+        const batterySettings: AutoSyncEligibilitySettings = {
+            pauseAutoSyncOnLowBattery: true,
+            syncOnlyOnWifi: false
+        };
+
+        // Pre-aborted signal skips getBattery and timers
+        const preAborted: AbortController = new AbortController();
+        preAborted.abort();
+        const skippedGetBattery = vi.fn(
+            async (): Promise<BatteryManagerLike> => ({
+                charging: false,
+                level: 0.05
+            })
+        );
+        expect(
+            await checkAutoSyncEligibility(
+                batterySettings,
+                { getBattery: skippedGetBattery, onLine: true },
+                preAborted.signal
+            )
+        ).toEqual({ allowed: true, reason: "" });
+        expect(skippedGetBattery).not.toHaveBeenCalled();
+
+        // Mid-probe abort cancels timeout and settles immediately
+        vi.useFakeTimers();
+        const clearTimeoutSpy = vi.spyOn(window, "clearTimeout");
+        const controller: AbortController = new AbortController();
+        const removeListenerSpy = vi.spyOn(
+            controller.signal,
+            "removeEventListener"
+        );
+        let resolveLate: (value: BatteryManagerLike) => void = (): void => undefined;
+        const pendingCheck: Promise<AutoSyncEligibility> =
+            checkAutoSyncEligibility(
+                batterySettings,
+                {
+                    getBattery: (): Promise<BatteryManagerLike> =>
+                        new Promise<BatteryManagerLike>((resolve) => {
+                            resolveLate = resolve;
+                        }),
+                    onLine: true
+                },
+                controller.signal
+            );
+        controller.abort();
+        expect(await pendingCheck).toEqual({ allowed: true, reason: "" });
+        expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
+        expect(removeListenerSpy).toHaveBeenCalledWith(
+            "abort",
+            expect.any(Function)
+        );
+        resolveLate({ charging: false, level: 0.01 });
+        await Promise.resolve();
+
+        // Normal fast settlement removes the abort listener cleanly
+        const normalController: AbortController = new AbortController();
+        const normalRemoveSpy = vi.spyOn(
+            normalController.signal,
+            "removeEventListener"
+        );
+        expect(
+            await checkAutoSyncEligibility(
+                batterySettings,
+                {
+                    getBattery: async (): Promise<BatteryManagerLike> => ({
+                        charging: false,
+                        level: 0.1
+                    }),
+                    onLine: true
+                },
+                normalController.signal
+            )
+        ).toEqual({ allowed: false, reason: "Battery level is low" });
+        expect(normalRemoveSpy).toHaveBeenCalledWith(
+            "abort",
+            expect.any(Function)
+        );
+        vi.useRealTimers();
+    });
+
+    it("caches exact ignore rules for frozen matchers and preserves soundness for non-frozen mutable rule arrays", () => {
+        const patterns: string[] = [];
+        for (let i: number = 0; i < 200; i += 1) {
+            patterns.push(`/Archive/Folder${i}/**`);
+            patterns.push(`ignored-file-${i}.tmp`);
+        }
+        patterns.push("*.pdf", "docs/**/draft.md");
+        const compiled: ReadonlyArray<CompiledIgnoreRule> =
+            compileIgnorePatterns(patterns);
+        expect(Object.isFrozen(compiled)).toBe(true);
+
+        const startMs: number = performance.now();
+        for (let i: number = 0; i < 1000; i += 1) {
+            expect(
+                isExcludedNormalizedPath(`notes/regular-${i}.md`, "", compiled)
+            ).toBe(false);
+        }
+        const elapsedMs: number = performance.now() - startMs;
+        expect(elapsedMs).toBeLessThan(200);
+
+        expect(
+            isExcludedNormalizedPath("archive/folder42", "", compiled)
+        ).toBe(true);
+        expect(
+            isExcludedNormalizedPath("archive/folder42/deep/a.md", "", compiled)
+        ).toBe(true);
+        expect(
+            isExcludedNormalizedPath("archive/folder420/a.md", "", compiled)
+        ).toBe(false);
+        expect(
+            isExcludedNormalizedPath("nested/ignored-file-99.tmp", "", compiled)
+        ).toBe(true);
+        expect(
+            isExcludedNormalizedPath("nested/report.pdf", "", compiled)
+        ).toBe(true);
+        expect(
+            isExcludedNormalizedPath("docs/sub/a/draft.md", "", compiled)
+        ).toBe(true);
+
+        // Non-frozen array mutated after initial match must not serve stale cached index
+        const mutableRules: CompiledIgnoreRule[] = [
+            { anchored: true, hasWildcard: [false], segments: ["first"] }
+        ];
+        expect(isExcludedNormalizedPath("first/a.md", "", mutableRules)).toBe(
+            true
+        );
+        expect(isExcludedNormalizedPath("second/a.md", "", mutableRules)).toBe(
+            false
+        );
+        mutableRules.push({
+            anchored: true,
+            hasWildcard: [false],
+            segments: ["second"]
+        });
+        expect(isExcludedNormalizedPath("second/a.md", "", mutableRules)).toBe(
+            true
+        );
     });
 });

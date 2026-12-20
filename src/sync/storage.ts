@@ -49,8 +49,7 @@ export async function ensureStoreParentDirectory(
     const levels: string[] = util.getFolderLevels(filePath, false);
     for (const folder of levels) {
         const exists: boolean = await adapter.exists(folder);
-        if (exists) {
-            await assertParentFolderNotFile(adapter, folder);
+        if (exists && (await assertParentFolderNotFile(adapter, folder))) {
             continue;
         }
         try {
@@ -62,7 +61,13 @@ export async function ensureStoreParentDirectory(
             if (!existsAfterError) {
                 throw err;
             }
-            await assertParentFolderNotFile(adapter, folder);
+            const verifiedFolder: boolean = await assertParentFolderNotFile(
+                adapter,
+                folder
+            );
+            if (!verifiedFolder) {
+                throw err;
+            }
         }
     }
 }
@@ -144,6 +149,51 @@ export function readOwn(
     key: string
 ): unknown {
     return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+export async function readVersionedJsonStoreRecord(
+    adapter: DataAdapter,
+    filePath: string,
+    maxBytes: number,
+    maxSupportedVersion: number,
+    storeLabel: string
+): Promise<Record<string, unknown> | null> {
+    const sanitizedRaw: string | null = await readBoundedJsonStoreFile(
+        adapter,
+        filePath,
+        maxBytes,
+        storeLabel
+    );
+    if (sanitizedRaw === null) {
+        return null;
+    }
+
+    let parsed: unknown = null;
+    try {
+        parsed = JSON.parse(sanitizedRaw);
+    } catch (err: unknown) {
+        log.warn(
+            `Failed to parse ${storeLabel} file; resetting ${storeLabel}.`,
+            err
+        );
+        return null;
+    }
+
+    if (!isPlainRecord(parsed)) {
+        return null;
+    }
+    const rawVersion: unknown = readOwn(parsed, "version");
+    if (!isSupportedStoreVersion(rawVersion, maxSupportedVersion)) {
+        const versionLabel: string =
+            typeof rawVersion === "number"
+                ? String(rawVersion)
+                : typeof rawVersion;
+        log.warn(
+            `Unsupported ${storeLabel} schema version (${versionLabel}); resetting ${storeLabel}.`
+        );
+        return null;
+    }
+    return parsed;
 }
 
 export function resolvePluginStoreFilePath(
@@ -237,28 +287,46 @@ export async function writeJsonStoreFile(
     payload: unknown
 ): Promise<void> {
     await parentDirEnsurer.ensure();
-    const serialized: string = JSON.stringify(payload);
-    try {
-        await adapter.write(filePath, serialized);
-    } catch (err: unknown) {
-        parentDirEnsurer.reset();
-        throw err;
-    }
+    await writeSerializedWithEnsuredParent(
+        adapter,
+        parentDirEnsurer,
+        filePath,
+        JSON.stringify(payload)
+    );
+}
+
+export async function writeSerializedJsonStoreFile(
+    adapter: DataAdapter,
+    parentDirEnsurer: ParentDirEnsurer,
+    filePath: string,
+    serialized: string
+): Promise<void> {
+    await parentDirEnsurer.ensure();
+    await writeSerializedWithEnsuredParent(
+        adapter,
+        parentDirEnsurer,
+        filePath,
+        serialized
+    );
 }
 
 async function assertParentFolderNotFile(
     adapter: DataAdapter,
     folder: string
-): Promise<void> {
+): Promise<boolean> {
     if (typeof adapter.stat !== "function") {
-        return;
+        return true;
     }
     const folderStat: Stat | null = await adapter.stat(folder);
-    if (folderStat?.type === "file") {
+    if (folderStat === null) {
+        return !(await isFileMissing(adapter, folder));
+    }
+    if (folderStat.type !== undefined && folderStat.type !== "folder") {
         throw new Error(
-            `Expected directory for store parent path, found file: ${folder}`
+            `Expected directory for store parent path, found ${folderStat.type}: ${folder}`
         );
     }
+    return true;
 }
 
 function capitalizeFirst(value: string): string {
@@ -276,6 +344,19 @@ async function isFileMissing(
         .exists(filePath)
         .catch(() => true);
     return !stillExists;
+}
+
+function isSupportedStoreVersion(
+    rawVersion: unknown,
+    maxSupportedVersion: number
+): boolean {
+    return (
+        rawVersion === undefined ||
+        (typeof rawVersion === "number" &&
+            Number.isSafeInteger(rawVersion) &&
+            rawVersion >= 1 &&
+            rawVersion <= maxSupportedVersion)
+    );
 }
 
 async function validateBoundedFileStat(
@@ -313,6 +394,20 @@ async function validateBoundedFileStat(
         return false;
     }
     return true;
+}
+
+async function writeSerializedWithEnsuredParent(
+    adapter: DataAdapter,
+    parentDirEnsurer: ParentDirEnsurer,
+    filePath: string,
+    serialized: string
+): Promise<void> {
+    try {
+        await adapter.write(filePath, serialized);
+    } catch (err: unknown) {
+        parentDirEnsurer.reset();
+        throw err;
+    }
 }
 
 export class AsyncOperationQueue {

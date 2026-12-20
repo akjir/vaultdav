@@ -1,5 +1,12 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
+interface CheckRulesModule {
+    runRuleChecks: (
+        rootDir?: string,
+        options?: { showAdvisories?: boolean }
+    ) => RuleCheckResult;
+}
+
 interface ChildProcessResult {
     status: number | null;
     stderr: string;
@@ -42,6 +49,14 @@ interface NodeOsModule {
 interface NodePathModule {
     dirname: (filePath: string) => string;
     join: (...segments: string[]) => string;
+}
+
+interface RuleCheckResult {
+    advisories: string[];
+    errors: string[];
+    exitCode: number;
+    filesScanned: number;
+    showAdvisories: boolean;
 }
 
 interface RulesUtilsModule {
@@ -92,6 +107,7 @@ const VALID_DRAFT_PROPOSAL: string = [
     ""
 ].join("\n");
 
+let checkRulesModule: CheckRulesModule | null = null;
 let childProcess: NodeChildProcessModule | null = null;
 let fsModule: NodeFsModule | null = null;
 let osModule: NodeOsModule | null = null;
@@ -116,7 +132,7 @@ function createFixtureWorkspace(files: Readonly<Record<string, string>>): string
     return dir;
 }
 
-function runCheckRules(args: string[]): ChildProcessResult {
+function runCheckRulesCli(args: string[]): ChildProcessResult {
     if (childProcess === null) {
         throw new Error("child_process module was not initialized.");
     }
@@ -125,13 +141,25 @@ function runCheckRules(args: string[]): ChildProcessResult {
     });
 }
 
+function runCheckRulesInProcess(
+    rootDir: string,
+    showAdvisories: boolean = false
+): RuleCheckResult {
+    if (checkRulesModule === null) {
+        throw new Error("check-rules module was not initialized.");
+    }
+    return checkRulesModule.runRuleChecks(rootDir, { showAdvisories });
+}
+
 describe("scripts/check-rules.mjs automated rule checker", () => {
     beforeAll(async () => {
+        const checkRulesPath: string = "../scripts/check-rules.mjs";
         const cpName: string = "node:child_process";
         const fsName: string = "node:fs";
         const osName: string = "node:os";
         const pathName: string = "node:path";
         const utilsPath: string = "../scripts/rules/utils.mjs";
+        checkRulesModule = (await import(checkRulesPath)) as CheckRulesModule;
         childProcess = (await import(cpName)) as NodeChildProcessModule;
         fsModule = (await import(fsName)) as NodeFsModule;
         osModule = (await import(osName)) as NodeOsModule;
@@ -151,10 +179,48 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
         }
     });
 
-    it("passes on the live VaultDAV repository", () => {
-        const result: ChildProcessResult = runCheckRules([]);
+    it("passes on the live VaultDAV repository via CLI (exit code 0)", () => {
+        const result: ChildProcessResult = runCheckRulesCli(["--show-advisories"]);
         expect(result.status, result.stderr).toBe(0);
         expect(result.stdout).toContain("Rule check passed");
+        expect(result.stdout).toContain("0 size advisories");
+    });
+
+    it("exits with code 1 on failing fixtures and prints advisories with --show-advisories via CLI", () => {
+        const oversizedBody: string =
+            Array.from(
+                { length: 905 },
+                (_unused: unknown, index: number): string =>
+                    `export const LINE_${index} = ${index};`
+            ).join("\n") + "\n";
+        const root: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "scripts/large.mjs": oversizedBody,
+            "src/bad.ts": 'import fs from "node:fs";\nvoid fs;\n',
+            "styles.css": VALID_CSS
+        });
+
+        const result: ChildProcessResult = runCheckRulesCli([
+            "--root",
+            root,
+            "--show-advisories"
+        ]);
+        expect(result.status).toBe(1);
+        expect(result.stdout).toContain("scripts/large.mjs: 905 lines (> 900)");
+        expect(result.stderr).toContain("Rule check failed");
+        expect(result.stderr).toContain("prohibited external or Node import");
+    });
+
+    it("exits with code 2 on unknown or malformed CLI arguments", () => {
+        const unknownFlag: ChildProcessResult = runCheckRulesCli([
+            "--invalid-flag"
+        ]);
+        expect(unknownFlag.status).toBe(2);
+        expect(unknownFlag.stderr).toContain("Unknown argument");
+
+        const missingRoot: ChildProcessResult = runCheckRulesCli(["--root"]);
+        expect(missingRoot.status).toBe(2);
+        expect(missingRoot.stderr).toContain("Missing path argument for --root");
     });
 
     it("passes on a valid synthetic workspace including type-only mutual imports", () => {
@@ -162,15 +228,23 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             ".agents/proposals/001-example-feature.md": VALID_DRAFT_PROPOSAL,
             ".agents/proposals/BOARD.md": VALID_BOARD_MD,
             "AGENTS.md": VALID_AGENTS_MD,
-            "src/a.ts":
-                'import type { TypeB } from "./b";\nexport interface TypeA {\n    b?: TypeB;\n}\nexport const VALUE_A: number = 1;\n',
+            "src/a.ts": [
+                'import type { TypeB } from "./b";',
+                'import type {} from "./b";',
+                'import { type\tTypeB as AliasedB } from "./b";',
+                "export interface TypeA {",
+                "    b?: TypeB | AliasedB;",
+                "}",
+                "export const VALUE_A: number = 1;",
+                ""
+            ].join("\n"),
             "src/b.ts":
                 'import { VALUE_A, type TypeA } from "./a";\nexport interface TypeB {\n    a?: TypeA;\n}\nexport const VALUE_B: number = VALUE_A + 1;\n',
             "styles.css": VALID_CSS
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status, result.stderr).toBe(0);
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        expect(result.exitCode, result.errors.join("\n")).toBe(0);
     });
 
     it("rejects circular runtime imports in src/", () => {
@@ -183,30 +257,36 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "styles.css": VALID_CSS
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain("circular import");
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        expect(result.exitCode).toBe(1);
+        expect(result.errors.join("\n")).toContain("circular import");
     });
 
-    it("checks scripts/*.mjs for size advisories, barrel exports, suppressions, and circular imports", () => {
-        const oversizedBody: string = Array.from(
-            { length: 905 },
-            (_unused: unknown, index: number): string =>
-                `export const LINE_${index} = ${index};`
-        ).join("\n") + "\n";
+    it("checks scripts/*.mjs and skill .mjs files for size advisories, barrel exports, suppressions, and circular imports", () => {
+        const oversizedBody: string =
+            Array.from(
+                { length: 905 },
+                (_unused: unknown, index: number): string =>
+                    `export const LINE_${index} = ${index};`
+            ).join("\n") + "\n";
         const advisoryRoot: string = createFixtureWorkspace({
+            ".agents/skills/demo/scripts/large_skill.mjs": oversizedBody,
             "AGENTS.md": VALID_AGENTS_MD,
             "scripts/large.mjs": oversizedBody,
             "styles.css": VALID_CSS
         });
 
-        const advisoryResult: ChildProcessResult = runCheckRules([
-            "--root",
+        const advisoryResult: RuleCheckResult = runCheckRulesInProcess(
             advisoryRoot,
-            "--show-advisories"
-        ]);
-        expect(advisoryResult.status, advisoryResult.stderr).toBe(0);
-        expect(advisoryResult.stdout).toContain("scripts/large.mjs: 905 lines (> 900)");
+            true
+        );
+        expect(advisoryResult.exitCode, advisoryResult.errors.join("\n")).toBe(0);
+        expect(advisoryResult.advisories).toContain(
+            "scripts/large.mjs: 905 lines (> 900)"
+        );
+        expect(advisoryResult.advisories).toContain(
+            ".agents/skills/demo/scripts/large_skill.mjs: 905 lines (> 900)"
+        );
 
         const badScriptsRoot: string = createFixtureWorkspace({
             "AGENTS.md": VALID_AGENTS_MD,
@@ -217,14 +297,13 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "styles.css": VALID_CSS
         });
 
-        const badScriptsResult: ChildProcessResult = runCheckRules([
-            "--root",
-            badScriptsRoot
-        ]);
-        expect(badScriptsResult.status).toBe(1);
-        expect(badScriptsResult.stderr).toContain("Script module circular import");
-        expect(badScriptsResult.stderr).toContain("forbidden barrel export");
-        expect(badScriptsResult.stderr).toContain("forbidden eslint-disable directive");
+        const badScriptsResult: RuleCheckResult =
+            runCheckRulesInProcess(badScriptsRoot);
+        const badText: string = badScriptsResult.errors.join("\n");
+        expect(badScriptsResult.exitCode).toBe(1);
+        expect(badText).toContain("Script module circular import");
+        expect(badText).toContain("forbidden barrel export");
+        expect(badText).toContain("forbidden eslint-disable directive");
     });
 
     it("rejects external imports, barrel exports, suppressions, and forbidden sinks in src/", () => {
@@ -235,20 +314,21 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
                 'export * from "./other";',
                 "// @ts-expect-error bypass",
                 'const unsafe: any = eval("1");',
-                'console.log(fs, unsafe);',
+                "console.log(fs, unsafe);",
                 ""
             ].join("\n"),
             "styles.css": VALID_CSS
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain("prohibited external or Node import");
-        expect(result.stderr).toContain("forbidden barrel export");
-        expect(result.stderr).toContain("forbidden TypeScript suppression");
-        expect(result.stderr).toContain("forbidden explicit any type");
-        expect(result.stderr).toContain("forbidden dynamic code execution");
-        expect(result.stderr).toContain("forbidden console.log or console.info");
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        const errText: string = result.errors.join("\n");
+        expect(result.exitCode).toBe(1);
+        expect(errText).toContain("prohibited external or Node import");
+        expect(errText).toContain("forbidden barrel export");
+        expect(errText).toContain("forbidden TypeScript suppression");
+        expect(errText).toContain("forbidden explicit any type");
+        expect(errText).toContain("forbidden dynamic code execution");
+        expect(errText).toContain("forbidden console.log or console.info");
     });
 
     it("rejects unscoped CSS selectors, !important, hardcoded colors, and unsafe CSS patterns in styles.css", () => {
@@ -267,7 +347,7 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
                 ".vaultdav-panel #title {",
                 "    word-break: break-word;",
                 "}",
-                ".vaultdav-panel [class*=\"bad\"] {",
+                '.vaultdav-panel [class*="bad"] {',
                 "    z-index: 999;",
                 "}",
                 ".vaultdav-panel:has(.vaultdav-item) {",
@@ -294,31 +374,32 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
                 "    }",
                 "}",
                 "@font-face {",
-                "    src: url(\"https://example.com/font.woff2\");",
+                '    src: url("https://example.com/font.woff2");',
                 "}",
                 ""
             ].join("\n")
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain("unscoped CSS selector '.setting-item'");
-        expect(result.stderr).toContain("unscoped CSS selector '.vaultdav-'");
-        expect(result.stderr).toContain("forbidden universal '*' selector");
-        expect(result.stderr).toContain("forbidden ID selector");
-        expect(result.stderr).toContain("forbidden attribute-substring [class*=] selector");
-        expect(result.stderr).toContain("forbidden :has() pseudo-class selector");
-        expect(result.stderr).toContain("excessive CSS selector depth");
-        expect(result.stderr).toContain("unscoped CSS custom property '--local-gap'");
-        expect(result.stderr).toContain("forbidden !important override");
-        expect(result.stderr).toContain("hardcoded color literal");
-        expect(result.stderr).toContain("hardcoded CSS named color");
-        expect(result.stderr).toContain("forbidden focus outline suppression");
-        expect(result.stderr).toContain("deprecated word-break: break-word");
-        expect(result.stderr).toContain("hardcoded high z-index");
-        expect(result.stderr).toContain("unscoped CSS selector '.unscoped-in-layer'");
-        expect(result.stderr).toContain("unscoped @keyframes name 'spin'");
-        expect(result.stderr).toContain("forbidden external CSS url() resource");
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        const errText: string = result.errors.join("\n");
+        expect(result.exitCode).toBe(1);
+        expect(errText).toContain("unscoped CSS selector '.setting-item'");
+        expect(errText).toContain("unscoped CSS selector '.vaultdav-'");
+        expect(errText).toContain("forbidden universal '*' selector");
+        expect(errText).toContain("forbidden ID selector");
+        expect(errText).toContain("forbidden attribute-substring [class*=] selector");
+        expect(errText).toContain("forbidden :has() pseudo-class selector");
+        expect(errText).toContain("excessive CSS selector depth");
+        expect(errText).toContain("unscoped CSS custom property '--local-gap'");
+        expect(errText).toContain("forbidden !important override");
+        expect(errText).toContain("hardcoded color literal");
+        expect(errText).toContain("hardcoded CSS named color");
+        expect(errText).toContain("forbidden focus outline suppression");
+        expect(errText).toContain("deprecated word-break: break-word");
+        expect(errText).toContain("hardcoded high z-index");
+        expect(errText).toContain("unscoped CSS selector '.unscoped-in-layer'");
+        expect(errText).toContain("unscoped @keyframes name 'spin'");
+        expect(errText).toContain("forbidden external CSS url() resource");
     });
 
     it("accepts valid scoped CSS variables, @keyframes, @media (pointer: coarse), and logical properties", () => {
@@ -355,8 +436,8 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             ].join("\n")
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status, result.stderr).toBe(0);
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        expect(result.exitCode, result.errors.join("\n")).toBe(0);
     });
 
     it("rejects inline style mutations in src/ TypeScript files", () => {
@@ -366,6 +447,7 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
                 "export function mutate(el: HTMLElement): void {",
                 "    el.style.color = 'red';",
                 "    el.style.setProperty('--x', '1');",
+                "    el.style.cssText = 'color: red';",
                 "    el.setAttribute('style', 'margin: 0');",
                 "    el.setCssStyles({ display: 'none' });",
                 "    el.createEl('div', { attr: { style: 'color: red' } });",
@@ -375,9 +457,15 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "styles.css": VALID_CSS
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain("forbidden inline style mutation");
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        const errText: string = result.errors.join("\n");
+        expect(result.exitCode).toBe(1);
+        expect(errText).toContain("src/inline_bad.ts:2: forbidden inline style mutation");
+        expect(errText).toContain("src/inline_bad.ts:3: forbidden inline style mutation");
+        expect(errText).toContain("src/inline_bad.ts:4: forbidden inline style mutation");
+        expect(errText).toContain("src/inline_bad.ts:5: forbidden inline style mutation");
+        expect(errText).toContain("src/inline_bad.ts:6: forbidden inline style mutation");
+        expect(errText).toContain("src/inline_bad.ts:7: forbidden inline style mutation");
     });
 
     it("rejects bare timers, control-char regexes, var, delete, for...in, hasOwnProperty, debugger, and unsafe .mjs tooling", () => {
@@ -414,28 +502,37 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "styles.css": VALID_CSS
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain("forbidden explicit any type");
-        expect(result.stderr).toContain("forbidden var declaration");
-        expect(result.stderr).toContain("forbidden control-character regex literal");
-        expect(result.stderr).toContain("forbidden bare timer call");
-        expect(result.stderr).toContain("forbidden native DOM creation call");
-        expect(result.stderr).toContain("legacy Object.prototype.hasOwnProperty");
-        expect(result.stderr).toContain("forbidden delete operator");
-        expect(result.stderr).toContain("forbidden for...in loop");
-        expect(result.stderr).toContain("forbidden debugger statement");
-        expect(result.stderr).toContain("esbuild.config.mjs:1: forbidden TypeScript suppression");
-        expect(result.stderr).toContain("esbuild.config.mjs:2: forbidden var declaration");
-        expect(result.stderr).toContain("esbuild.config.mjs:3: forbidden dynamic code execution");
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        const errText: string = result.errors.join("\n");
+        expect(result.exitCode).toBe(1);
+        expect(errText).toContain("forbidden explicit any type");
+        expect(errText).toContain("forbidden var declaration");
+        expect(errText).toContain("forbidden control-character regex literal");
+        expect(errText).toContain("forbidden bare timer call");
+        expect(errText).toContain("forbidden native DOM creation call");
+        expect(errText).toContain("legacy Object.prototype.hasOwnProperty");
+        expect(errText).toContain("forbidden delete operator");
+        expect(errText).toContain("forbidden for...in loop");
+        expect(errText).toContain("forbidden debugger statement");
+        expect(errText).toContain("esbuild.config.mjs:1: forbidden TypeScript suppression");
+        expect(errText).toContain("esbuild.config.mjs:2: forbidden var declaration");
+        expect(errText).toContain("esbuild.config.mjs:3: forbidden dynamic code execution");
     });
 
     it("does not trigger false positives on syntax keywords inside string literals or property names", () => {
         const root: string = createFixtureWorkspace({
             "AGENTS.md": VALID_AGENTS_MD,
             "src/safe_strings.ts": [
-                "export function buildMessages(map: Map<string, string>): string[] {",
+                "export function buildMessages(map: Map<string, string>, el: HTMLElement, btn: { setDestructive: () => void }, parent: { documentElement: unknown }, candidate: unknown): string[] {",
                 "    map.delete('key');",
+                "    el.classList.add('vaultdav-box');",
+                "    const isHidden = el.style.display === 'none';",
+                "    btn.setDestructive();",
+                "    const rootEl = parent.documentElement;",
+                "    const isFolder = candidate instanceof Object;",
+                "    const frag = createFragment((fragment: HTMLElement) => fragment.createDiv());",
+                "    const okUnicode = /\\u{20}/u;",
+                "    void isHidden; void rootEl; void isFolder; void frag; void okUnicode;",
                 "    return [",
                 '        "Failed to delete item in remote folder",',
                 '        "Use var or debugger only in error messages: setTimeout(x)",',
@@ -448,8 +545,8 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "styles.css": VALID_CSS
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status, result.stderr).toBe(0);
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        expect(result.exitCode, result.errors.join("\n")).toBe(0);
     });
 
     it("rejects CRLF, missing EOF newline, trailing whitespace, and oversized AGENTS.md", () => {
@@ -458,13 +555,14 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "src/hygiene.ts": "export const X: number = 1;  \r\nexport const Y: number = 2;"
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain("AGENTS.md:");
-        expect(result.stderr).toContain("exceeds limit");
-        expect(result.stderr).toContain("contains CRLF line endings");
-        expect(result.stderr).toContain("missing trailing EOF newline");
-        expect(result.stderr).toContain("trailing whitespace");
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        const errText: string = result.errors.join("\n");
+        expect(result.exitCode).toBe(1);
+        expect(errText).toContain("AGENTS.md:");
+        expect(errText).toContain("exceeds limit");
+        expect(errText).toContain("contains CRLF line endings");
+        expect(errText).toContain("missing trailing EOF newline");
+        expect(errText).toContain("trailing whitespace");
     });
 
     it("validates proposal filenames and Draft metadata sections", () => {
@@ -492,12 +590,13 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "AGENTS.md": VALID_AGENTS_MD
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain("invalid proposal filename");
-        expect(result.stderr).toContain("missing '- **Date:** YYYY-MM-DD' header");
-        expect(result.stderr).toContain("missing '- **Scope:** ...' header");
-        expect(result.stderr).toContain("missing required section '## 1. Objective'");
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        const errText: string = result.errors.join("\n");
+        expect(result.exitCode).toBe(1);
+        expect(errText).toContain("invalid proposal filename");
+        expect(errText).toContain("missing '- **Date:** YYYY-MM-DD' header");
+        expect(errText).toContain("missing '- **Scope:** ...' header");
+        expect(errText).toContain("missing required section '## 1. Objective'");
     });
 
     it("accepts BOARD.md covering Active, Completed (with legacy dateless), and Rejected proposals", () => {
@@ -552,8 +651,8 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "AGENTS.md": VALID_AGENTS_MD
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status, result.stderr).toBe(0);
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        expect(result.exitCode, result.errors.join("\n")).toBe(0);
     });
 
     it("rejects missing BOARD.md when proposal files exist", () => {
@@ -562,9 +661,11 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "AGENTS.md": VALID_AGENTS_MD
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain(".agents/proposals/BOARD.md: missing proposal board file");
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        expect(result.exitCode).toBe(1);
+        expect(result.errors.join("\n")).toContain(
+            ".agents/proposals/BOARD.md: missing proposal board file"
+        );
     });
 
     it("rejects BOARD.md with missing entries, stale links, duplicates, status/date drift, and wrong sections", () => {
@@ -607,15 +708,18 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "AGENTS.md": VALID_AGENTS_MD
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain("duplicate proposal entry");
-        expect(result.stderr).toContain("status 'Implemented' does not belong under '### Active Proposals'");
-        expect(result.stderr).toContain("target '099-missing.md' does not exist");
-        expect(result.stderr).toContain("date mismatch");
-        expect(result.stderr).toContain("status mismatch");
-        expect(result.stderr).toContain("003-unlisted-feature.md");
-        expect(result.stderr).toContain("missing from .agents/proposals/BOARD.md");
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        const errText: string = result.errors.join("\n");
+        expect(result.exitCode).toBe(1);
+        expect(errText).toContain("duplicate proposal entry");
+        expect(errText).toContain(
+            "status 'Implemented' does not belong under '### Active Proposals'"
+        );
+        expect(errText).toContain("target '099-missing.md' does not exist");
+        expect(errText).toContain("date mismatch");
+        expect(errText).toContain("status mismatch");
+        expect(errText).toContain("003-unlisted-feature.md");
+        expect(errText).toContain("missing from .agents/proposals/BOARD.md");
     });
 
     it("rejects BOARD.md missing required sections or linking to mismatched proposal IDs", () => {
@@ -634,16 +738,11 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "AGENTS.md": VALID_AGENTS_MD
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain("does not match target file ID");
-        expect(result.stderr).toContain("missing required section '### Completed Proposals'");
-    });
-
-    it("exits with code 2 on unknown CLI arguments", () => {
-        const result: ChildProcessResult = runCheckRules(["--invalid-flag"]);
-        expect(result.status).toBe(2);
-        expect(result.stderr).toContain("Unknown argument");
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        const errText: string = result.errors.join("\n");
+        expect(result.exitCode).toBe(1);
+        expect(errText).toContain("does not match target file ID");
+        expect(errText).toContain("missing required section '### Completed Proposals'");
     });
 
     it("strips CSS and JS/TS comments accurately with a single-pass lexer preserving strings, regexes, templates, and newlines", () => {
@@ -653,7 +752,7 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
         }
         const cssInput: string = [
             '.vaultdav-a { content: "/*"; }',
-            "/* block \"quote\" \n comment */",
+            '/* block "quote" \n comment */',
             '.vaultdav-b { content: "*/"; color: var(--text-normal); }'
         ].join("\n");
         const strippedCss: string =
@@ -713,10 +812,15 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "styles.css": VALID_CSS
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain("src/comment_bypass.ts:2: forbidden fetch or XMLHttpRequest");
-        expect(result.stderr).toContain("src/comment_bypass.ts:5: forbidden dynamic code execution");
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        const errText: string = result.errors.join("\n");
+        expect(result.exitCode).toBe(1);
+        expect(errText).toContain(
+            "src/comment_bypass.ts:2: forbidden fetch or XMLHttpRequest"
+        );
+        expect(errText).toContain(
+            "src/comment_bypass.ts:5: forbidden dynamic code execution"
+        );
     });
 
     it("handles CSS quoted braces, CSS nesting, multiline declarations, extended color properties, RTL bans, user-select pairing, and reduced-motion guards", () => {
@@ -763,27 +867,28 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             ].join("\n")
         });
 
-        const badResult: ChildProcessResult = runCheckRules(["--root", badRoot]);
-        expect(badResult.status).toBe(1);
-        expect(badResult.stderr).toContain("styles.css:5: hardcoded CSS named color 'red'");
-        expect(badResult.stderr).toContain("styles.css:7: forbidden focus outline suppression");
-        expect(badResult.stderr).toContain("styles.css:9: hardcoded high z-index '999'");
-        expect(badResult.stderr).toContain("styles.css:11: deprecated word-break: break-word");
-        expect(badResult.stderr).toContain("styles.css:15: physical RTL-unsafe CSS property 'margin-left'");
-        expect(badResult.stderr).toContain("styles.css:16: physical RTL-unsafe CSS property 'padding-right'");
-        expect(badResult.stderr).toContain("styles.css:17: physical RTL-unsafe CSS property 'border-left'");
-        expect(badResult.stderr).toContain("styles.css:18: physical RTL-unsafe CSS property 'border-right-width'");
-        expect(badResult.stderr).toContain("styles.css:19: physical RTL-unsafe declaration 'text-align: left'");
-        expect(badResult.stderr).toContain("styles.css:20: user-select requires -webkit-user-select");
-        expect(badResult.stderr).toContain("styles.css:21: unscoped CSS selector '.unscoped-child'");
-        expect(badResult.stderr).toContain("hardcoded CSS named color 'blue'");
-        expect(badResult.stderr).toContain("hardcoded CSS named color 'gray'");
-        expect(badResult.stderr).toContain("hardcoded CSS named color 'navy'");
-        expect(badResult.stderr).toContain("hardcoded CSS named color 'orange'");
-        expect(badResult.stderr).toContain("styles.css:27: forbidden ID selector");
-        expect(badResult.stderr).toContain("styles.css:28: physical RTL-unsafe declaration 'text-align: right'");
-        expect(badResult.stderr).toContain("styles.css:30: forbidden :has() pseudo-class selector");
-        expect(badResult.stderr).toContain("prefers-reduced-motion: reduce");
+        const badResult: RuleCheckResult = runCheckRulesInProcess(badRoot);
+        const badText: string = badResult.errors.join("\n");
+        expect(badResult.exitCode).toBe(1);
+        expect(badText).toContain("styles.css:5: hardcoded CSS named color 'red'");
+        expect(badText).toContain("styles.css:7: forbidden focus outline suppression");
+        expect(badText).toContain("styles.css:9: hardcoded high z-index '999'");
+        expect(badText).toContain("styles.css:11: deprecated word-break: break-word");
+        expect(badText).toContain("styles.css:15: physical RTL-unsafe CSS property 'margin-left'");
+        expect(badText).toContain("styles.css:16: physical RTL-unsafe CSS property 'padding-right'");
+        expect(badText).toContain("styles.css:17: physical RTL-unsafe CSS property 'border-left'");
+        expect(badText).toContain("styles.css:18: physical RTL-unsafe CSS property 'border-right-width'");
+        expect(badText).toContain("styles.css:19: physical RTL-unsafe declaration 'text-align: left'");
+        expect(badText).toContain("styles.css:20: user-select requires -webkit-user-select");
+        expect(badText).toContain("styles.css:21: unscoped CSS selector '.unscoped-child'");
+        expect(badText).toContain("hardcoded CSS named color 'blue'");
+        expect(badText).toContain("hardcoded CSS named color 'gray'");
+        expect(badText).toContain("hardcoded CSS named color 'navy'");
+        expect(badText).toContain("hardcoded CSS named color 'orange'");
+        expect(badText).toContain("styles.css:27: forbidden ID selector");
+        expect(badText).toContain("styles.css:28: physical RTL-unsafe declaration 'text-align: right'");
+        expect(badText).toContain("styles.css:30: forbidden :has() pseudo-class selector");
+        expect(badText).toContain("prefers-reduced-motion: reduce");
 
         const goodRoot: string = createFixtureWorkspace({
             "AGENTS.md": VALID_AGENTS_MD,
@@ -819,8 +924,8 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             ].join("\n")
         });
 
-        const goodResult: ChildProcessResult = runCheckRules(["--root", goodRoot]);
-        expect(goodResult.status, goodResult.stderr).toBe(0);
+        const goodResult: RuleCheckResult = runCheckRulesInProcess(goodRoot);
+        expect(goodResult.exitCode, goodResult.errors.join("\n")).toBe(0);
     });
 
     it("enforces hardened TypeScript and .mjs rules (window.fetch, satisfies any, template interpolation, multiline sinks, Obsidian parity, require/dynamic import, node: prefix, lookbehind)", () => {
@@ -882,33 +987,38 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "styles.css": VALID_CSS
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", badRoot]);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain("scripts/bad_imports.mjs: prohibited script import 'fs'");
-        expect(result.stderr).toContain("scripts/bad_imports.mjs: prohibited script import 'lodash'");
-        expect(result.stderr).toContain("scripts/bad_imports.mjs:3: forbidden regex lookbehind");
-        expect(result.stderr).toContain("scripts/bad_imports.mjs:4: forbidden while (true) loop");
-        expect(result.stderr).toContain("src/hardened_bad.ts:2: forbidden fetch or XMLHttpRequest");
-        expect(result.stderr).toContain("src/hardened_bad.ts:3: forbidden fetch or XMLHttpRequest");
-        expect(result.stderr).toContain("src/hardened_bad.ts:4: forbidden explicit any type");
-        expect(result.stderr).toContain("src/hardened_bad.ts:5: forbidden explicit any type");
-        expect(result.stderr).toContain("src/hardened_bad.ts:6: forbidden explicit any type");
-        expect(result.stderr).toContain("src/hardened_bad.ts:7: forbidden bare timer call");
-        expect(result.stderr).toContain("src/hardened_bad.ts:9: forbidden delete operator");
-        expect(result.stderr).toContain("src/hardened_bad.ts:10: forbidden inline style mutation");
-        expect(result.stderr).toContain("src/hardened_bad.ts:15: forbidden inline style mutation");
-        expect(result.stderr).toContain("src/hardened_bad.ts:19: forbidden string timer execution");
-        expect(result.stderr).toContain("src/hardened_bad.ts:23: forbidden while (true) loop");
-        expect(result.stderr).toContain("src/hardened_bad.ts:26: forbidden global document reference");
-        expect(result.stderr).toContain("src/hardened_bad.ts:27: forbidden global document reference");
-        expect(result.stderr).toContain("src/hardened_bad.ts:28: forbidden TFile or TFolder type cast");
-        expect(result.stderr).toContain("src/hardened_bad.ts:29: forbidden detachLeavesOfType call");
-        expect(result.stderr).toContain("src/hardened_bad.ts:30: deprecated ButtonComponent.setWarning()");
-        expect(result.stderr).toContain("src/hardened_bad.ts:31: forbidden CommonJS require() call");
-        expect(result.stderr).toContain("src/hardened_bad.ts:32: forbidden dynamic import()");
-        expect(result.stderr).toContain("src/hardened_bad.ts:33: forbidden dynamic import()");
-        expect(result.stderr).toContain("src/hardened_bad.ts:34: forbidden dynamic import() with non-relative specifier 'obsidian'");
-        expect(result.stderr).toContain("src/hardened_bad.ts: prohibited external or Node import 'node:fs'");
+        const result: RuleCheckResult = runCheckRulesInProcess(badRoot);
+        const errText: string = result.errors.join("\n");
+        expect(result.exitCode).toBe(1);
+        expect(errText).toContain("scripts/bad_imports.mjs: prohibited script import 'fs'");
+        expect(errText).toContain("scripts/bad_imports.mjs: prohibited script import 'lodash'");
+        expect(errText).toContain("scripts/bad_imports.mjs:3: forbidden regex lookbehind");
+        expect(errText).toContain("scripts/bad_imports.mjs:4: forbidden while (true) loop");
+        expect(errText).toContain("src/hardened_bad.ts:2: forbidden fetch or XMLHttpRequest");
+        expect(errText).toContain("src/hardened_bad.ts:3: forbidden fetch or XMLHttpRequest");
+        expect(errText).toContain("src/hardened_bad.ts:4: forbidden explicit any type");
+        expect(errText).toContain("src/hardened_bad.ts:5: forbidden explicit any type");
+        expect(errText).toContain("src/hardened_bad.ts:6: forbidden explicit any type");
+        expect(errText).toContain("src/hardened_bad.ts:7: forbidden bare timer call");
+        expect(errText).toContain("src/hardened_bad.ts:9: forbidden delete operator");
+        expect(errText).toContain("src/hardened_bad.ts:10: forbidden inline style mutation");
+        expect(errText).toContain("src/hardened_bad.ts:15: forbidden inline style mutation");
+        expect(errText).toContain("src/hardened_bad.ts:19: forbidden string timer execution");
+        expect(errText).toContain("src/hardened_bad.ts:23: forbidden while (true) loop");
+        expect(errText).toContain("src/hardened_bad.ts:26: forbidden global document reference");
+        expect(errText).toContain("src/hardened_bad.ts:27: forbidden global document reference");
+        expect(errText).toContain("src/hardened_bad.ts:28: forbidden TFile or TFolder type cast");
+        expect(errText).toContain("src/hardened_bad.ts:29: forbidden detachLeavesOfType call");
+        expect(errText).toContain("src/hardened_bad.ts:30: deprecated ButtonComponent.setWarning()");
+        expect(errText).toContain("src/hardened_bad.ts:31: forbidden CommonJS require() call");
+        expect(errText).toContain("src/hardened_bad.ts:32: forbidden dynamic import()");
+        expect(errText).toContain("src/hardened_bad.ts:33: forbidden dynamic import()");
+        expect(errText).toContain(
+            "src/hardened_bad.ts:34: forbidden dynamic import() with non-relative specifier 'obsidian'"
+        );
+        expect(errText).toContain(
+            "src/hardened_bad.ts: prohibited external or Node import 'node:fs'"
+        );
 
         const goodRoot: string = createFixtureWorkspace({
             "AGENTS.md": VALID_AGENTS_MD,
@@ -936,8 +1046,8 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "styles.css": VALID_CSS
         });
 
-        const goodResult: ChildProcessResult = runCheckRules(["--root", goodRoot]);
-        expect(goodResult.status, goodResult.stderr).toBe(0);
+        const goodResult: RuleCheckResult = runCheckRulesInProcess(goodRoot);
+        expect(goodResult.exitCode, goodResult.errors.join("\n")).toBe(0);
     });
 
     it("rejects standalone CR line endings and multiple trailing EOF newlines", () => {
@@ -948,9 +1058,287 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
             "styles.css": VALID_CSS
         });
 
-        const result: ChildProcessResult = runCheckRules(["--root", root]);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain("src/cr_only.ts: contains CR");
-        expect(result.stderr).toContain("src/double_eof.ts: multiple trailing EOF newlines");
+        const result: RuleCheckResult = runCheckRulesInProcess(root);
+        const errText: string = result.errors.join("\n");
+        expect(result.exitCode).toBe(1);
+        expect(errText).toContain("src/cr_only.ts: contains CR");
+        expect(errText).toContain("src/double_eof.ts: multiple trailing EOF newlines");
+    });
+
+    it("disambiguates division after postfix ++/--/! and regex literals after statement } or control )", () => {
+        expect(rulesUtils).not.toBeNull();
+        if (rulesUtils === null) {
+            return;
+        }
+        const divisionSource: string = [
+            "const a = x++ / 2 / 3;",
+            'const b = x-- / 2; fetch("https://evil.example");',
+            "const c = val! / 2; // @ts-ignore",
+            'const d = getVal()! / 2; eval("1");',
+            "const e = arr[0]! / 2;"
+        ].join("\n");
+        const divExtracted: ExtractedJsResult =
+            rulesUtils.extractJsCommentsAndCode(divisionSource);
+        expect(divExtracted.maskedCodeText).toContain("fetch(");
+        expect(divExtracted.maskedCodeText).toContain("eval(");
+        expect(divExtracted.commentLines[2]).toContain("@ts-ignore");
+
+        const regexSource: string = [
+            'if (ok) /fetch("x")/.test(s);',
+            'while (ok) /eval("1")/.test(s);',
+            'for (let i = 0; i < 1; i += 1) /delete obj.x/.test(s);',
+            'if (ok) { run(); } /document.body/.test(s);',
+            'if (!/eval("2")/.test(s)) { run(); }',
+            'if (x != /fetch("y")/.source) { run(); }',
+            'if (ok) /foo\\/bar/.test(s); eval("real");'
+        ].join("\n");
+        const regexExtracted: ExtractedJsResult =
+            rulesUtils.extractJsCommentsAndCode(regexSource);
+        expect(regexExtracted.maskedCodeText).not.toContain("fetch");
+        expect(regexExtracted.maskedCodeText).not.toContain("delete");
+        expect(regexExtracted.maskedCodeText).not.toContain("document");
+        expect(regexExtracted.maskedCodeText).toContain("eval(");
+        expect(regexExtracted.maskedCodeText.match(/eval\(/g)).toHaveLength(1);
+    });
+
+    it("enforces hardened CSS depth, EOF unclosed/unmatched blocks, :focus-visible parity, color/outline/motion/z-index rules", () => {
+        const badRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "styles.css": [
+                ".vaultdav-a .vaultdav-b [data-x] [data-y] {",
+                "    color: var(--text-normal);",
+                "}",
+                ".vaultdav-nest-a .vaultdav-nest-b {",
+                "    .vaultdav-nest-c .vaultdav-nest-d {",
+                "        color: var(--text-normal);",
+                "    }",
+                "}",
+                ".vaultdav-badUpper {",
+                "    --vaultdav-accent: red;",
+                "    text-decoration: underline blue;",
+                "    filter: drop-shadow(0 0 2px green);",
+                "    backdrop-filter: drop-shadow(0 0 2px navy);",
+                "    stop-color: crimson;",
+                "    flood-color: gold;",
+                "    lighting-color: silver;",
+                "    outline-width: 0;",
+                "    outline-color: transparent;",
+                "    outline: 0 solid var(--text-normal);",
+                "    outline: 2px none var(--text-normal);",
+                "    outline: 2px solid transparent;",
+                "    z-index: +999;",
+                "    transition: all 150ms ease;",
+                "    transition-property: all;",
+                "    transition-duration: 200ms;",
+                "}",
+                '.vaultdav-no-focus[type="button"] {',
+                "    box-shadow: none;",
+                "}",
+                '.vaultdav-empty-focus[type="button"] {',
+                "    box-shadow: none;",
+                "}",
+                '.vaultdav-empty-focus[type="button"]:focus-visible {',
+                "    background: var(--background-modifier-hover);",
+                "}",
+                "@media (prefers-reduced-motion: reduce) {}",
+                "}",
+                ".vaultdav-unclosed {",
+                "    color: orange;",
+                ""
+            ].join("\n")
+        });
+
+        const badResult: RuleCheckResult = runCheckRulesInProcess(badRoot);
+        const badText: string = badResult.errors.join("\n");
+        expect(badResult.exitCode).toBe(1);
+        expect(badText).toContain("styles.css:1: excessive CSS selector depth");
+        expect(badText).toContain("styles.css:5: excessive CSS selector depth");
+        expect(badText).toContain("styles.css:9: unscoped CSS selector '.vaultdav-badUpper'");
+        expect(badText).toContain("hardcoded CSS named color 'red'");
+        expect(badText).toContain("hardcoded CSS named color 'blue'");
+        expect(badText).toContain("hardcoded CSS named color 'green'");
+        expect(badText).toContain("hardcoded CSS named color 'navy'");
+        expect(badText).toContain("hardcoded CSS named color 'crimson'");
+        expect(badText).toContain("hardcoded CSS named color 'gold'");
+        expect(badText).toContain("hardcoded CSS named color 'silver'");
+        expect(badText).toContain("styles.css:17: forbidden focus outline suppression");
+        expect(badText).toContain("styles.css:18: forbidden focus outline suppression");
+        expect(badText).toContain("styles.css:19: forbidden focus outline suppression");
+        expect(badText).toContain("styles.css:20: forbidden focus outline suppression");
+        expect(badText).toContain("styles.css:21: forbidden focus outline suppression");
+        expect(badText).toContain("styles.css:22: hardcoded high z-index '+999'");
+        expect(badText).toContain("styles.css:23: forbidden 'transition: all'");
+        expect(badText).toContain("styles.css:24: forbidden 'transition: all'");
+        expect(badText).toContain("box-shadow reset on '.vaultdav-no-focus'");
+        expect(badText).toContain("box-shadow reset on '.vaultdav-empty-focus'");
+        expect(badText).toContain("prefers-reduced-motion: reduce");
+        expect(badText).toContain("unmatched closing '}'");
+        expect(badText).toContain("unclosed CSS block '{'");
+        expect(badText).toContain("hardcoded CSS named color 'orange'");
+
+        const eofImportRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "styles.css": '@import "https://evil.example/theme.css"\n'
+        });
+        const eofImportResult: RuleCheckResult =
+            runCheckRulesInProcess(eofImportRoot);
+        expect(eofImportResult.exitCode).toBe(1);
+        expect(eofImportResult.errors.join("\n")).toContain("forbidden @import rule");
+
+        const goodFocusRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "styles.css": [
+                '.vaultdav-btn-a[type="button"] {',
+                "    box-shadow: none;",
+                "}",
+                '.vaultdav-btn-a[type="button"]:focus-visible {',
+                "    outline: 2px solid var(--background-modifier-border-focus);",
+                "}",
+                '.vaultdav-btn-b[type="button"] {',
+                "    box-shadow: none;",
+                "    &:focus-visible {",
+                "        outline: 2px solid var(--background-modifier-border-focus);",
+                "    }",
+                "}",
+                ".vaultdav-btn-c {",
+                "    box-shadow: none;",
+                "}",
+                ".vaultdav-btn-c:is(.is-active, .is-selected):focus-visible {",
+                "    outline: 2px solid var(--background-modifier-border-focus);",
+                "}",
+                ".vaultdav-depth-ok .vaultdav-child {",
+                "    &.is-active {",
+                "        color: var(--text-normal);",
+                "    }",
+                "}",
+                ".vaultdav-anim {",
+                "    animation-duration: 200ms;",
+                "}",
+                "@media (prefers-reduced-motion: reduce) {",
+                "    .vaultdav-anim {",
+                "        animation-duration: 0s;",
+                "    }",
+                "}",
+                ""
+            ].join("\n")
+        });
+        const goodFocusResult: RuleCheckResult =
+            runCheckRulesInProcess(goodFocusRoot);
+        expect(goodFocusResult.exitCode, goodFocusResult.errors.join("\n")).toBe(0);
+    });
+
+    it("enforces hardened static ESM extraction, src/ import containment, extended TS patterns, and skill .mjs rules", () => {
+        const cycleRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "src/a.ts": [
+                "import DefaultB, {",
+                "    VALUE_B",
+                '} from "./b";',
+                "export const VALUE_A: number = DefaultB + VALUE_B;",
+                ""
+            ].join("\n"),
+            "src/b.ts": [
+                'export const VALUE_B: number = 1; import{VALUE_A}from"./c";',
+                "export default VALUE_A;",
+                ""
+            ].join("\n"),
+            "src/c.ts": 'import{}from"./d";export const VALUE_A: number = 2;\n',
+            "src/d.ts": 'import"./a";\n',
+            "styles.css": VALID_CSS
+        });
+        const cycleResult: RuleCheckResult = runCheckRulesInProcess(cycleRoot);
+        expect(cycleResult.exitCode).toBe(1);
+        expect(cycleResult.errors.join("\n")).toContain("circular import");
+
+        const typeIdentCycleRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "src/x.ts": 'import { type } from "./y";\nexport const X: number = type;\n',
+            "src/y.ts": 'import { X } from "./x";\nexport const type: number = X;\n',
+            "styles.css": VALID_CSS
+        });
+        const typeIdentResult: RuleCheckResult =
+            runCheckRulesInProcess(typeIdentCycleRoot);
+        expect(typeIdentResult.exitCode).toBe(1);
+        expect(typeIdentResult.errors.join("\n")).toContain("circular import");
+
+        const badTsRoot: string = createFixtureWorkspace({
+            ".agents/skills/demo/scripts/bad_skill.mjs": [
+                'import lodash from "lodash";',
+                "export const X = lodash;",
+                ""
+            ].join("\n"),
+            "AGENTS.md": VALID_AGENTS_MD,
+            "src/escape.ts": [
+                'import pkg from "../package.json";',
+                'export const A = 1;export*from"./other";',
+                "export function bad(el: HTMLElement, file: unknown, prop: string): void {",
+                '    el.setAttribute("STYLE", "color: red");',
+                '    el.setAttr("Style", "margin: 0");',
+                '    el.createEl("div", { attr: { "STYLE": "color: red" } });',
+                '    el.style["color"] = "red";',
+                '    el.style[prop] = "blue";',
+                "    type Tup = [any, string];",
+                "    type Cond<T> = T extends string ? any : never;",
+                "    type Keys = keyof any;",
+                "    globalThis.setTimeout(() => undefined, 10);",
+                "    globalThis.clearTimeout(1);",
+                "    globalThis.setInterval(() => undefined, 10);",
+                "    globalThis.clearInterval(1);",
+                "    const re1 = /\\u{0}/u;",
+                "    const re2 = /\\u{1f}/u;",
+                "    const re3 = /\\u{7f}/u;",
+                "    const lb = /(?<=a)b/;",
+                '    const cfg = ".obsidian/plugins";',
+                "    const plat = navigator.platform;",
+                "    const ua = navigator.userAgent;",
+                "    const folder = file as TFolder;",
+                "    const gDoc = globalThis.document;",
+                '    el.innerHTML = "x";',
+                '    el.outerHTML = "x";',
+                '    el.insertAdjacentHTML("beforeend", "x");',
+                '    activeDocument.createElementNS("http://www.w3.org/2000/svg", "svg");',
+                "    void pkg; void re1; void re2; void re3; void lb; void cfg; void plat; void ua; void folder; void gDoc;",
+                "    const typed: Tup | Cond<string> | Keys = null as unknown as Keys;",
+                "    void typed;",
+                "}",
+                ""
+            ].join("\n"),
+            "styles.css": VALID_CSS
+        });
+        const badTsResult: RuleCheckResult = runCheckRulesInProcess(badTsRoot);
+        const badTsText: string = badTsResult.errors.join("\n");
+        expect(badTsResult.exitCode).toBe(1);
+        expect(badTsText).toContain(
+            ".agents/skills/demo/scripts/bad_skill.mjs: prohibited script import 'lodash'"
+        );
+        expect(badTsText).toContain(
+            "src/escape.ts: prohibited relative import '../package.json' escaping src/"
+        );
+        expect(badTsText).toContain("src/escape.ts:2: forbidden barrel export");
+        expect(badTsText).toContain("src/escape.ts:4: forbidden inline style mutation");
+        expect(badTsText).toContain("src/escape.ts:5: forbidden inline style mutation");
+        expect(badTsText).toContain("src/escape.ts:6: forbidden inline style mutation");
+        expect(badTsText).toContain("src/escape.ts:7: forbidden inline style mutation");
+        expect(badTsText).toContain("src/escape.ts:8: forbidden inline style mutation");
+        expect(badTsText).toContain("src/escape.ts:9: forbidden explicit any type");
+        expect(badTsText).toContain("src/escape.ts:10: forbidden explicit any type");
+        expect(badTsText).toContain("src/escape.ts:11: forbidden explicit any type");
+        expect(badTsText).toContain("src/escape.ts:12: forbidden bare timer call");
+        expect(badTsText).toContain("src/escape.ts:13: forbidden bare timer call");
+        expect(badTsText).toContain("src/escape.ts:14: forbidden bare timer call");
+        expect(badTsText).toContain("src/escape.ts:15: forbidden bare timer call");
+        expect(badTsText).toContain("src/escape.ts:16: forbidden control-character regex literal");
+        expect(badTsText).toContain("src/escape.ts:17: forbidden control-character regex literal");
+        expect(badTsText).toContain("src/escape.ts:18: forbidden control-character regex literal");
+        expect(badTsText).toContain("src/escape.ts:19: forbidden regex lookbehind");
+        expect(badTsText).toContain("src/escape.ts:20: hardcoded .obsidian path");
+        expect(badTsText).toContain("src/escape.ts:21: forbidden navigator platform sniffing");
+        expect(badTsText).toContain("src/escape.ts:22: forbidden navigator platform sniffing");
+        expect(badTsText).toContain("src/escape.ts:23: forbidden TFile or TFolder type cast");
+        expect(badTsText).toContain("src/escape.ts:24: forbidden global document reference");
+        expect(badTsText).toContain("src/escape.ts:25: forbidden DOM HTML sink");
+        expect(badTsText).toContain("src/escape.ts:26: forbidden DOM HTML sink");
+        expect(badTsText).toContain("src/escape.ts:27: forbidden DOM HTML sink");
+        expect(badTsText).toContain("src/escape.ts:28: forbidden native DOM creation call");
     });
 });

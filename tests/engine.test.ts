@@ -687,12 +687,15 @@ describe("SyncEngine delta calculation and execution", () => {
             mkdir: async (): Promise<void> => undefined,
             read: async (p: string): Promise<string> => textFiles.get(p) ?? "",
             readBinary: async (): Promise<ArrayBuffer> => new Uint8Array([1, 2, 3]).buffer,
-            stat: async (p: string): Promise<Stat | null> => ({
-                ctime: t0,
-                mtime: t0,
-                size: p.startsWith(TEST_CONFIG_DIR) && !p.endsWith(".json") ? 0 : 3,
-                type: p.startsWith(TEST_CONFIG_DIR) && !p.endsWith(".json") ? "folder" : "file"
-            }),
+            stat: async (p: string): Promise<Stat | null> => {
+                const isFile: boolean = p.endsWith(".md") || p.endsWith(".json");
+                return {
+                    ctime: t0,
+                    mtime: t0,
+                    size: isFile ? 3 : 0,
+                    type: isFile ? "file" : "folder"
+                };
+            },
             write: async (p: string, d: string): Promise<void> => {
                 textFiles.set(p, d);
             },
@@ -14871,7 +14874,8 @@ describe("Wave 4 engine bug fixes, hardenings, and efficiency regressions", () =
             },
             write: async (p: string, data: string): Promise<void> => {
                 textFiles.set(p, data);
-            }
+            },
+            writeBinary: async (): Promise<void> => undefined
         };
 
         const client: Partial<WebDavClient> = {
@@ -14887,6 +14891,11 @@ describe("Wave 4 engine bug fixes, hardenings, and efficiency regressions", () =
                 deletedCalls.push({ expectedEtag, isDir, path: p });
                 remoteItems.delete(p);
             },
+            downloadFileWithMetadata: async () => ({
+                content: new TextEncoder().encode("remote-v2").buffer,
+                etag: "etag-rm-2",
+                mtime: t1
+            }),
             ensureRemoteBaseDir: async (): Promise<void> => undefined,
             getRemoteTarget: (): string => targetUrl,
             moveItem: async (): Promise<boolean> => false,
@@ -14951,8 +14960,20 @@ describe("Wave 4 engine bug fixes, hardenings, and efficiency regressions", () =
             isDir: true,
             path: "notes"
         });
-        // Remotely modified case-only source is NOT deleted (zero data loss)
-        expect(deletedCalls.some((c) => c.path === "remote-mod.md")).toBe(false);
+        // Remotely modified case-only source is resolved via conflict (zero data loss) and cleaned up with If-Match
+        expect(res.conflictsResolved).toBe(1);
+        expect(
+            Array.from(remoteItems.keys()).some((key: string) =>
+                key.includes(".conflict-")
+            )
+        ).toBe(true);
+        expect(deletedCalls).toContainEqual({
+            expectedEtag: "etag-rm-2",
+            isDir: false,
+            path: "remote-mod.md"
+        });
+        expect(remoteItems.has("Remote-Mod.md")).toBe(true);
+        expect(remoteItems.has("remote-mod.md")).toBe(false);
         expect(remoteItems.has("Note.md")).toBe(true);
         expect(remoteItems.has("note.md")).toBe(false);
         expect(remoteItems.has("Notes")).toBe(true);
@@ -16908,7 +16929,7 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
         );
         expect(abortAncRes.cancelled).toBe(true);
         expect(uploadAfterAbortSpy).not.toHaveBeenCalled();
-        expect(ancestorStore.getRecord("NewParent")).toBeUndefined();
+        expect(ancestorStore.getRecord("NewParent")?.isDirectory).toBe(true);
     });
 
     it("preserves pruner intermediate-dir traversal, Unicode canonicalization, loadMetadata, conflict parent caching, and multi-dir rename state migration (T3)", async () => {
@@ -18514,6 +18535,8 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             "MovedOld.md",
             "MovedNew.md",
             false,
+            undefined,
+            "etag-mv",
             undefined
         );
         expect(stateStore.getRecord("MovedNew.md")?.remoteFileId).toBe("mv-id-6");

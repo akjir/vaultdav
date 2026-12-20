@@ -5,28 +5,11 @@ import {
     isExplicitRootPath,
     isInvalidPathSegment,
     normalizeVaultPath,
-    TRAILING_DOT_OR_SPACE_REGEX,
-    TRAILING_SLASHES_REGEX
+    TRAILING_DOT_OR_SPACE_REGEX
 } from "./paths";
 
-export interface NextcloudWebDavScope {
-    readonly baseSegments: ReadonlyArray<string>;
-    readonly baseSegmentsLower: ReadonlyArray<string>;
-    readonly kind: "nextcloud";
-    readonly normalizedBase: string;
-    readonly normalizedUser: string;
-    readonly normalizedUserLower: string;
-}
-
-export type ParsedWebDavScope = NextcloudWebDavScope | PrefixWebDavScope;
-
-export interface PrefixWebDavScope {
-    readonly baseSegments: ReadonlyArray<string>;
-    readonly baseSegmentsLower: ReadonlyArray<string>;
-    readonly kind: "prefix";
-    readonly normalizedBase: string;
-    readonly rootSegments: ReadonlyArray<string>;
-}
+export const HTTP_OR_HTTPS_PROTOCOL_REGEX: RegExp = /^https?:\/\//i;
+export const QUERY_OR_HASH_REGEX: RegExp = /[?#]/;
 
 const BASE64_CHARS: string =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -51,18 +34,26 @@ const FORBIDDEN_BARE_SCHEMES_LOWER: ReadonlySet<string> = new Set<string>([
     "ws",
     "wss"
 ]);
-const HTTP_OR_HTTPS_PROTOCOL_REGEX: RegExp = /^https?:\/\//i;
-const NEXTCLOUD_ALT_ENDPOINTS_LOWER: ReadonlySet<string> = new Set<string>([
-    "index.php",
-    "public.php",
-    "status.php"
-]);
 const PORT_DIGITS_REGEX: RegExp = /^\d{1,5}$/;
-const QUERY_OR_HASH_REGEX: RegExp = /[?#]/;
 const SCHEME_NAME_REGEX: RegExp = /^[a-zA-Z][a-zA-Z0-9+.-]*$/;
-const URI_SCHEME_REGEX: RegExp = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const UTF8_ENCODER: TextEncoder = new TextEncoder();
 const WHITESPACE_CHAR_REGEX: RegExp = /\s/;
+
+export function assertSafeRawServerPathname(
+    normalizedUrl: string,
+    serverLabel: string = "Nextcloud server"
+): string[] {
+    if (normalizedUrl.indexOf("://") === -1) {
+        throw new Error(`Invalid ${serverLabel} URL`);
+    }
+    const segments: string[] | null = parsePrefixRootSegments(
+        extractRawUrlPathname(normalizedUrl)
+    );
+    if (segments === null) {
+        throw new Error(`Invalid ${serverLabel} URL`);
+    }
+    return segments;
+}
 
 function assertValidParsedServerUrl(
     parsedUrl: URL,
@@ -89,6 +80,10 @@ export function buildNextcloudWebDavBaseUrl(
     remoteBaseDir: string
 ): string {
     const normalizedUrl: string = normalizeServerUrl(url);
+    const validatedSegments: string[] = assertSafeRawServerPathname(
+        normalizedUrl,
+        "Nextcloud server"
+    );
     const parsedUrl: URL = parseServerUrl(normalizedUrl);
     assertValidParsedServerUrl(parsedUrl, "Nextcloud server");
     const normalizedUser: string | null = normalizeUsername(username);
@@ -100,10 +95,7 @@ export function buildNextcloudWebDavBaseUrl(
         throw new Error("Invalid Nextcloud remoteBaseDir");
     }
     const encodedUser: string = encodeURIComponent(normalizedUser);
-    const trimmedPathname: string = parsedUrl.pathname.replace(
-        TRAILING_SLASHES_REGEX,
-        ""
-    );
+    const trimmedPathname: string = encodeSegmentsAsPathname(validatedSegments);
     const lowerPathname: string = trimmedPathname.toLowerCase();
     const encodedBaseDir: string = encodeWebDavPath(normalizedBaseDir);
     const davFilesMarker: string = "/remote.php/dav/files";
@@ -143,67 +135,26 @@ export function buildStandardWebDavBaseUrl(
 ): string {
     const serverLabel: string = "WebDAV server";
     const normalizedUrl: string = normalizeServerUrl(url, serverLabel);
-    if (parsePrefixRootSegments(extractRawUrlPathname(normalizedUrl)) === null) {
-        throw new Error(`Invalid ${serverLabel} URL`);
-    }
+    const validatedSegments: string[] = assertSafeRawServerPathname(
+        normalizedUrl,
+        serverLabel
+    );
     const parsedUrl: URL = parseServerUrl(normalizedUrl, serverLabel);
     assertValidParsedServerUrl(parsedUrl, serverLabel);
     const normalizedBaseDir: string = normalizeVaultPath(remoteBaseDir);
     if (normalizedBaseDir === "" && !isExplicitRootPath(remoteBaseDir)) {
         throw new Error("Invalid WebDAV remoteBaseDir");
     }
-    const trimmedPathname: string = parsedUrl.pathname.replace(TRAILING_SLASHES_REGEX, "");
+    const trimmedPathname: string = encodeSegmentsAsPathname(validatedSegments);
     const rootUrl: string = `${parsedUrl.origin}${trimmedPathname}`;
     const encodedBaseDir: string = encodeWebDavPath(normalizedBaseDir);
     return encodedBaseDir === "" ? rootUrl : `${rootUrl}/${encodedBaseDir}`;
 }
 
-export function createPrefixWebDavScope(
-    rootUrl: string,
-    remoteBaseDir: string
-): PrefixWebDavScope | null {
-    const trimmedRoot: string = hasControlChars(rootUrl) ? "" : rootUrl.trim();
-    if (
-        trimmedRoot === "" ||
-        trimmedRoot.includes("\\") ||
-        !HTTP_OR_HTTPS_PROTOCOL_REGEX.test(trimmedRoot)
-    ) {
-        return null;
+export function decodeUriSegment(part: string): string | null {
+    if (!part.includes("%")) {
+        return part;
     }
-    let normalizedRoot: string = "";
-    try {
-        normalizedRoot = normalizeServerUrl(trimmedRoot, "WebDAV server");
-    } catch {
-        return null;
-    }
-    const rootSegments: string[] | null = parsePrefixRootSegments(
-        extractRawUrlPathname(normalizedRoot)
-    );
-    const parsedBase = rootSegments !== null ? parseScopeBase(remoteBaseDir) : null;
-    if (rootSegments === null || parsedBase === null) {
-        return null;
-    }
-    return { ...parsedBase, kind: "prefix", rootSegments };
-}
-
-export function createWebDavScope(
-    username: string,
-    remoteBaseDir: string
-): NextcloudWebDavScope | null {
-    const normalizedUser: string | null = normalizeUsername(username);
-    const parsedBase = normalizedUser !== null ? parseScopeBase(remoteBaseDir) : null;
-    if (normalizedUser === null || parsedBase === null) {
-        return null;
-    }
-    return {
-        ...parsedBase,
-        kind: "nextcloud",
-        normalizedUser,
-        normalizedUserLower: normalizedUser.toLowerCase()
-    };
-}
-
-function decodeUriSegment(part: string): string | null {
     try {
         return decodeURIComponent(part);
     } catch {
@@ -211,77 +162,28 @@ function decodeUriSegment(part: string): string | null {
     }
 }
 
-export function decodeWebDavHref(
-    href: string,
-    username: string,
-    remoteBaseDir: string,
-    expectedOrigin?: string
-): string | null {
-    const scope: ParsedWebDavScope | null = createWebDavScope(
-        username,
-        remoteBaseDir
-    );
-    if (scope === null) {
-        return null;
-    }
-    return decodeWebDavHrefWithScope(href, scope, expectedOrigin);
-}
-
-export function decodeWebDavHrefWithScope(
-    href: string,
-    scope: ParsedWebDavScope,
-    expectedOrigin?: string
-): string | null {
-    const rawPathname: string | null = extractWebDavHrefPathname(
-        href,
-        true,
-        expectedOrigin
-    );
-    if (rawPathname === null) {
-        return null;
-    }
-
-    const decodedSegments: string[] = [];
-    for (const part of rawPathname.split("/")) {
-        if (part === "") {
-            continue;
-        }
-        if (DOTS_ONLY_REGEX.test(part.trim())) {
-            return null;
-        }
-        const normalizedSegment: string | null = decodeWebDavPrefixSegment(part);
-        if (normalizedSegment === null) {
-            return null;
-        }
-        decodedSegments.push(normalizedSegment);
-    }
-
-    const baseStart: number = locateScopeBaseStart(
-        decodedSegments,
-        scope,
-        (segment: string) => segment
-    );
-    if (baseStart === -1) {
-        return null;
-    }
-    const relStart: number = baseStart + scope.baseSegments.length;
-    if (decodedSegments.length === relStart) {
-        return "";
-    }
-    return decodedSegments.slice(relStart).join("/");
-}
-
-function decodeWebDavPrefixSegment(part: string): string | null {
+export function decodeWebDavPrefixSegment(part: string): string | null {
     const decoded: string | null = decodeUriSegment(part);
     if (
         decoded === null ||
-        hasControlChars(decoded) ||
         decoded.includes("/") ||
         decoded.includes("\\")
     ) {
         return null;
     }
-    const normalized: string = decoded.normalize("NFC");
+    let isAsciiOnly: boolean = true;
+    for (let i: number = 0; i < decoded.length; i += 1) {
+        const code: number = decoded.charCodeAt(i);
+        if (code <= 0x1f || code === 0x7f) {
+            return null;
+        }
+        if (code > 0x7e) {
+            isAsciiOnly = false;
+        }
+    }
+    const normalized: string = isAsciiOnly
+        ? decoded
+        : decoded.normalize("NFC");
     if (isInvalidPathSegment(normalized)) {
         return null;
     }
@@ -316,6 +218,13 @@ export function encodeBasicAuth(username: string, appPassword: string): string {
     return `Basic ${result}`;
 }
 
+function encodeSegmentsAsPathname(segments: ReadonlyArray<string>): string {
+    if (segments.length === 0) {
+        return "";
+    }
+    return `/${segments.map((segment: string) => encodeURIComponent(segment)).join("/")}`;
+}
+
 export function encodeWebDavPath(path: string): string {
     const normalized: string = normalizeVaultPath(path);
     if (normalized === "") {
@@ -327,7 +236,7 @@ export function encodeWebDavPath(path: string): string {
         .join("/");
 }
 
-function extractRawUrlPathname(normalizedUrl: string): string {
+export function extractRawUrlPathname(normalizedUrl: string): string {
     const schemeSeparatorIndex: number = normalizedUrl.indexOf("://");
     const afterScheme: string =
         schemeSeparatorIndex !== -1
@@ -335,70 +244,6 @@ function extractRawUrlPathname(normalizedUrl: string): string {
             : normalizedUrl;
     const slashIndex: number = afterScheme.indexOf("/");
     return slashIndex === -1 ? "" : afterScheme.slice(slashIndex);
-}
-
-function extractWebDavHrefPathname(
-    href: string,
-    rejectControlChars: boolean,
-    expectedOrigin?: string
-): string | null {
-    if (rejectControlChars && hasControlChars(href)) {
-        return null;
-    }
-    let rawPathname: string = href.trim();
-    if (
-        rawPathname === "" ||
-        rawPathname.startsWith("//") ||
-        rawPathname.includes("\\")
-    ) {
-        return null;
-    }
-    if (URI_SCHEME_REGEX.test(rawPathname)) {
-        if (!HTTP_OR_HTTPS_PROTOCOL_REGEX.test(rawPathname)) {
-            return null;
-        }
-        try {
-            const schemeIdx: number = rawPathname.indexOf("://");
-            if (schemeIdx === -1) {
-                return null;
-            }
-            const afterScheme: string = rawPathname.slice(schemeIdx + 3);
-            const slashIdx: number = afterScheme.indexOf("/");
-            if (slashIdx <= 0) {
-                return null;
-            }
-            const rawAuthority: string = afterScheme.slice(0, slashIdx);
-            if (
-                hasControlChars(rawAuthority) ||
-                rawAuthority.includes("@") ||
-                QUERY_OR_HASH_REGEX.test(rawAuthority)
-            ) {
-                return null;
-            }
-            const parsedUrl: URL = new URL(rawPathname);
-            if (
-                parsedUrl.username !== "" ||
-                parsedUrl.password !== "" ||
-                parsedUrl.search !== "" ||
-                parsedUrl.hash !== "" ||
-                (expectedOrigin !== undefined &&
-                    expectedOrigin !== "" &&
-                    parsedUrl.origin.toLowerCase() !==
-                        expectedOrigin.toLowerCase())
-            ) {
-                return null;
-            }
-            rawPathname = afterScheme.slice(slashIdx);
-        } catch {
-            return null;
-        }
-    } else if (!rawPathname.startsWith("/")) {
-        return null;
-    }
-    if (QUERY_OR_HASH_REGEX.test(rawPathname)) {
-        return null;
-    }
-    return rawPathname;
 }
 
 function findAuthorityEnd(value: string): number {
@@ -411,211 +256,6 @@ function findAuthorityEnd(value: string): number {
         }
     }
     return end;
-}
-
-export function inspectInvalidWebDavHref(
-    href: string,
-    username: string,
-    remoteBaseDir: string,
-    queriedDirPath: string,
-    expectedOrigin?: string
-): string | null {
-    const scope: ParsedWebDavScope | null = createWebDavScope(
-        username,
-        remoteBaseDir
-    );
-    if (scope === null) {
-        return null;
-    }
-    return inspectInvalidWebDavHrefWithScope(
-        href,
-        scope,
-        queriedDirPath,
-        expectedOrigin
-    );
-}
-
-export function inspectInvalidWebDavHrefWithScope(
-    href: string,
-    scope: ParsedWebDavScope,
-    queriedDirPath: string,
-    expectedOrigin?: string
-): string | null {
-    if (decodeWebDavHrefWithScope(href, scope, expectedOrigin) !== null) {
-        return null;
-    }
-    const normalizedQueriedDir: string = normalizeVaultPath(queriedDirPath);
-    if (normalizedQueriedDir === "" && !isExplicitRootPath(queriedDirPath)) {
-        return null;
-    }
-    const rawPathname: string | null = extractWebDavHrefPathname(
-        href,
-        false,
-        expectedOrigin
-    );
-    if (rawPathname === null) {
-        return null;
-    }
-
-    const rawParts: string[] = [];
-    for (const part of rawPathname.split("/")) {
-        if (part === "") {
-            continue;
-        }
-        const trimmedPart: string = part.trim();
-        if (trimmedPart === "." || trimmedPart === "..") {
-            return null;
-        }
-        const decodedCheck: string | null = decodeUriSegment(part);
-        if (decodedCheck !== null) {
-            const trimmedDecoded: string = decodedCheck.trim();
-            if (trimmedDecoded === "." || trimmedDecoded === "..") {
-                return null;
-            }
-        }
-        rawParts.push(part);
-    }
-
-    const baseStart: number = locateScopeBaseStart(
-        rawParts,
-        scope,
-        decodeWebDavPrefixSegment
-    );
-    if (baseStart === -1) {
-        return null;
-    }
-
-    const queriedSegments: string[] =
-        normalizedQueriedDir === "" ? [] : normalizedQueriedDir.split("/");
-    const rawRelativeParts: string[] = rawParts.slice(
-        baseStart + scope.baseSegments.length
-    );
-    if (rawRelativeParts.length !== queriedSegments.length + 1) {
-        return null;
-    }
-
-    const relativeSegments: string[] = [];
-    for (let i: number = 0; i < queriedSegments.length; i += 1) {
-        const decodedParent: string | null = decodeWebDavPrefixSegment(
-            rawRelativeParts[i] ?? ""
-        );
-        const expectedParent: string = queriedSegments[i] ?? "";
-        if (
-            decodedParent === null ||
-            (decodedParent !== expectedParent &&
-                decodedParent.toLowerCase() !== expectedParent.toLowerCase())
-        ) {
-            return null;
-        }
-        relativeSegments.push(decodedParent);
-    }
-
-    const childRaw: string = rawRelativeParts[queriedSegments.length] ?? "";
-    const decodedChild: string | null = decodeUriSegment(childRaw);
-    const hasRawSeparator: boolean =
-        decodedChild !== null &&
-        (decodedChild.includes("/") || decodedChild.includes("\\"));
-    const childSegment: string =
-        decodedChild === null || hasRawSeparator
-            ? childRaw
-            : decodedChild.normalize("NFC");
-    const isChildInvalid: boolean =
-        decodedChild === null ||
-        hasRawSeparator ||
-        hasControlChars(decodedChild) ||
-        DOTS_ONLY_REGEX.test(childRaw.trim()) ||
-        isInvalidPathSegment(childSegment);
-    if (!isChildInvalid) {
-        return null;
-    }
-    relativeSegments.push(childSegment);
-    return relativeSegments.join("/");
-}
-
-function locateScopeBaseStart(
-    parts: ReadonlyArray<string>,
-    scope: ParsedWebDavScope,
-    resolvePart: (part: string) => string | null
-): number {
-    if (scope.kind === "prefix") {
-        if (
-            parts.length <
-            scope.rootSegments.length + scope.baseSegments.length
-        ) {
-            return -1;
-        }
-        for (let i: number = 0; i < scope.rootSegments.length; i += 1) {
-            const decodedRoot: string | null = resolvePart(parts[i] ?? "");
-            if (decodedRoot === null || decodedRoot !== scope.rootSegments[i]) {
-                return -1;
-            }
-        }
-        const baseStart: number = scope.rootSegments.length;
-        return matchesScopeBaseSegments(parts, baseStart, scope, resolvePart)
-            ? baseStart
-            : -1;
-    }
-    let davIndex: number = -1;
-    for (let i: number = 0; i < parts.length; i += 1) {
-        const decoded: string | null = resolvePart(parts[i] ?? "");
-        if (decoded === null) {
-            return -1;
-        }
-        const lower: string = decoded.toLowerCase();
-        if (NEXTCLOUD_ALT_ENDPOINTS_LOWER.has(lower)) {
-            return -1;
-        }
-        if (lower === "remote.php") {
-            davIndex = i;
-            break;
-        }
-    }
-    if (davIndex === -1 || parts.length < davIndex + 4) {
-        return -1;
-    }
-    const davSeg: string | null = resolvePart(parts[davIndex + 1] ?? "");
-    const filesSeg: string | null = resolvePart(parts[davIndex + 2] ?? "");
-    const userSeg: string | null = resolvePart(parts[davIndex + 3] ?? "");
-    if (
-        davSeg?.toLowerCase() !== "dav" ||
-        filesSeg?.toLowerCase() !== "files" ||
-        userSeg === null ||
-        (userSeg !== scope.normalizedUser &&
-            userSeg.toLowerCase() !== scope.normalizedUserLower)
-    ) {
-        return -1;
-    }
-
-    const baseStart: number = davIndex + 4;
-    if (parts.length < baseStart + scope.baseSegments.length) {
-        return -1;
-    }
-    return matchesScopeBaseSegments(parts, baseStart, scope, resolvePart)
-        ? baseStart
-        : -1;
-}
-
-function matchesScopeBaseSegments(
-    parts: ReadonlyArray<string>,
-    baseStart: number,
-    scope: ParsedWebDavScope,
-    resolvePart: (part: string) => string | null
-): boolean {
-    for (let i: number = 0; i < scope.baseSegments.length; i += 1) {
-        const decodedBase: string | null = resolvePart(
-            parts[baseStart + i] ?? ""
-        );
-        const expectedBase: string = scope.baseSegments[i] ?? "";
-        const expectedBaseLower: string = scope.baseSegmentsLower[i] ?? "";
-        if (
-            decodedBase === null ||
-            (decodedBase !== expectedBase &&
-                decodedBase.toLowerCase() !== expectedBaseLower)
-        ) {
-            return false;
-        }
-    }
-    return true;
 }
 
 export function normalizeEtag(rawEtag: string | null | undefined): string {
@@ -767,7 +407,7 @@ export function normalizeUsername(username: string): string | null {
     return trimmed;
 }
 
-function parsePrefixRootSegments(rawPathname: string): string[] | null {
+export function parsePrefixRootSegments(rawPathname: string): string[] | null {
     if (hasControlChars(rawPathname) || rawPathname.includes("\\")) {
         return null;
     }
@@ -787,23 +427,6 @@ function parsePrefixRootSegments(rawPathname: string): string[] | null {
         segments.push(normalizedSegment);
     }
     return segments;
-}
-
-function parseScopeBase(remoteBaseDir: string): {
-    baseSegments: string[];
-    baseSegmentsLower: string[];
-    normalizedBase: string;
-} | null {
-    const normalizedBase: string = normalizeVaultPath(remoteBaseDir);
-    if (normalizedBase === "" && !isExplicitRootPath(remoteBaseDir)) {
-        return null;
-    }
-    const baseSegments: string[] =
-        normalizedBase === "" ? [] : normalizedBase.split("/");
-    const baseSegmentsLower: string[] = baseSegments.map((seg: string) =>
-        seg.toLowerCase()
-    );
-    return { baseSegments, baseSegmentsLower, normalizedBase };
 }
 
 function parseServerUrl(

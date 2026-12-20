@@ -1706,4 +1706,197 @@ describe("SyncHistoryStore and Hybrid Tiered Retention", () => {
         );
         expect(legacyRun?.summary.renamedLocal).toBe(0);
     });
+
+    it("blocks control-character smuggling in event messages, preserves UTF-16 surrogate pairs on truncation, and uses exact binary search for latest-run budget trimming", async () => {
+        const { adapter, files } = createMockHistoryAdapter();
+        const store: SyncHistoryStore = new SyncHistoryStore(
+            adapter,
+            historyPath,
+            ".obsidian"
+        );
+
+        // 1. Control-character smuggling bypasses must be flattened BEFORE redaction
+        const smuggledEvents: SyncLogEvent[] = [
+            {
+                kind: "error",
+                message: "Authorization: Basic\x00 c2VjcmV0OnBhc3M=",
+                path: "A.md"
+            },
+            {
+                kind: "error",
+                message: "Bearer\x07\tmy-secret-token-123",
+                path: "B.md"
+            },
+            {
+                kind: "error",
+                message: "ht\x00tps://al\x01ice:top\x02secret@cloud.example.com/dav",
+                path: "C.md"
+            },
+            {
+                kind: "error",
+                message: "https\x00://alice:topsecret@cloud.example.com/dav",
+                path: "D.md"
+            },
+            {
+                kind: "error",
+                message: `ht\x00tps://alice:${"p".repeat(20_000)}@cloud.example.com/dav`,
+                path: "E.md"
+            }
+        ];
+
+        const recorded: SyncRunRecord[] = await store.recordRun(
+            makeRun({
+                events: smuggledEvents,
+                finishedAt: baseNow,
+                id: "smuggle-run",
+                status: "partial",
+                summary: { ...createEmptyRunSummary(), errors: 5 }
+            }),
+            30,
+            baseNow
+        );
+        const persisted: string = files.get(historyPath) ?? "";
+        expect(persisted).not.toContain("c2VjcmV0OnBhc3M=");
+        expect(persisted).not.toContain("my-secret-token-123");
+        expect(persisted).not.toContain("topsecret");
+        expect(persisted).not.toContain("alice:");
+        expect(persisted).not.toContain("pppppp");
+
+        const savedMsgs: string[] = (recorded[0]?.events ?? []).map(
+            (ev: SyncLogEvent) => ev.message ?? ""
+        );
+        expect(savedMsgs[0]).toBe("Authorization: Basic [REDACTED]");
+        expect(savedMsgs[1]).toBe("Bearer [REDACTED]");
+        expect(savedMsgs[2]).toBe("https://[REDACTED]@cloud.example.com/dav");
+        expect(savedMsgs[3]).toBe("https://[REDACTED]@cloud.example.com/dav");
+        expect(savedMsgs[4]).toBe("https://[REDACTED]");
+
+        // 2. UTF-16 truncation must not split surrogate pairs in event messages or run IDs
+        const highSurrogatePrefixMsg: string = `${"a".repeat(MAX_EVENT_MESSAGE_LENGTH - 4)}😀extra`;
+        const highSurrogateRunId: string = `${"r".repeat(63)}😀tail`;
+        const surrogateRuns: SyncRunRecord[] = await store.recordRun(
+            makeRun({
+                events: [
+                    {
+                        kind: "error",
+                        message: highSurrogatePrefixMsg,
+                        path: "Surrogate.md"
+                    }
+                ],
+                finishedAt: baseNow + 1000,
+                id: highSurrogateRunId,
+                status: "partial",
+                summary: { ...createEmptyRunSummary(), errors: 1 }
+            }),
+            30,
+            baseNow + 1000
+        );
+        const savedSurrogateMsg: string =
+            surrogateRuns[0]?.events[0]?.message ?? "";
+        const savedSurrogateId: string = surrogateRuns[0]?.id ?? "";
+        expect(savedSurrogateMsg).toBe(
+            `${"a".repeat(MAX_EVENT_MESSAGE_LENGTH - 4)}...`
+        );
+        expect(savedSurrogateId).toBe("r".repeat(63));
+        const hasLoneSurrogate = (text: string): boolean => {
+            for (let i: number = 0; i < text.length; i += 1) {
+                const code: number = text.charCodeAt(i);
+                if (code >= 0xd800 && code <= 0xdbff) {
+                    const next: number =
+                        i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+                    if (next < 0xdc00 || next > 0xdfff) {
+                        return true;
+                    }
+                    i += 1;
+                } else if (code >= 0xdc00 && code <= 0xdfff) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        expect(hasLoneSurrogate(savedSurrogateMsg)).toBe(false);
+        expect(hasLoneSurrogate(savedSurrogateId)).toBe(false);
+
+        // 3. Exact binary search retains maximum fitting events (17 of 20 instead of halving to 10)
+        const uniformEvents: SyncLogEvent[] = Array.from(
+            { length: 20 },
+            (_unused, idx: number) => ({
+                kind: "upload" as const,
+                path: `Notes/BinaryBudgetItem-${String(idx).padStart(2, "0")}.md`,
+                size: 100
+            })
+        );
+        const fullRun: SyncRunRecord = makeRun({
+            events: uniformEvents,
+            finishedAt: baseNow + 2000,
+            id: "binary-search-run",
+            summary: { ...createEmptyRunSummary(), uploaded: 20 }
+        });
+        const expected17Run: SyncRunRecord = makeRun({
+            events: uniformEvents.slice(0, 17),
+            finishedAt: baseNow + 2000,
+            id: "binary-search-run",
+            omittedEvents: 3,
+            summary: { ...createEmptyRunSummary(), uploaded: 20 }
+        });
+        const budgetFor17Bytes: number =
+            new TextEncoder().encode(
+                JSON.stringify({
+                    runs: [expected17Run],
+                    version: CURRENT_HISTORY_VERSION
+                })
+            ).byteLength + 5;
+
+        const trimmedExact: SyncRunRecord[] = pruneHistoryRuns(
+            [fullRun],
+            baseNow + 2000,
+            30,
+            100,
+            budgetFor17Bytes
+        );
+        expect(trimmedExact).toHaveLength(1);
+        expect(trimmedExact[0]?.events).toHaveLength(17);
+        expect(trimmedExact[0]?.omittedEvents).toBe(3);
+        expect(trimmedExact[0]?.detailsPruned).toBe(false);
+        expect(
+            new TextEncoder().encode(
+                JSON.stringify({
+                    runs: trimmedExact,
+                    version: CURRENT_HISTORY_VERSION
+                })
+            ).byteLength
+        ).toBeLessThanOrEqual(budgetFor17Bytes);
+
+        // Budget smaller than 1 event trims to 0 and sets detailsPruned=true
+        const trimmedToZero: SyncRunRecord[] = pruneHistoryRuns(
+            [
+                makeRun({
+                    events: [
+                        {
+                            kind: "error",
+                            message: "x".repeat(450),
+                            path: "HugeSingleEvent.md"
+                        },
+                        {
+                            kind: "error",
+                            message: "y".repeat(450),
+                            path: "HugeSingleEvent2.md"
+                        }
+                    ],
+                    finishedAt: baseNow + 2000,
+                    id: "zero-fit-run",
+                    status: "failed",
+                    summary: { ...createEmptyRunSummary(), errors: 2 }
+                })
+            ],
+            baseNow + 2000,
+            30,
+            100,
+            1024
+        );
+        expect(trimmedToZero).toHaveLength(1);
+        expect(trimmedToZero[0]?.events).toEqual([]);
+        expect(trimmedToZero[0]?.omittedEvents).toBe(2);
+        expect(trimmedToZero[0]?.detailsPruned).toBe(true);
+    });
 });

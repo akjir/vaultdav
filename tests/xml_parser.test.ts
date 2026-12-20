@@ -2237,4 +2237,221 @@ describe("webdav xml_parser", () => {
         });
         expect(pluginWarnings).toEqual([]);
     });
+
+    it("enforces DAV: namespace URI on RFC 4918/4331 elements, clamps overflowing quota integers, and prefers exact-case stat matches", () => {
+        // 1. Non-DAV root elements are rejected
+        expect(() =>
+            parseMultiStatus(
+                '<?xml version="1.0"?><x:multistatus xmlns:x="http://evil.example/ns"/>',
+                "alice",
+                "Vault"
+            )
+        ).toThrow("Invalid WebDAV XML response: missing multistatus root element");
+        expect(() =>
+            parseMultiStatus(
+                '<?xml version="1.0"?><multistatus/>',
+                "alice",
+                "Vault"
+            )
+        ).toThrow("Invalid WebDAV XML response: missing multistatus root element");
+
+        // 2. Non-DAV elements cannot shadow DAV properties or collection resourcetype
+        const shadowedXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:x="http://evil.example/ns">
+    <x:response>
+        <d:href>/remote.php/dav/files/alice/Vault/EvilResp.md</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </x:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <x:href>/remote.php/dav/files/alice/Vault/WrongHref.md</x:href>
+        <d:href>/remote.php/dav/files/alice/Vault/RealFile.md</d:href>
+        <d:propstat>
+            <d:prop>
+                <x:getetag>"spoof-etag"</x:getetag>
+                <x:getcontentlength>99999</x:getcontentlength>
+                <x:getlastmodified>Mon, 01 Jan 2020 00:00:00 GMT</x:getlastmodified>
+                <x:resourcetype><x:collection/></x:resourcetype>
+                <d:resourcetype><x:collection/></d:resourcetype>
+                <d:getetag>"real-etag"</d:getetag>
+                <d:getcontentlength>42</d:getcontentlength>
+                <d:getlastmodified>Wed, 14 Oct 2026 18:00:00 GMT</d:getlastmodified>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const items: RemoteItem[] = parseMultiStatus(shadowedXml, "alice", "Vault", "");
+        expect(items).toHaveLength(1);
+        expect(items[0]).toEqual({
+            etag: "real-etag",
+            href: "/remote.php/dav/files/alice/Vault/RealFile.md",
+            isDirectory: false,
+            mtime: Date.parse("Wed, 14 Oct 2026 18:00:00 GMT"),
+            path: "RealFile.md",
+            size: 42
+        });
+
+        // 3. Non-DAV quota elements cannot shadow DAV quota properties, and >=309-digit quota clamps to MAX_SAFE_INTEGER
+        const hugeDigits: string = "9".repeat(320);
+        const quotaXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:x="http://evil.example/ns">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/</d:href>
+        <d:propstat>
+            <d:prop>
+                <x:quota-available-bytes>1</x:quota-available-bytes>
+                <x:quota-used-bytes>2</x:quota-used-bytes>
+                <d:quota-available-bytes>${hugeDigits}</d:quota-available-bytes>
+                <d:quota-used-bytes>+${hugeDigits}</d:quota-used-bytes>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const rootScope: NextcloudWebDavScope | null = util.createWebDavScope("alice", "");
+        expect(parseQuotaResponse(quotaXml, rootScope)).toEqual({
+            availableBytes: Number.MAX_SAFE_INTEGER,
+            usedBytes: Number.MAX_SAFE_INTEGER
+        });
+
+        // 4. parseSingleStatDetailedWithScope prefers exact-case match over earlier case-insensitive match
+        const mixedCaseXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/note.md</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>"lower-etag"</d:getetag><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/Note.md</d:href>
+        <d:propstat>
+            <d:prop><d:getetag>"exact-etag"</d:getetag><d:resourcetype/></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+        const vaultScope: NextcloudWebDavScope | null = util.createWebDavScope("alice", "Vault");
+        const exactMatch = parseSingleStatDetailedWithScope(mixedCaseXml, vaultScope, "Note.md");
+        expect(exactMatch.item?.path).toBe("Note.md");
+        expect(exactMatch.item?.etag).toBe("exact-etag");
+
+        const fallbackMatch = parseSingleStatDetailedWithScope(mixedCaseXml, vaultScope, "NOTE.MD");
+        expect(fallbackMatch.item?.path).toBe("note.md");
+        expect(fallbackMatch.item?.etag).toBe("lower-etag");
+    });
+
+    it("skips redundant getElementsByTagNameNS scan on valid DAV:multistatus and bounds response and skipped-path counts", () => {
+        // 1. Valid DAV:multistatus does not trigger second full-DOM getElementsByTagNameNS scan
+        const origParse = DOMParser.prototype.parseFromString;
+        let nsScanCalls: number = 0;
+        const parseSpy = vi
+            .spyOn(DOMParser.prototype, "parseFromString")
+            .mockImplementation(function (this: DOMParser, text: string, type: DOMParserSupportedType): Document {
+                const doc: Document = origParse.call(this, text, type);
+                const origGetNS = doc.getElementsByTagNameNS.bind(doc);
+                vi.spyOn(doc, "getElementsByTagNameNS").mockImplementation(
+                    (ns: string | null, localName: string) => {
+                        nsScanCalls += 1;
+                        return origGetNS(ns, localName);
+                    }
+                );
+                return doc;
+            });
+        try {
+            const validXml: string = `<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>/remote.php/dav/files/alice/Vault/</d:href>
+        <d:propstat>
+            <d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>`;
+            parseMultiStatus(validXml, "alice", "Vault", "");
+            expect(nsScanCalls).toBe(0);
+        } finally {
+            parseSpy.mockRestore();
+        }
+
+        // 2. Rejects multistatus response counts exceeding MAX_WALK_ITEMS + 1
+        const fakeRootEl = {
+            children: {
+                length: util.MAX_WALK_ITEMS + 2
+            },
+            localName: "multistatus",
+            namespaceURI: "DAV:",
+            tagName: "d:multistatus"
+        } as unknown as Element;
+        const fakeResponseEl = {
+            localName: "response",
+            namespaceURI: "DAV:",
+            tagName: "d:response"
+        } as unknown as Element;
+        const childrenProxy = new Proxy(
+            { length: util.MAX_WALK_ITEMS + 2 },
+            {
+                get(target, prop): unknown {
+                    if (prop === "length") {
+                        return target.length;
+                    }
+                    if (typeof prop === "string" && /^\d+$/.test(prop)) {
+                        return fakeResponseEl;
+                    }
+                    return undefined;
+                }
+            }
+        );
+        Object.defineProperty(fakeRootEl, "children", { value: childrenProxy });
+        const fakeDoc = {
+            documentElement: fakeRootEl,
+            getElementsByTagName: (): HTMLCollection =>
+                ({ length: 0 }) as unknown as HTMLCollection
+        } as unknown as Document;
+        const overflowSpy = vi
+            .spyOn(DOMParser.prototype, "parseFromString")
+            .mockReturnValueOnce(fakeDoc);
+        try {
+            expect(() =>
+                parseMultiStatus('<d:multistatus xmlns:d="DAV:"/>', "alice", "Vault", "")
+            ).toThrow(/maximum limit/i);
+        } finally {
+            overflowSpy.mockRestore();
+        }
+
+        // 3. Large invalid-path count stays bounded and tallies omitted accurately
+        const invalidTotal: number = 1_100;
+        const responses: string[] = [
+            '<d:response><d:href>/remote.php/dav/files/alice/Vault/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>'
+        ];
+        for (let i: number = 0; i < invalidTotal; i += 1) {
+            responses.push(
+                `<d:response><d:href>/remote.php/dav/files/alice/Vault/bad%3A${i}.md</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`
+            );
+        }
+        const tracker: SkippedPathWarningTracker = util.createSkippedPathWarningTracker();
+        const warnings: SyncLogEvent[] = [];
+        parseMultiStatusWithSelf(
+            `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">${responses.join("")}</d:multistatus>`,
+            "alice",
+            "Vault",
+            "",
+            { emitSummary: false, tracker, warnings }
+        );
+        expect(warnings).toHaveLength(util.MAX_SKIPPED_PATH_WARNINGS);
+        expect(tracker.emitted).toBe(util.MAX_SKIPPED_PATH_WARNINGS);
+        expect(tracker.omitted).toBe(invalidTotal - util.MAX_SKIPPED_PATH_WARNINGS);
+    });
 });

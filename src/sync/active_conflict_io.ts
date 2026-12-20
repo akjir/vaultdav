@@ -21,6 +21,7 @@ export interface ActiveConflictHost {
     getFileManager: () => FileManager | null;
     getLifecycleVersion: () => number;
     isPreviewingSync?: () => boolean;
+    isResettingSyncIndex?: () => boolean;
     isSyncing: () => boolean;
     isUnloaded: () => boolean;
     refreshSyncLogViews: (toolbarOnly: boolean) => void;
@@ -95,22 +96,6 @@ export async function guardOriginalBeforeKeepLocal(
         log.notify("Failed to apply conflict resolution.");
         return { needsRefresh: true, outcome: "error" };
     }
-}
-
-export function hasStatChanged(
-    initialStat: Stat | null,
-    currentStat: Stat | null
-): boolean {
-    if (initialStat === null) {
-        return currentStat !== null;
-    }
-    if (currentStat === null) {
-        return true;
-    }
-    return (
-        currentStat.mtime !== initialStat.mtime ||
-        currentStat.size !== initialStat.size
-    );
 }
 
 export function normalizeConflictMtime(mtime: number | undefined): number {
@@ -280,7 +265,8 @@ export async function trashResolvedConflictCopy(
     if (
         safePath === "" ||
         safePath !== normalizedPath ||
-        util.isExcludedPath(safePath, configDir)
+        util.isExcludedPath(safePath, configDir) ||
+        util.parseConflictCopyPath(safePath) === null
     ) {
         throw new Error(
             `Conflict copy delete refused on invalid or excluded path: ${normalizedPath}`
@@ -359,6 +345,22 @@ function createAbortedAttempt(): ActiveConflictAttemptResult {
     return { needsRefresh: false, outcome: "aborted" };
 }
 
+function hasStatChanged(
+    initialStat: Stat | null,
+    currentStat: Stat | null
+): boolean {
+    if (initialStat === null) {
+        return currentStat !== null;
+    }
+    if (currentStat === null) {
+        return true;
+    }
+    return (
+        currentStat.mtime !== initialStat.mtime ||
+        currentStat.size !== initialStat.size
+    );
+}
+
 function isAbortedOrUnloaded(
     host: ActiveConflictHost,
     signal: AbortSignal | undefined
@@ -380,11 +382,7 @@ function resolveIndexedConflictFile(
     normalizedPath: string,
     configDir: string
 ): TFile | null {
-    const fileManager: FileManager | null = host.getFileManager();
-    if (
-        typeof fileManager?.trashFile !== "function" ||
-        typeof host.app.vault.getAbstractFileByPath !== "function"
-    ) {
+    if (typeof host.app.vault.getAbstractFileByPath !== "function") {
         return null;
     }
     const candidate: TAbstractFile | null =
@@ -558,6 +556,11 @@ async function verifyTargetsBeforeWrite(
     signal: AbortSignal
 ): Promise<ActiveConflictAttemptResult | null> {
     if (typeof host.app.vault.adapter.stat !== "function") {
+        if (initialOriginalStat !== null || conflictExpectation !== null) {
+            throw new Error(
+                `Cannot verify conflict target before write without adapter.stat(): ${normalizedOriginal}`
+            );
+        }
         return null;
     }
     const originalCheck: ActiveConflictAttemptResult | null =

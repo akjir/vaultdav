@@ -8,29 +8,23 @@ import {
     TFolder,
     type Vault
 } from "obsidian";
-import { log, redactSensitiveText } from "../log";
 import {
     type CompiledIgnoreRule,
     type ConfigSyncOptions,
     isSyncCancelledError,
     type LocalItem,
-    type SkippedPathWarningTracker,
-    SyncCancelledError,
-    type SyncLogEvent
+    SyncCancelledError
 } from "../types";
 import { util } from "../utilities";
 import {
-    appendBoundedWarning,
-    buildLocalFileItemFromStat,
     buildWriteOptions,
-    isSignalAborted,
     resolveLocalFsPath,
     resolveLocalWritePath,
-    resolveMaxWalkItems,
-    statLocalPathSafe,
-    TRANSFER_CONCURRENCY,
-    WALK_STAT_CONCURRENCY
-} from "./engine_helpers";
+    statLocalPathSafe
+} from "./sync_paths";
+import { isSignalAborted } from "./sync_policy";
+
+export { loadCustomIgnoreMatchers, walkLocal } from "./local_walk";
 
 export interface LocalFsContext {
     readonly configDir: string;
@@ -45,22 +39,6 @@ export interface RenamedLocalFileResult {
     fsPath: string;
     localMtime: number;
 }
-
-interface WalkStatCandidate {
-    depth: number;
-    isDirectory: boolean;
-    lowerPath: string;
-    normalizedPath: string;
-    rawPath: string;
-}
-
-interface WalkStatResult {
-    resolvedFsPath: string;
-    stat: Stat | null;
-}
-
-const NOT_FOUND_ERROR_REGEX: RegExp = /\b(?:ENOENT|ENOTDIR)\b/i;
-const UTF8_ENCODER: TextEncoder = new TextEncoder();
 
 export async function createLocalDirectory(
     ctx: LocalFsContext,
@@ -94,13 +72,7 @@ export async function createLocalDirectory(
         true
     );
     for (const folder of levels) {
-        util.throwIfAborted(signal);
-        const exists: boolean = await ctx.vault.adapter.exists(folder);
-        if (!exists) {
-            util.throwIfAborted(signal);
-            await ctx.vault.adapter.mkdir(folder);
-            ctx.notifyLocalMutation(folder);
-        }
+        await ensureSingleLocalDirectory(ctx, folder, signal);
     }
 }
 
@@ -138,22 +110,13 @@ export async function deleteLocalItem(
             `Local delete refused on protected configuration directory: ${normalizedPath}`
         );
     }
-    const safeFsPath: string = resolveLocalFsPath(
+    const targetPath: string | null = await resolveExistingLocalTargetPath(
+        ctx,
         normalizedPath,
-        undefined,
-        fsPath
+        resolveLocalFsPath(normalizedPath, undefined, fsPath),
+        signal
     );
-    let targetPath: string = normalizedPath;
-    let exists: boolean = await ctx.vault.adapter.exists(targetPath);
-    util.throwIfAborted(signal);
-    if (!exists && safeFsPath !== normalizedPath) {
-        exists = await ctx.vault.adapter.exists(safeFsPath);
-        util.throwIfAborted(signal);
-        if (exists) {
-            targetPath = safeFsPath;
-        }
-    }
-    if (!exists) {
+    if (targetPath === null) {
         return;
     }
     const targetStat: Stat | null = await statLocalPathSafe(
@@ -161,18 +124,8 @@ export async function deleteLocalItem(
         targetPath
     );
     util.throwIfAborted(signal);
-    if (targetStat !== null) {
-        if (!isDirectory && targetStat.type === "folder") {
-            throw new Error(
-                `Local file delete refused because target is a directory: ${normalizedPath}`
-            );
-        }
-        if (isDirectory && targetStat.type === "file") {
-            throw new Error(
-                `Local directory delete refused because target is a file: ${normalizedPath}`
-            );
-        }
-    }
+    assertDeleteTargetStatMatchesKind(targetStat, isDirectory, normalizedPath);
+    let verifiedEmptyDir: boolean = false;
     if (isDirectory && typeof ctx.vault.adapter.list === "function") {
         const listed: ListedFiles = await ctx.vault.adapter.list(targetPath);
         util.throwIfAborted(signal);
@@ -181,18 +134,24 @@ export async function deleteLocalItem(
                 `ENOTEMPTY: Local directory not empty: ${normalizedPath}`
             );
         }
+        verifiedEmptyDir = true;
     }
     util.throwIfAborted(signal);
-    if (
-        await tryNativeTrashLocalItem(
-            ctx,
-            targetPath,
-            normalizedPath,
-            isDirectory,
-            signal,
-            customMatchers
-        )
-    ) {
+    if (isDirectory && !verifiedEmptyDir) {
+        await ctx.vault.adapter.rmdir(targetPath, false);
+        ctx.notifyLocalMutation(targetPath);
+        return;
+    }
+    const trashedNatively: boolean = await tryNativeTrashLocalItem(
+        ctx,
+        targetPath,
+        normalizedPath,
+        isDirectory,
+        signal,
+        customMatchers
+    );
+    util.throwIfAborted(signal);
+    if (trashedNatively) {
         return;
     }
     if (typeof ctx.vault.adapter.trashLocal === "function") {
@@ -206,30 +165,6 @@ export async function deleteLocalItem(
         await ctx.vault.adapter.remove(targetPath);
     }
     ctx.notifyLocalMutation(targetPath);
-}
-
-export async function loadCustomIgnoreMatchers(
-    ctx: LocalFsContext,
-    ignorePatterns: string,
-    warnings?: SyncLogEvent[],
-    signal?: AbortSignal
-): Promise<ReadonlyArray<CompiledIgnoreRule>> {
-    util.throwIfAborted(signal);
-    const ignoreFileContent: string = await readVaultIgnoreFile(ctx, signal);
-    const compilerWarnings: string[] = [];
-    const compiled: ReadonlyArray<CompiledIgnoreRule> =
-        util.compileIgnorePatterns(
-            [ignorePatterns, ignoreFileContent],
-            compilerWarnings
-        );
-    for (const msg of compilerWarnings) {
-        log.warn(msg);
-        warnings?.push({
-            kind: "warning",
-            message: msg
-        });
-    }
-    return compiled;
 }
 
 export async function renameLocalFile(
@@ -289,12 +224,15 @@ export async function renameLocalFile(
         );
     }
 
-    const actualOldPath: string = await resolveRenameSourcePath(
+    const actualOldPath: string | null = await resolveExistingLocalTargetPath(
         ctx,
         normOld,
-        oldLocalItem,
+        resolveLocalFsPath(normOld, oldLocalItem),
         signal
     );
+    if (actualOldPath === null) {
+        throw new Error(`Local file rename source not found: ${normOld}`);
+    }
     const sourceStat: Stat | null = await statLocalPathSafe(
         ctx.vault.adapter,
         actualOldPath
@@ -346,143 +284,12 @@ export async function renameLocalFile(
         ctx.vault.adapter,
         destWritePath
     );
-    const fallbackMtime: number =
-        expectedLocalMtime !== undefined &&
-        Number.isFinite(expectedLocalMtime) &&
-        expectedLocalMtime > 0
-            ? util.toSecondPrecision(expectedLocalMtime)
-            : sourceStat !== null &&
-                Number.isFinite(sourceStat.mtime) &&
-                sourceStat.mtime > 0
-              ? util.toSecondPrecision(sourceStat.mtime)
-              : 0;
-    const localMtime: number =
-        renamedStat !== null &&
-        Number.isFinite(renamedStat.mtime) &&
-        renamedStat.mtime > 0
-            ? util.toSecondPrecision(renamedStat.mtime)
-            : fallbackMtime;
+    const localMtime: number = resolvePostRenameMtime(
+        renamedStat,
+        sourceStat,
+        expectedLocalMtime
+    );
     return { fsPath: destWritePath, localMtime };
-}
-
-export async function walkLocal(
-    ctx: LocalFsContext,
-    warnings?: SyncLogEvent[],
-    signal?: AbortSignal,
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
-    maxItems?: number
-): Promise<LocalItem[]> {
-    util.throwIfAborted(signal);
-    const effectiveMaxItems: number = resolveMaxWalkItems(maxItems);
-    const discovered: LocalItem[] = [];
-    const seenLowerPaths: Map<string, string> = new Map<string, string>();
-    const visitedLowerDirs: Set<string> = new Set<string>([""]);
-    const tracker: SkippedPathWarningTracker =
-        util.createSkippedPathWarningTracker();
-    const collisionTracker: SkippedPathWarningTracker =
-        util.createSkippedPathWarningTracker();
-    const recordSkippedWarning = (
-        isDirectory: boolean,
-        message: string
-    ): void => {
-        appendBoundedWarning(tracker, warnings, isDirectory, message);
-    };
-    let queue: string[] = [""];
-
-    while (queue.length > 0) {
-        util.throwIfAborted(signal);
-        const currentBatch: string[] = queue;
-        queue = [];
-        const vanishedDirFsPaths: Set<string> = new Set<string>();
-
-        const batchLists: ListedFiles[] = await util.runConcurrent(
-            currentBatch.map(
-                (dirPath: string) => async (): Promise<ListedFiles> => {
-                    util.throwIfAborted(signal);
-                    try {
-                        return await ctx.vault.adapter.list(dirPath);
-                    } catch (err: unknown) {
-                        if (
-                            isSyncCancelledError(err) ||
-                            isSignalAborted(signal)
-                        ) {
-                            throw isSyncCancelledError(err)
-                                ? err
-                                : new SyncCancelledError();
-                        }
-                        if (dirPath !== "" && isNotFoundListError(err)) {
-                            vanishedDirFsPaths.add(dirPath);
-                            log.warn(
-                                `Skipping vanished local directory during walk: ${redactSensitiveText(dirPath)}`
-                            );
-                            return { files: [], folders: [] };
-                        }
-                        log.error(`Failed to list directory ${dirPath}`, err);
-                        throw err;
-                    }
-                }
-            ),
-            TRANSFER_CONCURRENCY,
-            signal
-        );
-
-        if (vanishedDirFsPaths.size > 0) {
-            removeVanishedFolders(discovered, vanishedDirFsPaths);
-        }
-
-        const candidates: WalkStatCandidate[] = collectWalkBatchCandidates(
-            ctx,
-            batchLists,
-            discovered.length,
-            effectiveMaxItems,
-            seenLowerPaths,
-            customMatchers,
-            recordSkippedWarning,
-            collisionTracker,
-            warnings
-        );
-
-        const statResults: WalkStatResult[] = await util.runConcurrent(
-            candidates.map(
-                (candidate: WalkStatCandidate) =>
-                    async (): Promise<WalkStatResult> =>
-                        statWalkCandidate(ctx, candidate, signal)
-            ),
-            WALK_STAT_CONCURRENCY,
-            signal
-        );
-
-        processWalkStatResults(
-            candidates,
-            statResults,
-            discovered,
-            seenLowerPaths,
-            visitedLowerDirs,
-            queue,
-            recordSkippedWarning,
-            collisionTracker,
-            warnings
-        );
-    }
-
-    if (tracker.omitted > 0) {
-        const summaryMsg: string = `Skipped ${tracker.omitted} additional local path(s) due to invalid path names or depth limits.`;
-        log.warn(summaryMsg);
-        warnings?.push({
-            kind: "warning",
-            message: summaryMsg
-        });
-    }
-    if (collisionTracker.omitted > 0) {
-        const summaryMsg: string = `Skipped ${collisionTracker.omitted} additional case-colliding local path(s).`;
-        log.warn(summaryMsg);
-        warnings?.push({
-            kind: "warning",
-            message: summaryMsg
-        });
-    }
-
-    return discovered;
 }
 
 export async function writeLocalFileAndResolveMtime(
@@ -510,6 +317,47 @@ export async function writeLocalFileAndResolveMtime(
         : util.toSecondPrecision(targetMtime);
 }
 
+function assertDeleteTargetStatMatchesKind(
+    targetStat: Stat | null,
+    isDirectory: boolean,
+    normalizedPath: string
+): void {
+    if (targetStat === null) {
+        return;
+    }
+    if (!isDirectory && targetStat.type !== "file") {
+        const actualKind: string =
+            targetStat.type === "folder" ? "a directory" : "not a file";
+        throw new Error(
+            `Local file delete refused because target is ${actualKind}: ${normalizedPath}`
+        );
+    }
+    if (isDirectory && targetStat.type !== "folder") {
+        const actualKind: string =
+            targetStat.type === "file" ? "a file" : "not a directory";
+        throw new Error(
+            `Local directory delete refused because target is ${actualKind}: ${normalizedPath}`
+        );
+    }
+}
+
+async function assertExistingLocalDirectory(
+    ctx: LocalFsContext,
+    folder: string,
+    signal?: AbortSignal
+): Promise<void> {
+    const existingStat: Stat | null = await statLocalPathSafe(
+        ctx.vault.adapter,
+        folder
+    );
+    util.throwIfAborted(signal);
+    if (existingStat !== null && existingStat.type !== "folder") {
+        throw new Error(
+            `Local mkdir refused because path exists and is not a directory: ${folder}`
+        );
+    }
+}
+
 async function assertRenameDestinationAvailable(
     ctx: LocalFsContext,
     destWritePath: string,
@@ -533,16 +381,15 @@ async function assertRenameDestinationAvailable(
             );
         }
     }
-    if (typeof ctx.vault.getAbstractFileByPath === "function") {
-        if (
-            ctx.vault.getAbstractFileByPath(destWritePath) !== null ||
+    if (
+        typeof ctx.vault.getAbstractFileByPath === "function" &&
+        (ctx.vault.getAbstractFileByPath(destWritePath) !== null ||
             (destWritePath !== normNew &&
-                ctx.vault.getAbstractFileByPath(normNew) !== null)
-        ) {
-            throw new Error(
-                `Local file rename refused because destination already exists: ${normNew}`
-            );
-        }
+                ctx.vault.getAbstractFileByPath(normNew) !== null))
+    ) {
+        throw new Error(
+            `Local file rename refused because destination already exists: ${normNew}`
+        );
     }
 }
 
@@ -555,9 +402,11 @@ function assertRenameSourceUnchanged(
     if (sourceStat === null) {
         return;
     }
-    if (sourceStat.type === "folder") {
+    if (sourceStat.type !== "file") {
+        const actualKind: string =
+            sourceStat.type === "folder" ? "a directory" : "not a file";
         throw new Error(
-            `Local file rename refused because source is a directory: ${normOld}`
+            `Local file rename refused because source is ${actualKind}: ${normOld}`
         );
     }
     const sizeMismatch: boolean =
@@ -596,109 +445,40 @@ function classifyAbstractFile(
     return "unknown";
 }
 
-function collectWalkBatchCandidates(
+async function ensureSingleLocalDirectory(
     ctx: LocalFsContext,
-    batchLists: ReadonlyArray<ListedFiles>,
-    discoveredCount: number,
-    effectiveMaxItems: number,
-    seenLowerPaths: Map<string, string>,
-    customMatchers: ReadonlyArray<CompiledIgnoreRule> | undefined,
-    recordSkippedWarning: (isDir: boolean, message: string) => void,
-    collisionTracker: SkippedPathWarningTracker,
-    warnings: SyncLogEvent[] | undefined
-): WalkStatCandidate[] {
-    const candidates: WalkStatCandidate[] = [];
-    const batchFileLowerPaths: Map<string, string> = new Map<string, string>();
-
-    for (const listed of batchLists) {
-        for (const folderRaw of listed.folders) {
-            const validated: { depth: number; normalizedPath: string } | null =
-                validateLocalWalkEntry(
-                    ctx,
-                    folderRaw,
-                    true,
-                    customMatchers,
-                    recordSkippedWarning
-                );
-            if (validated === null) {
-                continue;
-            }
-            const folderPath: string = validated.normalizedPath;
-            const lowerFolder: string = folderPath.toLowerCase();
-            const existingFolder: string | undefined =
-                seenLowerPaths.get(lowerFolder);
-            if (existingFolder !== undefined) {
-                if (existingFolder !== folderPath) {
-                    appendBoundedWarning(
-                        collisionTracker,
-                        warnings,
-                        true,
-                        `Skipping case-colliding local folder: ${folderPath} (collides with ${existingFolder})`,
-                        folderPath
-                    );
-                }
-                continue;
-            }
-            if (discoveredCount + candidates.length >= effectiveMaxItems) {
-                throw new Error(
-                    `Local walk aborted: discovered items exceeded maximum limit (${effectiveMaxItems})`
-                );
-            }
-            seenLowerPaths.set(lowerFolder, folderPath);
-            candidates.push({
-                depth: validated.depth,
-                isDirectory: true,
-                lowerPath: lowerFolder,
-                normalizedPath: folderPath,
-                rawPath: folderRaw
-            });
+    folder: string,
+    signal?: AbortSignal
+): Promise<void> {
+    util.throwIfAborted(signal);
+    const exists: boolean = await ctx.vault.adapter.exists(folder);
+    util.throwIfAborted(signal);
+    if (exists) {
+        await assertExistingLocalDirectory(ctx, folder, signal);
+        return;
+    }
+    try {
+        await ctx.vault.adapter.mkdir(folder);
+        ctx.notifyLocalMutation(folder);
+    } catch (err: unknown) {
+        if (isSyncCancelledError(err) || isSignalAborted(signal)) {
+            throw isSyncCancelledError(err) ? err : new SyncCancelledError();
         }
-
-        for (const fileRaw of listed.files) {
-            const validated: { depth: number; normalizedPath: string } | null =
-                validateLocalWalkEntry(
-                    ctx,
-                    fileRaw,
-                    false,
-                    customMatchers,
-                    recordSkippedWarning
-                );
-            if (validated === null) {
-                continue;
-            }
-            const filePath: string = validated.normalizedPath;
-            const lowerFile: string = filePath.toLowerCase();
-            const existingFile: string | undefined =
-                seenLowerPaths.get(lowerFile) ??
-                batchFileLowerPaths.get(lowerFile);
-            if (existingFile !== undefined) {
-                if (existingFile !== filePath) {
-                    appendBoundedWarning(
-                        collisionTracker,
-                        warnings,
-                        false,
-                        `Skipping case-colliding local file: ${filePath} (collides with ${existingFile})`,
-                        filePath
-                    );
-                }
-                continue;
-            }
-            if (discoveredCount + candidates.length >= effectiveMaxItems) {
-                throw new Error(
-                    `Local walk aborted: discovered items exceeded maximum limit (${effectiveMaxItems})`
-                );
-            }
-            batchFileLowerPaths.set(lowerFile, filePath);
-            candidates.push({
-                depth: validated.depth,
-                isDirectory: false,
-                lowerPath: lowerFile,
-                normalizedPath: filePath,
-                rawPath: fileRaw
-            });
+        const existsAfterError: boolean =
+            await ctx.vault.adapter.exists(folder);
+        util.throwIfAborted(signal);
+        if (!existsAfterError) {
+            throw err;
+        }
+        const statAfterError: Stat | null = await statLocalPathSafe(
+            ctx.vault.adapter,
+            folder
+        );
+        util.throwIfAborted(signal);
+        if (statAfterError !== null && statAfterError.type !== "folder") {
+            throw err;
         }
     }
-    return candidates;
 }
 
 function hasNonEmptyFolderChildren(candidate: TAbstractFile): boolean {
@@ -712,14 +492,28 @@ function hasNonEmptyFolderChildren(candidate: TAbstractFile): boolean {
     return false;
 }
 
-function isNotFoundListError(err: unknown): boolean {
-    if (typeof err === "object" && err !== null && Object.hasOwn(err, "code")) {
-        const code: unknown = (err as { code?: unknown }).code;
-        if (code === "ENOENT" || code === "ENOTDIR") {
-            return true;
-        }
-    }
-    return err instanceof Error && NOT_FOUND_ERROR_REGEX.test(err.message);
+function isSafeNativeAbstractIdentity(
+    ctx: LocalFsContext,
+    abstractFile: TAbstractFile,
+    actualPath: string,
+    normalizedPath: string,
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+): boolean {
+    const abstractNormPath: string =
+        typeof abstractFile.path === "string"
+            ? util.normalizeVaultPath(abstractFile.path)
+            : "";
+    return (
+        abstractNormPath !== "" &&
+        !util.isExcludedNormalizedPath(
+            abstractNormPath,
+            ctx.configDirLower,
+            customMatchers,
+            ctx.configSyncOptions
+        ) &&
+        (abstractFile.path === actualPath ||
+            abstractNormPath === normalizedPath)
+    );
 }
 
 function notifyRenameMutation(
@@ -739,242 +533,54 @@ function notifyRenameMutation(
     }
 }
 
-function processWalkStatResults(
-    candidates: ReadonlyArray<WalkStatCandidate>,
-    statResults: ReadonlyArray<WalkStatResult>,
-    discovered: LocalItem[],
-    seenLowerPaths: Map<string, string>,
-    visitedLowerDirs: Set<string>,
-    queue: string[],
-    recordSkippedWarning: (isDir: boolean, message: string) => void,
-    collisionTracker: SkippedPathWarningTracker,
-    warnings: SyncLogEvent[] | undefined
-): void {
-    for (let i: number = 0; i < candidates.length; i += 1) {
-        const candidate: WalkStatCandidate | undefined = candidates[i];
-        const statResult: WalkStatResult | undefined = statResults[i];
-        if (candidate === undefined || statResult === undefined) {
-            continue;
-        }
-        const { resolvedFsPath, stat } = statResult;
-        if (candidate.isDirectory) {
-            if (stat !== null && stat.type === "file") {
-                if (
-                    seenLowerPaths.get(candidate.lowerPath) ===
-                    candidate.normalizedPath
-                ) {
-                    seenLowerPaths.delete(candidate.lowerPath);
-                }
-                continue;
-            }
-            const mtime: number =
-                stat !== null && Number.isFinite(stat.mtime) && stat.mtime > 0
-                    ? stat.mtime
-                    : 0;
-            const ctime: number =
-                stat !== null && Number.isFinite(stat.ctime) && stat.ctime > 0
-                    ? stat.ctime
-                    : mtime;
-            const folderItem: LocalItem = {
-                ctime,
-                isDirectory: true,
-                mtime,
-                path: candidate.normalizedPath,
-                size: 0
-            };
-            if (resolvedFsPath !== candidate.normalizedPath) {
-                folderItem.fsPath = resolvedFsPath;
-            }
-            discovered.push(folderItem);
-            if (!visitedLowerDirs.has(candidate.lowerPath)) {
-                visitedLowerDirs.add(candidate.lowerPath);
-                if (candidate.depth < util.MAX_WALK_DEPTH) {
-                    queue.push(resolvedFsPath);
-                } else {
-                    const safeDisplay: string = redactSensitiveText(
-                        util.formatSkippedPathForLog(candidate.normalizedPath)
-                    );
-                    recordSkippedWarning(
-                        true,
-                        `Skipping descendants of local folder at maximum depth (${util.MAX_WALK_DEPTH}): ${safeDisplay}`
-                    );
-                }
-            }
-            continue;
-        }
-
-        const existingFile: string | undefined = seenLowerPaths.get(
-            candidate.lowerPath
-        );
-        if (existingFile !== undefined) {
-            if (existingFile !== candidate.normalizedPath) {
-                appendBoundedWarning(
-                    collisionTracker,
-                    warnings,
-                    false,
-                    `Skipping case-colliding local file: ${candidate.normalizedPath} (collides with ${existingFile})`,
-                    candidate.normalizedPath
-                );
-            }
-            continue;
-        }
-        if (stat === null || stat.type === "folder") {
-            continue;
-        }
-        seenLowerPaths.set(candidate.lowerPath, candidate.normalizedPath);
-        discovered.push(
-            buildLocalFileItemFromStat(
-                candidate.normalizedPath,
-                stat,
-                resolvedFsPath
-            )
-        );
+async function resolveExistingLocalTargetPath(
+    ctx: LocalFsContext,
+    normalizedPath: string,
+    safeFsPath: string,
+    signal?: AbortSignal
+): Promise<string | null> {
+    if (await ctx.vault.adapter.exists(normalizedPath)) {
+        util.throwIfAborted(signal);
+        return normalizedPath;
     }
+    util.throwIfAborted(signal);
+    if (safeFsPath !== normalizedPath) {
+        const fsExists: boolean = await ctx.vault.adapter.exists(safeFsPath);
+        util.throwIfAborted(signal);
+        if (fsExists) {
+            return safeFsPath;
+        }
+    }
+    return null;
 }
 
-async function readVaultIgnoreFile(
-    ctx: LocalFsContext,
-    signal?: AbortSignal
-): Promise<string> {
-    if (typeof ctx.vault.adapter.exists !== "function") {
-        return "";
-    }
-    const exists: boolean = await ctx.vault.adapter.exists(
-        util.VAULTDAV_IGNORE_FILE_PATH
-    );
-    util.throwIfAborted(signal);
-    if (!exists) {
-        return "";
-    }
-    const ignoreStat: Stat | null = await statLocalPathSafe(
-        ctx.vault.adapter,
-        util.VAULTDAV_IGNORE_FILE_PATH
-    );
-    util.throwIfAborted(signal);
-    if (ignoreStat !== null && ignoreStat.type === "folder") {
-        throw new Error(
-            `Cannot read ${util.VAULTDAV_IGNORE_FILE_PATH}: path is a directory.`
-        );
+function resolvePostRenameMtime(
+    renamedStat: Stat | null,
+    sourceStat: Stat | null,
+    expectedLocalMtime?: number
+): number {
+    if (
+        renamedStat !== null &&
+        Number.isFinite(renamedStat.mtime) &&
+        renamedStat.mtime > 0
+    ) {
+        return util.toSecondPrecision(renamedStat.mtime);
     }
     if (
-        ignoreStat !== null &&
-        Number.isFinite(ignoreStat.size) &&
-        ignoreStat.size > util.MAX_IGNORE_FILE_BYTES
+        expectedLocalMtime !== undefined &&
+        Number.isFinite(expectedLocalMtime) &&
+        expectedLocalMtime > 0
     ) {
-        throw new Error(
-            `${util.VAULTDAV_IGNORE_FILE_PATH} exceeds maximum allowed size of ${util.MAX_IGNORE_FILE_BYTES} bytes.`
-        );
+        return util.toSecondPrecision(expectedLocalMtime);
     }
-    let content: string = "";
-    try {
-        content = await ctx.vault.adapter.read(util.VAULTDAV_IGNORE_FILE_PATH);
-    } catch (err: unknown) {
-        if (isSyncCancelledError(err) || isSignalAborted(signal)) {
-            throw isSyncCancelledError(err) ? err : new SyncCancelledError();
-        }
-        const stillExists: boolean = await ctx.vault.adapter.exists(
-            util.VAULTDAV_IGNORE_FILE_PATH
-        );
-        util.throwIfAborted(signal);
-        if (!stillExists) {
-            return "";
-        }
-        throw err;
-    }
-    util.throwIfAborted(signal);
     if (
-        content.length > util.MAX_IGNORE_FILE_BYTES ||
-        (content !== "" &&
-            UTF8_ENCODER.encode(content).byteLength >
-                util.MAX_IGNORE_FILE_BYTES)
+        sourceStat !== null &&
+        Number.isFinite(sourceStat.mtime) &&
+        sourceStat.mtime > 0
     ) {
-        throw new Error(
-            `${util.VAULTDAV_IGNORE_FILE_PATH} exceeds maximum allowed size of ${util.MAX_IGNORE_FILE_BYTES} bytes.`
-        );
+        return util.toSecondPrecision(sourceStat.mtime);
     }
-    return content;
-}
-
-function removeVanishedFolders(
-    discovered: LocalItem[],
-    vanishedDirFsPaths: ReadonlySet<string>
-): void {
-    let writeIndex: number = 0;
-    for (
-        let readIndex: number = 0;
-        readIndex < discovered.length;
-        readIndex += 1
-    ) {
-        const item: LocalItem | undefined = discovered[readIndex];
-        if (item === undefined) {
-            continue;
-        }
-        if (
-            item.isDirectory &&
-            vanishedDirFsPaths.has(item.fsPath ?? item.path)
-        ) {
-            continue;
-        }
-        if (writeIndex !== readIndex) {
-            discovered[writeIndex] = item;
-        }
-        writeIndex += 1;
-    }
-    discovered.length = writeIndex;
-}
-
-async function resolveRenameSourcePath(
-    ctx: LocalFsContext,
-    normOld: string,
-    oldLocalItem?: LocalItem,
-    signal?: AbortSignal
-): Promise<string> {
-    const safeOldFsPath: string = resolveLocalFsPath(normOld, oldLocalItem);
-    let actualOldPath: string = normOld;
-    let exists: boolean = await ctx.vault.adapter.exists(actualOldPath);
-    util.throwIfAborted(signal);
-    if (!exists && safeOldFsPath !== normOld) {
-        exists = await ctx.vault.adapter.exists(safeOldFsPath);
-        util.throwIfAborted(signal);
-        if (exists) {
-            actualOldPath = safeOldFsPath;
-        }
-    }
-    if (!exists) {
-        throw new Error(`Local file rename source not found: ${normOld}`);
-    }
-    return actualOldPath;
-}
-
-async function statWalkCandidate(
-    ctx: LocalFsContext,
-    candidate: WalkStatCandidate,
-    signal?: AbortSignal
-): Promise<WalkStatResult> {
-    util.throwIfAborted(signal);
-    let stat: Stat | null = await statLocalPathSafe(
-        ctx.vault.adapter,
-        candidate.normalizedPath
-    );
-    let resolvedFsPath: string = candidate.normalizedPath;
-    if (stat === null && candidate.rawPath !== candidate.normalizedPath) {
-        util.throwIfAborted(signal);
-        const rawStat: Stat | null = await statLocalPathSafe(
-            ctx.vault.adapter,
-            candidate.rawPath
-        );
-        if (rawStat !== null) {
-            stat = rawStat;
-            resolvedFsPath = candidate.rawPath;
-        } else if (candidate.isDirectory) {
-            resolvedFsPath = resolveLocalFsPath(
-                candidate.normalizedPath,
-                undefined,
-                candidate.rawPath
-            );
-        }
-    }
-    return { resolvedFsPath, stat };
+    return 0;
 }
 
 async function tryNativeRenameLocalFile(
@@ -1007,21 +613,16 @@ async function tryNativeRenameLocalFile(
             `Local file rename refused because source is a directory: ${normOld}`
         );
     }
-    const abstractNormPath: string =
-        typeof abstractFile.path === "string"
-            ? util.normalizeVaultPath(abstractFile.path)
-            : "";
-    const isSafeIdentity: boolean =
-        abstractKind === "file" &&
-        abstractNormPath !== "" &&
-        !util.isExcludedNormalizedPath(
-            abstractNormPath,
-            ctx.configDirLower,
-            customMatchers,
-            ctx.configSyncOptions
-        ) &&
-        (abstractFile.path === actualOldPath || abstractNormPath === normOld);
-    if (!isSafeIdentity) {
+    if (
+        abstractKind !== "file" ||
+        !isSafeNativeAbstractIdentity(
+            ctx,
+            abstractFile,
+            actualOldPath,
+            normOld,
+            customMatchers
+        )
+    ) {
         return false;
     }
     util.throwIfAborted(signal);
@@ -1068,7 +669,10 @@ async function tryNativeTrashLocalItem(
         return false;
     }
     const abstractFile: TAbstractFile | null =
-        ctx.vault.getAbstractFileByPath(targetPath);
+        ctx.vault.getAbstractFileByPath(targetPath) ??
+        (normalizedPath !== targetPath
+            ? ctx.vault.getAbstractFileByPath(normalizedPath)
+            : null);
     if (abstractFile === null) {
         return false;
     }
@@ -1093,24 +697,19 @@ async function tryNativeTrashLocalItem(
             `ENOTEMPTY: Local directory not empty: ${normalizedPath}`
         );
     }
-    const abstractNormPath: string =
-        typeof abstractFile.path === "string"
-            ? util.normalizeVaultPath(abstractFile.path)
-            : "";
     const matchesExpectedKind: boolean =
         (isDirectory && abstractKind === "folder") ||
         (!isDirectory && abstractKind === "file");
-    const isSafeIdentity: boolean =
-        abstractNormPath !== "" &&
-        !util.isExcludedNormalizedPath(
-            abstractNormPath,
-            ctx.configDirLower,
-            customMatchers,
-            ctx.configSyncOptions
-        ) &&
-        (abstractFile.path === targetPath ||
-            abstractNormPath === normalizedPath);
-    if (!matchesExpectedKind || !isSafeIdentity) {
+    if (
+        !matchesExpectedKind ||
+        !isSafeNativeAbstractIdentity(
+            ctx,
+            abstractFile,
+            targetPath,
+            normalizedPath,
+            customMatchers
+        )
+    ) {
         return false;
     }
     util.throwIfAborted(signal);
@@ -1118,75 +717,4 @@ async function tryNativeTrashLocalItem(
     await ctx.fileManager.trashFile(abstractFile);
     ctx.notifyLocalMutation(targetPath);
     return true;
-}
-
-function validateLocalWalkEntry(
-    ctx: LocalFsContext,
-    rawPath: string,
-    isDirectory: boolean,
-    customMatchers: ReadonlyArray<CompiledIgnoreRule> | undefined,
-    recordSkippedWarning: (isDir: boolean, message: string) => void
-): { depth: number; normalizedPath: string } | null {
-    const entryKind: "file" | "folder" = isDirectory ? "folder" : "file";
-    if (rawPath.trim() !== rawPath) {
-        if (
-            !util.isRawPathExcluded(
-                rawPath,
-                ctx.configDir,
-                customMatchers,
-                ctx.configSyncOptions
-            )
-        ) {
-            const safeDisplay: string = redactSensitiveText(
-                util.formatSkippedPathForLog(rawPath)
-            );
-            recordSkippedWarning(
-                isDirectory,
-                `Skipping local ${entryKind} with leading or trailing whitespace: ${safeDisplay}`
-            );
-        }
-        return null;
-    }
-    const normalizedPath: string = util.normalizeVaultPath(rawPath);
-    if (normalizedPath === "") {
-        if (
-            !util.isRawPathExcluded(
-                rawPath,
-                ctx.configDir,
-                customMatchers,
-                ctx.configSyncOptions
-            )
-        ) {
-            const safeDisplay: string = redactSensitiveText(
-                util.formatSkippedPathForLog(rawPath)
-            );
-            recordSkippedWarning(
-                isDirectory,
-                `Skipping invalid local ${entryKind} path: ${safeDisplay}`
-            );
-        }
-        return null;
-    }
-    if (
-        util.isExcludedNormalizedPath(
-            normalizedPath,
-            ctx.configDirLower,
-            customMatchers,
-            ctx.configSyncOptions
-        )
-    ) {
-        return null;
-    }
-    const depth: number = util.countNormalizedPathDepth(normalizedPath);
-    if (depth > util.MAX_WALK_DEPTH) {
-        const safeDisplay: string = redactSensitiveText(
-            util.formatSkippedPathForLog(normalizedPath)
-        );
-        recordSkippedWarning(
-            isDirectory,
-            `Skipping local ${entryKind} exceeding maximum depth (${util.MAX_WALK_DEPTH}): ${safeDisplay}`
-        );
-        return null;
-    }
-    return { depth, normalizedPath };
 }

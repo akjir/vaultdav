@@ -1216,4 +1216,222 @@ describe("VaultWatcher event coalescing, suppression, and debounce", () => {
 
         watcher.dispose();
     });
+
+    it("fixes round-trip overwritten target leaks, directory recreation deletions, case-only rename overwrites, rebuild degradations, and directory hardening", () => {
+        const flushed: QueuedVaultEvent[][] = [];
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 2,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushed.push(events);
+            }
+        });
+        const t0: number = 1_700_000_000_000;
+
+        // 1. Round-trip rename clears stale overwrittenTargetByKey so subsequent rename(A -> D) never emits delete(A)
+        watcher.enqueueEvent("rename", "Notes/rt-b.md", false, "Notes/rt-a.md", t0);
+        watcher.enqueueEvent("delete", "Notes/rt-a.md", false, undefined, t0 + 10);
+        watcher.enqueueEvent("rename", "Notes/rt-a.md", false, "Notes/rt-c.md", t0 + 20);
+        watcher.enqueueEvent("rename", "Notes/rt-a.md", false, "Notes/rt-b.md", t0 + 30);
+        watcher.enqueueEvent("rename", "Notes/rt-d.md", false, "Notes/rt-a.md", t0 + 40);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(1);
+        expect(
+            flushed[0]
+                ?.map((evt: QueuedVaultEvent) =>
+                    evt.type === "rename"
+                        ? `rename:${evt.oldPath}->${evt.path}`
+                        : `${evt.type}:${evt.path}`
+                )
+                .sort()
+        ).toEqual([
+            "delete:Notes/rt-c.md",
+            "rename:Notes/rt-a.md->Notes/rt-d.md"
+        ]);
+
+        // 2. Directory recreation over pre-existing delete/modify/round-trip-rename preserves deletion on subsequent delete or rename
+        // 2a. delete(Dir) -> create(Dir) -> delete(Dir) -> delete(Dir)
+        watcher.enqueueEvent("delete", "Notes/RecDel", true, undefined, t0 + 100);
+        watcher.enqueueEvent("create", "Notes/RecDel", true, undefined, t0 + 110);
+        watcher.enqueueEvent("delete", "Notes/RecDel", true, undefined, t0 + 120);
+        // 2b. delete(Dir) -> create(Dir) -> rename(Dir -> Dir2) -> delete(Dir) + create(Dir2)
+        watcher.enqueueEvent("delete", "Notes/RecRen", true, undefined, t0 + 130);
+        watcher.enqueueEvent("create", "Notes/RecRen", true, undefined, t0 + 140);
+        watcher.enqueueEvent("rename", "Notes/RecRen2", true, "Notes/RecRen", t0 + 150);
+        // 2c. delete(File) -> create(Dir) -> delete(Dir) -> delete(File, isDirectory: false)
+        watcher.enqueueEvent("delete", "Notes/FileToDir", false, undefined, t0 + 160);
+        watcher.enqueueEvent("create", "Notes/FileToDir", true, undefined, t0 + 170);
+        watcher.enqueueEvent("delete", "Notes/FileToDir", true, undefined, t0 + 180);
+        // 2d. modify(File) -> create(Dir) -> delete(Dir) -> delete(File, isDirectory: false)
+        watcher.enqueueEvent("modify", "Notes/ModToDir", false, undefined, t0 + 190);
+        watcher.enqueueEvent("create", "Notes/ModToDir", true, undefined, t0 + 200);
+        watcher.enqueueEvent("delete", "Notes/ModToDir", true, undefined, t0 + 210);
+        // 2e. case-only rename(dir -> Dir) -> create(dir) -> delete(dir) -> delete(dir, true)
+        watcher.enqueueEvent("rename", "Notes/CaseDir", true, "Notes/casedir", t0 + 220);
+        watcher.enqueueEvent("create", "Notes/casedir", true, undefined, t0 + 230);
+        watcher.enqueueEvent("delete", "Notes/casedir", true, undefined, t0 + 240);
+
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(2);
+        const batch2ByLower: Map<string, QueuedVaultEvent> = new Map<
+            string,
+            QueuedVaultEvent
+        >(
+            (flushed[1] ?? []).map((evt: QueuedVaultEvent) => [
+                evt.path.toLowerCase(),
+                evt
+            ])
+        );
+        expect(batch2ByLower.get("notes/recdel")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/RecDel",
+            type: "delete"
+        });
+        expect(batch2ByLower.get("notes/recren")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/RecRen",
+            type: "delete"
+        });
+        expect(batch2ByLower.get("notes/recren2")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/RecRen2",
+            type: "create"
+        });
+        expect(batch2ByLower.get("notes/filetodir")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/FileToDir",
+            type: "delete"
+        });
+        expect(batch2ByLower.get("notes/modtodir")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/ModToDir",
+            type: "delete"
+        });
+        expect(batch2ByLower.get("notes/casedir")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/casedir",
+            type: "delete"
+        });
+
+        // 3. Overwriting a pending case-only rename with a distinct rename preserves original tracked path
+        watcher.enqueueEvent("rename", "Notes/OLD.md", false, "Notes/old.md", t0 + 300);
+        watcher.enqueueEvent("rename", "Notes/OLD.md", false, "Notes/src.md", t0 + 310);
+        watcher.enqueueEvent("delete", "Notes/OLD.md", false, undefined, t0 + 320);
+        // Also round-trip after overwriting case-only rename
+        watcher.enqueueEvent("rename", "Notes/OLD2.md", false, "Notes/old2.md", t0 + 330);
+        watcher.enqueueEvent("rename", "Notes/OLD2.md", false, "Notes/src2.md", t0 + 340);
+        watcher.enqueueEvent("rename", "Notes/src2.md", false, "Notes/OLD2.md", t0 + 350);
+
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(3);
+        expect(
+            flushed[2]
+                ?.map((evt: QueuedVaultEvent) => `${evt.type}:${evt.path}`)
+                .sort()
+        ).toEqual([
+            "delete:Notes/old.md",
+            "delete:Notes/old2.md",
+            "delete:Notes/src.md"
+        ]);
+
+        // 4. rebuildForExcludedPredicate() merges previousOverwritten when excluded-source rename degrades to create, and preserves dir create targets
+        // 4a. File: delete(target) + rename(Ignored/src -> target) + ignore(Ignored/**) -> modify(target)
+        watcher.enqueueEvent("delete", "Notes/reb-file.md", false, undefined, t0 + 400);
+        watcher.enqueueEvent("rename", "Notes/reb-file.md", false, "Ignored/src.md", t0 + 410);
+        // 4b. Case-different file: delete(reb-case.md) + rename(Ignored/src2 -> REB-CASE.md) + ignore -> rename(reb-case.md -> REB-CASE.md, hasLocalModification: true)
+        watcher.enqueueEvent("delete", "Notes/reb-case.md", false, undefined, t0 + 420);
+        watcher.enqueueEvent("rename", "Notes/REB-CASE.md", false, "Ignored/src2.md", t0 + 430);
+        // 4c. Directory: delete(RebDir) + rename(Ignored/DirSrc -> RebDir) + ignore -> delete(RebDir) after later delete
+        watcher.enqueueEvent("delete", "Notes/RebDir", true, undefined, t0 + 440);
+        watcher.enqueueEvent("rename", "Notes/RebDir", true, "Ignored/DirSrc", t0 + 450);
+        // 4d. Directory create after delete survives rebuild + subsequent delete
+        watcher.enqueueEvent("delete", "Notes/RebCreateDir", true, undefined, t0 + 460);
+        watcher.enqueueEvent("create", "Notes/RebCreateDir", true, undefined, t0 + 470);
+        // 4e. Reverse Map order rebuild collision: rename(Notes/RevDir -> Ignored/1) + create(Notes/RevDir, true) + rename(Ignored/1 -> Ignored/2)
+        watcher.enqueueEvent("rename", "Ignored/rev-1", true, "Notes/RevDir", t0 + 480);
+        watcher.enqueueEvent("create", "Notes/RevDir", true, undefined, t0 + 490);
+        watcher.enqueueEvent("rename", "Ignored/rev-2", true, "Ignored/rev-1", t0 + 500);
+
+        watcher.setCustomIgnoreMatchers(util.compileIgnorePatterns(["Ignored/**"]));
+        // Now delete the rebuilt directories before flush
+        watcher.enqueueEvent("delete", "Notes/RebDir", true, undefined, t0 + 510);
+        watcher.enqueueEvent("delete", "Notes/RebCreateDir", true, undefined, t0 + 520);
+        watcher.enqueueEvent("delete", "Notes/RevDir", true, undefined, t0 + 530);
+
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(4);
+        const batch4ByLower: Map<string, QueuedVaultEvent> = new Map<
+            string,
+            QueuedVaultEvent
+        >(
+            (flushed[3] ?? []).map((evt: QueuedVaultEvent) => [
+                evt.path.toLowerCase(),
+                evt
+            ])
+        );
+        expect(batch4ByLower.get("notes/reb-file.md")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/reb-file.md",
+            type: "modify"
+        });
+        expect(batch4ByLower.get("notes/reb-case.md")).toMatchObject({
+            hasLocalModification: true,
+            isDirectory: false,
+            oldPath: "Notes/reb-case.md",
+            path: "Notes/REB-CASE.md",
+            type: "rename"
+        });
+        expect(batch4ByLower.get("notes/rebdir")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/RebDir",
+            type: "delete"
+        });
+        expect(batch4ByLower.get("notes/rebcreatedir")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/RebCreateDir",
+            type: "delete"
+        });
+        expect(batch4ByLower.get("notes/revdir")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/RevDir",
+            type: "delete"
+        });
+
+        // 5. Hardening: directory case-only rename over modify never sets hasLocalModification, and stray file modify ignores directory create
+        watcher.setCustomIgnoreMatchers([]);
+        watcher.enqueueEvent("modify", "Notes/moddir", false, undefined, t0 + 600);
+        watcher.enqueueEvent("rename", "Notes/MODDIR", true, "Notes/moddir", t0 + 610);
+        watcher.enqueueEvent("create", "Notes/KeepDirCase", true, undefined, t0 + 620);
+        watcher.enqueueEvent("modify", "Notes/keepdircase", false, undefined, t0 + 630);
+
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(5);
+        const batch5ByLower: Map<string, QueuedVaultEvent> = new Map<
+            string,
+            QueuedVaultEvent
+        >(
+            (flushed[4] ?? []).map((evt: QueuedVaultEvent) => [
+                evt.path.toLowerCase(),
+                evt
+            ])
+        );
+        expect(batch5ByLower.get("notes/moddir")).toMatchObject({
+            isDirectory: true,
+            oldPath: "Notes/moddir",
+            path: "Notes/MODDIR",
+            type: "rename"
+        });
+        expect(
+            batch5ByLower.get("notes/moddir")?.hasLocalModification
+        ).toBeUndefined();
+        expect(batch5ByLower.get("notes/keepdircase")).toEqual({
+            isDirectory: true,
+            path: "Notes/KeepDirCase",
+            timestamp: t0 + 620,
+            type: "create"
+        });
+
+        watcher.dispose();
+    });
 });

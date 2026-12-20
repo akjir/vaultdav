@@ -1,6 +1,6 @@
 import type { WebDavTargetCapabilities } from "../../types";
 import { type PrefixWebDavScope, util } from "../../utilities";
-import { buildPropfindBody } from "../xml_parser";
+import { buildPropfindBody } from "../xml_dom";
 import type {
     ResolvedWebDavEndpoint,
     WebDavTarget,

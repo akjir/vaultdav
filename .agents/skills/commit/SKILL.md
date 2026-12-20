@@ -1,6 +1,6 @@
 ---
 name: commit
-description: Verifies, stages, commits, and optionally pushes changes (`/commit [force] [push] [<message>]`).
+description: Verify, stage, commit, and optionally push (`/commit [force] [push] [<message>]`).
 ---
 
 # Commit Workflow
