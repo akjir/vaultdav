@@ -99,7 +99,7 @@ export async function handleCompletedSyncResult(
         if (context.isStale(syncVersion)) {
             return { hasError: false, result: null };
         }
-        notifyCancelledSyncResult(result, isTargeted);
+        notifyCancelledSyncResult(result, isTargeted, trigger);
         return { hasError: false, result };
     }
 
@@ -116,7 +116,7 @@ export async function handleCompletedSyncResult(
         if (context.isStale(syncVersion)) {
             return { hasError: false, result: null };
         }
-        if (isTargeted || result.errors.length > 0) {
+        if ((isTargeted && trigger !== "manual") || result.errors.length > 0) {
             context.setStatusBarError("VaultDAV: mass deletion blocked");
             log.notify(
                 "Mass deletion blocked by safety guard; run a manual sync to review and confirm."
@@ -153,8 +153,8 @@ export async function handleCompletedSyncResult(
     }
 
     if (
-        !isTargeted &&
-        (trigger === "manual" || hasVisibleSyncChanges(result))
+        trigger === "manual" ||
+        (!isTargeted && hasVisibleSyncChanges(result))
     ) {
         const renamedLocal: number = getRenamedLocalCount(result);
         const renamedSuffix: string =
@@ -188,7 +188,7 @@ export async function handleSyncRunError(
         if (context.isStale(syncVersion)) {
             return false;
         }
-        if (!isTargeted) {
+        if (!isTargeted || trigger === "manual") {
             log.notify("Sync cancelled.");
         }
         return false;
@@ -216,7 +216,7 @@ export async function handleSyncRunError(
     }
     context.setStatusBarError("VaultDAV: sync failed");
     log.error(
-        isTargeted
+        isTargeted && trigger !== "manual"
             ? "Real-time synchronization failed:"
             : "Synchronization failed:",
         err
@@ -326,7 +326,8 @@ function getRenamedLocalCount(result: SyncResult): number {
 
 function notifyCancelledSyncResult(
     result: SyncResult,
-    isTargeted: boolean
+    isTargeted: boolean,
+    trigger: SyncRunTrigger
 ): void {
     if (result.errors.length > 0) {
         log.notify(
@@ -334,7 +335,7 @@ function notifyCancelledSyncResult(
         );
         return;
     }
-    if (isTargeted) {
+    if (isTargeted && trigger !== "manual") {
         return;
     }
     if (hasVisibleSyncChanges(result)) {

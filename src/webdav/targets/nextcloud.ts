@@ -29,6 +29,7 @@ const CHUNK_CLEANUP_TIMEOUT_MS: number = 10000;
 const CHUNK_INDEX_PAD_LENGTH: number = 16;
 const CHUNK_UPLOAD_TIMEOUT_MS: number = 60000;
 const FILES_DAV_MARKER: string = "/remote.php/dav/files/";
+const MAX_WEB_UI_URL_INPUT_LENGTH: number = 4_096;
 const NEXTCLOUD_CAPABILITIES: Readonly<WebDavTargetCapabilities> =
     Object.freeze<WebDavTargetCapabilities>({
         chunkedUpload: "oc_chunking_v1",
@@ -41,14 +42,80 @@ const NEXTCLOUD_CAPABILITIES: Readonly<WebDavTargetCapabilities> =
         supportsQuota: true,
         supportsRangeDownload: true,
         supportsRecursiveCollectionEtag: true,
-        supportsRemoteFileId: true
+        supportsRemoteFileId: true,
+        supportsWebUiUrl: true
     });
 const NEXTCLOUD_PROPFIND_XML_BODY: string = buildPropfindBody(
     { oc: "http://owncloud.org/ns" },
     ["oc:fileid"]
 );
+const NUMERIC_REMOTE_FILE_ID_REGEX: RegExp = /^[1-9]\d{0,31}$/;
 const OWNCLOUD_NAMESPACE_URI: string = "http://owncloud.org/ns";
+const PLACEHOLDER_DAV_SUFFIX: string = "/remote.php/dav/files/user";
 const UPLOADS_DAV_MARKER: string = "/remote.php/dav/uploads/";
+
+function assertSafeRawServerPathname(normalizedUrl: string): void {
+    const schemeSep: number = normalizedUrl.indexOf("://");
+    if (schemeSep === -1) {
+        throw new Error("Invalid Nextcloud server URL");
+    }
+    const afterScheme: string = normalizedUrl.slice(schemeSep + 3);
+    const slashIndex: number = afterScheme.indexOf("/");
+    if (slashIndex === -1) {
+        return;
+    }
+    const rawPathname: string = afterScheme.slice(slashIndex);
+    for (const segment of rawPathname.split("/")) {
+        if (segment === "") {
+            continue;
+        }
+        const trimmedRaw: string = segment.trim();
+        if (trimmedRaw === "." || trimmedRaw === "..") {
+            throw new Error("Invalid Nextcloud server URL");
+        }
+        let decoded: string = "";
+        try {
+            decoded = decodeURIComponent(segment);
+        } catch {
+            throw new Error("Invalid Nextcloud server URL");
+        }
+        const trimmedDecoded: string = decoded.trim();
+        if (
+            trimmedDecoded === "." ||
+            trimmedDecoded === ".." ||
+            util.hasControlChars(decoded) ||
+            decoded.includes("/") ||
+            decoded.includes("\\")
+        ) {
+            throw new Error("Invalid Nextcloud server URL");
+        }
+    }
+}
+
+function assertValidWebFileUrl(
+    candidate: string,
+    expectedOrigin: string
+): string {
+    if (util.hasControlChars(candidate)) {
+        throw new Error("Invalid Nextcloud file URL");
+    }
+    let parsed: URL | null = null;
+    try {
+        parsed = new URL(candidate);
+    } catch {
+        throw new Error("Invalid Nextcloud file URL");
+    }
+    if (
+        (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+        parsed.origin !== expectedOrigin ||
+        parsed.username !== "" ||
+        parsed.password !== "" ||
+        parsed.hash !== ""
+    ) {
+        throw new Error("Invalid Nextcloud file URL");
+    }
+    return candidate;
+}
 
 function buildNextcloudPropfindBody(): string {
     return NEXTCLOUD_PROPFIND_XML_BODY;
@@ -58,6 +125,85 @@ function buildNextcloudSingleUploadHeaders(
     mtimeSeconds: number
 ): Record<string, string> {
     return { "X-OC-Mtime": String(mtimeSeconds) };
+}
+
+function buildNextcloudWebFileUrl(
+    serverUrl: string,
+    remoteBaseDir: string,
+    vaultPath: string,
+    isDirectory: boolean,
+    remoteFileId?: string
+): string {
+    if (
+        typeof serverUrl !== "string" ||
+        serverUrl.length > MAX_WEB_UI_URL_INPUT_LENGTH ||
+        util.hasControlChars(serverUrl)
+    ) {
+        throw new Error("Invalid Nextcloud server URL");
+    }
+    const normalizedServer: string = util.normalizeServerUrl(
+        serverUrl,
+        "Nextcloud server"
+    );
+    assertSafeRawServerPathname(normalizedServer);
+    const davRootUrl: string = util.buildNextcloudWebDavBaseUrl(
+        normalizedServer,
+        "user",
+        ""
+    );
+    if (!davRootUrl.endsWith(PLACEHOLDER_DAV_SUFFIX)) {
+        throw new Error("Invalid Nextcloud server URL");
+    }
+    const instanceBase: string = davRootUrl.slice(
+        0,
+        -PLACEHOLDER_DAV_SUFFIX.length
+    );
+    const expectedOrigin: string = new URL(instanceBase).origin;
+    if (typeof remoteBaseDir !== "string") {
+        throw new Error("Invalid Nextcloud remoteBaseDir");
+    }
+    const normalizedBaseDir: string = util.normalizeVaultPath(remoteBaseDir);
+    if (
+        normalizedBaseDir === "" &&
+        !util.isExplicitRootPath(remoteBaseDir)
+    ) {
+        throw new Error("Invalid Nextcloud remoteBaseDir");
+    }
+    if (typeof vaultPath !== "string") {
+        throw new Error("Invalid Nextcloud vault path");
+    }
+    const normalizedVaultPath: string = util.normalizeVaultPath(vaultPath);
+    if (normalizedVaultPath === "") {
+        throw new Error("Invalid Nextcloud vault path");
+    }
+    if (!isDirectory) {
+        const normalizedId: string | undefined =
+            util.normalizeRemoteFileId(remoteFileId);
+        if (
+            normalizedId !== undefined &&
+            NUMERIC_REMOTE_FILE_ID_REGEX.test(normalizedId)
+        ) {
+            return assertValidWebFileUrl(
+                `${instanceBase}/apps/files/files/${normalizedId}`,
+                expectedOrigin
+            );
+        }
+    }
+    const targetDir: string = isDirectory
+        ? normalizedVaultPath
+        : util.getParentPathNormalized(normalizedVaultPath);
+    let fullRemoteDir: string = targetDir;
+    if (normalizedBaseDir !== "") {
+        fullRemoteDir =
+            targetDir !== ""
+                ? `${normalizedBaseDir}/${targetDir}`
+                : normalizedBaseDir;
+    }
+    const encodedDir: string = util.encodeWebDavPath(fullRemoteDir);
+    return assertValidWebFileUrl(
+        `${instanceBase}/apps/files/?dir=/${encodedDir}`,
+        expectedOrigin
+    );
 }
 
 async function cleanupTransferDir(
@@ -318,6 +464,7 @@ export const NEXTCLOUD_TARGET: Readonly<WebDavTarget> =
     Object.freeze<WebDavTarget>({
         buildPropfindBody: buildNextcloudPropfindBody,
         buildSingleUploadHeaders: buildNextcloudSingleUploadHeaders,
+        buildWebFileUrl: buildNextcloudWebFileUrl,
         capabilities: NEXTCLOUD_CAPABILITIES,
         displayName: "Nextcloud",
         emptyPasswordError:

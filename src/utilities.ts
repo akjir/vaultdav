@@ -6,6 +6,7 @@ import {
     MAX_BATTERY_PROBE_TIMEOUT_MS
 } from "./util/eligibility";
 import {
+    buildIgnorePatternForPath,
     compileIgnorePatterns,
     computeIgnoreRulesSignature,
     DEFAULT_CONFIG_SYNC_OPTIONS,
@@ -65,6 +66,7 @@ import {
 } from "./util/webdav_url";
 
 export {
+    buildIgnorePatternForPath,
     buildNextcloudWebDavBaseUrl,
     buildStandardWebDavBaseUrl,
     checkAutoSyncEligibility,
@@ -414,6 +416,7 @@ export const util = {
     SYNC_STATE_RELATIVE_PATH,
     VAULTDAV_IGNORE_FILE_PATH,
     areArrayBuffersEqual,
+    buildIgnorePatternForPath,
     buildNextcloudWebDavBaseUrl,
     buildStandardWebDavBaseUrl,
     checkAutoSyncEligibility,

@@ -77,6 +77,14 @@ Use manual setup for reverse proxies or custom authentication setups:
 
 On desktop, the status bar displays live vault discovery and transfer progress, shows a clickable paused indicator while automatic sync is paused, and stays clickable when a sync finishes with errors or fails.
 
+### File Explorer Context Menu
+
+Right-clicking or long-pressing a non-excluded file or folder in Obsidian's File Explorer provides contextual actions:
+
+- **Sync with Nextcloud**: Synchronize the selected file immediately (or run a manual sync for a folder or in `Download only` mode). Shown when configured, idle, and the path is not ignored.
+- **Exclude from sync**: Append a root-anchored rule for the selected file or folder to **Ignore patterns** without deleting existing local or remote copies. Shown when the path is not already ignored.
+- **Open in Nextcloud**: Open the selected file or folder in your Nextcloud web interface in the system browser. Shown when server URL and username are configured.
+
 ## Sync Behavior
 
 - Syncs vault content by default (notes, attachments, and regular folders). Excludes `<config-dir>` by default, all hidden dot-files and dot-folders (for example `.trash/`, `.git/`, `.svn/`, `.DS_Store`, `.vaultdavignore`), `node_modules/`, `Thumbs.db`, and `desktop.ini`.
@@ -116,7 +124,7 @@ VaultDAV uses the following Obsidian capabilities:
 | **Vault Read** | Uses `vault.adapter.readBinary` to read non-excluded local files as binary data for Nextcloud uploads and conflict resolution (byte comparison and conflict copy creation). Uses `vault.adapter.read` and Obsidian `loadData` to read VaultDAV's own files in `<config-dir>/plugins/vaultdav/` (`data.json`, `sync-state.json`, and `sync-history.json`) and the optional device-local vault-root `.vaultdavignore` file. |
 | **Vault Write** | Uses `vault.adapter.writeBinary` to save downloaded files, merged conflict files, and `.conflict-*` copies, `vault.adapter.mkdir` to create synced folders and parent directories, `app.fileManager.renameFile` (falling back to `vault.adapter.rename` when an item is unindexed or a newly created folder is not yet indexed) to apply remote file renames while updating internal links, and `app.fileManager.trashFile` (honoring Obsidian's configured deletion preference for indexed items, falling back to `vault.adapter.trashLocal`, `remove`, or empty-only `rmdir`) to remove non-excluded items deleted on Nextcloud and resolved `.conflict-*` copies. Uses `vault.adapter.write` and Obsidian `saveData` to store VaultDAV settings, `sync-state.json`, and `sync-history.json` in `<config-dir>/plugins/vaultdav/`. |
 | **Clipboard Access** | Write-only (`navigator.clipboard.writeText`). Runs only when the user clicks **Copy summary** in the sync log pane to copy a Markdown summary of the selected sync run (with credentials redacted and excluded paths filtered). VaultDAV never reads existing clipboard contents. |
-| **External Browser** | Uses `window.open` (`noopener,noreferrer`) only when the user clicks **Sign in with Nextcloud** to open the validated same-origin Nextcloud Login Flow v2 sign-in page in the system browser. |
+| **External Browser** | Uses `window.open` (`noopener,noreferrer`) only when the user clicks **Sign in with Nextcloud** to open the validated same-origin Nextcloud Login Flow v2 sign-in page or selects **Open in Nextcloud** from the File Explorer context menu to open the validated same-origin Nextcloud Files page in the system browser. |
 
 All sync operations enforce `isExcludedPath` to exclude the Obsidian configuration directory (`Vault#configDir`, `.obsidian` by default) unless the user explicitly enables safe opt-in **Configuration sync** categories (appearance/themes/snippets, core settings/hotkeys, or `community-plugins.json`), and always exclude hidden dot-files and dot-folders, `node_modules/`, `Thumbs.db`, and `desktop.ini`. Under every configuration, VaultDAV never uploads, downloads, moves, or deletes `<config-dir>` itself, `<config-dir>/plugins/**` (including `<config-dir>/plugins/vaultdav/data.json`, `sync-state.json`, `sync-history.json`, and other plugins' code or `data.json`), `workspace.json`, `workspace-mobile.json`, `workspaces.json`, `.git/`, or `.trash/`.
 

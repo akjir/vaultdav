@@ -25,8 +25,10 @@ import {
     type SyncRunStatus,
     type SyncRunSummary,
     type SyncRunTrigger,
+    type SyncStateRecord,
     type VaultDavSettings,
-    type WebDavClientConfig
+    type WebDavClientConfig,
+    type WebDavTargetId
 } from "../types";
 import { resolveConflictModal } from "../ui/conflict_modal";
 import { browseRemoteFolderModal } from "../ui/folder_browser_modal";
@@ -36,7 +38,10 @@ import {
 } from "../ui/safety_modal";
 import { util } from "../utilities";
 import { WebDavClient } from "../webdav/client";
-import { resolveClientCapabilities } from "../webdav/targets/registry";
+import {
+    resolveClientCapabilities,
+    sanitizeWebDavTargetId
+} from "../webdav/targets/registry";
 import {
     buildSyncRunRecord,
     type CompletedSyncOutcome,
@@ -47,6 +52,7 @@ import {
     type SyncResultRecordContext
 } from "./coordinator_results";
 import { SyncEngine } from "./engine";
+import { normalizeRemoteTargetKey } from "./engine_helpers";
 import { SyncHistoryStore } from "./history";
 import { SyncStateStore } from "./state";
 
@@ -93,6 +99,7 @@ export class SyncCoordinator {
         new Set<AbortController>();
     private activeResetController: AbortController | null = null;
     private activeSyncAbortController: AbortController | null = null;
+    private hasLoadedStateStore: boolean = false;
     private historyStore: SyncHistoryStore | null = null;
     private readonly host: SyncCoordinatorHost;
     private isResettingSyncIndex: boolean = false;
@@ -360,6 +367,8 @@ export class SyncCoordinator {
         this.host.setSyncing(true);
         if (!isTargeted) {
             this.host.reportProgress("Scanning vault...");
+        } else if (trigger === "manual") {
+            this.host.reportProgress("Syncing file...");
         }
         this.host.refreshSyncLogViews(true);
         const resultContext: SyncResultRecordContext =
@@ -429,6 +438,50 @@ export class SyncCoordinator {
         this.host.refreshSyncLogViews(false);
     }
 
+    public async getCachedRemoteFileId(
+        normalizedPath: string,
+        expectedRemoteTarget: string,
+        expectedTargetId: WebDavTargetId
+    ): Promise<string | undefined> {
+        if (this.host.isUnloaded() || normalizedPath === "") {
+            return undefined;
+        }
+        const store: SyncStateStore = this.getStateStore();
+        const loadVersion: number = this.host.getLifecycleVersion();
+        if (
+            !this.hasLoadedStateStore &&
+            store.getRemoteTarget() === "" &&
+            !this.host.isSyncing() &&
+            !this.isResettingSyncIndex
+        ) {
+            try {
+                await store.loadMetadata();
+            } catch (err: unknown) {
+                log.debug("Failed to load cached sync state:", err);
+                return undefined;
+            }
+            if (this.isStale(loadVersion) || this.stateStore !== store) {
+                return undefined;
+            }
+            this.hasLoadedStateStore = true;
+        }
+        const currentTarget: string = store.getRemoteTarget();
+        if (
+            currentTarget === "" ||
+            normalizeRemoteTargetKey(currentTarget) !==
+                normalizeRemoteTargetKey(expectedRemoteTarget) ||
+            store.getRemoteTargetId() !==
+                sanitizeWebDavTargetId(expectedTargetId)
+        ) {
+            return undefined;
+        }
+        const record: SyncStateRecord | undefined =
+            store.getRecord(normalizedPath);
+        return record !== undefined && !record.isDirectory
+            ? record.remoteFileId
+            : undefined;
+    }
+
     private getHistoryStore(): SyncHistoryStore {
         if (this.historyStore === null) {
             const configDir: string = this.host.app.vault.configDir;
@@ -459,6 +512,7 @@ export class SyncCoordinator {
     }
 
     public initializeStores(): void {
+        this.hasLoadedStateStore = false;
         const configDir: string = this.host.app.vault.configDir;
         this.stateStore = new SyncStateStore(
             this.host.app.vault.adapter,
@@ -498,6 +552,10 @@ export class SyncCoordinator {
                     sanitizeSyncDirection(settings.syncDirection) !==
                         "download_only"))
         );
+    }
+
+    public isResettingSyncIndexState(): boolean {
+        return this.isResettingSyncIndex;
     }
 
     private isStale(version: number): boolean {
@@ -777,6 +835,51 @@ export class SyncCoordinator {
                 externalSignal.removeEventListener("abort", onExternalAbort);
             }
         }
+    }
+
+    public async triggerManualTargetedSync(
+        events: ReadonlyArray<QueuedVaultEvent>
+    ): Promise<SyncResult | null> {
+        if (this.host.isUnloaded() || events.length === 0) {
+            return null;
+        }
+        const syncVersion: number = this.host.getLifecycleVersion();
+        if (this.host.isSyncing()) {
+            log.notify("Synchronization is already in progress.");
+            return null;
+        }
+        if (this.host.isResolvingConflict()) {
+            log.notify("Finish resolving conflicts before syncing.");
+            return null;
+        }
+        if (this.isResettingSyncIndex) {
+            log.notify("Local sync index reset is in progress.");
+            return null;
+        }
+        if (
+            sanitizeSyncDirection(this.host.getSettings().syncDirection) ===
+            "download_only"
+        ) {
+            return await this.triggerSync("manual");
+        }
+        const creds: ActiveCredentialsResult =
+            this.host.resolveActiveCredentials();
+        if (creds.failureState !== null) {
+            this.notifyConfigFailure("manual", creds.failureState);
+            return null;
+        }
+        this.lastAutoConfigFailureState = null;
+        return await this.executeSyncRun({
+            allowInteractiveModals: true,
+            appPassword: creds.appPassword,
+            execute: (
+                engine: SyncEngine,
+                signal: AbortSignal
+            ): Promise<SyncResult> => engine.runTargetedSync(events, signal),
+            isTargeted: true,
+            syncVersion,
+            trigger: "manual"
+        });
     }
 
     public async triggerSync(

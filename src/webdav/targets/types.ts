@@ -21,6 +21,13 @@ export interface WebDavTarget {
     readonly buildSingleUploadHeaders: (
         mtimeSeconds: number
     ) => Record<string, string>;
+    readonly buildWebFileUrl?: (
+        serverUrl: string,
+        remoteBaseDir: string,
+        vaultPath: string,
+        isDirectory: boolean,
+        remoteFileId?: string
+    ) => string;
     readonly capabilities: Readonly<WebDavTargetCapabilities>;
     readonly displayName: string;
     readonly emptyPasswordError: string;

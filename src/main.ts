@@ -2,9 +2,14 @@ import {
     type App,
     type Component,
     type FileManager,
+    type Menu,
+    type MenuItem,
     Plugin,
     type PluginManifest,
     type SecretStorage,
+    type TAbstractFile,
+    TFile,
+    TFolder,
     type Vault,
     type WorkspaceLeaf
 } from "obsidian";
@@ -12,8 +17,11 @@ import { log, redactSensitiveText } from "./log";
 import { VaultDavSettingTab } from "./settings";
 import {
     DEFAULT_SETTINGS,
+    sanitizeIgnorePatterns,
     sanitizeServerTarget,
-    sanitizeServerUrl
+    sanitizeServerUrl,
+    sanitizeSyncDirection,
+    sanitizeUsername
 } from "./settings_schema";
 import { SettingsStore } from "./settings_store";
 import { ActiveConflictResolver } from "./sync/active_conflicts";
@@ -24,6 +32,7 @@ import {
 } from "./sync/scheduler";
 import {
     type ActiveConflictItem,
+    type CompiledIgnoreRule,
     isSyncCancelledError,
     isWebDavTimeoutError,
     type NextcloudLoginFlowCredentials,
@@ -39,11 +48,13 @@ import {
     type WebDavTargetId
 } from "./types";
 import { SYNC_LOG_VIEW_TYPE, SyncLogView } from "./ui/sync_log_view";
+import { util } from "./utilities";
 import {
     initiateLoginFlow,
     pollLoginFlow
 } from "./webdav/targets/nextcloud_login_flow";
 import { getWebDavTarget } from "./webdav/targets/registry";
+import type { WebDavTarget } from "./webdav/targets/types";
 
 export { RECONNECT_SYNC_DEBOUNCE_MS };
 
@@ -51,6 +62,8 @@ type StatusBarMode = "error" | "idle" | "paused" | "progress";
 
 export default class VaultDavPlugin extends Plugin implements ProgressReporter {
     private readonly activeConflicts: ActiveConflictResolver;
+    private compiledIgnoreMatchers: ReadonlyArray<CompiledIgnoreRule> = [];
+    private compiledIgnoreRaw: string = "";
     private readonly coordinator: SyncCoordinator;
     private isAutoSyncPaused: boolean = false;
     public isSyncing: boolean = false;
@@ -236,6 +249,70 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.scheduler.configureRealtimeSync();
     }
 
+    public async excludePathFromSync(
+        path: string,
+        isDirectory: boolean
+    ): Promise<boolean> {
+        if (this.isUnloaded) {
+            return false;
+        }
+        let pattern: string = "";
+        try {
+            pattern = util.buildIgnorePatternForPath(
+                path,
+                isDirectory,
+                this.app.vault.configDir
+            );
+        } catch {
+            log.notify("Could not add ignore pattern for this path.");
+            return false;
+        }
+        const matchers: ReadonlyArray<CompiledIgnoreRule> =
+            this.getCompiledIgnoreMatchers();
+        if (util.isExcludedPath(path, this.app.vault.configDir, matchers)) {
+            return false;
+        }
+        if (matchers.length >= util.MAX_IGNORE_PATTERNS) {
+            log.notify("Ignore pattern limit reached.");
+            return false;
+        }
+        const base: string = sanitizeIgnorePatterns(
+            this.settings.ignorePatterns
+        );
+        let candidate: string = pattern;
+        if (base.trim() !== "") {
+            candidate = base.endsWith("\n")
+                ? `${base}${pattern}`
+                : `${base}\n${pattern}`;
+        }
+        if (candidate.length > util.MAX_IGNORE_FILE_BYTES) {
+            log.notify("Ignore pattern size limit reached.");
+            return false;
+        }
+        const excludeVersion: number = this.lifecycleVersion;
+        const previousPatterns: string = this.settings.ignorePatterns;
+        this.settings.ignorePatterns = candidate;
+        try {
+            await this.saveSettings();
+        } catch (err: unknown) {
+            if (this.isUnloaded || this.lifecycleVersion !== excludeVersion) {
+                return false;
+            }
+            if (this.settings.ignorePatterns === candidate) {
+                this.settings.ignorePatterns = previousPatterns;
+                this.configureRealtimeSync();
+            }
+            log.error("Failed to save ignore patterns:", err);
+            log.notify("Could not save ignore patterns.");
+            return false;
+        }
+        if (this.isUnloaded || this.lifecycleVersion !== excludeVersion) {
+            return false;
+        }
+        log.notify("Added to ignore patterns.");
+        return true;
+    }
+
     private forEachSyncLogView(visitor: (view: SyncLogView) => void): void {
         if (
             this.app.workspace === undefined ||
@@ -260,8 +337,82 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         return this.settingsStore.getAppPassword(this.settings);
     }
 
+    private getCompiledIgnoreMatchers(): ReadonlyArray<CompiledIgnoreRule> {
+        const raw: string =
+            typeof this.settings.ignorePatterns === "string"
+                ? this.settings.ignorePatterns
+                : "";
+        if (raw !== this.compiledIgnoreRaw) {
+            this.compiledIgnoreRaw = raw;
+            this.compiledIgnoreMatchers = util.compileIgnorePatterns([raw]);
+        }
+        return this.compiledIgnoreMatchers;
+    }
+
     public getSyncHistoryRuns(): SyncRunRecord[] {
         return this.coordinator.getSyncHistoryRuns();
+    }
+
+    private handleFileMenu(menu: Menu, file: TAbstractFile): void {
+        if (
+            this.isUnloaded ||
+            (!(file instanceof TFile) && !(file instanceof TFolder))
+        ) {
+            return;
+        }
+        const normalized: string = util.normalizeVaultPath(file.path);
+        if (
+            normalized === "" ||
+            util.isExcludedPath(normalized, this.app.vault.configDir)
+        ) {
+            return;
+        }
+        const isDirectory: boolean = file instanceof TFolder;
+        const isCustomIgnored: boolean = util.isExcludedPath(
+            normalized,
+            this.app.vault.configDir,
+            this.getCompiledIgnoreMatchers()
+        );
+        if (
+            !isCustomIgnored &&
+            this.isConfigured() &&
+            !this.isSyncing &&
+            !this.isResolvingConflictState() &&
+            !this.coordinator.isResettingSyncIndexState()
+        ) {
+            menu.addItem((item: MenuItem): void => {
+                item.setTitle("Sync with Nextcloud")
+                    .setIcon("refresh-cw")
+                    .onClick((): void => {
+                        void this.syncSinglePath(file.path, isDirectory);
+                    });
+            });
+        }
+        if (!isCustomIgnored) {
+            menu.addItem((item: MenuItem): void => {
+                item.setTitle("Exclude from sync")
+                    .setIcon("eye-off")
+                    .onClick((): void => {
+                        void this.excludePathFromSync(normalized, isDirectory);
+                    });
+            });
+        }
+        const target: WebDavTarget = getWebDavTarget(this.getActiveTargetId());
+        if (
+            target.capabilities.supportsWebUiUrl &&
+            typeof target.buildWebFileUrl === "function" &&
+            sanitizeServerUrl(this.settings.url) !== "" &&
+            (!target.capabilities.requiresUsernameInUrl ||
+                sanitizeUsername(this.settings.username) !== "")
+        ) {
+            menu.addItem((item: MenuItem): void => {
+                item.setTitle("Open in Nextcloud")
+                    .setIcon("external-link")
+                    .onClick((): void => {
+                        void this.openPathInNextcloud(normalized, isDirectory);
+                    });
+            });
+        }
     }
 
     private hasStatusBarError(): boolean {
@@ -343,6 +494,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             (leaf: WorkspaceLeaf): SyncLogView => new SyncLogView(leaf, this)
         );
         this.registerRibbonAndCommands();
+        this.registerFileMenu();
         this.addSettingTab(new VaultDavSettingTab(this.app, this));
         this.configureAutoSync();
         if (
@@ -368,22 +520,106 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.activeConflicts.abortActiveResolution();
         this.scheduler.resetOnUnload();
         this.reportProgress("");
+        this.compiledIgnoreMatchers = [];
+        this.compiledIgnoreRaw = "";
         this.statusBarItem = null;
         this.statusBarMode = "idle";
     }
 
+    private openExternalUrl(
+        url: string,
+        logMessage: string,
+        noticeMessage: string
+    ): boolean {
+        try {
+            if (typeof window.open === "function") {
+                window.open(url, "_blank", "noopener,noreferrer");
+                return true;
+            }
+        } catch {
+            // Fall through to shared error logging and user notice.
+        }
+        log.error(logMessage);
+        log.notify(noticeMessage);
+        return false;
+    }
+
     private openLoginFlowPage(loginUrl: string): boolean {
-        if (typeof window.open !== "function") {
-            log.error("Failed to open Nextcloud sign-in page.");
-            log.notify("Could not open the sign-in page in your browser.");
+        return this.openExternalUrl(
+            loginUrl,
+            "Failed to open Nextcloud sign-in page.",
+            "Could not open the sign-in page in your browser."
+        );
+    }
+
+    public async openPathInNextcloud(
+        path: string,
+        isDirectory: boolean
+    ): Promise<boolean> {
+        if (this.isUnloaded) {
             return false;
         }
+        const normalized: string = util.normalizeVaultPath(path);
+        if (
+            normalized === "" ||
+            util.isExcludedPath(normalized, this.app.vault.configDir)
+        ) {
+            return false;
+        }
+        const targetId: WebDavTargetId = this.getActiveTargetId();
+        const target: WebDavTarget = getWebDavTarget(targetId);
+        if (
+            !target.capabilities.supportsWebUiUrl ||
+            typeof target.buildWebFileUrl !== "function"
+        ) {
+            return false;
+        }
+        const resolved: VaultDavSettings =
+            this.settingsStore.getResolvedSettings(this.settings);
+        if (
+            resolved.url === "" ||
+            (target.capabilities.requiresUsernameInUrl &&
+                resolved.username === "")
+        ) {
+            return false;
+        }
+        const openVersion: number = this.lifecycleVersion;
+        let remoteFileId: string | undefined = undefined;
+        if (!isDirectory && target.capabilities.supportsRemoteFileId) {
+            try {
+                const expectedTargetUrl: string = target.resolveEndpoint({
+                    remoteBaseDir: resolved.remoteBaseDir,
+                    url: resolved.url,
+                    username: resolved.username
+                }).baseUrl;
+                remoteFileId = await this.coordinator.getCachedRemoteFileId(
+                    normalized,
+                    expectedTargetUrl,
+                    targetId
+                );
+            } catch {
+                remoteFileId = undefined;
+            }
+            if (this.isUnloaded || this.lifecycleVersion !== openVersion) {
+                return false;
+            }
+        }
         try {
-            window.open(loginUrl, "_blank", "noopener,noreferrer");
-            return true;
-        } catch {
-            log.error("Failed to open Nextcloud sign-in page.");
-            log.notify("Could not open the sign-in page in your browser.");
+            const url: string = target.buildWebFileUrl(
+                resolved.url,
+                resolved.remoteBaseDir,
+                normalized,
+                isDirectory,
+                remoteFileId
+            );
+            return this.openExternalUrl(
+                url,
+                "Failed to open Nextcloud file page.",
+                "Could not open the Nextcloud page in your browser."
+            );
+        } catch (err: unknown) {
+            log.error("Failed to build Nextcloud file URL:", err);
+            log.notify("Could not open the Nextcloud page in your browser.");
             return false;
         }
     }
@@ -441,6 +677,23 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 view.refresh();
             }
         });
+    }
+
+    private registerFileMenu(): void {
+        if (
+            this.app.workspace === undefined ||
+            typeof this.app.workspace.on !== "function"
+        ) {
+            return;
+        }
+        this.registerEvent(
+            this.app.workspace.on(
+                "file-menu",
+                (menu: Menu, file: TAbstractFile): void => {
+                    this.handleFileMenu(menu, file);
+                }
+            )
+        );
     }
 
     private registerRibbonAndCommands(): void {
@@ -740,6 +993,41 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 externalSignal.removeEventListener("abort", onExternalAbort);
             }
         }
+    }
+
+    public async syncSinglePath(
+        path: string,
+        isDirectory: boolean
+    ): Promise<SyncResult | null> {
+        if (this.isUnloaded) {
+            return null;
+        }
+        const normalized: string = util.normalizeVaultPath(path);
+        if (
+            normalized === "" ||
+            util.isExcludedPath(
+                normalized,
+                this.app.vault.configDir,
+                this.getCompiledIgnoreMatchers()
+            )
+        ) {
+            return null;
+        }
+        if (
+            isDirectory ||
+            sanitizeSyncDirection(this.settings.syncDirection) ===
+                "download_only"
+        ) {
+            return await this.triggerSync("manual");
+        }
+        return await this.coordinator.triggerManualTargetedSync([
+            {
+                isDirectory: false,
+                path,
+                timestamp: Date.now(),
+                type: "modify"
+            }
+        ]);
     }
 
     public async testConnection(signal?: AbortSignal): Promise<boolean> {

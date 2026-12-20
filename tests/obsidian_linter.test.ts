@@ -129,6 +129,8 @@ const NEW_NOTICE_LITERAL_REGEX: RegExp =
     /\bnew\s+Notice\s*\(\s*["']([^"']+)["']/g;
 const NON_ALPHA_STRIP_REGEX: RegExp = /^[^A-Za-z]+|[^A-Za-z]+$/g;
 const ONUNLOAD_BLOCK_REGEX: RegExp = /onunload\s*\([^)]*\)[^{]*\{([\s\S]*?)\n {4}\}/;
+const OPEN_EXTERNAL_URL_NOTICE_REGEX: RegExp =
+    /\.openExternalUrl\(\s*[^,]+,\s*["'][^"']+["']\s*,\s*["']([^"']+)["']\s*\)/g;
 const PLACEHOLDER_SKIP_REGEX: RegExp = /^(https?:\/\/|\d+$|x+-x+)/i;
 const PROBLEMATIC_HEADING_REGEX: RegExp = /\b(vaultdav|settings?|general|options?)\b/i;
 const QUOTED_STRING_LITERAL_REGEX: RegExp = /["']([^"']+)["']/g;
@@ -1587,6 +1589,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
             CONFLICT_MODAL_DEFAULT_LABEL_REGEX,
             LOG_NOTIFY_REGEX,
             NEW_NOTICE_LITERAL_REGEX,
+            OPEN_EXTERNAL_URL_NOTICE_REGEX,
             REPORT_PROGRESS_REGEX,
             SET_BUTTON_TEXT_REGEX,
             SET_DESC_REGEX,
@@ -1915,6 +1918,22 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain("Sync community plugin list");
         expect(extractedLiterals).toContain(
             "Sync community-plugins.json (enabled plugin list only; disabled by default; plugin files, plugin data, credentials, and workspaces remain permanently excluded)."
+        );
+        expect(extractedLiterals).toContain("Sync with Nextcloud");
+        expect(extractedLiterals).toContain("Exclude from sync");
+        expect(extractedLiterals).toContain("Open in Nextcloud");
+        expect(extractedLiterals).toContain("Syncing file...");
+        expect(extractedLiterals).toContain("Added to ignore patterns.");
+        expect(extractedLiterals).toContain(
+            "Could not add ignore pattern for this path."
+        );
+        expect(extractedLiterals).toContain("Ignore pattern limit reached.");
+        expect(extractedLiterals).toContain(
+            "Ignore pattern size limit reached."
+        );
+        expect(extractedLiterals).toContain("Could not save ignore patterns.");
+        expect(extractedLiterals).toContain(
+            "Could not open the Nextcloud page in your browser."
         );
         expect(extractedLiterals.length).toBeGreaterThanOrEqual(80);
     });

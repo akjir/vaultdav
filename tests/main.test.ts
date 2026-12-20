@@ -3,6 +3,8 @@ import type {
     Command,
     EventRef,
     FileManager,
+    Menu,
+    MenuItem,
     PluginManifest,
     RequestUrlParam,
     RequestUrlResponse,
@@ -48,6 +50,7 @@ import {
     Modal as MockModal,
     SecretStorage as MockSecretStorage,
     Setting as MockSetting,
+    TAbstractFile as MockTAbstractFile,
     TFile as MockTFile,
     TFolder as MockTFolder,
     WorkspaceLeaf as MockWorkspaceLeaf
@@ -10570,5 +10573,791 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             plugin.onunload();
             vi.useRealTimers();
         }
+    });
+
+    it("tolerates missing workspace in onload() and registers/unregisters file-menu with strict visibility and icon gating", async () => {
+        // 1. Minimal app without workspace loads cleanly without throwing
+        const { plugin: minimalPlugin } = createTestPlugin();
+        await expect(minimalPlugin.onload()).resolves.toBeUndefined();
+        minimalPlugin.onunload();
+
+        // 2. App with workspace.on registers file-menu via registerEvent and cleans up on unload
+        interface RecordedMenuItem {
+            icon: string;
+            onClick: (() => void) | null;
+            title: string;
+        }
+        const createMockMenu = (): { items: RecordedMenuItem[]; menu: Menu } => {
+            const items: RecordedMenuItem[] = [];
+            const menu: Menu = {
+                addItem: (cb: (item: MenuItem) => unknown): Menu => {
+                    const entry: RecordedMenuItem = {
+                        icon: "",
+                        onClick: null,
+                        title: ""
+                    };
+                    const item: MenuItem = {
+                        onClick: (handler: () => void): MenuItem => {
+                            entry.onClick = handler;
+                            return item;
+                        },
+                        setIcon: (icon: string): MenuItem => {
+                            entry.icon = icon;
+                            return item;
+                        },
+                        setTitle: (title: string): MenuItem => {
+                            entry.title = title;
+                            return item;
+                        }
+                    } as unknown as MenuItem;
+                    cb(item);
+                    items.push(entry);
+                    return menu;
+                }
+            } as unknown as Menu;
+            return { items, menu };
+        };
+
+        const { app, plugin, secretStorage } = createTestPlugin(
+            "MyVault",
+            "custom-config"
+        );
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw-123");
+        const fileMenuHandlers: Array<(menu: Menu, file: TAbstractFile) => void> = [];
+        let unregisteredCount: number = 0;
+        (
+            app as unknown as {
+                workspace: {
+                    on: (
+                        name: string,
+                        cb: (menu: Menu, file: TAbstractFile) => void
+                    ) => EventRef;
+                    onLayoutReady: (cb: () => void) => void;
+                };
+            }
+        ).workspace = {
+            on: (
+                name: string,
+                cb: (menu: Menu, file: TAbstractFile) => void
+            ): EventRef => {
+                if (name === "file-menu") {
+                    fileMenuHandlers.push(cb);
+                }
+                return {
+                    off: (): void => {
+                        unregisteredCount += 1;
+                    }
+                } as unknown as EventRef;
+            },
+            onLayoutReady: (): void => undefined
+        };
+        vi.spyOn(plugin, "loadData").mockResolvedValueOnce(
+            createConfiguredSettings({
+                syncConfigAppearance: true,
+                syncConfigCoreSettings: true
+            })
+        );
+        await plugin.onload();
+        expect(fileMenuHandlers).toHaveLength(1);
+        const emitFileMenu = (file: TAbstractFile): RecordedMenuItem[] => {
+            const { items, menu } = createMockMenu();
+            fileMenuHandlers[0]?.(menu, file);
+            return items;
+        };
+
+        const makeFile = (path: string): TAbstractFile => {
+            const file: MockTFile = new MockTFile();
+            file.path = path;
+            file.name = path.split("/").pop() ?? path;
+            return file as unknown as TAbstractFile;
+        };
+        const makeFolder = (path: string): TAbstractFile => {
+            const folder: MockTFolder = new MockTFolder();
+            folder.path = path;
+            folder.name = path.split("/").pop() ?? path;
+            return folder as unknown as TAbstractFile;
+        };
+
+        // Regular TFile and TFolder show all three actions with exact Sentence case titles and icons
+        const fileItems: RecordedMenuItem[] = emitFileMenu(makeFile("Projects/Plan.md"));
+        expect(fileItems.map((entry) => [entry.title, entry.icon])).toEqual([
+            ["Sync with Nextcloud", "refresh-cw"],
+            ["Exclude from sync", "eye-off"],
+            ["Open in Nextcloud", "external-link"]
+        ]);
+        // Clicking each menu item invokes its corresponding plugin action with expected arguments
+        const syncSingleSpy = vi
+            .spyOn(plugin, "syncSinglePath")
+            .mockResolvedValue(null);
+        const excludePathSpy = vi
+            .spyOn(plugin, "excludePathFromSync")
+            .mockResolvedValue(true);
+        const openNextcloudSpy = vi
+            .spyOn(plugin, "openPathInNextcloud")
+            .mockResolvedValue(true);
+        fileItems[0]?.onClick?.();
+        fileItems[1]?.onClick?.();
+        fileItems[2]?.onClick?.();
+        expect(syncSingleSpy).toHaveBeenCalledWith("Projects/Plan.md", false);
+        expect(excludePathSpy).toHaveBeenCalledWith("Projects/Plan.md", false);
+        expect(openNextcloudSpy).toHaveBeenCalledWith("Projects/Plan.md", false);
+        syncSingleSpy.mockRestore();
+        excludePathSpy.mockRestore();
+        openNextcloudSpy.mockRestore();
+
+        const folderItems: RecordedMenuItem[] = emitFileMenu(makeFolder("Projects"));
+        expect(folderItems.map((entry) => [entry.title, entry.icon])).toEqual([
+            ["Sync with Nextcloud", "refresh-cw"],
+            ["Exclude from sync", "eye-off"],
+            ["Open in Nextcloud", "external-link"]
+        ]);
+
+        // Vault root, custom non-dot configDir (even with config sync enabled), dot-files, invalid paths, and non-TFile/TFolder hide ALL items
+        expect(emitFileMenu(makeFolder(""))).toEqual([]);
+        expect(emitFileMenu(makeFolder("/"))).toEqual([]);
+        expect(emitFileMenu(makeFolder("custom-config"))).toEqual([]);
+        expect(emitFileMenu(makeFile("custom-config/appearance.json"))).toEqual([]);
+        expect(emitFileMenu(makeFile("custom-config/app.json"))).toEqual([]);
+        expect(emitFileMenu(makeFile(".git/config"))).toEqual([]);
+        expect(emitFileMenu(makeFile(".hidden.md"))).toEqual([]);
+        expect(emitFileMenu(makeFile(".vaultdavignore"))).toEqual([]);
+        expect(emitFileMenu(makeFile("../escape.md"))).toEqual([]);
+        expect(emitFileMenu(makeFile("bad:name.md"))).toEqual([]);
+        const abstractOnly: MockTAbstractFile = new MockTAbstractFile();
+        abstractOnly.path = "note.md";
+        expect(emitFileMenu(abstractOnly as unknown as TAbstractFile)).toEqual([]);
+        expect(
+            emitFileMenu({ path: "note.md" } as unknown as TAbstractFile)
+        ).toEqual([]);
+
+        // Sync hidden when syncing, resolving conflicts, resetting sync index, or unconfigured
+        plugin.isSyncing = true;
+        expect(
+            emitFileMenu(makeFile("note.md")).map((entry) => entry.title)
+        ).toEqual(["Exclude from sync", "Open in Nextcloud"]);
+        plugin.isSyncing = false;
+
+        vi.spyOn(plugin, "isResolvingConflictState").mockReturnValueOnce(true);
+        expect(
+            emitFileMenu(makeFile("note.md")).map((entry) => entry.title)
+        ).toEqual(["Exclude from sync", "Open in Nextcloud"]);
+
+        const coordinatorRef = (
+            plugin as unknown as {
+                coordinator: { isResettingSyncIndexState: () => boolean };
+            }
+        ).coordinator;
+        const resetSpy = vi
+            .spyOn(coordinatorRef, "isResettingSyncIndexState")
+            .mockReturnValueOnce(true);
+        expect(
+            emitFileMenu(makeFile("note.md")).map((entry) => entry.title)
+        ).toEqual(["Exclude from sync", "Open in Nextcloud"]);
+        resetSpy.mockRestore();
+
+        const prevSecret: string = plugin.settings.appPasswordSecret;
+        plugin.settings.appPasswordSecret = "";
+        expect(
+            emitFileMenu(makeFile("note.md")).map((entry) => entry.title)
+        ).toEqual(["Exclude from sync", "Open in Nextcloud"]);
+        plugin.settings.appPasswordSecret = prevSecret;
+
+        // Custom-ignored path hides Sync and Exclude, keeps Open in Nextcloud
+        plugin.settings.ignorePatterns = "/Projects/**\n/secret.md";
+        expect(
+            emitFileMenu(makeFile("Projects/Plan.md")).map((entry) => entry.title)
+        ).toEqual(["Open in Nextcloud"]);
+        expect(
+            emitFileMenu(makeFile("secret.md")).map((entry) => entry.title)
+        ).toEqual(["Open in Nextcloud"]);
+        expect(
+            emitFileMenu(makeFile("sub/secret.md")).map((entry) => entry.title)
+        ).toEqual(["Sync with Nextcloud", "Exclude from sync", "Open in Nextcloud"]);
+        plugin.settings.ignorePatterns = "";
+
+        // Open in Nextcloud hidden when serverTarget === "webdav" or URL/username missing
+        plugin.settings.serverTarget = "webdav";
+        expect(
+            emitFileMenu(makeFile("note.md")).map((entry) => entry.title)
+        ).toEqual(["Sync with Nextcloud", "Exclude from sync"]);
+        plugin.settings.serverTarget = "nextcloud";
+
+        plugin.settings.url = "";
+        expect(
+            emitFileMenu(makeFile("note.md")).map((entry) => entry.title)
+        ).toEqual(["Exclude from sync"]);
+        plugin.settings.url = "https://cloud.example.com";
+
+        plugin.settings.username = "";
+        expect(
+            emitFileMenu(makeFile("note.md")).map((entry) => entry.title)
+        ).toEqual(["Exclude from sync"]);
+        plugin.settings.username = "alice";
+
+        // Unload unregisters file-menu listener and blocks any late invocation
+        (plugin as unknown as MockComponent).loaded = true;
+        plugin.unload();
+        expect(unregisteredCount).toBe(1);
+        expect(emitFileMenu(makeFile("note.md"))).toEqual([]);
+    });
+
+    it("executes manual targeted sync for single files (with modals, notices, history, NFD path, and untouched resume cooldown) and delegates folders or download_only to full manual sync", async () => {
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw-123");
+        plugin.settings = createConfiguredSettings({
+            enableRealtimeSync: false,
+            syncDirection: "bidirectional",
+            syncOnlyOnWifi: true
+        });
+        plugin.setAutoSyncPaused(true);
+        vi.stubGlobal("navigator", { onLine: false });
+
+        const notifySpy = vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        const errorSpy = vi.spyOn(log, "error").mockImplementation((): void => undefined);
+        const progressMessages: string[] = [];
+        const reportProgressSpy = vi
+            .spyOn(plugin, "reportProgress")
+            .mockImplementation((msg: string): void => {
+                progressMessages.push(msg);
+            });
+        const schedulerRef = (
+            plugin as unknown as {
+                scheduler: { noteFullSyncFinished: (ts: number) => void };
+            }
+        ).scheduler;
+        const noteFullSyncSpy = vi.spyOn(schedulerRef, "noteFullSyncFinished");
+        const recordRunSpy = vi
+            .spyOn(SyncHistoryStore.prototype, "recordRunWithoutSnapshot")
+            .mockResolvedValue(undefined);
+
+        const targetedCalls: Array<{
+            events: QueuedVaultEvent[];
+            hasConflictModal: boolean;
+            hasMassDeleteModal: boolean;
+        }> = [];
+        const runTargetedSpy = vi
+            .spyOn(SyncEngine.prototype, "runTargetedSync")
+            .mockImplementation(async function (
+                this: SyncEngine,
+                events: ReadonlyArray<QueuedVaultEvent>
+            ): Promise<SyncResult> {
+                const engineInternal = this as unknown as {
+                    confirmMassDeletion: unknown;
+                    resolveConflictInteractive: unknown;
+                };
+                targetedCalls.push({
+                    events: [...events],
+                    hasConflictModal:
+                        typeof engineInternal.resolveConflictInteractive === "function",
+                    hasMassDeleteModal:
+                        typeof engineInternal.confirmMassDeletion === "function"
+                });
+                return {
+                    conflictsResolved: 0,
+                    deletedLocal: 0,
+                    deletedRemote: 0,
+                    downloaded: 0,
+                    errors: [],
+                    events: [],
+                    summary: createEmptyRunSummary(),
+                    timestamp: Date.now(),
+                    uploaded: 1
+                };
+            });
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 1,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+
+        // 1. Single file in bidirectional mode runs manual targeted sync even with realtime disabled, auto-sync paused, and offline
+        const nfdPath: string = "Cafe\u0301/note.md";
+        const singleRes: SyncResult | null = await plugin.syncSinglePath(
+            nfdPath,
+            false
+        );
+        expect(singleRes?.uploaded).toBe(1);
+        expect(runTargetedSpy).toHaveBeenCalledTimes(1);
+        expect(runSyncSpy).not.toHaveBeenCalled();
+        expect(targetedCalls[0]?.events).toHaveLength(1);
+        expect(targetedCalls[0]?.events[0]?.path).toBe(nfdPath);
+        expect(targetedCalls[0]?.events[0]?.isDirectory).toBe(false);
+        expect(targetedCalls[0]?.events[0]?.type).toBe("modify");
+        expect(targetedCalls[0]?.hasConflictModal).toBe(true);
+        expect(targetedCalls[0]?.hasMassDeleteModal).toBe(true);
+        expect(progressMessages).toContain("Syncing file...");
+        expect(notifySpy).not.toHaveBeenCalledWith("Starting synchronization...");
+        expect(notifySpy).toHaveBeenCalledWith(
+            "Sync complete (up: 1, down: 0, conflicts: 0, del: 0)."
+        );
+        expect(noteFullSyncSpy).not.toHaveBeenCalled();
+        expect(recordRunSpy).toHaveBeenCalledTimes(1);
+        expect(recordRunSpy.mock.calls[0]?.[0]?.trigger).toBe("manual");
+
+        // 2. Manual targeted sync reports cancellation (result.cancelled and thrown SyncCancelledError), mass-deletion abort, and error
+        notifySpy.mockClear();
+        runTargetedSpy.mockResolvedValueOnce({
+            cancelled: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        await plugin.syncSinglePath("note.md", false);
+        expect(notifySpy).toHaveBeenCalledWith("Sync cancelled.");
+
+        notifySpy.mockClear();
+        runTargetedSpy.mockResolvedValueOnce({
+            cancelled: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: Date.now(),
+            uploaded: 1
+        });
+        await plugin.syncSinglePath("note.md", false);
+        expect(notifySpy).toHaveBeenCalledWith(
+            "Sync cancelled (up: 1, down: 0, conflicts: 0, del: 0)."
+        );
+
+        notifySpy.mockClear();
+        runTargetedSpy.mockRejectedValueOnce(new SyncCancelledError());
+        await plugin.syncSinglePath("note.md", false);
+        expect(notifySpy).toHaveBeenCalledWith("Sync cancelled.");
+
+        notifySpy.mockClear();
+        runTargetedSpy.mockResolvedValueOnce({
+            aborted: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        await plugin.syncSinglePath("note.md", false);
+        expect(notifySpy).toHaveBeenCalledWith(
+            "Synchronization aborted by mass deletion safety guard."
+        );
+
+        notifySpy.mockClear();
+        errorSpy.mockClear();
+        runTargetedSpy.mockRejectedValueOnce(new Error("WebDAV 503"));
+        await plugin.syncSinglePath("note.md", false);
+        expect(errorSpy).toHaveBeenCalledWith(
+            "Synchronization failed:",
+            expect.any(Error)
+        );
+        expect(notifySpy).toHaveBeenCalledWith("Sync failed: WebDAV 503");
+
+        // 3. Folder delegates to full manual sync; download_only delegates even for single files
+        await plugin.syncSinglePath("Projects", true);
+        expect(runSyncSpy).toHaveBeenCalledTimes(1);
+        expect(noteFullSyncSpy).toHaveBeenCalledTimes(1);
+
+        const targetedBeforeDownloadOnly: number =
+            runTargetedSpy.mock.calls.length;
+        plugin.settings.syncDirection = "download_only";
+        await plugin.syncSinglePath("note.md", false);
+        expect(runSyncSpy).toHaveBeenCalledTimes(2);
+        expect(runTargetedSpy).toHaveBeenCalledTimes(
+            targetedBeforeDownloadOnly
+        );
+        plugin.settings.syncDirection = "bidirectional";
+
+        // 4. Click-time busy, conflict, index-reset, excluded, and custom-ignored guards
+        notifySpy.mockClear();
+        plugin.isSyncing = true;
+        expect(await plugin.syncSinglePath("note.md", false)).toBeNull();
+        expect(notifySpy).toHaveBeenCalledWith(
+            "Synchronization is already in progress."
+        );
+        plugin.isSyncing = false;
+
+        notifySpy.mockClear();
+        const activeConflictsRef = (
+            plugin as unknown as {
+                activeConflicts: { isResolvingConflictState: () => boolean };
+            }
+        ).activeConflicts;
+        vi.spyOn(
+            activeConflictsRef,
+            "isResolvingConflictState"
+        ).mockReturnValueOnce(true);
+        expect(await plugin.syncSinglePath("note.md", false)).toBeNull();
+        expect(notifySpy).toHaveBeenCalledWith(
+            "Finish resolving conflicts before syncing."
+        );
+
+        notifySpy.mockClear();
+        const coordinatorInternal = (
+            plugin as unknown as {
+                coordinator: { isResettingSyncIndex: boolean };
+            }
+        ).coordinator;
+        coordinatorInternal.isResettingSyncIndex = true;
+        expect(await plugin.syncSinglePath("note.md", false)).toBeNull();
+        expect(notifySpy).toHaveBeenCalledWith(
+            "Local sync index reset is in progress."
+        );
+        coordinatorInternal.isResettingSyncIndex = false;
+
+        expect(await plugin.syncSinglePath(".obsidian/app.json", false)).toBeNull();
+        plugin.settings.ignorePatterns = "/ignored.md";
+        expect(await plugin.syncSinglePath("ignored.md", false)).toBeNull();
+
+        reportProgressSpy.mockRestore();
+        expect(app.vault.configDir).toBe(".obsidian");
+    });
+
+    it("appends anchored ignore patterns in excludePathFromSync() with TOCTOU dedupe, count/byte limits, and rollback on saveSettings() failure", async () => {
+        const { plugin } = createTestPlugin();
+        const notifySpy = vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        const errorSpy = vi.spyOn(log, "error").mockImplementation((): void => undefined);
+        const saveDataSpy = vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
+        const configureRealtimeSpy = vi.spyOn(plugin, "configureRealtimeSync");
+
+        // 1. Whitespace-only base becomes clean anchored pattern without blank lines
+        plugin.settings.ignorePatterns = "   \n\t  ";
+        expect(await plugin.excludePathFromSync("note.md", false)).toBe(true);
+        expect(plugin.settings.ignorePatterns).toBe("/note.md");
+        expect(notifySpy).toHaveBeenLastCalledWith("Added to ignore patterns.");
+        expect(saveDataSpy).toHaveBeenCalledTimes(1);
+
+        // 2. Appends directory rule and #-prefixed file rule cleanly
+        expect(await plugin.excludePathFromSync("Projects/Archive", true)).toBe(true);
+        expect(plugin.settings.ignorePatterns).toBe("/note.md\n/Projects/Archive/**");
+        plugin.settings.ignorePatterns = `${plugin.settings.ignorePatterns}\n`;
+        expect(await plugin.excludePathFromSync("#inbox.md", false)).toBe(true);
+        expect(plugin.settings.ignorePatterns).toBe(
+            "/note.md\n/Projects/Archive/**\n/#inbox.md"
+        );
+
+        // 3. TOCTOU dedupe returns false silently when already matched
+        notifySpy.mockClear();
+        const savesBeforeDedupe: number = saveDataSpy.mock.calls.length;
+        expect(await plugin.excludePathFromSync("note.md", false)).toBe(false);
+        expect(await plugin.excludePathFromSync("Projects/Archive/sub.md", false)).toBe(
+            false
+        );
+        expect(saveDataSpy).toHaveBeenCalledTimes(savesBeforeDedupe);
+        expect(notifySpy).not.toHaveBeenCalled();
+
+        // 4. Invalid / wildcard / excluded path notifies without mutating
+        expect(await plugin.excludePathFromSync("bad*.md", false)).toBe(false);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Could not add ignore pattern for this path."
+        );
+        expect(await plugin.excludePathFromSync(".obsidian/app.json", false)).toBe(
+            false
+        );
+
+        // 5. Enforces MAX_IGNORE_PATTERNS (500) before mutating
+        const maxPatterns: string = Array.from(
+            { length: util.MAX_IGNORE_PATTERNS },
+            (_unused: unknown, idx: number): string => `/rule-${idx}.md`
+        ).join("\n");
+        plugin.settings.ignorePatterns = maxPatterns;
+        const savesBeforeLimit: number = saveDataSpy.mock.calls.length;
+        expect(await plugin.excludePathFromSync("overflow.md", false)).toBe(false);
+        expect(plugin.settings.ignorePatterns).toBe(maxPatterns);
+        expect(saveDataSpy).toHaveBeenCalledTimes(savesBeforeLimit);
+        expect(notifySpy).toHaveBeenLastCalledWith("Ignore pattern limit reached.");
+
+        // 6. Enforces MAX_IGNORE_FILE_BYTES (65536) without silent truncation
+        const largeCommentBase: string = `# ${"x".repeat(util.MAX_IGNORE_FILE_BYTES - 10)}`;
+        plugin.settings.ignorePatterns = largeCommentBase;
+        expect(await plugin.excludePathFromSync("too-large-to-fit.md", false)).toBe(
+            false
+        );
+        expect(plugin.settings.ignorePatterns).toBe(largeCommentBase);
+        expect(saveDataSpy).toHaveBeenCalledTimes(savesBeforeLimit);
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Ignore pattern size limit reached."
+        );
+
+        // 7. Rolls back settings.ignorePatterns and refreshes watcher on saveSettings() failure
+        plugin.settings.ignorePatterns = "/existing.md";
+        saveDataSpy.mockRejectedValueOnce(new Error("Disk full"));
+        configureRealtimeSpy.mockClear();
+        expect(await plugin.excludePathFromSync("failed.md", false)).toBe(false);
+        expect(plugin.settings.ignorePatterns).toBe("/existing.md");
+        expect(errorSpy).toHaveBeenCalledWith(
+            "Failed to save ignore patterns:",
+            expect.any(Error)
+        );
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Could not save ignore patterns."
+        );
+        expect(configureRealtimeSpy).toHaveBeenCalled();
+
+        // 8. Unloaded plugin rejects immediately
+        plugin.onunload();
+        expect(await plugin.excludePathFromSync("after-unload.md", false)).toBe(false);
+    });
+
+    it("opens validated Nextcloud URLs in openPathInNextcloud() with remoteBaseDir fallback, cold-start remoteFileId lookup, active-sync/reset protection, drift check, and unload/window.open safety", async () => {
+        const { app, plugin } = createTestPlugin("My Vault");
+        plugin.settings = createConfiguredSettings({
+            remoteBaseDir: "",
+            url: "https://cloud.example.com/nextcloud",
+            username: "alice"
+        });
+        const notifySpy = vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        const errorSpy = vi.spyOn(log, "error").mockImplementation((): void => undefined);
+        const openSpy = vi.fn();
+        vi.stubGlobal("window", {
+            clearInterval: globalThis.clearInterval,
+            clearTimeout: globalThis.clearTimeout,
+            open: openSpy,
+            setInterval: globalThis.setInterval,
+            setTimeout: globalThis.setTimeout
+        });
+
+        const expectedBaseUrl: string =
+            "https://cloud.example.com/nextcloud/remote.php/dav/files/alice/My%20Vault";
+        const statePayload: string = JSON.stringify({
+            records: {
+                "Projects/Plan.md": {
+                    etag: "e1",
+                    isDirectory: false,
+                    lastSyncTime: 1000,
+                    localMtime: 1000,
+                    path: "Projects/Plan.md",
+                    remoteFileId: "987654321",
+                    remoteMtime: 1000,
+                    size: 10
+                }
+            },
+            remoteTarget: expectedBaseUrl,
+            remoteTargetId: "nextcloud",
+            version: 1
+        });
+        const existsSpy = vi
+            .spyOn(app.vault.adapter, "exists")
+            .mockResolvedValue(true);
+        const readSpy = vi
+            .spyOn(app.vault.adapter, "read")
+            .mockResolvedValue(statePayload);
+        const statSpy = vi.fn(async () => ({
+            ctime: 1000,
+            mtime: 1000,
+            size: statePayload.length,
+            type: "file" as const
+        }));
+        (app.vault.adapter as unknown as { stat: typeof statSpy }).stat = statSpy;
+
+        // 1. While syncing on cold start, skips sync-state.json reload so in-flight state is never overwritten
+        plugin.isSyncing = true;
+        expect(await plugin.openPathInNextcloud("Projects/Plan.md", false)).toBe(true);
+        expect(readSpy).not.toHaveBeenCalled();
+        expect(openSpy).toHaveBeenLastCalledWith(
+            "https://cloud.example.com/nextcloud/apps/files/?dir=/My%20Vault/Projects",
+            "_blank",
+            "noopener,noreferrer"
+        );
+        plugin.isSyncing = false;
+
+        // 2. While resetting sync index on cold start, skips sync-state.json reload as well
+        const coordinatorInternal = (
+            plugin as unknown as {
+                coordinator: { isResettingSyncIndex: boolean };
+            }
+        ).coordinator;
+        coordinatorInternal.isResettingSyncIndex = true;
+        expect(await plugin.openPathInNextcloud("Projects/Plan.md", false)).toBe(true);
+        expect(readSpy).not.toHaveBeenCalled();
+        expect(openSpy).toHaveBeenLastCalledWith(
+            "https://cloud.example.com/nextcloud/apps/files/?dir=/My%20Vault/Projects",
+            "_blank",
+            "noopener,noreferrer"
+        );
+        coordinatorInternal.isResettingSyncIndex = false;
+
+        // 3. Cold start when idle lazily loads sync-state.json once and resolves remoteFileId
+        expect(await plugin.openPathInNextcloud("Projects/Plan.md", false)).toBe(true);
+        expect(readSpy).toHaveBeenCalledTimes(1);
+        expect(openSpy).toHaveBeenLastCalledWith(
+            "https://cloud.example.com/nextcloud/apps/files/files/987654321",
+            "_blank",
+            "noopener,noreferrer"
+        );
+
+        // Subsequent call reuses loaded state without re-reading disk; folders always open ?dir=
+        expect(await plugin.openPathInNextcloud("Projects/Plan.md", false)).toBe(true);
+        expect(readSpy).toHaveBeenCalledTimes(1);
+        expect(await plugin.openPathInNextcloud("Projects", true)).toBe(true);
+        expect(openSpy).toHaveBeenLastCalledWith(
+            "https://cloud.example.com/nextcloud/apps/files/?dir=/My%20Vault/Projects",
+            "_blank",
+            "noopener,noreferrer"
+        );
+
+        // 4. Ignores stale remoteFileId after target drift (remoteBaseDir changed)
+        plugin.settings.remoteBaseDir = "OtherVault";
+        expect(await plugin.openPathInNextcloud("Projects/Plan.md", false)).toBe(true);
+        expect(openSpy).toHaveBeenLastCalledWith(
+            "https://cloud.example.com/nextcloud/apps/files/?dir=/OtherVault/Projects",
+            "_blank",
+            "noopener,noreferrer"
+        );
+        plugin.settings.remoteBaseDir = "";
+
+        // 4b. Ignores stale remoteFileId after targetId drift and retries after transient read I/O failure
+        const { app: driftApp, plugin: driftPlugin } = createTestPlugin("My Vault");
+        driftPlugin.settings = createConfiguredSettings({
+            remoteBaseDir: "",
+            url: "https://cloud.example.com/nextcloud",
+            username: "alice"
+        });
+        const driftedPayload: string = JSON.stringify({
+            records: {
+                "Projects/Plan.md": {
+                    etag: "e1",
+                    isDirectory: false,
+                    lastSyncTime: 1000,
+                    localMtime: 1000,
+                    path: "Projects/Plan.md",
+                    remoteFileId: "555555",
+                    remoteMtime: 1000,
+                    size: 10
+                }
+            },
+            remoteTarget: expectedBaseUrl,
+            remoteTargetId: "webdav",
+            version: 1
+        });
+        vi.spyOn(driftApp.vault.adapter, "exists").mockResolvedValue(true);
+        (driftApp.vault.adapter as unknown as { stat: typeof statSpy }).stat =
+            vi.fn(async () => ({
+                ctime: 1000,
+                mtime: 1000,
+                size: driftedPayload.length,
+                type: "file" as const
+            }));
+        const driftReadSpy = vi
+            .spyOn(driftApp.vault.adapter, "read")
+            .mockRejectedValueOnce(new Error("Temporary I/O error"))
+            .mockResolvedValueOnce(driftedPayload);
+        // Transient read failure falls back to ?dir= without locking out subsequent retry
+        expect(await driftPlugin.openPathInNextcloud("Projects/Plan.md", false)).toBe(
+            true
+        );
+        expect(driftReadSpy).toHaveBeenCalledTimes(1);
+        expect(openSpy).toHaveBeenLastCalledWith(
+            "https://cloud.example.com/nextcloud/apps/files/?dir=/My%20Vault/Projects",
+            "_blank",
+            "noopener,noreferrer"
+        );
+        // Second call retries disk read, sees remoteTargetId mismatch ("webdav" !== "nextcloud"), and ignores stale remoteFileId
+        expect(await driftPlugin.openPathInNextcloud("Projects/Plan.md", false)).toBe(
+            true
+        );
+        expect(driftReadSpy).toHaveBeenCalledTimes(2);
+        expect(openSpy).toHaveBeenLastCalledWith(
+            "https://cloud.example.com/nextcloud/apps/files/?dir=/My%20Vault/Projects",
+            "_blank",
+            "noopener,noreferrer"
+        );
+
+        // 5. Rejects webdav target, excluded paths, and missing URL/username without calling window.open
+        openSpy.mockClear();
+        plugin.settings.serverTarget = "webdav";
+        expect(await plugin.openPathInNextcloud("Projects/Plan.md", false)).toBe(false);
+        plugin.settings.serverTarget = "nextcloud";
+        expect(await plugin.openPathInNextcloud(".obsidian/app.json", false)).toBe(
+            false
+        );
+        expect(openSpy).not.toHaveBeenCalled();
+
+        // 6. Handles throwing or missing window.open safely
+        openSpy.mockImplementationOnce(() => {
+            throw new Error("Popup blocked");
+        });
+        expect(await plugin.openPathInNextcloud("Projects/Plan.md", false)).toBe(false);
+        expect(errorSpy).toHaveBeenCalledWith("Failed to open Nextcloud file page.");
+        expect(notifySpy).toHaveBeenLastCalledWith(
+            "Could not open the Nextcloud page in your browser."
+        );
+
+        vi.stubGlobal("window", {
+            clearInterval: globalThis.clearInterval,
+            clearTimeout: globalThis.clearTimeout,
+            setInterval: globalThis.setInterval,
+            setTimeout: globalThis.setTimeout
+        });
+        notifySpy.mockClear();
+        expect(await plugin.openPathInNextcloud("Projects/Plan.md", false)).toBe(false);
+        expect(notifySpy).toHaveBeenCalledWith(
+            "Could not open the Nextcloud page in your browser."
+        );
+
+        // 7. Guards unload staleness after async cold-start state load
+        const { app: unloadApp, plugin: unloadPlugin } = createTestPlugin("My Vault");
+        unloadPlugin.settings = createConfiguredSettings({ remoteBaseDir: "" });
+        const unloadOpenSpy = vi.fn();
+        vi.stubGlobal("window", {
+            clearInterval: globalThis.clearInterval,
+            clearTimeout: globalThis.clearTimeout,
+            open: unloadOpenSpy,
+            setInterval: globalThis.setInterval,
+            setTimeout: globalThis.setTimeout
+        });
+        vi.spyOn(unloadApp.vault.adapter, "exists").mockResolvedValue(true);
+        (unloadApp.vault.adapter as unknown as { stat: typeof statSpy }).stat =
+            vi.fn(async () => ({
+                ctime: 1000,
+                mtime: 1000,
+                size: statePayload.length,
+                type: "file" as const
+            }));
+        const readControl: {
+            resolve: ((val: string) => void) | null;
+            started: (() => void) | null;
+        } = {
+            resolve: null,
+            started: null
+        };
+        const readStarted: Promise<void> = new Promise<void>((resolve) => {
+            readControl.started = resolve;
+        });
+        vi.spyOn(unloadApp.vault.adapter, "read").mockImplementation(
+            () =>
+                new Promise<string>((resolve) => {
+                    readControl.resolve = resolve;
+                    readControl.started?.();
+                })
+        );
+        const pendingOpen: Promise<boolean> = unloadPlugin.openPathInNextcloud(
+            "Projects/Plan.md",
+            false
+        );
+        await readStarted;
+        unloadPlugin.onunload();
+        readControl.resolve?.(statePayload);
+        expect(await pendingOpen).toBe(false);
+        expect(unloadOpenSpy).not.toHaveBeenCalled();
+
+        existsSpy.mockRestore();
     });
 });

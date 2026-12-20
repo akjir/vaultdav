@@ -88,6 +88,38 @@ const LINE_SPLIT_REGEX: RegExp = /\r\n?|\n/;
 const MULTI_STAR_REGEX: RegExp = /\*{2,}/g;
 const PATH_SEPARATOR_REGEX: RegExp = /[/\\]/;
 
+export function buildIgnorePatternForPath(
+    path: string,
+    isDirectory: boolean,
+    configDir: string = "",
+    configSyncOptions?: ConfigSyncOptions
+): string {
+    if (typeof path !== "string" || hasControlChars(path)) {
+        throw new Error("Invalid path for ignore pattern.");
+    }
+    const normalized: string = normalizeVaultPath(path);
+    if (
+        normalized === "" ||
+        isExcludedPath(path, configDir, undefined, configSyncOptions)
+    ) {
+        throw new Error("Invalid or excluded path for ignore pattern.");
+    }
+    if (normalized.includes("*") || normalized.includes("?")) {
+        throw new Error(
+            "Path contains unsupported wildcard characters for ignore pattern."
+        );
+    }
+    const pattern: string = isDirectory
+        ? `/${normalized}/**`
+        : `/${normalized}`;
+    if (pattern.length > MAX_IGNORE_PATTERN_LENGTH) {
+        throw new Error(
+            `Ignore pattern exceeds maximum length of ${MAX_IGNORE_PATTERN_LENGTH} characters.`
+        );
+    }
+    return pattern;
+}
+
 function compileIgnoreInputChunk(
     rawInput: string,
     compiled: CompiledIgnoreRule[],

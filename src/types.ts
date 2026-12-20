@@ -429,6 +429,7 @@ export interface WebDavTargetCapabilities {
     readonly supportsRangeDownload: boolean;
     readonly supportsRecursiveCollectionEtag: boolean;
     readonly supportsRemoteFileId: boolean;
+    readonly supportsWebUiUrl: boolean;
 }
 
 export type WebDavTargetId = "nextcloud" | "webdav";

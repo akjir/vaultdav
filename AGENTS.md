@@ -11,7 +11,7 @@
 - **Toolchain & Maintenance:** TypeScript 5.x (strict `tsconfig.json`), ESBuild, Obsidian API (`>=1.13.2`). Write TDD tests in `tests/` for every feature, branch, state transition, or bug fix. Keep `README.md`, `manifest.json`, `versions.json`, `CHANGELOG.md`, `vaultdav.code-workspace`, and `AGENTS.md` (< `24,000` bytes) aligned (`update-documentation`, `vaultdav-dev-workflow`).
 
 ## Architecture & Naming
-- `src/main.ts`: Slim Obsidian `Plugin` facade (lifecycle, commands, ribbon, status bar, `SyncLogView`).
+- `src/main.ts`: Slim Obsidian `Plugin` facade (lifecycle, commands, ribbon, `file-menu` context actions, status bar, `SyncLogView`).
 - `src/types.ts`: Strict TypeScript interfaces, `SyncCancelledError`, `WebDavTimeoutError`, and type guards.
 - `src/log.ts`: `log.*` redacting logger, `Notice` wrapper, transfer progress formatter, and recursive secret sanitizer.
 - `src/settings_schema.ts`, `src/settings.ts`, `src/settings_store.ts`: Defaults/bounds and `sanitizeSettings()`, declarative `VaultDavSettingTab` (`getSettingDefinitions()`), and `SecretStorage`-backed `SettingsStore`.

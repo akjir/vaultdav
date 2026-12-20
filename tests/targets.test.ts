@@ -117,7 +117,8 @@ describe("WebDAV target registry and descriptors", () => {
             supportsQuota: true,
             supportsRangeDownload: true,
             supportsRecursiveCollectionEtag: true,
-            supportsRemoteFileId: true
+            supportsRemoteFileId: true,
+            supportsWebUiUrl: true
         });
         const expectedNextcloudPropfind: string = buildPropfindBody(
             { oc: "http://owncloud.org/ns" },
@@ -134,6 +135,7 @@ describe("WebDAV target registry and descriptors", () => {
         expect(NEXTCLOUD_TARGET.buildSingleUploadHeaders(1700000000)).toEqual({
             "X-OC-Mtime": "1700000000"
         });
+        expect(typeof NEXTCLOUD_TARGET.buildWebFileUrl).toBe("function");
         expect(typeof NEXTCLOUD_TARGET.uploadFileChunked).toBe("function");
 
         expect(STANDARD_WEBDAV_TARGET.id).toBe("webdav");
@@ -155,12 +157,14 @@ describe("WebDAV target registry and descriptors", () => {
             supportsQuota: false,
             supportsRangeDownload: true,
             supportsRecursiveCollectionEtag: false,
-            supportsRemoteFileId: false
+            supportsRemoteFileId: false,
+            supportsWebUiUrl: false
         });
         expect(STANDARD_WEBDAV_TARGET.buildPropfindBody()).toBe(buildPropfindBody());
         expect(STANDARD_WEBDAV_TARGET.buildPropfindBody()).not.toContain("oc:");
         expect(STANDARD_WEBDAV_TARGET.extractRemoteProps).toBeUndefined();
         expect(STANDARD_WEBDAV_TARGET.buildSingleUploadHeaders(1700000000)).toEqual({});
+        expect(STANDARD_WEBDAV_TARGET.buildWebFileUrl).toBeUndefined();
         expect(STANDARD_WEBDAV_TARGET.uploadFileChunked).toBeUndefined();
     });
 
@@ -300,5 +304,185 @@ describe("WebDAV target registry and descriptors", () => {
         expect(extractor([malformedProp, validProp])).toEqual({
             remoteFileId: "987654321"
         });
+    });
+
+    it("builds validated Nextcloud Files web UI URLs in NEXTCLOUD_TARGET.buildWebFileUrl()", () => {
+        const buildUrl = NEXTCLOUD_TARGET.buildWebFileUrl;
+        expect(buildUrl).toBeDefined();
+        if (buildUrl === undefined) {
+            return;
+        }
+
+        // Root file and nested file (parent directory ?dir=)
+        expect(
+            buildUrl("https://cloud.example.com", "ObsidianVault", "note.md", false)
+        ).toBe("https://cloud.example.com/apps/files/?dir=/ObsidianVault");
+        expect(
+            buildUrl(
+                "https://cloud.example.com",
+                "ObsidianVault",
+                "Projects/Plan.md",
+                false
+            )
+        ).toBe("https://cloud.example.com/apps/files/?dir=/ObsidianVault/Projects");
+
+        // HTTP scheme and bare hostname normalization
+        expect(
+            buildUrl("http://nas.local:8080", "Vault", "Sub/a.md", false)
+        ).toBe("http://nas.local:8080/apps/files/?dir=/Vault/Sub");
+        expect(buildUrl("cloud.example.com", "Vault", "note.md", false)).toBe(
+            "https://cloud.example.com/apps/files/?dir=/Vault"
+        );
+
+        // Nested folders (always uses ?dir= to the folder itself)
+        expect(
+            buildUrl("https://cloud.example.com", "ObsidianVault", "Projects/Sub", true)
+        ).toBe("https://cloud.example.com/apps/files/?dir=/ObsidianVault/Projects/Sub");
+
+        // Empty or explicit root remoteBaseDir
+        expect(buildUrl("https://cloud.example.com", "", "note.md", false)).toBe(
+            "https://cloud.example.com/apps/files/?dir=/"
+        );
+        expect(buildUrl("https://cloud.example.com", "/", "Projects/Plan.md", false)).toBe(
+            "https://cloud.example.com/apps/files/?dir=/Projects"
+        );
+        expect(buildUrl("https://cloud.example.com", "", "Projects/Sub", true)).toBe(
+            "https://cloud.example.com/apps/files/?dir=/Projects/Sub"
+        );
+
+        // Spaces, Unicode (including NFD->NFC), and query-special characters (&, #, ?, +, %)
+        const specialUrl: string = buildUrl(
+            "https://cloud.example.com",
+            "My Vault",
+            "Cafe\u0301/A&B #1?+100%",
+            true
+        );
+        expect(specialUrl).toBe(
+            "https://cloud.example.com/apps/files/?dir=/My%20Vault/Caf%C3%A9/A%26B%20%231%3F%2B100%25"
+        );
+        const parsedSpecial: URL = new URL(specialUrl);
+        expect(parsedSpecial.hash).toBe("");
+        expect(parsedSpecial.searchParams.get("dir")).toBe(
+            "/My Vault/Caf\u00e9/A&B #1?+100%"
+        );
+
+        // Subpath Nextcloud servers and pasted WebDAV URLs
+        expect(
+            buildUrl(
+                "https://cloud.example.com/nextcloud/",
+                "Vault",
+                "Projects/Plan.md",
+                false
+            )
+        ).toBe(
+            "https://cloud.example.com/nextcloud/apps/files/?dir=/Vault/Projects"
+        );
+        expect(
+            buildUrl(
+                "https://cloud.example.com/nextcloud/remote.php/dav/files/alice/Vault",
+                "Vault",
+                "Projects/Plan.md",
+                false
+            )
+        ).toBe(
+            "https://cloud.example.com/nextcloud/apps/files/?dir=/Vault/Projects"
+        );
+
+        // Valid numeric remoteFileId applies only to files, never directories
+        expect(
+            buildUrl(
+                "https://cloud.example.com/nextcloud",
+                "Vault",
+                "Projects/Plan.md",
+                false,
+                " 987654321 "
+            )
+        ).toBe("https://cloud.example.com/nextcloud/apps/files/files/987654321");
+        const max32DigitId: string = "1" + "2".repeat(31);
+        expect(
+            buildUrl(
+                "https://cloud.example.com",
+                "Vault",
+                "note.md",
+                false,
+                max32DigitId
+            )
+        ).toBe(`https://cloud.example.com/apps/files/files/${max32DigitId}`);
+        expect(
+            buildUrl(
+                "https://cloud.example.com",
+                "Vault",
+                "Projects",
+                true,
+                "987654321"
+            )
+        ).toBe("https://cloud.example.com/apps/files/?dir=/Vault/Projects");
+
+        // Non-numeric, zero-prefixed, oversized (>32 digits), or malformed remoteFileId falls back to ?dir=
+        for (const fallbackId of [
+            "",
+            "   ",
+            "0",
+            "0123",
+            "00001234ocabcdef",
+            "abc_123",
+            "123/456",
+            "123?evil=1",
+            "1".repeat(33)
+        ]) {
+            expect(
+                buildUrl(
+                    "https://cloud.example.com",
+                    "Vault",
+                    "Projects/Plan.md",
+                    false,
+                    fallbackId
+                ),
+                `expected ?dir= fallback for remoteFileId "${fallbackId}"`
+            ).toBe("https://cloud.example.com/apps/files/?dir=/Vault/Projects");
+        }
+
+        // Rejects invalid schemes, embedded credentials, query/hash, control chars, oversized inputs, and raw traversal/percent errors
+        for (const badServerUrl of [
+            "",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ftp://cloud.example.com",
+            "https://user:pass@cloud.example.com",
+            "https://cloud.example.com?x=1",
+            "https://cloud.example.com#frag",
+            "https://cloud.example.com/next\ncloud",
+            "https://cloud.example.com/nextcloud/../escape",
+            "https://cloud.example.com/nextcloud/./here",
+            "https://cloud.example.com/nextcloud/%2e%2e/escape",
+            "https://cloud.example.com/nextcloud/%2e/here",
+            "https://cloud.example.com/nextcloud/%ZZ",
+            "https://cloud.example.com/nextcloud/a%2fb",
+            "https://cloud.example.com/nextcloud/a%5cb",
+            "https://cloud.example.com/nextcloud/a%00b",
+            `https://cloud.example.com/${"a".repeat(4100)}`
+        ]) {
+            expect(
+                () => buildUrl(badServerUrl, "Vault", "note.md", false),
+                `expected rejection for serverUrl "${badServerUrl.slice(0, 60)}"`
+            ).toThrow();
+        }
+        expect(() =>
+            buildUrl(123 as unknown as string, "Vault", "note.md", false)
+        ).toThrow();
+
+        // Rejects invalid remoteBaseDir and empty/traversal/invalid vaultPath
+        for (const badBaseDir of ["../escape", "bad:dir", "bad\0dir"]) {
+            expect(
+                () => buildUrl("https://cloud.example.com", badBaseDir, "note.md", false),
+                `expected rejection for remoteBaseDir "${badBaseDir}"`
+            ).toThrow("Invalid Nextcloud remoteBaseDir");
+        }
+        for (const badVaultPath of ["", "/", "../escape.md", "bad:note.md", "a\0b.md"]) {
+            expect(
+                () => buildUrl("https://cloud.example.com", "Vault", badVaultPath, false),
+                `expected rejection for vaultPath "${badVaultPath}"`
+            ).toThrow("Invalid Nextcloud vault path");
+        }
     });
 });

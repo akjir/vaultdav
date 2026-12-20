@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Add File Explorer context menu actions for non-excluded files and folders to sync with Nextcloud, exclude from sync, or open directly in the Nextcloud web interface.
 - Add browser-based Nextcloud Login Flow v2 sign-in from plugin settings to authenticate and store an app password directly in Obsidian SecretStorage.
 - Add a read-only remote folder browser in plugin settings to navigate and select the target remote base directory.
 - Add a Nextcloud storage quota indicator in connection tests and a non-blocking low-space warning in the sync log when planned uploads exceed available storage.

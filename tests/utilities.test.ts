@@ -12,6 +12,7 @@ import {
     SyncCancelledError
 } from "../src/types";
 import {
+    buildIgnorePatternForPath,
     buildStandardWebDavBaseUrl,
     checkAutoSyncEligibility,
     checkAutoSyncEligibilitySync,
@@ -3521,5 +3522,176 @@ describe("skipped-path diagnostic helpers", () => {
                 enabled
             )
         ).toBe(false);
+    });
+
+    it("builds root-anchored ignore patterns with buildIgnorePatternForPath() and rejects invalid, excluded, wildcard, or oversized paths", () => {
+        expect(util.buildIgnorePatternForPath).toBe(buildIgnorePatternForPath);
+
+        // Root files, nested files, folders, and #-prefixed names
+        expect(util.buildIgnorePatternForPath("note.md", false, ".obsidian")).toBe(
+            "/note.md"
+        );
+        expect(
+            util.buildIgnorePatternForPath("Projects/Plan.md", false, ".obsidian")
+        ).toBe("/Projects/Plan.md");
+        expect(util.buildIgnorePatternForPath("Projects", true, ".obsidian")).toBe(
+            "/Projects/**"
+        );
+        expect(
+            util.buildIgnorePatternForPath("Projects/Archive", true, ".obsidian")
+        ).toBe("/Projects/Archive/**");
+        expect(
+            util.buildIgnorePatternForPath("#inbox.md", false, ".obsidian")
+        ).toBe("/#inbox.md");
+        expect(
+            util.buildIgnorePatternForPath("#Archive", true, ".obsidian")
+        ).toBe("/#Archive/**");
+        expect(
+            util.buildIgnorePatternForPath("Cafe\u0301/note.md", false, ".obsidian")
+        ).toBe("/Caf\u00e9/note.md");
+
+        // Compiled patterns anchor at vault root and do not treat #-prefixed paths as comments
+        const rootFileWarnings: string[] = [];
+        const rootFileMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            compileIgnorePatterns(
+                [util.buildIgnorePatternForPath("note.md", false, ".obsidian")],
+                rootFileWarnings
+            );
+        expect(rootFileWarnings).toEqual([]);
+        expect(rootFileMatchers).toHaveLength(1);
+        expect(rootFileMatchers[0]?.anchored).toBe(true);
+        expect(isExcludedPath("note.md", ".obsidian", rootFileMatchers)).toBe(true);
+        expect(isExcludedPath("sub/note.md", ".obsidian", rootFileMatchers)).toBe(
+            false
+        );
+
+        const hashWarnings: string[] = [];
+        const hashMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            compileIgnorePatterns(
+                [
+                    util.buildIgnorePatternForPath("#inbox.md", false, ".obsidian"),
+                    util.buildIgnorePatternForPath("#Archive", true, ".obsidian")
+                ],
+                hashWarnings
+            );
+        expect(hashWarnings).toEqual([]);
+        expect(hashMatchers).toHaveLength(2);
+        expect(isExcludedPath("#inbox.md", ".obsidian", hashMatchers)).toBe(true);
+        expect(isExcludedPath("nested/#inbox.md", ".obsidian", hashMatchers)).toBe(
+            false
+        );
+        expect(isExcludedPath("#Archive", ".obsidian", hashMatchers)).toBe(true);
+        expect(
+            isExcludedPath("#Archive/sub/file.md", ".obsidian", hashMatchers)
+        ).toBe(true);
+        expect(
+            isExcludedPath("nested/#Archive/file.md", ".obsidian", hashMatchers)
+        ).toBe(false);
+
+        const folderMatchers: ReadonlyArray<CompiledIgnoreRule> =
+            compileIgnorePatterns([
+                util.buildIgnorePatternForPath("Projects/Sub", true, ".obsidian")
+            ]);
+        expect(isExcludedPath("Projects/Sub", ".obsidian", folderMatchers)).toBe(
+            true
+        );
+        expect(
+            isExcludedPath("Projects/Sub/a.md", ".obsidian", folderMatchers)
+        ).toBe(true);
+        expect(
+            isExcludedPath("Other/Projects/Sub/a.md", ".obsidian", folderMatchers)
+        ).toBe(false);
+        expect(
+            isExcludedPath("Projects/Sub2/a.md", ".obsidian", folderMatchers)
+        ).toBe(false);
+
+        // Opt-in configSyncOptions allows allowlisted config files while still rejecting denied ones
+        const appearanceSync: ConfigSyncOptions = {
+            syncConfigAppearance: true,
+            syncConfigCoreSettings: false,
+            syncConfigPluginList: false
+        };
+        expect(
+            util.buildIgnorePatternForPath(
+                ".obsidian/appearance.json",
+                false,
+                ".obsidian",
+                appearanceSync
+            )
+        ).toBe("/.obsidian/appearance.json");
+        expect(() =>
+            util.buildIgnorePatternForPath(
+                ".obsidian/plugins/vaultdav/data.json",
+                false,
+                ".obsidian",
+                appearanceSync
+            )
+        ).toThrow();
+
+        // Boundary length checks: 256 allowed, 257 rejected
+        const exactFile: string = "a".repeat(MAX_IGNORE_PATTERN_LENGTH - 1);
+        expect(
+            util.buildIgnorePatternForPath(exactFile, false, ".obsidian")
+        ).toBe(`/${exactFile}`);
+        const exactDir: string = "a".repeat(MAX_IGNORE_PATTERN_LENGTH - 4);
+        expect(
+            util.buildIgnorePatternForPath(exactDir, true, ".obsidian")
+        ).toBe(`/${exactDir}/**`);
+        expect(() =>
+            util.buildIgnorePatternForPath(
+                "a".repeat(MAX_IGNORE_PATTERN_LENGTH),
+                false,
+                ".obsidian"
+            )
+        ).toThrow();
+        expect(() =>
+            util.buildIgnorePatternForPath(
+                "a".repeat(MAX_IGNORE_PATTERN_LENGTH - 3),
+                true,
+                ".obsidian"
+            )
+        ).toThrow();
+
+        // Rejects empty, invalid, control-char, traversal, excluded, custom configDir, and wildcard paths
+        for (const badPath of [
+            "",
+            "/",
+            "   ",
+            ".",
+            "..",
+            "../secret.md",
+            "folder/../secret.md",
+            "bad\0name.md",
+            "bad\nname.md",
+            "bad:name.md",
+            ".obsidian",
+            ".obsidian/app.json",
+            ".git/config",
+            ".hidden.md",
+            "node_modules/pkg.js",
+            "Thumbs.db",
+            "desktop.ini",
+            "notes/*.md",
+            "notes/file?.md",
+            "star*/sub"
+        ]) {
+            expect(
+                () => util.buildIgnorePatternForPath(badPath, false, ".obsidian"),
+                `expected rejection for file path "${badPath}"`
+            ).toThrow();
+            expect(
+                () => util.buildIgnorePatternForPath(badPath, true, ".obsidian"),
+                `expected rejection for directory path "${badPath}"`
+            ).toThrow();
+        }
+        expect(() =>
+            util.buildIgnorePatternForPath("custom-cfg/app.json", false, "custom-cfg")
+        ).toThrow();
+        expect(() =>
+            util.buildIgnorePatternForPath("custom-cfg", true, "custom-cfg")
+        ).toThrow();
+        expect(() =>
+            util.buildIgnorePatternForPath("note.md", false, "../bad-config")
+        ).toThrow();
     });
 });
