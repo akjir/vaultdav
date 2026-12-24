@@ -12,6 +12,10 @@ import {
 } from "../src/sync/plan_phases";
 import { SyncStateStore } from "../src/sync/state";
 import {
+    runTargetedSync,
+    type RunTargetedSyncRuntime
+} from "../src/sync/targeted";
+import {
     ensureRemoteAncestors,
     executeTargetedCaseOnlyDirDelete,
     executeTargetedConflict,
@@ -3025,6 +3029,1380 @@ describe("Wave 4B: Plan Execution, Preview, Engine, and Targeted Sync", () => {
             expect(ctx.stateChildrenByParentLower).not.toBeNull();
             expect(store.getRecord("A2/file.md")).toBeDefined();
             expect(store.getRecord("B2/file.md")).toBeDefined();
+        }
+    });
+
+    it("SYNC-10 resolves directory self-casing from remoteDirCasingByLower across ancestor ensure, dir create, and dir delete", async () => {
+        const t1: number = 1728928000000;
+        const body: Uint8Array = new TextEncoder().encode("hello-case");
+
+        // 1. File create under case-differing tracked dirs (notes/sub/new.md with tracked Notes and Notes/Sub)
+        {
+            const { adapter, vault } = makeMemoryVault(
+                { "notes/sub/new.md": { content: body, mtime: t1 } },
+                ["notes", "notes/sub"],
+                {
+                    [TEST_STATE_PATH]: makeStateJson([
+                        {
+                            etag: "",
+                            isDirectory: true,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "Notes",
+                            remoteMtime: t1,
+                            size: 0
+                        },
+                        {
+                            etag: "",
+                            isDirectory: true,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "Notes/Sub",
+                            remoteMtime: t1,
+                            size: 0
+                        }
+                    ])
+                }
+            );
+            const store: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const createdDirs: string[] = [];
+            const uploadedPaths: string[] = [];
+            const engine: SyncEngine = new SyncEngine(
+                vault,
+                {
+                    createDirectory: vi.fn(async (dirPath: string) => {
+                        createdDirs.push(dirPath);
+                    }),
+                    ensureRemoteBaseDir: vi.fn(async () => undefined),
+                    getRemoteTarget: (): string => TARGET_URL,
+                    statRemote: vi.fn(async () => null),
+                    uploadFile: vi.fn(
+                        async (
+                            uploadPath: string,
+                            data: ArrayBuffer
+                        ): Promise<RemoteItem> => {
+                            uploadedPaths.push(uploadPath);
+                            return makeRemote(
+                                uploadPath,
+                                t1,
+                                data.byteLength,
+                                "e-new"
+                            );
+                        }
+                    )
+                } as unknown as WebDavClient,
+                store,
+                BASE_SETTINGS
+            );
+            const res: SyncResult = await engine.runTargetedSync([
+                {
+                    isDirectory: false,
+                    path: "notes/sub/new.md",
+                    timestamp: t1 + 1000,
+                    type: "create"
+                }
+            ]);
+            expect(res.errors).toEqual([]);
+            expect(createdDirs).toEqual([]);
+            expect(uploadedPaths).toEqual(["Notes/Sub/new.md"]);
+        }
+
+        // 2. Directory delete with case-differing path (delete notes when Notes is tracked)
+        {
+            const { adapter, vault } = makeMemoryVault(
+                {},
+                [],
+                {
+                    [TEST_STATE_PATH]: makeStateJson([
+                        {
+                            etag: "",
+                            isDirectory: true,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "Notes",
+                            remoteMtime: t1,
+                            size: 0
+                        }
+                    ])
+                }
+            );
+            const store: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const probedPaths: string[] = [];
+            const deletedDirs: string[] = [];
+            const engine: SyncEngine = new SyncEngine(
+                vault,
+                {
+                    deleteItem: vi.fn(
+                        async (delPath: string, isDir: boolean) => {
+                            if (isDir) {
+                                deletedDirs.push(delPath);
+                            }
+                        }
+                    ),
+                    ensureRemoteBaseDir: vi.fn(async () => undefined),
+                    getRemoteTarget: (): string => TARGET_URL,
+                    statRemote: vi.fn(
+                        async (probePath: string): Promise<RemoteItem | null> => {
+                            probedPaths.push(probePath);
+                            return probePath === "Notes"
+                                ? makeRemote("Notes", t1, 0, "e-dir", true)
+                                : null;
+                        }
+                    )
+                } as unknown as WebDavClient,
+                store,
+                BASE_SETTINGS
+            );
+            const res: SyncResult = await engine.runTargetedSync([
+                {
+                    isDirectory: true,
+                    path: "notes",
+                    timestamp: t1 + 1000,
+                    type: "delete"
+                }
+            ]);
+            expect(res.errors).toEqual([]);
+            expect(probedPaths).toEqual(["Notes"]);
+            expect(deletedDirs).toEqual(["Notes"]);
+            expect(store.getRecord("Notes")).toBeUndefined();
+        }
+
+        // 3. Directory create under case-differing tracked ancestor records resolved remote path
+        {
+            const { adapter, vault } = makeMemoryVault(
+                { "notes/sub/child/doc.md": { content: body, mtime: t1 } },
+                ["notes", "notes/sub", "notes/sub/child"],
+                {
+                    [TEST_STATE_PATH]: makeStateJson([
+                        {
+                            etag: "",
+                            isDirectory: true,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "Notes",
+                            remoteMtime: t1,
+                            size: 0
+                        },
+                        {
+                            etag: "",
+                            isDirectory: true,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "Notes/Sub",
+                            remoteMtime: t1,
+                            size: 0
+                        }
+                    ])
+                }
+            );
+            const store: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const createdDirs: string[] = [];
+            const uploadedPaths: string[] = [];
+            const engine: SyncEngine = new SyncEngine(
+                vault,
+                {
+                    createDirectory: vi.fn(async (dirPath: string) => {
+                        createdDirs.push(dirPath);
+                    }),
+                    ensureRemoteBaseDir: vi.fn(async () => undefined),
+                    getRemoteTarget: (): string => TARGET_URL,
+                    statRemote: vi.fn(async () => null),
+                    uploadFile: vi.fn(
+                        async (
+                            uploadPath: string,
+                            data: ArrayBuffer
+                        ): Promise<RemoteItem> => {
+                            uploadedPaths.push(uploadPath);
+                            return makeRemote(
+                                uploadPath,
+                                t1,
+                                data.byteLength,
+                                "e-doc"
+                            );
+                        }
+                    )
+                } as unknown as WebDavClient,
+                store,
+                BASE_SETTINGS
+            );
+            const res: SyncResult = await engine.runTargetedSync([
+                {
+                    isDirectory: true,
+                    path: "notes/sub/child",
+                    timestamp: t1 + 1000,
+                    type: "create"
+                },
+                {
+                    isDirectory: false,
+                    path: "notes/sub/child/doc.md",
+                    timestamp: t1 + 1001,
+                    type: "create"
+                }
+            ]);
+            expect(res.errors).toEqual([]);
+            expect(createdDirs).toEqual(["Notes/Sub/child"]);
+            expect(uploadedPaths).toEqual(["Notes/Sub/child/doc.md"]);
+            expect(store.getRecord("notes/sub/child")?.path).toBe(
+                "Notes/Sub/child"
+            );
+        }
+    });
+
+    it("SEC-02 declines atomic directory MOVE when tracked descendants would become custom-ignored at destination", async () => {
+        const t1: number = 1728928000000;
+        const publicBytes: Uint8Array = new TextEncoder().encode("public-note");
+        const secretBytes: Uint8Array = new TextEncoder().encode("top-secret!");
+        const { adapter, vault } = makeMemoryVault(
+            {
+                "archive/private/secret.md": {
+                    content: secretBytes,
+                    mtime: t1
+                },
+                "archive/public.md": { content: publicBytes, mtime: t1 }
+            },
+            ["archive", "archive/private"],
+            {
+                [TEST_STATE_PATH]: makeStateJson([
+                    {
+                        etag: "",
+                        isDirectory: true,
+                        lastSyncTime: t1,
+                        localMtime: t1,
+                        path: "notes",
+                        remoteMtime: t1,
+                        size: 0
+                    },
+                    {
+                        etag: "",
+                        isDirectory: true,
+                        lastSyncTime: t1,
+                        localMtime: t1,
+                        path: "notes/private",
+                        remoteMtime: t1,
+                        size: 0
+                    },
+                    {
+                        etag: "e-secret",
+                        isDirectory: false,
+                        lastSyncTime: t1,
+                        localMtime: t1,
+                        path: "notes/private/secret.md",
+                        remoteMtime: t1,
+                        size: secretBytes.byteLength
+                    },
+                    {
+                        etag: "e-public",
+                        isDirectory: false,
+                        lastSyncTime: t1,
+                        localMtime: t1,
+                        path: "notes/public.md",
+                        remoteMtime: t1,
+                        size: publicBytes.byteLength
+                    }
+                ])
+            }
+        );
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const remoteDirs: Set<string> = new Set<string>([
+            "notes",
+            "notes/private"
+        ]);
+        const remoteFiles: Map<string, RemoteItem> = new Map<string, RemoteItem>([
+            [
+                "notes/private/secret.md",
+                makeRemote(
+                    "notes/private/secret.md",
+                    t1,
+                    secretBytes.byteLength,
+                    "e-secret"
+                )
+            ],
+            [
+                "notes/public.md",
+                makeRemote(
+                    "notes/public.md",
+                    t1,
+                    publicBytes.byteLength,
+                    "e-public"
+                )
+            ]
+        ]);
+        const dirMoveCalls: string[] = [];
+        const createdDirs: string[] = [];
+        const deletedPaths: string[] = [];
+        const uploadedPaths: string[] = [];
+        const client = {
+            createDirectory: vi.fn(async (dirPath: string) => {
+                createdDirs.push(dirPath);
+                remoteDirs.add(dirPath);
+            }),
+            deleteItem: vi.fn(async (delPath: string, isDir: boolean) => {
+                deletedPaths.push(delPath);
+                if (isDir) {
+                    remoteDirs.delete(delPath);
+                } else {
+                    remoteFiles.delete(delPath);
+                }
+            }),
+            ensureRemoteBaseDir: vi.fn(async () => undefined),
+            getRemoteTarget: (): string => TARGET_URL,
+            moveItem: vi.fn(
+                async (
+                    src: string,
+                    dest: string,
+                    isDir: boolean
+                ): Promise<boolean> => {
+                    if (isDir) {
+                        dirMoveCalls.push(`${src}->${dest}`);
+                        return true;
+                    }
+                    const existing: RemoteItem | undefined =
+                        remoteFiles.get(src);
+                    if (existing === undefined) {
+                        return false;
+                    }
+                    remoteFiles.delete(src);
+                    remoteFiles.set(dest, { ...existing, path: dest });
+                    return true;
+                }
+            ),
+            statRemote: vi.fn(
+                async (probePath: string): Promise<RemoteItem | null> => {
+                    const file: RemoteItem | undefined =
+                        remoteFiles.get(probePath);
+                    if (file !== undefined) {
+                        return file;
+                    }
+                    if (remoteDirs.has(probePath)) {
+                        return makeRemote(probePath, t1, 0, "e-dir", true);
+                    }
+                    return null;
+                }
+            ),
+            uploadFile: vi.fn(
+                async (
+                    uploadPath: string,
+                    data: ArrayBuffer
+                ): Promise<RemoteItem> => {
+                    uploadedPaths.push(uploadPath);
+                    const item: RemoteItem = makeRemote(
+                        uploadPath,
+                        t1,
+                        data.byteLength,
+                        "e-up"
+                    );
+                    remoteFiles.set(uploadPath, item);
+                    return item;
+                }
+            )
+        } as unknown as WebDavClient;
+
+        const engine: SyncEngine = new SyncEngine(vault, client, store, {
+            ...BASE_SETTINGS,
+            ignorePatterns: "/archive/private/**"
+        });
+        const res: SyncResult = await engine.runTargetedSync([
+            {
+                isDirectory: true,
+                oldPath: "notes",
+                path: "archive",
+                timestamp: t1 + 1000,
+                type: "rename"
+            },
+            {
+                isDirectory: true,
+                oldPath: "notes/private",
+                path: "archive/private",
+                timestamp: t1 + 1001,
+                type: "rename"
+            },
+            {
+                isDirectory: false,
+                oldPath: "notes/private/secret.md",
+                path: "archive/private/secret.md",
+                timestamp: t1 + 1002,
+                type: "rename"
+            },
+            {
+                isDirectory: false,
+                oldPath: "notes/public.md",
+                path: "archive/public.md",
+                timestamp: t1 + 1003,
+                type: "rename"
+            }
+        ]);
+
+        expect(res.errors).toEqual([]);
+        expect(dirMoveCalls).toEqual([]);
+        expect(createdDirs).toEqual(["archive"]);
+        expect(uploadedPaths).not.toContain("archive/private/secret.md");
+        expect(remoteFiles.has("archive/private/secret.md")).toBe(false);
+        expect(remoteDirs.has("archive/private")).toBe(false);
+        expect(remoteFiles.has("archive/public.md")).toBe(true);
+        expect(deletedPaths).toContain("notes/private/secret.md");
+        expect(deletedPaths).toContain("notes/private");
+        expect(deletedPaths).toContain("notes");
+        expect(remoteFiles.has("notes/private/secret.md")).toBe(false);
+
+        // Also verify indexed-state path (stateChildrenByParentLower populated) declines atomic MOVE directly
+        const { adapter: indexedAdapter, vault: indexedVault } =
+            makeMemoryVault({}, ["archive", "archive/private"], {
+                [TEST_STATE_PATH]: makeStateJson([
+                    {
+                        etag: "",
+                        isDirectory: true,
+                        lastSyncTime: t1,
+                        localMtime: t1,
+                        path: "notes",
+                        remoteMtime: t1,
+                        size: 0
+                    },
+                    {
+                        etag: "",
+                        isDirectory: true,
+                        lastSyncTime: t1,
+                        localMtime: t1,
+                        path: "notes/private",
+                        remoteMtime: t1,
+                        size: 0
+                    },
+                    {
+                        etag: "e-secret",
+                        isDirectory: false,
+                        lastSyncTime: t1,
+                        localMtime: t1,
+                        path: "notes/private/secret.md",
+                        remoteMtime: t1,
+                        size: secretBytes.byteLength
+                    }
+                ])
+            });
+        const indexedStore: SyncStateStore = new SyncStateStore(
+            indexedAdapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        await indexedStore.load();
+        const indexedMoveSpy = vi.fn(async (): Promise<boolean> => true);
+        const stateChildren: Map<string, Map<string, string>> = new Map([
+            ["notes", new Map([["notes/private", "notes/private"]])],
+            [
+                "notes/private",
+                new Map([
+                    ["notes/private/secret.md", "notes/private/secret.md"]
+                ])
+            ]
+        ]);
+        const indexedMoved: boolean = await tryAtomicTargetedMove(
+            "notes",
+            "archive",
+            "notes",
+            makeRemote("notes", t1, 0, "e-dir", true),
+            {
+                etag: "",
+                isDirectory: true,
+                lastSyncTime: t1,
+                localMtime: t1,
+                path: "notes",
+                remoteMtime: t1,
+                size: 0
+            },
+            { ctime: t1, mtime: t1, size: 0, type: "folder" },
+            undefined,
+            true,
+            {
+                allowMassDeletion: false,
+                batchPaths: new Set(["notes", "archive"]),
+                conflictExistingPaths: null,
+                conflictExistingPathsLower: null,
+                customMatchers: util.compileIgnorePatterns([
+                    "/archive/private/**"
+                ]),
+                ensuredRemoteDirPromisesLower: new Map(),
+                fallbackCaseOnlyDeleteDirs: [],
+                fallbackDeleteDirs: [],
+                listedConflictParentsLower: new Map(),
+                maxFileSizeBytes: 0,
+                migratedDirRenameCount: 2,
+                movedDirPrefixes: [],
+                now: t1,
+                oversizedTracker: util.createSkippedPathWarningTracker(),
+                plannedFileDeletePathsLower: new Set(),
+                protectedDeleteDirsLower: new Set(),
+                remoteDirCasingByLower: new Map(),
+                remoteModifiedDeleteTracker:
+                    util.createSkippedPathWarningTracker(),
+                result: makeEmptyResult(t1),
+                runtime: {
+                    client: {
+                        moveItem: indexedMoveSpy
+                    } as unknown as WebDavClient,
+                    configDirLower: TEST_CONFIG_DIR.toLowerCase(),
+                    executeConflict: vi.fn(async () => null),
+                    executeDownload: vi.fn(async () => 0),
+                    executeUpload: vi.fn(async () => 0),
+                    settings: BASE_SETTINGS,
+                    stateStore: indexedStore,
+                    vault: indexedVault
+                },
+                staleCaseOnlyRemoteDirCasingByLower: new Map(),
+                stateChildrenByParentLower: stateChildren,
+                taintedDirsLower: new Set(),
+                totalFiles: 1,
+                totalTrackedFiles: null,
+                typeConflictTracker: util.createSkippedPathWarningTracker(),
+                warnedOversizedPathsLower: new Set()
+            } as Parameters<typeof tryAtomicTargetedMove>[8]
+        );
+        expect(indexedMoved).toBe(false);
+        expect(indexedMoveSpy).not.toHaveBeenCalled();
+    });
+
+    it("SYNC-11 aborts remote-modified delete recovery without clobbering a file recreated locally while download is in flight", async () => {
+        const t1: number = 1728928000000;
+        const t2: number = t1 + 5000;
+        const remoteBytes: Uint8Array = new TextEncoder().encode(
+            "remote-recovery-v2"
+        );
+        const recreatedBytes: Uint8Array = new TextEncoder().encode(
+            "user-recreated-local"
+        );
+        const { adapter, files, vault } = makeMemoryVault(
+            {},
+            [],
+            {
+                [TEST_STATE_PATH]: makeStateJson([
+                    {
+                        etag: "e1",
+                        isDirectory: false,
+                        lastSyncTime: t1,
+                        localMtime: t1,
+                        path: "note.md",
+                        remoteMtime: t1,
+                        size: 10
+                    }
+                ])
+            }
+        );
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const engine: SyncEngine = new SyncEngine(
+            vault,
+            {
+                downloadFileWithMetadata: vi.fn(async () => {
+                    // Simulate user recreating note.md locally while recovery download is in flight
+                    files.set("note.md", {
+                        content: recreatedBytes,
+                        mtime: t2 + 1000
+                    });
+                    return {
+                        content: remoteBytes.slice().buffer,
+                        etag: "e2",
+                        mtime: t2
+                    };
+                }),
+                ensureRemoteBaseDir: vi.fn(async () => undefined),
+                getRemoteTarget: (): string => TARGET_URL,
+                statRemote: vi.fn(async () =>
+                    makeRemote("note.md", t2, remoteBytes.byteLength, "e2")
+                )
+            } as unknown as WebDavClient,
+            store,
+            BASE_SETTINGS
+        );
+
+        const res: SyncResult = await engine.runTargetedSync([
+            {
+                isDirectory: false,
+                path: "note.md",
+                timestamp: t2,
+                type: "delete"
+            }
+        ]);
+
+        expect(res.downloaded).toBe(0);
+        expect(res.errors.length).toBe(1);
+        expect(res.errors[0]).toContain("local file appeared on disk");
+        expect(adapter.writeBinary).not.toHaveBeenCalled();
+        expect(new TextDecoder().decode(files.get("note.md")?.content)).toBe(
+            "user-recreated-local"
+        );
+    });
+
+    it("SYNC-12 avoids overwriting oldRemote, preserves weak ETag, ensures ancestors early, and avoids double upload on case-only modified remote rename", async () => {
+        const t1: number = 1728928000000;
+        const t2: number = t1 + 10_000;
+        const t3: number = t2 + 10_000;
+        const baseBytes: Uint8Array = new TextEncoder().encode("base-v1");
+        const localNewBytes: Uint8Array = new TextEncoder().encode(
+            "local-winner-v3"
+        );
+        const remoteModBytes: Uint8Array = new TextEncoder().encode(
+            "remote-edited-v2"
+        );
+        const mergedBytes: Uint8Array = new TextEncoder().encode(
+            "merged-final-content"
+        );
+
+        // 1. newest_wins (local newer) with weak ETag: single upload to note.md, Note.md never PUT, weak ETag preserved on DELETE
+        {
+            const { adapter, vault } = makeMemoryVault(
+                { "note.md": { content: localNewBytes, mtime: t3 } },
+                [],
+                {
+                    [TEST_STATE_PATH]: makeStateJson([
+                        {
+                            etag: "e1",
+                            isDirectory: false,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "Note.md",
+                            remoteMtime: t1,
+                            size: baseBytes.byteLength
+                        }
+                    ])
+                }
+            );
+            const store: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const uploadedPaths: string[] = [];
+            const deleteSpy = vi.fn(async () => undefined);
+            const engine: SyncEngine = new SyncEngine(
+                vault,
+                {
+                    deleteItem: deleteSpy,
+                    ensureRemoteBaseDir: vi.fn(async () => undefined),
+                    getRemoteTarget: (): string => TARGET_URL,
+                    statRemote: vi.fn(
+                        async (probePath: string): Promise<RemoteItem | null> =>
+                            probePath === "Note.md"
+                                ? makeRemote(
+                                      "Note.md",
+                                      t2,
+                                      remoteModBytes.byteLength,
+                                      "w-e2",
+                                      false,
+                                      { isWeakEtag: true }
+                                  )
+                                : null
+                    ),
+                    uploadFile: vi.fn(
+                        async (
+                            uploadPath: string,
+                            data: ArrayBuffer
+                        ): Promise<RemoteItem> => {
+                            uploadedPaths.push(uploadPath);
+                            return makeRemote(
+                                uploadPath,
+                                t3,
+                                data.byteLength,
+                                "e-new-strong"
+                            );
+                        }
+                    )
+                } as unknown as WebDavClient,
+                store,
+                { ...BASE_SETTINGS, conflictStrategy: "newest_wins" }
+            );
+            const res: SyncResult = await engine.runTargetedSync([
+                {
+                    isDirectory: false,
+                    oldPath: "Note.md",
+                    path: "note.md",
+                    timestamp: t3,
+                    type: "rename"
+                }
+            ]);
+
+            expect(res.errors).toEqual([]);
+            expect(uploadedPaths).toEqual(["note.md"]);
+            expect(res.conflictsResolved).toBe(1);
+            expect(res.summary.conflictsNewestWins).toBe(1);
+            expect(res.uploaded).toBe(0);
+            expect(res.summary.bytesUploaded).toBe(localNewBytes.byteLength);
+            expect(deleteSpy).toHaveBeenCalledWith(
+                "Note.md",
+                false,
+                undefined,
+                "w-e2",
+                true
+            );
+            expect(store.getRecord("note.md")?.path).toBe("note.md");
+            expect(store.getRecord("note.md")?.etag).toBe("e-new-strong");
+        }
+
+        // 2. interactive keep_local and merge with weak ETag: single upload to note.md, Note.md never PUT, weak ETag preserved on DELETE
+        for (const mode of ["keep_local", "merge"] as const) {
+            const { adapter, vault } = makeMemoryVault(
+                { "note.md": { content: localNewBytes, mtime: t3 } },
+                [],
+                {
+                    [TEST_STATE_PATH]: makeStateJson([
+                        {
+                            etag: "e1",
+                            isDirectory: false,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "Note.md",
+                            remoteMtime: t1,
+                            size: baseBytes.byteLength
+                        }
+                    ])
+                }
+            );
+            const store: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const uploadedPaths: string[] = [];
+            const deleteSpy = vi.fn(async () => undefined);
+            const engine: SyncEngine = new SyncEngine(
+                vault,
+                {
+                    deleteItem: deleteSpy,
+                    downloadFileWithMetadata: vi.fn(async () => ({
+                        content: remoteModBytes.slice().buffer,
+                        etag: "w-e2",
+                        isWeakEtag: true,
+                        mtime: t2
+                    })),
+                    ensureRemoteBaseDir: vi.fn(async () => undefined),
+                    getRemoteTarget: (): string => TARGET_URL,
+                    statRemote: vi.fn(
+                        async (probePath: string): Promise<RemoteItem | null> =>
+                            probePath === "Note.md"
+                                ? makeRemote(
+                                      "Note.md",
+                                      t2,
+                                      remoteModBytes.byteLength,
+                                      "w-e2",
+                                      false,
+                                      { isWeakEtag: true }
+                                  )
+                                : null
+                    ),
+                    uploadFile: vi.fn(
+                        async (
+                            uploadPath: string,
+                            data: ArrayBuffer
+                        ): Promise<RemoteItem> => {
+                            uploadedPaths.push(uploadPath);
+                            return makeRemote(
+                                uploadPath,
+                                t3,
+                                data.byteLength,
+                                `e-${mode}`
+                            );
+                        }
+                    )
+                } as unknown as WebDavClient,
+                store,
+                { ...BASE_SETTINGS, conflictStrategy: "interactive" },
+                null,
+                null,
+                null,
+                async () =>
+                    mode === "merge"
+                        ? {
+                              choice: "merge",
+                              mergedContent: mergedBytes.slice().buffer
+                          }
+                        : { choice: "keep_local" }
+            );
+            const res: SyncResult = await engine.runTargetedSync([
+                {
+                    isDirectory: false,
+                    oldPath: "Note.md",
+                    path: "note.md",
+                    timestamp: t3,
+                    type: "rename"
+                }
+            ]);
+
+            const expectedBytes: number =
+                mode === "merge"
+                    ? mergedBytes.byteLength
+                    : localNewBytes.byteLength;
+            expect(res.errors, `${mode} errors`).toEqual([]);
+            expect(uploadedPaths, `${mode} uploads`).toEqual(["note.md"]);
+            expect(res.conflictsResolved, `${mode} conflicts`).toBe(1);
+            expect(res.summary.conflictsInteractive, `${mode} interactive`).toBe(
+                1
+            );
+            expect(res.uploaded, `${mode} uploaded count`).toBe(0);
+            expect(res.summary.bytesUploaded, `${mode} bytesUploaded`).toBe(
+                expectedBytes
+            );
+            expect(deleteSpy).toHaveBeenCalledWith(
+                "Note.md",
+                false,
+                undefined,
+                "w-e2",
+                true
+            );
+            expect(store.getRecord("note.md")?.etag).toBe(`e-${mode}`);
+        }
+
+        // 3. ensureRemoteAncestors runs BEFORE keep_both conflict copy upload
+        {
+            const { adapter, vault } = makeMemoryVault(
+                { "Sub/note.md": { content: localNewBytes, mtime: t3 } },
+                ["Sub"],
+                {
+                    [TEST_STATE_PATH]: makeStateJson([
+                        {
+                            etag: "e1",
+                            isDirectory: false,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "Sub/Note.md",
+                            remoteMtime: t1,
+                            size: baseBytes.byteLength
+                        }
+                    ])
+                }
+            );
+            const store: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const callOrder: string[] = [];
+            const engine: SyncEngine = new SyncEngine(
+                vault,
+                {
+                    createDirectory: vi.fn(async (dirPath: string) => {
+                        callOrder.push(`mkdir:${dirPath}`);
+                    }),
+                    deleteItem: vi.fn(async (delPath: string) => {
+                        callOrder.push(`delete:${delPath}`);
+                    }),
+                    downloadFileWithMetadata: vi.fn(async () => ({
+                        content: remoteModBytes.slice().buffer,
+                        etag: "e2",
+                        mtime: t2
+                    })),
+                    ensureRemoteBaseDir: vi.fn(async () => undefined),
+                    getRemoteTarget: (): string => TARGET_URL,
+                    statRemote: vi.fn(
+                        async (probePath: string): Promise<RemoteItem | null> =>
+                            probePath === "Sub/Note.md"
+                                ? makeRemote(
+                                      "Sub/Note.md",
+                                      t2,
+                                      remoteModBytes.byteLength,
+                                      "e2"
+                                  )
+                                : null
+                    ),
+                    uploadFile: vi.fn(
+                        async (
+                            uploadPath: string,
+                            data: ArrayBuffer
+                        ): Promise<RemoteItem> => {
+                            callOrder.push(`upload:${uploadPath}`);
+                            return makeRemote(
+                                uploadPath,
+                                t3,
+                                data.byteLength,
+                                "e-up"
+                            );
+                        }
+                    )
+                } as unknown as WebDavClient,
+                store,
+                { ...BASE_SETTINGS, conflictStrategy: "keep_both" }
+            );
+            const res: SyncResult = await engine.runTargetedSync([
+                {
+                    isDirectory: false,
+                    oldPath: "Sub/Note.md",
+                    path: "Sub/note.md",
+                    timestamp: t3,
+                    type: "rename"
+                }
+            ]);
+
+            expect(res.errors).toEqual([]);
+            const mkdirIdx: number = callOrder.indexOf("mkdir:Sub");
+            const firstUploadIdx: number = callOrder.findIndex(
+                (entry: string) => entry.startsWith("upload:")
+            );
+            expect(mkdirIdx).toBeGreaterThanOrEqual(0);
+            expect(firstUploadIdx).toBeGreaterThan(mkdirIdx);
+            expect(callOrder).not.toContain("upload:Sub/Note.md");
+        }
+
+        // 4. newest_wins (remote newer) with weak ETag: downloads Note.md, uploads note.md once, preserves weak ETag on DELETE
+        {
+            const { adapter, files, vault } = makeMemoryVault(
+                { "note.md": { content: localNewBytes, mtime: t2 } },
+                [],
+                {
+                    [TEST_STATE_PATH]: makeStateJson([
+                        {
+                            etag: "e1",
+                            isDirectory: false,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "Note.md",
+                            remoteMtime: t1,
+                            size: baseBytes.byteLength
+                        }
+                    ])
+                }
+            );
+            const store: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const uploadedPaths: string[] = [];
+            const deleteSpy = vi.fn(async () => undefined);
+            const engine: SyncEngine = new SyncEngine(
+                vault,
+                {
+                    deleteItem: deleteSpy,
+                    downloadFileWithMetadata: vi.fn(async () => ({
+                        content: remoteModBytes.slice().buffer,
+                        etag: "w-e3",
+                        isWeakEtag: true,
+                        mtime: t3
+                    })),
+                    ensureRemoteBaseDir: vi.fn(async () => undefined),
+                    getRemoteTarget: (): string => TARGET_URL,
+                    statRemote: vi.fn(
+                        async (probePath: string): Promise<RemoteItem | null> =>
+                            probePath === "Note.md"
+                                ? makeRemote(
+                                      "Note.md",
+                                      t3,
+                                      remoteModBytes.byteLength,
+                                      "w-e3",
+                                      false,
+                                      { isWeakEtag: true }
+                                  )
+                                : null
+                    ),
+                    uploadFile: vi.fn(
+                        async (
+                            uploadPath: string,
+                            data: ArrayBuffer
+                        ): Promise<RemoteItem> => {
+                            uploadedPaths.push(uploadPath);
+                            return makeRemote(
+                                uploadPath,
+                                t3,
+                                data.byteLength,
+                                "e-final"
+                            );
+                        }
+                    )
+                } as unknown as WebDavClient,
+                store,
+                { ...BASE_SETTINGS, conflictStrategy: "newest_wins" }
+            );
+            const res: SyncResult = await engine.runTargetedSync([
+                {
+                    isDirectory: false,
+                    oldPath: "Note.md",
+                    path: "note.md",
+                    timestamp: t3,
+                    type: "rename"
+                }
+            ]);
+
+            expect(res.errors).toEqual([]);
+            expect(uploadedPaths).toEqual(["note.md"]);
+            expect(res.conflictsResolved).toBe(1);
+            expect(res.summary.conflictsNewestWins).toBe(1);
+            expect(res.uploaded).toBe(1);
+            expect(res.summary.bytesUploaded).toBe(remoteModBytes.byteLength);
+            expect(new TextDecoder().decode(files.get("note.md")?.content)).toBe(
+                "remote-edited-v2"
+            );
+            expect(deleteSpy).toHaveBeenCalledWith(
+                "Note.md",
+                false,
+                undefined,
+                "w-e3",
+                true
+            );
+        }
+
+        // 5. interactive keep_local with strong ETag: uploads new note.md without If-Match, deletes Note.md with strong If-Match
+        {
+            const { adapter, vault } = makeMemoryVault(
+                { "note.md": { content: localNewBytes, mtime: t3 } },
+                [],
+                {
+                    [TEST_STATE_PATH]: makeStateJson([
+                        {
+                            etag: "e1",
+                            isDirectory: false,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "Note.md",
+                            remoteMtime: t1,
+                            size: baseBytes.byteLength
+                        }
+                    ])
+                }
+            );
+            const store: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const uploadSpy = vi.fn(
+                async (
+                    uploadPath: string,
+                    data: ArrayBuffer,
+                    _mtime?: number,
+                    _signal?: AbortSignal,
+                    _expectedEtag?: string
+                ): Promise<RemoteItem> =>
+                    makeRemote(uploadPath, t3, data.byteLength, "e-new-strong")
+            );
+            const deleteSpy = vi.fn(async () => undefined);
+            const engine: SyncEngine = new SyncEngine(
+                vault,
+                {
+                    deleteItem: deleteSpy,
+                    downloadFileWithMetadata: vi.fn(async () => ({
+                        content: remoteModBytes.slice().buffer,
+                        etag: "e2-strong",
+                        mtime: t2
+                    })),
+                    ensureRemoteBaseDir: vi.fn(async () => undefined),
+                    getRemoteTarget: (): string => TARGET_URL,
+                    statRemote: vi.fn(
+                        async (probePath: string): Promise<RemoteItem | null> =>
+                            probePath === "Note.md"
+                                ? makeRemote(
+                                      "Note.md",
+                                      t2,
+                                      remoteModBytes.byteLength,
+                                      "e2-strong"
+                                  )
+                                : null
+                    ),
+                    uploadFile: uploadSpy
+                } as unknown as WebDavClient,
+                store,
+                { ...BASE_SETTINGS, conflictStrategy: "interactive" },
+                null,
+                null,
+                null,
+                async () => ({ choice: "keep_local" })
+            );
+            const res: SyncResult = await engine.runTargetedSync([
+                {
+                    isDirectory: false,
+                    oldPath: "Note.md",
+                    path: "note.md",
+                    timestamp: t3,
+                    type: "rename"
+                }
+            ]);
+
+            expect(res.errors).toEqual([]);
+            expect(uploadSpy).toHaveBeenCalledTimes(1);
+            expect(uploadSpy.mock.calls[0]?.[0]).toBe("note.md");
+            expect(uploadSpy.mock.calls[0]?.[4]).toBeUndefined();
+            expect(deleteSpy).toHaveBeenCalledWith(
+                "Note.md",
+                false,
+                undefined,
+                "e2-strong"
+            );
+        }
+    });
+
+    it("SYNC-15 honors explicit hasLocalModification: false when remote is missing for unmodified vs modified local files", async () => {
+        const t1: number = 1728928000000;
+        const t2: number = t1 + 5000;
+        const origBytes: Uint8Array = new TextEncoder().encode("synced-body");
+        const editedBytes: Uint8Array = new TextEncoder().encode(
+            "locally-edited-body"
+        );
+
+        // 1. Unmodified local + remote missing + hasLocalModification: false + deleteLocalItem wired -> deletes locally, never uploads
+        {
+            const { adapter, files, vault } = makeMemoryVault(
+                { "tracked.md": { content: origBytes, mtime: t1 } },
+                [],
+                {
+                    [TEST_STATE_PATH]: makeStateJson([
+                        {
+                            etag: "e1",
+                            isDirectory: false,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "tracked.md",
+                            remoteMtime: t1,
+                            size: origBytes.byteLength
+                        }
+                    ])
+                }
+            );
+            const store: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const uploadSpy = vi.fn(async () => origBytes.byteLength);
+            const deleteLocalSpy = vi.fn(async (delPath: string) => {
+                files.delete(delPath);
+            });
+            const runtime: RunTargetedSyncRuntime = {
+                client: {
+                    ensureRemoteBaseDir: vi.fn(async () => undefined),
+                    getRemoteTarget: (): string => TARGET_URL,
+                    statRemote: vi.fn(async () => null)
+                } as unknown as WebDavClient,
+                configDir: TEST_CONFIG_DIR,
+                configDirLower: TEST_CONFIG_DIR.toLowerCase(),
+                confirmMassDeletion: null,
+                deleteLocalItem: deleteLocalSpy,
+                executeConflict: vi.fn(async () => null),
+                executeDownload: vi.fn(async () => 0),
+                executeUpload: uploadSpy,
+                loadCustomIgnoreMatchers: vi.fn(async () => []),
+                settings: BASE_SETTINGS,
+                stateStore: store,
+                vault
+            };
+            const res: SyncResult = await runTargetedSync(runtime, [
+                {
+                    hasLocalModification: false,
+                    isDirectory: false,
+                    path: "tracked.md",
+                    timestamp: t2,
+                    type: "modify"
+                }
+            ]);
+
+            expect(res.errors).toEqual([]);
+            expect(uploadSpy).not.toHaveBeenCalled();
+            expect(deleteLocalSpy).toHaveBeenCalledWith(
+                "tracked.md",
+                false,
+                "tracked.md",
+                undefined,
+                [],
+                origBytes.byteLength,
+                t1
+            );
+            expect(res.deletedLocal).toBe(1);
+            expect(res.summary.deletedLocal).toBe(1);
+            expect(res.uploaded).toBe(0);
+            expect(
+                res.events.some(
+                    (ev: SyncLogEvent) =>
+                        ev.kind === "delete_local" && ev.path === "tracked.md"
+                )
+            ).toBe(true);
+            expect(store.getRecord("tracked.md")).toBeUndefined();
+        }
+
+        // 2. Unmodified local + remote missing + hasLocalModification: false without deleteLocalItem -> does not resurrect on remote
+        {
+            const { adapter, vault } = makeMemoryVault(
+                { "tracked.md": { content: origBytes, mtime: t1 } },
+                [],
+                {
+                    [TEST_STATE_PATH]: makeStateJson([
+                        {
+                            etag: "e1",
+                            isDirectory: false,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "tracked.md",
+                            remoteMtime: t1,
+                            size: origBytes.byteLength
+                        }
+                    ])
+                }
+            );
+            const store: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const uploadSpy = vi.fn(
+                async (uploadPath: string): Promise<RemoteItem> =>
+                    makeRemote(uploadPath, t1, origBytes.byteLength, "e2")
+            );
+            const engine: SyncEngine = new SyncEngine(
+                vault,
+                {
+                    ensureRemoteBaseDir: vi.fn(async () => undefined),
+                    getRemoteTarget: (): string => TARGET_URL,
+                    statRemote: vi.fn(async () => null),
+                    uploadFile: uploadSpy
+                } as unknown as WebDavClient,
+                store,
+                BASE_SETTINGS
+            );
+            const res: SyncResult = await engine.runTargetedSync([
+                {
+                    hasLocalModification: false,
+                    isDirectory: false,
+                    path: "tracked.md",
+                    timestamp: t2,
+                    type: "modify"
+                }
+            ]);
+
+            expect(res.errors).toEqual([]);
+            expect(uploadSpy).not.toHaveBeenCalled();
+            expect(res.uploaded).toBe(0);
+            expect(res.deletedLocal).toBe(1);
+            expect(await adapter.exists("tracked.md")).toBe(false);
+            expect(store.getRecord("tracked.md")).toBeUndefined();
+        }
+
+        // 3. Modified local + remote missing + hasLocalModification: false -> still uploads local edit
+        {
+            const { adapter, vault } = makeMemoryVault(
+                { "tracked.md": { content: editedBytes, mtime: t2 } },
+                [],
+                {
+                    [TEST_STATE_PATH]: makeStateJson([
+                        {
+                            etag: "e1",
+                            isDirectory: false,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "tracked.md",
+                            remoteMtime: t1,
+                            size: origBytes.byteLength
+                        }
+                    ])
+                }
+            );
+            const store: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const uploadSpy = vi.fn(async () => editedBytes.byteLength);
+            const deleteLocalSpy = vi.fn(async () => undefined);
+            const runtime: RunTargetedSyncRuntime = {
+                client: {
+                    ensureRemoteBaseDir: vi.fn(async () => undefined),
+                    getRemoteTarget: (): string => TARGET_URL,
+                    statRemote: vi.fn(async () => null)
+                } as unknown as WebDavClient,
+                configDir: TEST_CONFIG_DIR,
+                configDirLower: TEST_CONFIG_DIR.toLowerCase(),
+                confirmMassDeletion: null,
+                deleteLocalItem: deleteLocalSpy,
+                executeConflict: vi.fn(async () => null),
+                executeDownload: vi.fn(async () => 0),
+                executeUpload: uploadSpy,
+                loadCustomIgnoreMatchers: vi.fn(async () => []),
+                settings: BASE_SETTINGS,
+                stateStore: store,
+                vault
+            };
+            const res: SyncResult = await runTargetedSync(runtime, [
+                {
+                    hasLocalModification: false,
+                    isDirectory: false,
+                    path: "tracked.md",
+                    timestamp: t2,
+                    type: "modify"
+                }
+            ]);
+
+            expect(res.errors).toEqual([]);
+            expect(deleteLocalSpy).not.toHaveBeenCalled();
+            expect(uploadSpy).toHaveBeenCalledTimes(1);
+            expect(res.uploaded).toBe(1);
+        }
+
+        // 4. Normal watcher modify (hasLocalModification omitted) + remote missing + unchanged metadata -> still uploads
+        {
+            const { adapter, vault } = makeMemoryVault(
+                { "tracked.md": { content: origBytes, mtime: t1 } },
+                [],
+                {
+                    [TEST_STATE_PATH]: makeStateJson([
+                        {
+                            etag: "e1",
+                            isDirectory: false,
+                            lastSyncTime: t1,
+                            localMtime: t1,
+                            path: "tracked.md",
+                            remoteMtime: t1,
+                            size: origBytes.byteLength
+                        }
+                    ])
+                }
+            );
+            const store: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const uploadSpy = vi.fn(async () => origBytes.byteLength);
+            const deleteLocalSpy = vi.fn(async () => undefined);
+            const runtime: RunTargetedSyncRuntime = {
+                client: {
+                    ensureRemoteBaseDir: vi.fn(async () => undefined),
+                    getRemoteTarget: (): string => TARGET_URL,
+                    statRemote: vi.fn(async () => null)
+                } as unknown as WebDavClient,
+                configDir: TEST_CONFIG_DIR,
+                configDirLower: TEST_CONFIG_DIR.toLowerCase(),
+                confirmMassDeletion: null,
+                deleteLocalItem: deleteLocalSpy,
+                executeConflict: vi.fn(async () => null),
+                executeDownload: vi.fn(async () => 0),
+                executeUpload: uploadSpy,
+                loadCustomIgnoreMatchers: vi.fn(async () => []),
+                settings: BASE_SETTINGS,
+                stateStore: store,
+                vault
+            };
+            const res: SyncResult = await runTargetedSync(runtime, [
+                {
+                    isDirectory: false,
+                    path: "tracked.md",
+                    timestamp: t2,
+                    type: "modify"
+                }
+            ]);
+
+            expect(res.errors).toEqual([]);
+            expect(deleteLocalSpy).not.toHaveBeenCalled();
+            expect(uploadSpy).toHaveBeenCalledTimes(1);
+            expect(res.uploaded).toBe(1);
         }
     });
 });

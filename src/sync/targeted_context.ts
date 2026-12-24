@@ -71,6 +71,15 @@ export interface TargetedSyncRuntime extends SyncTransferExecutors {
     readonly client: WebDavClient;
     readonly configDirLower: string;
     readonly configSyncOptions?: Readonly<ConfigSyncOptions>;
+    readonly deleteLocalItem?: (
+        path: string,
+        isDirectory: boolean,
+        fsPath?: string,
+        signal?: AbortSignal,
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+        expectedLocalSize?: number,
+        expectedLocalMtime?: number
+    ) => Promise<void>;
     readonly settings: VaultDavSettings;
     readonly stateStore: SyncStateStore;
     readonly vault: Vault;
@@ -274,6 +283,25 @@ export function recordTargetedTypeConflict(
     addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, isDirectory);
 }
 
+export function resolveRemoteDirPathCasing(
+    normalizedDirPath: string,
+    remoteDirCasingByLower: ReadonlyMap<string, string>
+): string {
+    const dirLower: string = normalizedDirPath.toLowerCase();
+    const cachedDir: string | undefined = remoteDirCasingByLower.get(dirLower);
+    if (cachedDir !== undefined) {
+        const normCased: string = util.normalizeVaultPath(cachedDir);
+        if (normCased !== "" && normCased.toLowerCase() === dirLower) {
+            return normCased;
+        }
+    }
+    return resolveRemotePathCasing(
+        normalizedDirPath,
+        undefined,
+        remoteDirCasingByLower
+    );
+}
+
 export function resolveTargetedRemoteSourcePath(
     normalizedPath: string,
     isDirectory: boolean,
@@ -296,6 +324,12 @@ export function resolveTargetedRemoteSourcePath(
                 }
             }
         }
+    }
+    if (isDirectory) {
+        return resolveRemoteDirPathCasing(
+            normalizedPath,
+            ctx.remoteDirCasingByLower
+        );
     }
     return resolveRemotePathCasing(normalizedPath, undefined, ctx.remoteDirCasingByLower);
 }

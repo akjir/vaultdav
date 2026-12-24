@@ -237,6 +237,7 @@ export class SyncEngine {
             configDirLower: this.configDirLower,
             configSyncOptions: this.configSyncOptions,
             confirmMassDeletion: this.confirmMassDeletion,
+            deleteLocalItem: deleteLocalItemDelegate,
             loadCustomIgnoreMatchers: loadCustomIgnoreMatchersDelegate,
             settings: this.settings,
             stateStore: this.stateStore,
@@ -267,8 +268,25 @@ export class SyncEngine {
         isDirectory: boolean,
         fsPath?: string,
         signal?: AbortSignal,
-        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+        expectedLocalSize?: number,
+        expectedLocalMtime?: number
     ): Promise<void> {
+        if (
+            expectedLocalSize !== undefined ||
+            expectedLocalMtime !== undefined
+        ) {
+            return runDeleteLocalItem(
+                this.localFsContext,
+                path,
+                isDirectory,
+                fsPath,
+                signal,
+                customMatchers,
+                expectedLocalSize,
+                expectedLocalMtime
+            );
+        }
         return runDeleteLocalItem(
             this.localFsContext,
             path,

@@ -48,6 +48,7 @@ import type { SyncStateStore } from "./state";
 export interface SyncCoordinatorHost {
     app: App;
     awaitAutoSyncEligibility: (skipLogPrefix: string) => Promise<boolean>;
+    consumeVerifiedAutoSyncEligibility?: () => boolean;
     getFileManager: () => FileManager | null;
     getLifecycleVersion: () => number;
     getResolvedClientConfig: (
@@ -72,6 +73,11 @@ export interface SyncCoordinatorHost {
     suppressLocalMutation: (path: string) => void;
 }
 
+interface ActiveSyncRunState {
+    controller: AbortController;
+    didReportProgress: boolean;
+}
+
 type AutoSyncGateDecision = "allow" | "deny" | "needs_async";
 
 interface SyncExecutionOptions {
@@ -84,7 +90,7 @@ interface SyncExecutionOptions {
 }
 
 export class SyncCoordinator {
-    private activeSyncAbortController: AbortController | null = null;
+    private activeSyncRun: ActiveSyncRunState | null = null;
     private readonly host: SyncCoordinatorHost;
     private lastAutoConfigFailureState: AutoConfigFailureState | null = null;
     private readonly preview: SyncPreviewRunner;
@@ -159,9 +165,9 @@ export class SyncCoordinator {
     }
 
     public abortActiveOperations(): void {
-        if (this.activeSyncAbortController !== null) {
-            const controller: AbortController = this.activeSyncAbortController;
-            this.activeSyncAbortController = null;
+        if (this.activeSyncRun !== null) {
+            const controller: AbortController = this.activeSyncRun.controller;
+            this.activeSyncRun = null;
             if (!controller.signal.aborted) {
                 controller.abort();
             }
@@ -184,13 +190,15 @@ export class SyncCoordinator {
 
     public cancelActiveSync(): void {
         if (
-            this.activeSyncAbortController === null ||
-            this.activeSyncAbortController.signal.aborted
+            this.activeSyncRun === null ||
+            this.activeSyncRun.controller.signal.aborted
         ) {
             return;
         }
-        this.activeSyncAbortController.abort();
+        const run: ActiveSyncRunState = this.activeSyncRun;
+        run.controller.abort();
         if (!this.host.isUnloaded()) {
+            run.didReportProgress = true;
             this.host.reportProgress("Cancelling synchronization...");
             this.host.refreshSyncLogViews(true);
         }
@@ -207,6 +215,9 @@ export class SyncCoordinator {
         const syncEligibility: AutoSyncEligibility | null =
             util.checkAutoSyncEligibilitySync(settings);
         if (syncEligibility === null) {
+            if (this.host.consumeVerifiedAutoSyncEligibility?.() === true) {
+                return "allow";
+            }
             return "needs_async";
         }
         if (!syncEligibility.allowed) {
@@ -260,7 +271,8 @@ export class SyncCoordinator {
 
     private createSyncEngine(
         appPassword: string,
-        allowInteractiveModals: boolean
+        allowInteractiveModals: boolean,
+        progressReporter: ProgressReporter = this.host.progressReporter
     ): SyncEngine {
         const resolvedSettings: VaultDavSettings =
             this.host.getResolvedSettings();
@@ -294,7 +306,7 @@ export class SyncCoordinator {
             client,
             store,
             resolvedSettings,
-            this.host.progressReporter,
+            progressReporter,
             (mutatedPath: string): void => {
                 this.host.suppressLocalMutation(mutatedPath);
             },
@@ -337,20 +349,33 @@ export class SyncCoordinator {
         const startedAt: number = Date.now();
         let hasErrorStatus: boolean = false;
         const controller: AbortController = new AbortController();
-        this.activeSyncAbortController = controller;
+        const runState: ActiveSyncRunState = {
+            controller,
+            didReportProgress: !isTargeted || trigger === "manual"
+        };
+        this.activeSyncRun = runState;
         this.host.setSyncing(true);
-        if (!isTargeted) {
-            this.host.reportProgress("Scanning vault...");
-        } else if (trigger === "manual") {
-            this.host.reportProgress("Syncing file...");
-        }
-        this.host.refreshSyncLogViews(true);
-        const resultContext: SyncResultRecordContext =
-            this.createResultRecordContext();
+        let resultContext: SyncResultRecordContext | null = null;
         try {
+            resultContext = this.createResultRecordContext();
+            if (!isTargeted) {
+                this.host.reportProgress("Scanning vault...");
+            } else if (trigger === "manual") {
+                this.host.reportProgress("Syncing file...");
+            }
+            this.host.refreshSyncLogViews(true);
+            const runProgressReporter: ProgressReporter = {
+                reportProgress: (message: string): void => {
+                    if (message !== "") {
+                        runState.didReportProgress = true;
+                    }
+                    this.host.progressReporter.reportProgress(message);
+                }
+            };
             const engine: SyncEngine = this.createSyncEngine(
                 appPassword,
-                allowInteractiveModals
+                allowInteractiveModals,
+                runProgressReporter
             );
             if (!isTargeted && trigger === "manual") {
                 log.notify("Starting synchronization...");
@@ -375,7 +400,7 @@ export class SyncCoordinator {
                 return null;
             }
             hasErrorStatus = await handleSyncRunError(
-                resultContext,
+                resultContext ?? this.createResultRecordContext(),
                 err,
                 trigger,
                 isTargeted,
@@ -384,27 +409,33 @@ export class SyncCoordinator {
             );
             return null;
         } finally {
-            if (this.activeSyncAbortController === controller) {
-                this.activeSyncAbortController = null;
+            if (this.activeSyncRun === runState) {
+                this.activeSyncRun = null;
             }
-            this.finalizeSyncRun(syncVersion, hasErrorStatus, isTargeted);
+            this.finalizeSyncRun(
+                syncVersion,
+                hasErrorStatus,
+                isTargeted,
+                runState.didReportProgress
+            );
         }
     }
 
     private finalizeSyncRun(
         syncVersion: number,
         hasErrorStatus: boolean,
-        isTargeted: boolean
+        isTargeted: boolean,
+        didReportProgress: boolean
     ): void {
         if (this.host.getLifecycleVersion() !== syncVersion) {
             return;
         }
-        if (!hasErrorStatus && !this.host.isUnloaded()) {
-            this.host.reportProgress("");
-        }
         this.host.setSyncing(false);
         if (this.host.isUnloaded()) {
             return;
+        }
+        if (!hasErrorStatus && didReportProgress) {
+            this.host.reportProgress("");
         }
         if (!isTargeted) {
             this.host.noteFullSyncFinished(Date.now());
@@ -434,8 +465,8 @@ export class SyncCoordinator {
 
     public isCancellingSync(): boolean {
         return (
-            this.activeSyncAbortController !== null &&
-            this.activeSyncAbortController.signal.aborted
+            this.activeSyncRun !== null &&
+            this.activeSyncRun.controller.signal.aborted
         );
     }
 

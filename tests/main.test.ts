@@ -10914,6 +10914,7 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(runSyncSpy).not.toHaveBeenCalled();
         expect(targetedCalls[0]?.events).toHaveLength(1);
         expect(targetedCalls[0]?.events[0]?.path).toBe(nfdPath);
+        expect(targetedCalls[0]?.events[0]?.hasLocalModification).toBe(false);
         expect(targetedCalls[0]?.events[0]?.isDirectory).toBe(false);
         expect(targetedCalls[0]?.events[0]?.type).toBe("modify");
         expect(targetedCalls[0]?.hasConflictModal).toBe(true);
@@ -12601,7 +12602,8 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(await cancelledMidSaveFlow).toBe(false);
         expect(notifySpy).not.toHaveBeenCalledWith("Signed in to Nextcloud.");
 
-        // 3b. cancelSignIn() mid-saveSettings() when saveSettings() rejects suppresses rollback and error notice
+        // 3b. cancelSignIn() mid-saveSettings() when saveSettings() rejects still rolls back settings and SecretStorage while suppressing error notice
+        secretStorage.setSecret("existing-slot", "prior-good-password");
         plugin.settings.url = "https://cloud.example.com";
         plugin.settings.username = "alice";
         plugin.settings.appPasswordSecret = "existing-slot";
@@ -12630,6 +12632,12 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         plugin.cancelSignIn();
         rejectAbortedSave(new Error("aborted write error"));
         expect(await cancelledRejectFlow).toBe(false);
+        expect(plugin.settings.url).toBe("https://cloud.example.com");
+        expect(plugin.settings.username).toBe("alice");
+        expect(plugin.settings.appPasswordSecret).toBe("existing-slot");
+        expect(secretStorage.getSecret("existing-slot")).toBe(
+            "prior-good-password"
+        );
         expect(notifySpy).not.toHaveBeenCalledWith(
             "Sign-in failed: could not save settings."
         );
@@ -13031,6 +13039,1001 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect((plugin as unknown as MockComponent).children.length).toBe(
             childrenBeforeLifecycle
         );
+
+        plugin.onunload();
+    });
+
+    it("serializes state and history store queues across unload/reload so stale resetSyncIndex() clear() cannot wipe post-reload saves (SYNC-13)", async () => {
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        vi.spyOn(plugin, "loadData").mockResolvedValue(
+            createConfiguredSettings()
+        );
+
+        const diskFiles: Map<string, string> = new Map<string, string>();
+        let releaseStaleWrite!: () => void;
+        let blockNextStateWrite: boolean = false;
+        let stateWriteCount: number = 0;
+        const statePath: string = util.getSyncStateFilePath(".obsidian");
+        const historyPath: string = util.getSyncHistoryFilePath(".obsidian");
+        const writeLog: string[] = [];
+
+        Object.assign(app.vault.adapter, {
+            exists: vi.fn(
+                async (path: string): Promise<boolean> =>
+                    diskFiles.has(path) || path.endsWith("vaultdav")
+            ),
+            mkdir: vi.fn(async (): Promise<void> => undefined),
+            read: vi.fn(async (path: string): Promise<string> => {
+                return diskFiles.get(path) ?? "{}";
+            }),
+            stat: vi.fn(async (path: string) => {
+                const raw: string | undefined = diskFiles.get(path);
+                if (raw !== undefined) {
+                    return {
+                        ctime: 1000,
+                        mtime: 1000,
+                        size: raw.length,
+                        type: "file" as const
+                    };
+                }
+                return {
+                    ctime: 1000,
+                    mtime: 1000,
+                    size: 0,
+                    type: "folder" as const
+                };
+            }),
+            write: vi.fn(async (path: string, data: string): Promise<void> => {
+                if (path === statePath) {
+                    stateWriteCount += 1;
+                    if (blockNextStateWrite) {
+                        blockNextStateWrite = false;
+                        await new Promise<void>((resolve) => {
+                            releaseStaleWrite = resolve;
+                        });
+                    }
+                }
+                writeLog.push(`${path}:${data.includes("fresh.md") ? "fresh" : "clear"}`);
+                diskFiles.set(path, data);
+            })
+        });
+
+        await plugin.onload();
+        const storesBefore = (
+            plugin as unknown as {
+                coordinator: {
+                    stores: {
+                        getHistoryStore: () => SyncHistoryStore;
+                        getStateStore: () => SyncStateStore;
+                    };
+                };
+            }
+        ).coordinator.stores;
+        const initialStateStore: SyncStateStore = storesBefore.getStateStore();
+        const initialHistoryStore: SyncHistoryStore =
+            storesBefore.getHistoryStore();
+
+        // Start resetSyncIndex() whose clear() write is blocked on disk
+        blockNextStateWrite = true;
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        const staleResetPromise: Promise<boolean> = plugin.resetSyncIndex();
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        await vi.waitFor(() => {
+            expect(stateWriteCount).toBe(1);
+            expect(plugin.isResettingSyncIndexState()).toBe(true);
+        });
+
+        // Unload + reload while stale clear() is still in flight on disk
+        plugin.onunload();
+        expect(plugin.isResettingSyncIndexState()).toBe(false);
+        await plugin.onload();
+
+        // Reload MUST reuse the exact same SyncStateStore and SyncHistoryStore queues
+        expect(storesBefore.getStateStore()).toBe(initialStateStore);
+        expect(storesBefore.getHistoryStore()).toBe(initialHistoryStore);
+
+        // Post-reload session saves fresh sync state (queued behind the stale clear())
+        const postReloadSave: Promise<void> = (async (): Promise<void> => {
+            const store: SyncStateStore = storesBefore.getStateStore();
+            await store.load();
+            store.upsertRecord({
+                etag: "e-fresh",
+                isDirectory: false,
+                lastSyncTime: 2000,
+                localMtime: 2000,
+                path: "fresh.md",
+                remoteMtime: 2000,
+                size: 42
+            });
+            await store.save();
+        })();
+
+        // Release the stale clear() write -> must complete BEFORE post-reload save() so fresh.md survives on disk
+        notifySpy.mockClear();
+        releaseStaleWrite();
+        expect(await staleResetPromise).toBe(false);
+        await postReloadSave;
+
+        expect(notifySpy).not.toHaveBeenCalledWith("Local sync index reset.");
+        expect(writeLog).toEqual([
+            `${statePath}:clear`,
+            `${statePath}:fresh`
+        ]);
+        const persistedRaw: string = diskFiles.get(statePath) ?? "";
+        expect(persistedRaw).toContain("fresh.md");
+
+        // Also verify SyncHistoryStore serializes an in-flight clearSyncHistory() before post-reload recordSyncRunSafely()
+        let releaseStaleHistoryWrite!: () => void;
+        let blockNextHistoryWrite: boolean = true;
+        const historyWrites: string[] = [];
+        const baseWrite = app.vault.adapter.write;
+        app.vault.adapter.write = vi.fn(
+            async (path: string, data: string): Promise<void> => {
+                if (path === historyPath) {
+                    if (blockNextHistoryWrite) {
+                        blockNextHistoryWrite = false;
+                        await new Promise<void>((resolve) => {
+                            releaseStaleHistoryWrite = resolve;
+                        });
+                    }
+                    historyWrites.push(
+                        data.includes("post-reload-run") ? "record" : "clear"
+                    );
+                }
+                await baseWrite(path, data);
+            }
+        );
+        const staleHistoryClear: Promise<void> = plugin.clearSyncHistory();
+        await vi.waitFor(() => {
+            expect(releaseStaleHistoryWrite).toBeDefined();
+        });
+        plugin.onunload();
+        await plugin.onload();
+        expect(storesBefore.getHistoryStore()).toBe(initialHistoryStore);
+        const postReloadRecord: Promise<void> = (
+            plugin as unknown as {
+                coordinator: {
+                    stores: {
+                        recordSyncRunSafely: (
+                            run: SyncRunRecord
+                        ) => Promise<void>;
+                    };
+                };
+            }
+        ).coordinator.stores.recordSyncRunSafely({
+            collapsedCount: 1,
+            detailsPruned: false,
+            durationMs: 10,
+            events: [],
+            finishedAt: 3000,
+            id: "post-reload-run",
+            omittedEvents: 0,
+            startedAt: 2990,
+            status: "success",
+            summary: createEmptyRunSummary(),
+            trigger: "manual"
+        });
+        releaseStaleHistoryWrite();
+        await Promise.all([staleHistoryClear, postReloadRecord]);
+        expect(historyWrites).toEqual(["clear", "record"]);
+        expect(diskFiles.get(historyPath) ?? "").toContain("post-reload-run");
+
+        // Changing configDir allocates fresh store instances cleanly
+        (app.vault as { configDir: string }).configDir = ".obsidian-alt";
+        await plugin.onload();
+        expect(storesBefore.getStateStore()).not.toBe(initialStateStore);
+        expect(storesBefore.getHistoryStore()).not.toBe(initialHistoryStore);
+        plugin.onunload();
+    });
+
+    it("preserves queued real-time edits and overflow catch-up when preview, conflict, or reset starts during async battery probe (SYNC-16)", async () => {
+        vi.useFakeTimers();
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        vi.spyOn(log, "debug").mockImplementation((): void => undefined);
+
+        const vaultListeners: Map<string, Set<(...args: unknown[]) => void>> =
+            new Map<string, Set<(...args: unknown[]) => void>>();
+        const layoutHolder: { cb: (() => void) | null } = { cb: null };
+        (app as unknown as { vault: { on: unknown } }).vault.on = vi.fn(
+            (event: string, cb: (...args: unknown[]) => void): EventRef => {
+                let set: Set<(...args: unknown[]) => void> | undefined =
+                    vaultListeners.get(event);
+                if (set === undefined) {
+                    set = new Set<(...args: unknown[]) => void>();
+                    vaultListeners.set(event, set);
+                }
+                set.add(cb);
+                return {
+                    off: (): void => {
+                        set?.delete(cb);
+                    }
+                } as unknown as EventRef;
+            }
+        );
+        (app as unknown as { workspace: unknown }).workspace = {
+            getLeavesOfType: vi.fn(() => []),
+            on: vi.fn(() => ({ off: vi.fn() }) as unknown as EventRef),
+            onLayoutReady: vi.fn((cb: () => void): void => {
+                layoutHolder.cb = cb;
+            })
+        };
+        vi.spyOn(plugin, "loadData").mockResolvedValue(
+            createConfiguredSettings({
+                enableRealtimeSync: true,
+                pauseAutoSyncOnLowBattery: true,
+                realtimeDebounceSeconds: 1
+            })
+        );
+
+        const batteryResolvers: Array<(battery: BatteryManagerLike) => void> =
+            [];
+        const getBatterySpy = vi.fn(
+            (): Promise<BatteryManagerLike> =>
+                new Promise<BatteryManagerLike>((resolve) => {
+                    batteryResolvers.push(resolve);
+                })
+        );
+        vi.stubGlobal("navigator", {
+            getBattery: getBatterySpy,
+            onLine: true
+        });
+
+        await plugin.onload();
+        layoutHolder.cb?.();
+
+        const runTargetedSpy = vi
+            .spyOn(SyncEngine.prototype, "runTargetedSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 1
+            });
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
+
+        const samplePreviewSummary: SyncPreviewSummary = {
+            conflicts: [],
+            deleteLocal: [],
+            deleteRemote: [],
+            downloads: [],
+            estimatedDownloadBytes: 0,
+            estimatedUploadBytes: 10,
+            foldersToCreate: [],
+            massDeletionRisk: null,
+            remoteBaseDirExists: true,
+            renames: [],
+            syncDirection: "bidirectional",
+            uploads: [],
+            warnings: []
+        };
+
+        // 1. Single edit queued -> debounce starts getBattery() -> previewSync() starts mid-probe -> edit MUST NOT be dropped
+        const editedFile: MockTFile = new MockTFile();
+        editedFile.path = "Notes/battery-race.md";
+        for (const cb of vaultListeners.get("modify") ?? []) {
+            cb(editedFile);
+        }
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(getBatterySpy).toHaveBeenCalledTimes(1);
+        expect(runTargetedSpy).not.toHaveBeenCalled();
+
+        vi.spyOn(SyncEngine.prototype, "previewSync").mockResolvedValueOnce(
+            samplePreviewSummary
+        );
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        const previewPromise: Promise<SyncPreviewSummary | null> =
+            plugin.previewSync();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(plugin.isPreviewingSyncState()).toBe(true);
+
+        // Battery probe resolves healthy while preview is open -> must stay queued (NOT dropped)
+        batteryResolvers.shift()?.({ charging: true, level: 0.95 });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(runTargetedSpy).not.toHaveBeenCalled();
+
+        // Close preview -> next debounce tick re-probes battery once and flushes the preserved edit
+        MockSetting.instances[MockSetting.instances.length - 1]?.buttons[0]?.buttonEl.click();
+        await previewPromise;
+        expect(plugin.isPreviewingSyncState()).toBe(false);
+
+        const retryAdvance: Promise<unknown> = vi.advanceTimersByTimeAsync(1_000);
+        await vi.waitFor(() => {
+            expect(getBatterySpy).toHaveBeenCalledTimes(2);
+        });
+        batteryResolvers.shift()?.({ charging: true, level: 0.95 });
+        await retryAdvance;
+        await vi.waitFor(() => {
+            expect(runTargetedSpy).toHaveBeenCalledTimes(1);
+        });
+        expect(runTargetedSpy.mock.calls[0]?.[0]).toEqual([
+            expect.objectContaining({
+                path: "Notes/battery-race.md",
+                type: "modify"
+            })
+        ]);
+        expect(getBatterySpy).toHaveBeenCalledTimes(2);
+
+        // 1b. Conflict resolution starting while getBattery() is pending preserves queued edit until conflict closes
+        const conflictEditFile: MockTFile = new MockTFile();
+        conflictEditFile.path = "Notes/conflict-battery-race.md";
+        for (const cb of vaultListeners.get("modify") ?? []) {
+            cb(conflictEditFile);
+        }
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(getBatterySpy).toHaveBeenCalledTimes(3);
+
+        const activeConflictsInternal = (
+            plugin as unknown as {
+                activeConflicts: { resolvingConflict: boolean };
+            }
+        ).activeConflicts;
+        activeConflictsInternal.resolvingConflict = true;
+        batteryResolvers.shift()?.({ charging: true, level: 0.95 });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(runTargetedSpy).toHaveBeenCalledTimes(1);
+
+        activeConflictsInternal.resolvingConflict = false;
+        const conflictRetryAdvance: Promise<unknown> =
+            vi.advanceTimersByTimeAsync(1_000);
+        await vi.waitFor(() => {
+            expect(getBatterySpy).toHaveBeenCalledTimes(4);
+        });
+        batteryResolvers.shift()?.({ charging: true, level: 0.95 });
+        await conflictRetryAdvance;
+        await vi.waitFor(() => {
+            expect(runTargetedSpy).toHaveBeenCalledTimes(2);
+        });
+        expect(runTargetedSpy.mock.calls[1]?.[0]).toEqual([
+            expect.objectContaining({
+                path: "Notes/conflict-battery-race.md",
+                type: "modify"
+            })
+        ]);
+
+        // 2. Watcher overflow (> MAX_PENDING_WATCHER_EVENTS) -> resetSyncIndex() starts mid-probe -> overflow catch-up MUST NOT be lost
+        for (let idx: number = 0; idx <= MAX_PENDING_WATCHER_EVENTS; idx += 1) {
+            const overflowFile: MockTFile = new MockTFile();
+            overflowFile.path = `Overflow/file-${idx}.md`;
+            for (const cb of vaultListeners.get("modify") ?? []) {
+                cb(overflowFile);
+            }
+        }
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(getBatterySpy).toHaveBeenCalledTimes(5);
+        expect(runSyncSpy).not.toHaveBeenCalled();
+
+        let releaseClear!: () => void;
+        vi.spyOn(SyncStateStore.prototype, "clear").mockImplementationOnce(
+            (): Promise<void> =>
+                new Promise<void>((resolve) => {
+                    releaseClear = resolve;
+                })
+        );
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        const resetPromise: Promise<boolean> = plugin.resetSyncIndex();
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        await vi.waitFor(() => {
+            expect(plugin.isResettingSyncIndexState()).toBe(true);
+        });
+
+        // Battery probe resolves while resetSyncIndex is active -> overflow flag remains armed
+        batteryResolvers.shift()?.({ charging: true, level: 0.95 });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(runSyncSpy).not.toHaveBeenCalled();
+
+        // Reset finishes -> next debounce tick re-probes once and runs full catch-up auto-sync
+        releaseClear();
+        expect(await resetPromise).toBe(true);
+        const overflowAdvance: Promise<unknown> =
+            vi.advanceTimersByTimeAsync(1_000);
+        await vi.waitFor(() => {
+            expect(getBatterySpy).toHaveBeenCalledTimes(6);
+        });
+        batteryResolvers.shift()?.({ charging: true, level: 0.95 });
+        await overflowAdvance;
+        await vi.waitFor(() => {
+            expect(runSyncSpy).toHaveBeenCalledTimes(1);
+        });
+        expect(getBatterySpy).toHaveBeenCalledTimes(6);
+
+        // 3. Low battery (no active lock) skips cleanly without infinite polling loop
+        const lowBattFile: MockTFile = new MockTFile();
+        lowBattFile.path = "Notes/low-battery.md";
+        for (const cb of vaultListeners.get("modify") ?? []) {
+            cb(lowBattFile);
+        }
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(getBatterySpy).toHaveBeenCalledTimes(7);
+        batteryResolvers.shift()?.({ charging: false, level: 0.1 });
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(getBatterySpy).toHaveBeenCalledTimes(7);
+        expect(runTargetedSpy).toHaveBeenCalledTimes(2);
+
+        plugin.onunload();
+    });
+
+    it("releases sync, preview, and reset locks cleanly when reportProgress or refreshSyncLogViews throws synchronously (BUG-02)", async () => {
+        const { plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        vi.spyOn(log, "error").mockImplementation((): void => undefined);
+        vi.spyOn(plugin, "loadData").mockResolvedValue(
+            createConfiguredSettings()
+        );
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
+        await plugin.onload();
+
+        // 1. Synchronous throw in reportProgress during triggerSync() releases isSyncing and activeSync controller
+        const reportProgressSpy = vi
+            .spyOn(plugin, "reportProgress")
+            .mockImplementationOnce((): never => {
+                throw new Error("DOM detached in status bar");
+            });
+        const runSyncSpy = vi
+            .spyOn(SyncEngine.prototype, "runSync")
+            .mockResolvedValue({
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            });
+        expect(await plugin.triggerSync("manual")).toBeNull();
+        expect(plugin.isSyncing).toBe(false);
+        expect(plugin.isCancellingSync()).toBe(false);
+        reportProgressSpy.mockRestore();
+        expect(await plugin.triggerSync("manual")).not.toBeNull();
+        expect(runSyncSpy).toHaveBeenCalledTimes(1);
+
+        // 2. Synchronous throw in refreshSyncLogViews during previewSync() releases isPreviewingSyncState()
+        const refreshSpy = vi
+            .spyOn(plugin, "refreshSyncLogViews")
+            .mockImplementationOnce((): never => {
+                throw new Error("SyncLogView exploded");
+            });
+        expect(await plugin.previewSync()).toBeNull();
+        expect(plugin.isPreviewingSyncState()).toBe(false);
+        refreshSpy.mockRestore();
+
+        const previewSummary: SyncPreviewSummary = {
+            conflicts: [],
+            deleteLocal: [],
+            deleteRemote: [],
+            downloads: [],
+            estimatedDownloadBytes: 0,
+            estimatedUploadBytes: 0,
+            foldersToCreate: [],
+            massDeletionRisk: null,
+            remoteBaseDirExists: true,
+            renames: [],
+            syncDirection: "bidirectional",
+            uploads: [],
+            warnings: []
+        };
+        vi.spyOn(SyncEngine.prototype, "previewSync").mockResolvedValueOnce(
+            previewSummary
+        );
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        const followUpPreview: Promise<SyncPreviewSummary | null> =
+            plugin.previewSync();
+        await vi.waitFor(() => {
+            expect(MockSetting.instances.length).toBeGreaterThan(0);
+        });
+        MockSetting.instances[0]?.buttons[0]?.buttonEl.click();
+        expect(await followUpPreview).toEqual(previewSummary);
+        expect(plugin.isPreviewingSyncState()).toBe(false);
+
+        // 3. Synchronous throw in refreshSyncLogViews during resetSyncIndex() releases isResettingSyncIndexState()
+        const resetRefreshSpy = vi
+            .spyOn(plugin, "refreshSyncLogViews")
+            .mockImplementationOnce((): never => {
+                throw new Error("Toolbar render crash");
+            });
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        const failedReset: Promise<boolean> = plugin.resetSyncIndex();
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        expect(await failedReset).toBe(false);
+        expect(plugin.isResettingSyncIndexState()).toBe(false);
+        resetRefreshSpy.mockRestore();
+
+        vi.spyOn(SyncStateStore.prototype, "clear").mockResolvedValueOnce(
+            undefined
+        );
+        MockModal.instances.length = 0;
+        MockSetting.instances.length = 0;
+        const followUpReset: Promise<boolean> = plugin.resetSyncIndex();
+        MockSetting.instances[0]?.buttons[1]?.buttonEl.click();
+        expect(await followUpReset).toBe(true);
+        expect(plugin.isResettingSyncIndexState()).toBe(false);
+
+        plugin.onunload();
+    });
+
+    it("preserves active status bar error across quiet no-op automatic targeted sync while clearing when progress is reported (BUG-09)", async () => {
+        const { plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        const statusBarEl: HTMLElement = document.createElement("div");
+        statusBarEl.setText = (val: string): void => {
+            statusBarEl.textContent = val;
+        };
+        vi.spyOn(plugin, "addStatusBarItem").mockReturnValue(statusBarEl);
+        vi.spyOn(plugin, "loadData").mockResolvedValue(
+            createConfiguredSettings({ enableRealtimeSync: true })
+        );
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
+        await plugin.onload();
+
+        // Trigger a full-sync mass-deletion block to set status bar error state
+        vi.spyOn(SyncEngine.prototype, "runSync").mockResolvedValueOnce({
+            aborted: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: ["Mass deletion blocked"],
+            events: [],
+            summary: { ...createEmptyRunSummary(), errors: 1 },
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        await plugin.triggerSync("auto");
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            true
+        );
+        expect(statusBarEl.textContent).toBe("VaultDAV: mass deletion blocked");
+
+        // 1. Quiet no-op automatic targeted sync (emits zero progress) MUST preserve status bar error
+        vi.spyOn(SyncEngine.prototype, "runTargetedSync").mockResolvedValueOnce(
+            {
+                conflictsResolved: 0,
+                deletedLocal: 0,
+                deletedRemote: 0,
+                downloaded: 0,
+                errors: [],
+                events: [],
+                summary: createEmptyRunSummary(),
+                timestamp: Date.now(),
+                uploaded: 0
+            }
+        );
+        await plugin.triggerTargetedSync([
+            {
+                isDirectory: false,
+                path: "Notes/unchanged.md",
+                timestamp: Date.now(),
+                type: "modify"
+            }
+        ]);
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            true
+        );
+        expect(statusBarEl.textContent).toBe("VaultDAV: mass deletion blocked");
+
+        // 2. Targeted sync that actually reports progress clears status bar normally when it completes
+        vi.spyOn(SyncEngine.prototype, "runTargetedSync").mockImplementationOnce(
+            async function (this: SyncEngine): Promise<SyncResult> {
+                const reporter = (
+                    this as unknown as {
+                        progressReporter: {
+                            reportProgress: (msg: string) => void;
+                        } | null;
+                    }
+                ).progressReporter;
+                reporter?.reportProgress("Uploading Notes/edited.md (1/1)");
+                return {
+                    conflictsResolved: 0,
+                    deletedLocal: 0,
+                    deletedRemote: 0,
+                    downloaded: 0,
+                    errors: [],
+                    events: [],
+                    summary: { ...createEmptyRunSummary(), uploaded: 1 },
+                    timestamp: Date.now(),
+                    uploaded: 1
+                };
+            }
+        );
+        await plugin.triggerTargetedSync([
+            {
+                isDirectory: false,
+                path: "Notes/edited.md",
+                timestamp: Date.now(),
+                type: "modify"
+            }
+        ]);
+        expect(statusBarEl.classList.contains("vaultdav-status-error")).toBe(
+            false
+        );
+        expect(statusBarEl.textContent).toBe("");
+
+        // 3. Cancelling an otherwise quiet automatic targeted sync clears "Cancelling synchronization..." on completion
+        let resolveCancelRun!: (result: SyncResult) => void;
+        vi.spyOn(SyncEngine.prototype, "runTargetedSync").mockImplementationOnce(
+            (): Promise<SyncResult> =>
+                new Promise<SyncResult>((resolve) => {
+                    resolveCancelRun = resolve;
+                })
+        );
+        const cancelledRun: Promise<SyncResult | null> =
+            plugin.triggerTargetedSync([
+                {
+                    isDirectory: false,
+                    path: "Notes/cancel.md",
+                    timestamp: Date.now(),
+                    type: "modify"
+                }
+            ]);
+        plugin.cancelActiveSync();
+        expect(statusBarEl.textContent).toBe("Cancelling synchronization...");
+        resolveCancelRun({
+            cancelled: true,
+            conflictsResolved: 0,
+            deletedLocal: 0,
+            deletedRemote: 0,
+            downloaded: 0,
+            errors: [],
+            events: [],
+            summary: createEmptyRunSummary(),
+            timestamp: Date.now(),
+            uploaded: 0
+        });
+        await cancelledRun;
+        expect(statusBarEl.textContent).toBe("");
+
+        plugin.onunload();
+    });
+
+    it("rolls back SecretStorage and settings when onunload() cancels a queued Login Flow save and honors CAS against newer secret writes (BUG-01)", async () => {
+        const makeResp = (status: number, text: string): RequestUrlResponse => ({
+            arrayBuffer: new ArrayBuffer(0),
+            headers: {},
+            json: {},
+            status,
+            text
+        });
+        const initJson: string = JSON.stringify({
+            login: "https://cloud.example.com/login/v2/flow/tok",
+            poll: {
+                endpoint: "https://cloud.example.com/login/v2/poll",
+                token: "poll-tok"
+            }
+        });
+        const credsJson: string = JSON.stringify({
+            appPassword: "new-generated-app-password",
+            loginName: "bob",
+            server: "https://cloud.example.com/nextcloud"
+        });
+
+        const { plugin, secretStorage } = createTestPlugin();
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        vi.spyOn(log, "error").mockImplementation((): void => undefined);
+        vi.spyOn(window, "open").mockReturnValue(null);
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+
+        // 1. Plugin onunload() while signInWithNextcloud()'s saveSettingsPersisted() is queued behind an earlier saveData()
+        secretStorage.setSecret("existing-slot", "prior-good-password");
+        plugin.settings = createConfiguredSettings({
+            appPasswordSecret: "existing-slot",
+            url: "https://cloud.example.com",
+            username: "alice"
+        });
+        let releasePriorSave!: () => void;
+        const saveDataSpy = vi
+            .spyOn(plugin, "saveData")
+            .mockImplementationOnce(
+                (): Promise<void> =>
+                    new Promise<void>((resolve) => {
+                        releasePriorSave = resolve;
+                    })
+            );
+        const priorSave: Promise<void> = plugin.saveSettings();
+        requestSpy
+            .mockResolvedValueOnce(makeResp(200, initJson))
+            .mockResolvedValueOnce(makeResp(200, credsJson));
+        const signInPromise: Promise<boolean> = plugin.signInWithNextcloud();
+        await vi.waitFor(() => {
+            expect(secretStorage.getSecret("existing-slot")).toBe(
+                "new-generated-app-password"
+            );
+        });
+        plugin.onunload();
+        releasePriorSave();
+        await priorSave;
+        expect(await signInPromise).toBe(false);
+        expect(saveDataSpy).toHaveBeenCalledTimes(1);
+        expect(secretStorage.getSecret("existing-slot")).toBe(
+            "prior-good-password"
+        );
+        expect(plugin.settings.url).toBe("https://cloud.example.com");
+        expect(plugin.settings.username).toBe("alice");
+        expect(plugin.settings.appPasswordSecret).toBe("existing-slot");
+
+        // 2. CAS prevents rollback from clobbering a newer unrelated password written to the reused SecretStorage slot
+        vi.spyOn(plugin, "loadData").mockResolvedValue(
+            createConfiguredSettings({
+                appPasswordSecret: "existing-slot",
+                url: "https://cloud.example.com",
+                username: "alice"
+            })
+        );
+        await plugin.onload();
+        secretStorage.setSecret("existing-slot", "prior-good-password");
+        let rejectCasSave!: (err: Error) => void;
+        let markCasSaveStarted!: () => void;
+        const casSaveStarted: Promise<void> = new Promise<void>((resolve) => {
+            markCasSaveStarted = resolve;
+        });
+        saveDataSpy.mockImplementationOnce(
+            (): Promise<void> => {
+                markCasSaveStarted();
+                return new Promise<void>((_resolve, reject) => {
+                    rejectCasSave = reject;
+                });
+            }
+        );
+        requestSpy
+            .mockResolvedValueOnce(makeResp(200, initJson))
+            .mockResolvedValueOnce(makeResp(200, credsJson));
+        const casFlow: Promise<boolean> = plugin.signInWithNextcloud();
+        await casSaveStarted;
+        secretStorage.setSecret("existing-slot", "newer-manual-password");
+        rejectCasSave(new Error("ENOSPC"));
+        expect(await casFlow).toBe(false);
+        expect(secretStorage.getSecret("existing-slot")).toBe(
+            "newer-manual-password"
+        );
+        plugin.onunload();
+    });
+
+    it("serializes overlapping excludePathFromSync() and saveSettings() calls atomically without lost exclusions or false notices (SYNC-14)", async () => {
+        const { plugin } = createTestPlugin();
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        vi.spyOn(log, "error").mockImplementation((): void => undefined);
+
+        const savedPayloads: VaultDavSettings[] = [];
+        const saveGates: Array<() => void> = [];
+        let holdSaves: boolean = true;
+        vi.spyOn(plugin, "saveData").mockImplementation(
+            async (data: unknown): Promise<void> => {
+                const copy: VaultDavSettings = {
+                    ...(data as VaultDavSettings)
+                };
+                if (holdSaves) {
+                    await new Promise<void>((resolve) => {
+                        saveGates.push(resolve);
+                    });
+                }
+                savedPayloads.push(copy);
+            }
+        );
+
+        // 1. Overlapping excludePathFromSync("a.md") + excludePathFromSync("b.md") preserves BOTH
+        plugin.settings.ignorePatterns = "";
+        const excludeA: Promise<boolean> = plugin.excludePathFromSync(
+            "a.md",
+            false
+        );
+        const excludeB: Promise<boolean> = plugin.excludePathFromSync(
+            "b.md",
+            false
+        );
+        await vi.waitFor(() => {
+            expect(saveGates.length).toBe(1);
+        });
+        saveGates.shift()?.();
+        await vi.waitFor(() => {
+            expect(saveGates.length).toBe(1);
+        });
+        saveGates.shift()?.();
+        expect(await Promise.all([excludeA, excludeB])).toEqual([true, true]);
+        expect(plugin.settings.ignorePatterns).toBe("/a.md\n/b.md");
+        expect(savedPayloads[savedPayloads.length - 1]?.ignorePatterns).toBe(
+            "/a.md\n/b.md"
+        );
+
+        // 2. excludePathFromSync("c.md") overlapping saveSettings() (syncInterval = 15) preserves BOTH on disk
+        const excludeC: Promise<boolean> = plugin.excludePathFromSync(
+            "c.md",
+            false
+        );
+        await vi.waitFor(() => {
+            expect(saveGates.length).toBe(1);
+        });
+        plugin.settings.syncInterval = 15;
+        const concurrentSave: Promise<void> = plugin.saveSettings();
+        saveGates.shift()?.();
+        await vi.waitFor(() => {
+            expect(saveGates.length).toBe(1);
+        });
+        saveGates.shift()?.();
+        expect(await excludeC).toBe(true);
+        await concurrentSave;
+        expect(plugin.settings.ignorePatterns).toBe("/a.md\n/b.md\n/c.md");
+        expect(savedPayloads[savedPayloads.length - 1]).toMatchObject({
+            ignorePatterns: "/a.md\n/b.md\n/c.md",
+            syncInterval: 15
+        });
+
+        // 3. Concurrent direct edit to settings.ignorePatterns during in-flight saveData suppresses false confirmation notice
+        notifySpy.mockClear();
+        const excludeD: Promise<boolean> = plugin.excludePathFromSync(
+            "d.md",
+            false
+        );
+        await vi.waitFor(() => {
+            expect(saveGates.length).toBe(1);
+        });
+        plugin.settings.ignorePatterns = "/manual-override.md";
+        saveGates.shift()?.();
+        expect(await excludeD).toBe(false);
+        expect(plugin.settings.ignorePatterns).toBe("/manual-override.md");
+        expect(notifySpy).not.toHaveBeenCalledWith("Added to ignore patterns.");
+
+        holdSaves = false;
+        plugin.onunload();
+    });
+
+    it("emits hasLocalModification: false in syncSinglePath() so unmodified locally-present files deleted remotely are trashed instead of resurrected (SYNC-15)", async () => {
+        const { app, plugin, secretStorage } = createTestPlugin();
+        secretStorage.setSecret(DEFAULT_APP_PASSWORD_SECRET_ID, "app-pw");
+        vi.spyOn(log, "notify").mockImplementation((): void => undefined);
+        vi.spyOn(plugin, "loadData").mockResolvedValue(
+            createConfiguredSettings({ syncDirection: "bidirectional" })
+        );
+        vi.spyOn(
+            SyncHistoryStore.prototype,
+            "recordRunWithoutSnapshot"
+        ).mockResolvedValue(undefined);
+
+        const statePath: string = util.getSyncStateFilePath(".obsidian");
+        const initialStateJson: string = JSON.stringify({
+            records: {
+                "Notes/doc.md": {
+                    etag: "etag-v1",
+                    isDirectory: false,
+                    lastSyncTime: 10_000,
+                    localMtime: 10_000,
+                    path: "Notes/doc.md",
+                    remoteMtime: 10_000,
+                    size: 5
+                }
+            },
+            remoteTarget:
+                "https://cloud.example.com/remote.php/dav/files/alice/ObsidianVault",
+            remoteTargetId: "nextcloud",
+            version: 1
+        });
+        const files: Map<string, string> = new Map<string, string>([
+            [statePath, initialStateJson],
+            ["Notes/doc.md", "hello"]
+        ]);
+        const trashedPaths: string[] = [];
+        Object.assign(app.vault.adapter, {
+            exists: vi.fn(
+                async (path: string): Promise<boolean> =>
+                    files.has(path) || path.endsWith("vaultdav")
+            ),
+            mkdir: vi.fn(async (): Promise<void> => undefined),
+            read: vi.fn(async (path: string): Promise<string> => {
+                const raw: string | undefined = files.get(path);
+                if (raw === undefined) {
+                    throw new Error(`ENOENT: ${path}`);
+                }
+                return raw;
+            }),
+            readBinary: vi.fn(async (path: string): Promise<ArrayBuffer> => {
+                const raw: string | undefined = files.get(path);
+                if (raw === undefined) {
+                    throw new Error(`ENOENT: ${path}`);
+                }
+                return new TextEncoder().encode(raw).buffer;
+            }),
+            stat: vi.fn(async (path: string) => {
+                const raw: string | undefined = files.get(path);
+                if (raw !== undefined) {
+                    return {
+                        ctime: 10_000,
+                        mtime: 10_000,
+                        size: raw.length,
+                        type: "file" as const
+                    };
+                }
+                if (path === "Notes" || path.endsWith("vaultdav")) {
+                    return {
+                        ctime: 10_000,
+                        mtime: 10_000,
+                        size: 0,
+                        type: "folder" as const
+                    };
+                }
+                return null;
+            }),
+            trashLocal: vi.fn(async (path: string): Promise<void> => {
+                trashedPaths.push(path);
+                files.delete(path);
+            }),
+            write: vi.fn(async (path: string, data: string): Promise<void> => {
+                files.set(path, data);
+            })
+        });
+        Object.assign(app.vault, {
+            getAbstractFileByPath: vi.fn(() => null)
+        });
+
+        await plugin.onload();
+        vi.spyOn(
+            WebDavClient.prototype,
+            "ensureRemoteBaseDir"
+        ).mockResolvedValue(undefined);
+        vi.spyOn(WebDavClient.prototype, "statRemote").mockResolvedValue(null);
+        const putSpy = vi
+            .spyOn(WebDavClient.prototype, "uploadFile")
+            .mockResolvedValue({
+                etag: "new-etag",
+                href: "/remote.php/dav/files/alice/ObsidianVault/Notes/doc.md",
+                isDirectory: false,
+                mtime: 10_000,
+                path: "Notes/doc.md",
+                size: 5
+            });
+
+        const result: SyncResult | null = await plugin.syncSinglePath(
+            "Notes/doc.md",
+            false
+        );
+        expect(result).not.toBeNull();
+        expect(result?.uploaded).toBe(0);
+        expect(result?.deletedLocal).toBe(1);
+        expect(putSpy).not.toHaveBeenCalled();
+        expect(trashedPaths).toEqual(["Notes/doc.md"]);
+        expect(files.has("Notes/doc.md")).toBe(false);
+        expect(files.get(statePath)).not.toContain("Notes/doc.md");
 
         plugin.onunload();
     });

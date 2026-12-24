@@ -307,9 +307,11 @@ describe("SyncEngine delta calculation and execution", () => {
             stat: async (p: string): Promise<Stat | null> => {
                 const buf: ArrayBuffer | undefined = localFiles.get(p);
                 if (buf !== undefined) {
+                    const fileMtime: number =
+                        p === "OldDir/OldSub/DeleteLocalFile.md" ? t0 : t1;
                     return {
-                        ctime: t1,
-                        mtime: t1,
+                        ctime: fileMtime,
+                        mtime: fileMtime,
                         size: buf.byteLength,
                         type: "file"
                     };
@@ -680,6 +682,7 @@ describe("SyncEngine delta calculation and execution", () => {
     it("batches stateStore.save calls once per depth-level phase and once after 10 concurrent transfers", async () => {
         const t0: number = Date.UTC(2026, 9, 14, 20, 0, 0);
         const textFiles: Map<string, string> = new Map<string, string>();
+        const writtenFiles: Set<string> = new Set<string>();
 
         const adapter: Partial<DataAdapter> = {
             exists: async (p: string): Promise<boolean> =>
@@ -688,6 +691,9 @@ describe("SyncEngine delta calculation and execution", () => {
             read: async (p: string): Promise<string> => textFiles.get(p) ?? "",
             readBinary: async (): Promise<ArrayBuffer> => new Uint8Array([1, 2, 3]).buffer,
             stat: async (p: string): Promise<Stat | null> => {
+                if (p.startsWith("DirB/Sub2/down-") && !writtenFiles.has(p)) {
+                    return null;
+                }
                 const isFile: boolean = p.endsWith(".md") || p.endsWith(".json");
                 return {
                     ctime: t0,
@@ -699,7 +705,9 @@ describe("SyncEngine delta calculation and execution", () => {
             write: async (p: string, d: string): Promise<void> => {
                 textFiles.set(p, d);
             },
-            writeBinary: async (): Promise<void> => undefined
+            writeBinary: async (p: string): Promise<void> => {
+                writtenFiles.add(p);
+            }
         };
 
         const mockClient: Partial<WebDavClient> = {
@@ -1333,21 +1341,31 @@ describe("SyncEngine delta calculation and execution", () => {
                 }
                 return new Uint8Array([1, 2, 3]).buffer;
             },
-            stat: async (p: string): Promise<Stat | null> => ({
-                ctime: t0,
-                mtime: t0,
-                size:
-                    p === "HugeLocal.zip"
-                        ? hundredMb
-                        : p === "LargeRemote.mov"
-                          ? eightMb
-                          : 3,
-                type: "file"
-            }),
+            stat: async (p: string): Promise<Stat | null> => {
+                if (
+                    (p === "LargeRemote.mov" || p === "SmallRemote.md") &&
+                    !textFiles.has(`__written__:${p}`)
+                ) {
+                    return null;
+                }
+                return {
+                    ctime: t0,
+                    mtime: t0,
+                    size:
+                        p === "HugeLocal.zip"
+                            ? hundredMb
+                            : p === "LargeRemote.mov"
+                              ? eightMb
+                              : 3,
+                    type: "file"
+                };
+            },
             write: async (p: string, d: string): Promise<void> => {
                 textFiles.set(p, d);
             },
-            writeBinary: async (): Promise<void> => undefined
+            writeBinary: async (p: string): Promise<void> => {
+                textFiles.set(`__written__:${p}`, "1");
+            }
         };
 
         const mockClient: Partial<WebDavClient> = {
@@ -1657,6 +1675,7 @@ describe("SyncEngine delta calculation and execution", () => {
             const downloadedRemotePaths: string[] = [];
             const uploadedRemotePaths: string[] = [];
 
+            const writtenFiles: Set<string> = new Set<string>();
             const adapter: Partial<DataAdapter> = {
                 exists: async (p: string): Promise<boolean> => textFiles.has(p),
                 mkdir: async (): Promise<void> => undefined,
@@ -1670,16 +1689,23 @@ describe("SyncEngine delta calculation and execution", () => {
                     }
                     throw new Error(`ENOENT: ${p}`);
                 },
-                stat: async (): Promise<Stat | null> => ({
-                    ctime: t1,
-                    mtime: t1,
-                    size: 20,
-                    type: "file"
-                }),
+                stat: async (p: string): Promise<Stat | null> => {
+                    if (p === "notes/CaseCollide.md" && !writtenFiles.has(p)) {
+                        return null;
+                    }
+                    return {
+                        ctime: t1,
+                        mtime: t1,
+                        size: 20,
+                        type: "file"
+                    };
+                },
                 write: async (p: string, d: string): Promise<void> => {
                     textFiles.set(p, d);
                 },
-                writeBinary: async (): Promise<void> => undefined
+                writeBinary: async (p: string): Promise<void> => {
+                    writtenFiles.add(p);
+                }
             };
 
             const mockClient: Partial<WebDavClient> = {
@@ -3016,12 +3042,17 @@ describe("SyncEngine delta calculation and execution", () => {
                 }
                 return buf;
             },
-            stat: async (path: string) => ({
-                ctime: t2,
-                mtime: t2,
-                size: localData.get(path)?.byteLength ?? 0,
-                type: "file" as const
-            }),
+            stat: async (path: string): Promise<Stat | null> => {
+                const buf: ArrayBuffer | undefined = localData.get(path);
+                return buf !== undefined
+                    ? {
+                          ctime: t2,
+                          mtime: t2,
+                          size: buf.byteLength,
+                          type: "file" as const
+                      }
+                    : null;
+            },
             write: async (): Promise<void> => undefined,
             writeBinary: async (path: string, data: ArrayBuffer): Promise<void> => {
                 localData.set(path, data);
@@ -7937,6 +7968,14 @@ describe("SyncEngine delta calculation and execution", () => {
                     return {
                         ctime: Number.NaN,
                         mtime: Number.NaN,
+                        size: 3,
+                        type: "file"
+                    };
+                }
+                if (p === "nan-size.md") {
+                    return {
+                        ctime: t1,
+                        mtime: t1,
                         size: Number.NaN,
                         type: "file"
                     };
@@ -8105,9 +8144,17 @@ describe("SyncEngine delta calculation and execution", () => {
             operationLog.indexOf("delete:dir:OldTree")
         );
         expect(operationLog).toContain("delete:dir:MovedSrc");
-        // NaN Stat was clamped safely (no NaN persisted in stateStore)
+        // NaN Stat mtime/ctime was clamped safely (no NaN persisted in stateStore)
         expect(Number.isFinite(stateStore.getRecord("nan-stat.md")?.localMtime)).toBe(true);
         expect(Number.isFinite(stateStore.getRecord("nan-stat.md")?.size)).toBe(true);
+        // Non-finite stat.size fails closed before reading local file (SEC-06)
+        files.set("nan-size.md", new TextEncoder().encode("abc").buffer);
+        const badSizeRes: SyncResult = await engine.runTargetedSync([
+            { isDirectory: false, path: "nan-size.md", timestamp: t1, type: "create" }
+        ]);
+        expect(badSizeRes.errors).toEqual([
+            "nan-size.md: Upload refused on invalid file size metadata: nan-size.md"
+        ]);
     });
 
     it("orders dependent rename-and-recreate and chained rename batches safely across Phase 1 and Phase 2 without data corruption", async () => {
@@ -9179,6 +9226,10 @@ describe("SyncEngine delta calculation and execution", () => {
         const localBinaries: Map<string, { buf: ArrayBuffer; mtime: number }> =
             new Map<string, { buf: ArrayBuffer; mtime: number }>([
                 [
+                    "DestDir/keep.md",
+                    { buf: new TextEncoder().encode("0123456789").buffer, mtime: t1 }
+                ],
+                [
                     "Notes/from-ignored.md",
                     { buf: new TextEncoder().encode("imported").buffer, mtime: t1 }
                 ]
@@ -9299,6 +9350,12 @@ describe("SyncEngine delta calculation and execution", () => {
                     if (path === "SrcDir") {
                         return makeRemote(path, t1, 0, "etag-src", true);
                     }
+                    if (path === "SrcDir/keep.md") {
+                        return makeRemote(path, t1, 10, "etag-k");
+                    }
+                    if (path === "SrcDir/skip.bin") {
+                        return makeRemote(path, t1, 10, "etag-s");
+                    }
                     return null;
                 },
                 uploadFile: async (
@@ -9370,12 +9427,27 @@ describe("SyncEngine delta calculation and execution", () => {
                 timestamp: t1,
                 type: "rename"
             },
-            // Directory MOVE SrcDir -> DestDir migrates SrcDir/keep.md -> DestDir/keep.md,
-            // removes SrcDir/skip.bin WITHOUT upserting excluded DestDir/skip.bin!
+            // Directory rename SrcDir -> DestDir declines atomic MOVE because SrcDir/skip.bin
+            // matches DestDir/*.bin (SEC-02), instead creating DestDir, moving SrcDir/keep.md -> DestDir/keep.md,
+            // and deleting SrcDir/skip.bin without creating excluded DestDir/skip.bin on remote!
             {
                 isDirectory: true,
                 oldPath: "SrcDir",
                 path: "DestDir",
+                timestamp: t1,
+                type: "rename"
+            },
+            {
+                isDirectory: false,
+                oldPath: "SrcDir/keep.md",
+                path: "DestDir/keep.md",
+                timestamp: t1,
+                type: "rename"
+            },
+            {
+                isDirectory: false,
+                oldPath: "SrcDir/skip.bin",
+                path: "DestDir/skip.bin",
                 timestamp: t1,
                 type: "rename"
             }
@@ -9384,7 +9456,10 @@ describe("SyncEngine delta calculation and execution", () => {
         expect(networkOps).toContain("ensureBase");
         expect(networkOps).toContain("upload:Notes/from-ignored.md");
         expect(networkOps).toContain("delete:Notes/to-ignored.md");
-        expect(networkOps).toContain("move:SrcDir->DestDir");
+        expect(networkOps).not.toContain("move:SrcDir->DestDir");
+        expect(networkOps).toContain("mkcol:DestDir");
+        expect(networkOps).toContain("move:SrcDir/keep.md->DestDir/keep.md");
+        expect(networkOps).toContain("delete:SrcDir/skip.bin");
         expect(stateStore.getRecord("DestDir/keep.md")?.etag).toBe("etag-k");
         expect(stateStore.getRecord("SrcDir/skip.bin")).toBeUndefined();
         expect(stateStore.getRecord("DestDir/skip.bin")).toBeUndefined();
@@ -13074,12 +13149,17 @@ describe("Per-device maximum file size filter (maxFileSizeMB)", () => {
             read: async (p: string): Promise<string> => stateTextFiles.get(p) ?? "{}",
             readBinary: async (p: string): Promise<ArrayBuffer> =>
                 readOverrides.get(p) ?? smallBuf,
-            stat: async (p: string): Promise<Stat | null> => ({
-                ctime: T1,
-                mtime: T1,
-                size: statOverrides.get(p) ?? smallBuf.byteLength,
-                type: "file"
-            }),
+            stat: async (p: string): Promise<Stat | null> => {
+                if (p === "Folder/HiddenBigRemote.bin" && !writtenFiles.has(p)) {
+                    return null;
+                }
+                return {
+                    ctime: T1,
+                    mtime: T1,
+                    size: statOverrides.get(p) ?? smallBuf.byteLength,
+                    type: "file"
+                };
+            },
             write: async (p: string, data: string): Promise<void> => {
                 stateTextFiles.set(p, data);
             },
@@ -13798,12 +13878,15 @@ describe("Per-device maximum file size filter (maxFileSizeMB)", () => {
             mkdir: async (): Promise<void> => undefined,
             read: async (p: string): Promise<string> => stateTextFiles.get(p) ?? "{}",
             readBinary: async (): Promise<ArrayBuffer> => smallBuf,
-            stat: async (): Promise<Stat | null> => ({
-                ctime: T1,
-                mtime: T1,
-                size: smallBuf.byteLength,
-                type: "file"
-            }),
+            stat: async (p: string): Promise<Stat | null> =>
+                stateTextFiles.has(p) || writtenFiles.has(p)
+                    ? {
+                          ctime: T1,
+                          mtime: T1,
+                          size: smallBuf.byteLength,
+                          type: "file"
+                      }
+                    : null,
             write: async (p: string, data: string): Promise<void> => {
                 stateTextFiles.set(p, data);
             },
@@ -16055,6 +16138,13 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
         let activeReadPairs: number = 0;
         let maxReadPairs: number = 0;
         const readGateResolvers: Array<() => void> = [];
+        const readStartedResolvers: Array<() => void> = [];
+        const waitForReadStart = (): Promise<void> =>
+            readGateResolvers.length > 0
+                ? Promise.resolve()
+                : new Promise<void>((resolve: () => void): void => {
+                      readStartedResolvers.push(resolve);
+                  });
         const conflictAdapter: Partial<DataAdapter> = {
             exists: async (): Promise<boolean> => false,
             mkdir: async (): Promise<void> => undefined,
@@ -16064,6 +16154,7 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
                 maxReadPairs = Math.max(maxReadPairs, activeReadPairs);
                 await new Promise<void>((resolve: () => void): void => {
                     readGateResolvers.push(resolve);
+                    readStartedResolvers.shift()?.();
                 });
                 activeReadPairs -= 1;
                 return Object.defineProperty(new Uint8Array([1]).buffer, "byteLength", {
@@ -16123,15 +16214,11 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
             sharedExisting,
             t2
         );
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
+        await waitForReadStart();
         expect(maxReadPairs).toBe(1);
         readGateResolvers.shift()?.();
         await c1;
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
+        await waitForReadStart();
         expect(maxReadPairs).toBe(1);
         readGateResolvers.shift()?.();
         await c2;
@@ -18466,6 +18553,12 @@ describe("Wave 2 sync engine bug fixes, hardenings, and efficiency", () => {
                 etag: "etag-int",
                 mtime: t2
             });
+            if (fileName === "KeepLocal.md") {
+                statRemoteMock.mockResolvedValueOnce({
+                    ...makeRemote(fileName, t2, remoteDiff.byteLength, "etag-int"),
+                    remoteFileId: expectedId
+                });
+            }
             await interactiveEngine.executeConflict(
                 { depth: 1, isDirectory: false, path: fileName, type: "conflict" },
                 new Map([[fileName, makeLocal(fileName, t2, localDiff.byteLength)]]),
@@ -23073,5 +23166,1034 @@ describe("SyncEngine dry-run preview (buildSyncPreviewSummary and previewSync)",
         expect(dlSummary.estimatedDownloadBytes).toBe(512);
         expect(dlSummary.estimatedUploadBytes).toBe(0);
         expect(downloadOnlyQuotaSpy).not.toHaveBeenCalled();
+    });
+
+    it("taints ancestor directory ETags when a nested directory has a weak or empty ETag so the next pruned walk does not skip it (SYNC-07)", async () => {
+        const t0: number = 1728928000000;
+        const t1: number = 1728928060000;
+        const files: Map<string, ArrayBuffer> = new Map<string, ArrayBuffer>([
+            ["Parent/Mount/doc.md", new TextEncoder().encode("v1").buffer],
+            ["ParentEmpty/MountEmpty/doc.md", new TextEncoder().encode("v1").buffer]
+        ]);
+        let stateJson: string = "";
+        const adapter: DataAdapter = {
+            exists: vi.fn(async (p: string): Promise<boolean> => {
+                if (p === TEST_STATE_PATH) {
+                    return stateJson !== "";
+                }
+                return (
+                    files.has(p) ||
+                    p === "Parent" ||
+                    p === "Parent/Mount" ||
+                    p === "ParentEmpty" ||
+                    p === "ParentEmpty/MountEmpty"
+                );
+            }),
+            list: vi.fn(async (dir: string): Promise<ListedFiles> => {
+                if (dir === "" || dir === "/") {
+                    return { files: [], folders: ["Parent", "ParentEmpty"] };
+                }
+                if (dir === "Parent") {
+                    return { files: [], folders: ["Parent/Mount"] };
+                }
+                if (dir === "Parent/Mount") {
+                    return { files: ["Parent/Mount/doc.md"], folders: [] };
+                }
+                if (dir === "ParentEmpty") {
+                    return { files: [], folders: ["ParentEmpty/MountEmpty"] };
+                }
+                if (dir === "ParentEmpty/MountEmpty") {
+                    return { files: ["ParentEmpty/MountEmpty/doc.md"], folders: [] };
+                }
+                return { files: [], folders: [] };
+            }),
+            mkdir: vi.fn(async (): Promise<void> => undefined),
+            read: vi.fn(async (): Promise<string> => stateJson),
+            readBinary: vi.fn(
+                async (p: string): Promise<ArrayBuffer> =>
+                    files.get(p) ?? new ArrayBuffer(0)
+            ),
+            stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                if (p === TEST_STATE_PATH && stateJson !== "") {
+                    return { ctime: t0, mtime: t0, size: stateJson.length, type: "file" };
+                }
+                const buf: ArrayBuffer | undefined = files.get(p);
+                if (buf !== undefined) {
+                    return { ctime: t0, mtime: t0, size: buf.byteLength, type: "file" };
+                }
+                if (
+                    p === "Parent" ||
+                    p === "Parent/Mount" ||
+                    p === "ParentEmpty" ||
+                    p === "ParentEmpty/MountEmpty"
+                ) {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                return null;
+            }),
+            write: vi.fn(async (_p: string, data: string): Promise<void> => {
+                stateJson = data;
+            }),
+            writeBinary: vi.fn(async (p: string, data: ArrayBuffer): Promise<void> => {
+                files.set(p, data);
+            })
+        } as unknown as DataAdapter;
+
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        stateStore.upsertRecord(makeState("Parent", t0, t0, 0, "etag-parent-old", true));
+        stateStore.upsertRecord(
+            makeState("Parent/Mount", t0, t0, 0, "etag-mount-old", true)
+        );
+        stateStore.upsertRecord(
+            makeState("Parent/Mount/doc.md", t0, t0, 2, "etag-doc-1", false)
+        );
+        stateStore.upsertRecord(
+            makeState("ParentEmpty", t0, t0, 0, "etag-parent-empty-old", true)
+        );
+        stateStore.upsertRecord(
+            makeState("ParentEmpty/MountEmpty", t0, t0, 0, "etag-mount-empty-old", true)
+        );
+        stateStore.upsertRecord(
+            makeState("ParentEmpty/MountEmpty/doc.md", t0, t0, 2, "etag-doc-2", false)
+        );
+        stateStore.setRemoteTarget(
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/"
+        );
+        stateStore.setRemoteTargetId("nextcloud");
+        stateStore.setSyncsSinceFullWalk(0);
+        await stateStore.save();
+
+        const remoteSync1: RemoteItem[] = [
+            makeRemote("Parent", t0, 0, "etag-parent-strong", true),
+            {
+                ...makeRemote("Parent/Mount", t0, 0, "etag-mount-weak", true),
+                isWeakEtag: true
+            },
+            makeRemote("Parent/Mount/doc.md", t0, 2, "etag-doc-1", false),
+            makeRemote("ParentEmpty", t0, 0, "etag-parent-empty-strong", true),
+            makeRemote("ParentEmpty/MountEmpty", t0, 0, "", true),
+            makeRemote("ParentEmpty/MountEmpty/doc.md", t0, 2, "etag-doc-2", false)
+        ];
+
+        const prunedProbeResults: Record<string, RemoteItem[] | null> = {};
+        let walkCount: number = 0;
+        const client: WebDavClient = {
+            ensureRemoteBaseDir: vi.fn(async (): Promise<void> => undefined),
+            getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+            getQuota: vi.fn(async (): Promise<RemoteQuotaInfo | null> => null),
+            getRemoteTarget: (): string =>
+                "https://cloud.example.com/remote.php/dav/files/alice/Vault/",
+            getTargetId: (): WebDavTargetId => "nextcloud",
+            walkRemote: vi.fn(async (opts?: RemoteWalkOptions): Promise<RemoteItem[]> => {
+                walkCount += 1;
+                if (walkCount === 1) {
+                    return remoteSync1;
+                }
+                const parentDir: RemoteItem = makeRemote(
+                    "Parent",
+                    t1,
+                    0,
+                    "etag-parent-strong",
+                    true
+                );
+                const parentEmptyDir: RemoteItem = makeRemote(
+                    "ParentEmpty",
+                    t1,
+                    0,
+                    "etag-parent-empty-strong",
+                    true
+                );
+                prunedProbeResults["Parent"] =
+                    opts?.canPruneDirectory?.(parentDir) ?? null;
+                prunedProbeResults["ParentEmpty"] =
+                    opts?.canPruneDirectory?.(parentEmptyDir) ?? null;
+                return remoteSync1;
+            })
+        } as unknown as WebDavClient;
+
+        const engine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            client,
+            stateStore,
+            { ...DEFAULT_SETTINGS }
+        );
+
+        // Sync 1 (full walk): reconciles directory ETags and must clear Parent & ParentEmpty ETags
+        await engine.runSync(undefined, { forceFullWalk: true });
+        expect(stateStore.getRecord("Parent")?.etag).toBe("");
+        expect(stateStore.getRecord("Parent/Mount")?.etag).toBe("");
+        expect(stateStore.getRecord("ParentEmpty")?.etag).toBe("");
+        expect(stateStore.getRecord("ParentEmpty/MountEmpty")?.etag).toBe("");
+
+        // Sync 2 (pruned walk): Parent and ParentEmpty must NOT prune Parent/Mount or ParentEmpty/MountEmpty
+        await engine.runSync();
+        expect(prunedProbeResults["Parent"]).toBeNull();
+        expect(prunedProbeResults["ParentEmpty"]).toBeNull();
+    });
+});
+
+describe("Wave 2B-2: Plan executor hardening (SYNC-03, SYNC-01, SYNC-06, SEC-07, SYNC-20)", () => {
+    it("aborts Phase 3 delete_local when a local file changes on disk after walkLocal, protecting ancestor dirs and preserving the edited file (SYNC-03)", async () => {
+        const errorSpy = vi.spyOn(log, "error").mockImplementation((): void => undefined);
+        const t0: number = 1728928000000;
+        const t1: number = 1728928060000;
+        const originalBytes: ArrayBuffer = new TextEncoder().encode("v1").buffer;
+        const editedBytes: ArrayBuffer = new TextEncoder().encode("v2-edited").buffer;
+        const untrackedOriginalBytes: ArrayBuffer = new TextEncoder().encode("abc").buffer;
+        const untrackedEditedBytes: ArrayBuffer = new TextEncoder().encode("abc-changed").buffer;
+
+        const diskFiles: Map<string, { content: ArrayBuffer; mtime: number }> = new Map([
+            ["Sub/note.md", { content: editedBytes, mtime: t1 }],
+            ["Untracked/local.md", { content: untrackedEditedBytes, mtime: t1 }]
+        ]);
+        const diskDirs: Set<string> = new Set<string>(["Sub", "Untracked"]);
+        const removeSpy = vi.fn(async (p: string): Promise<void> => {
+            diskFiles.delete(p);
+        });
+        const trashLocalSpy = vi.fn(async (p: string): Promise<void> => {
+            diskFiles.delete(p);
+            diskDirs.delete(p);
+        });
+        const rmdirSpy = vi.fn(async (p: string): Promise<void> => {
+            diskDirs.delete(p);
+        });
+        let stateJson: string = "";
+
+        const adapter: DataAdapter = {
+            exists: vi.fn(async (p: string): Promise<boolean> => {
+                if (p === TEST_STATE_PATH) {
+                    return stateJson !== "";
+                }
+                return diskFiles.has(p) || diskDirs.has(p);
+            }),
+            list: vi.fn(async (dir: string): Promise<ListedFiles> => {
+                if (dir === "Sub") {
+                    return {
+                        files: diskFiles.has("Sub/note.md") ? ["Sub/note.md"] : [],
+                        folders: []
+                    };
+                }
+                if (dir === "Untracked") {
+                    return {
+                        files: diskFiles.has("Untracked/local.md") ? ["Untracked/local.md"] : [],
+                        folders: []
+                    };
+                }
+                return { files: [], folders: [] };
+            }),
+            mkdir: vi.fn(async (): Promise<void> => undefined),
+            read: vi.fn(async (): Promise<string> => stateJson),
+            remove: removeSpy,
+            rmdir: rmdirSpy,
+            stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                const entry = diskFiles.get(p);
+                if (entry !== undefined) {
+                    return {
+                        ctime: t0,
+                        mtime: entry.mtime,
+                        size: entry.content.byteLength,
+                        type: "file"
+                    };
+                }
+                if (diskDirs.has(p)) {
+                    return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                }
+                return null;
+            }),
+            trashLocal: trashLocalSpy,
+            write: vi.fn(async (_p: string, data: string): Promise<void> => {
+                stateJson = data;
+            })
+        } as unknown as DataAdapter;
+
+        const client: WebDavClient = {
+            getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+            getQuota: vi.fn(async (): Promise<RemoteQuotaInfo | null> => null)
+        } as unknown as WebDavClient;
+
+        try {
+            // 1. Bidirectional sync: stateRecord supplies expectedLocalSize/expectedLocalMtime
+            const stateStore: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            stateStore.upsertRecord(makeState("Sub", t0, t0, 0, "etag-sub", true));
+            stateStore.upsertRecord(
+                makeState("Sub/note.md", t0, t0, originalBytes.byteLength, "etag-note", false)
+            );
+            const engine: SyncEngine = new SyncEngine(
+                { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                client,
+                stateStore,
+                { ...DEFAULT_SETTINGS }
+            );
+            const walkedLocal: LocalItem[] = [
+                makeLocal("Sub", t0, 0, true),
+                makeLocal("Sub/note.md", t0, originalBytes.byteLength, false)
+            ];
+            const plan: SyncPlan = buildSyncPlan(
+                walkedLocal,
+                [],
+                stateStore.getAll(),
+                t1,
+                TEST_CONFIG_DIR
+            );
+            expect(
+                plan.actions.some(
+                    (a: SyncAction) => a.type === "delete_local" && a.path === "Sub/note.md"
+                )
+            ).toBe(true);
+            expect(
+                plan.actions.some(
+                    (a: SyncAction) =>
+                        a.type === "delete_local" && a.isDirectory && a.path === "Sub"
+                )
+            ).toBe(true);
+
+            const res: SyncResult = await engine.executePlan(plan, walkedLocal, []);
+            expect(res.deletedLocal).toBe(0);
+            expect(res.summary.deletedLocal).toBe(0);
+            expect(res.summary.deletedLocalDirs).toBe(0);
+            expect(
+                res.errors.some((e: string) =>
+                    e.includes(
+                        "Local file delete aborted because file changed on disk: Sub/note.md"
+                    )
+                )
+            ).toBe(true);
+            expect(
+                res.errors.some((e: string) =>
+                    e.includes("Directory deletion aborted because child item remains in Sub")
+                )
+            ).toBe(true);
+            expect(removeSpy).not.toHaveBeenCalled();
+            expect(trashLocalSpy).not.toHaveBeenCalled();
+            expect(rmdirSpy).not.toHaveBeenCalled();
+            expect(diskFiles.get("Sub/note.md")?.content).toBe(editedBytes);
+            expect(stateStore.getRecord("Sub/note.md")).toBeDefined();
+            expect(stateStore.getRecord("Sub")?.etag).toBe("");
+
+            // 2. Direct delete_local with no stateRecord: localItem supplies expectedLocalSize/expectedLocalMtime
+            const dlStateStore: SyncStateStore = new SyncStateStore(
+                adapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            const dlEngine: SyncEngine = new SyncEngine(
+                { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                client,
+                dlStateStore,
+                { ...DEFAULT_SETTINGS, syncDirection: "download_only" }
+            );
+            const untrackedWalk: LocalItem[] = [
+                makeLocal("Untracked", t0, 0, true),
+                makeLocal("Untracked/local.md", t0, untrackedOriginalBytes.byteLength, false)
+            ];
+            const dlPlan: SyncPlan = {
+                actions: [
+                    {
+                        depth: 2,
+                        isDirectory: false,
+                        path: "Untracked/local.md",
+                        type: "delete_local"
+                    }
+                ],
+                timestamp: t1,
+                warnings: []
+            };
+            const dlRes: SyncResult = await dlEngine.executePlan(dlPlan, untrackedWalk, []);
+            expect(dlRes.deletedLocal).toBe(0);
+            expect(
+                dlRes.errors.some((e: string) =>
+                    e.includes(
+                        "Local file delete aborted because file changed on disk: Untracked/local.md"
+                    )
+                )
+            ).toBe(true);
+            expect(diskFiles.get("Untracked/local.md")?.content).toBe(untrackedEditedBytes);
+            expect(removeSpy).not.toHaveBeenCalled();
+            expect(trashLocalSpy).not.toHaveBeenCalled();
+        } finally {
+            errorSpy.mockRestore();
+        }
+    });
+
+    it("suppresses paired follow-up download when Phase 2 rename_local fails due to TOCTOU destination creation or transient EBUSY (SYNC-01)", async () => {
+        const errorSpy = vi.spyOn(log, "error").mockImplementation((): void => undefined);
+        const t0: number = 1728928000000;
+        const t1: number = 1728928060000;
+        const oldBytes: ArrayBuffer = new TextEncoder().encode("v1").buffer;
+        const newLocalBytes: ArrayBuffer = new TextEncoder().encode("brand-new-local-note").buffer;
+        const remoteUpdatedBytes: ArrayBuffer = new TextEncoder().encode("remote-v2-text").buffer;
+
+        try {
+            // 1. TOCTOU destination creation: user creates Sub/new.md after walkLocal
+            const toctouFiles: Map<string, { content: ArrayBuffer; mtime: number }> = new Map([
+                ["Sub/old.md", { content: oldBytes, mtime: t0 }],
+                ["Sub/new.md", { content: newLocalBytes, mtime: t1 }]
+            ]);
+            const toctouDownloadSpy = vi.fn(
+                async (): Promise<DownloadedFile> => ({
+                    content: remoteUpdatedBytes,
+                    etag: "e2",
+                    mtime: t1
+                })
+            );
+            const toctouWriteBinarySpy = vi.fn(
+                async (p: string, data: ArrayBuffer): Promise<void> => {
+                    toctouFiles.set(p, { content: data, mtime: t1 });
+                }
+            );
+            const toctouAdapter: DataAdapter = {
+                exists: vi.fn(
+                    async (p: string): Promise<boolean> => p === "Sub" || toctouFiles.has(p)
+                ),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (): Promise<string> => ""),
+                rename: vi.fn(async (oldPath: string, newPath: string): Promise<void> => {
+                    const existing = toctouFiles.get(oldPath);
+                    if (existing !== undefined) {
+                        toctouFiles.delete(oldPath);
+                        toctouFiles.set(newPath, existing);
+                    }
+                }),
+                stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                    const entry = toctouFiles.get(p);
+                    if (entry !== undefined) {
+                        return {
+                            ctime: t0,
+                            mtime: entry.mtime,
+                            size: entry.content.byteLength,
+                            type: "file"
+                        };
+                    }
+                    if (p === "Sub") {
+                        return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                    }
+                    return null;
+                }),
+                write: vi.fn(async (): Promise<void> => undefined),
+                writeBinary: toctouWriteBinarySpy
+            } as unknown as DataAdapter;
+            const toctouStore: SyncStateStore = new SyncStateStore(
+                toctouAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            toctouStore.upsertRecord(makeState("Sub", t0, t0, 0, "etag-sub-clean", true));
+            toctouStore.upsertRecord({
+                ...makeState("Sub/old.md", t0, t0, oldBytes.byteLength, "e1", false),
+                remoteFileId: "fid-1"
+            });
+            const toctouClient: WebDavClient = {
+                downloadFileWithMetadata: toctouDownloadSpy,
+                getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+                getQuota: vi.fn(async (): Promise<RemoteQuotaInfo | null> => null)
+            } as unknown as WebDavClient;
+            const toctouEngine: SyncEngine = new SyncEngine(
+                { adapter: toctouAdapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                toctouClient,
+                toctouStore,
+                { ...DEFAULT_SETTINGS }
+            );
+            const walkedLocal: LocalItem[] = [
+                makeLocal("Sub", t0, 0, true),
+                makeLocal("Sub/old.md", t0, oldBytes.byteLength, false)
+            ];
+            const remoteItems: RemoteItem[] = [
+                makeRemote("Sub", t1, 0, "etag-sub-2", true),
+                {
+                    ...makeRemote("Sub/new.md", t1, remoteUpdatedBytes.byteLength, "e2", false),
+                    remoteFileId: "fid-1"
+                }
+            ];
+            const toctouPlan: SyncPlan = buildSyncPlan(
+                walkedLocal,
+                remoteItems,
+                toctouStore.getAll(),
+                t1,
+                TEST_CONFIG_DIR
+            );
+            expect(
+                toctouPlan.actions.some(
+                    (a: SyncAction) =>
+                        a.type === "rename_local" &&
+                        a.oldPath === "Sub/old.md" &&
+                        a.path === "Sub/new.md"
+                )
+            ).toBe(true);
+            expect(
+                toctouPlan.actions.some(
+                    (a: SyncAction) => a.type === "download" && a.path === "Sub/new.md"
+                )
+            ).toBe(true);
+
+            const toctouRes: SyncResult = await toctouEngine.executePlan(
+                toctouPlan,
+                walkedLocal,
+                remoteItems
+            );
+            expect(toctouRes.renamedLocal).toBe(0);
+            expect(toctouRes.downloaded).toBe(0);
+            expect(toctouRes.errors).toHaveLength(1);
+            expect(toctouRes.errors[0]).toContain("destination already exists");
+            expect(toctouDownloadSpy).not.toHaveBeenCalled();
+            expect(toctouWriteBinarySpy).not.toHaveBeenCalled();
+            expect(toctouFiles.get("Sub/new.md")?.content).toBe(newLocalBytes);
+            expect(toctouFiles.get("Sub/old.md")?.content).toBe(oldBytes);
+            expect(toctouStore.getRecord("Sub/old.md")?.remoteFileId).toBe("fid-1");
+            expect(toctouStore.getRecord("Sub/new.md")).toBeUndefined();
+            expect(toctouStore.getRecord("Sub")?.etag).toBe("");
+
+            // 2. Transient EBUSY rename failure (destination does NOT exist on disk)
+            const busyFiles: Map<string, { content: ArrayBuffer; mtime: number }> = new Map([
+                ["Sub/old.md", { content: oldBytes, mtime: t0 }]
+            ]);
+            const busyDownloadSpy = vi.fn(
+                async (): Promise<DownloadedFile> => ({
+                    content: remoteUpdatedBytes,
+                    etag: "e2",
+                    mtime: t1
+                })
+            );
+            const busyWriteBinarySpy = vi.fn(
+                async (p: string, data: ArrayBuffer): Promise<void> => {
+                    busyFiles.set(p, { content: data, mtime: t1 });
+                }
+            );
+            const busyAdapter: DataAdapter = {
+                exists: vi.fn(
+                    async (p: string): Promise<boolean> => p === "Sub" || busyFiles.has(p)
+                ),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (): Promise<string> => ""),
+                rename: vi.fn(async (): Promise<void> => {
+                    throw new Error("EBUSY: resource busy or locked");
+                }),
+                stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                    const entry = busyFiles.get(p);
+                    if (entry !== undefined) {
+                        return {
+                            ctime: t0,
+                            mtime: entry.mtime,
+                            size: entry.content.byteLength,
+                            type: "file"
+                        };
+                    }
+                    if (p === "Sub") {
+                        return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                    }
+                    return null;
+                }),
+                write: vi.fn(async (): Promise<void> => undefined),
+                writeBinary: busyWriteBinarySpy
+            } as unknown as DataAdapter;
+            const busyStore: SyncStateStore = new SyncStateStore(
+                busyAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            busyStore.upsertRecord(makeState("Sub", t0, t0, 0, "etag-sub-clean", true));
+            busyStore.upsertRecord({
+                ...makeState("Sub/old.md", t0, t0, oldBytes.byteLength, "e1", false),
+                remoteFileId: "fid-1"
+            });
+            const busyClient: WebDavClient = {
+                downloadFileWithMetadata: busyDownloadSpy,
+                getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+                getQuota: vi.fn(async (): Promise<RemoteQuotaInfo | null> => null)
+            } as unknown as WebDavClient;
+            const busyEngine: SyncEngine = new SyncEngine(
+                { adapter: busyAdapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                busyClient,
+                busyStore,
+                { ...DEFAULT_SETTINGS }
+            );
+            const busyPlan: SyncPlan = buildSyncPlan(
+                walkedLocal,
+                remoteItems,
+                busyStore.getAll(),
+                t1,
+                TEST_CONFIG_DIR
+            );
+            const busyRes: SyncResult = await busyEngine.executePlan(
+                busyPlan,
+                walkedLocal,
+                remoteItems
+            );
+            expect(busyRes.renamedLocal).toBe(0);
+            expect(busyRes.downloaded).toBe(0);
+            expect(busyRes.errors).toHaveLength(1);
+            expect(busyRes.errors[0]).toContain("EBUSY");
+            expect(busyDownloadSpy).not.toHaveBeenCalled();
+            expect(busyWriteBinarySpy).not.toHaveBeenCalled();
+            expect(busyFiles.has("Sub/new.md")).toBe(false);
+            expect(busyFiles.get("Sub/old.md")?.content).toBe(oldBytes);
+            expect(busyStore.getRecord("Sub/old.md")?.remoteFileId).toBe("fid-1");
+            expect(busyStore.getRecord("Sub/new.md")).toBeUndefined();
+            expect(busyStore.getRecord("Sub")?.etag).toBe("");
+        } finally {
+            errorSpy.mockRestore();
+        }
+    });
+
+    it("taints ancestor directory ETags during prune_state before Phase 0 checkpoint so cancellation in Phase 6 does not leave stale directory ETags (SYNC-06)", async () => {
+        const t0: number = 1728928000000;
+        const t1: number = 1728928060000;
+        let persistedStateJson: string = "";
+
+        const adapter: DataAdapter = {
+            exists: vi.fn(
+                async (p: string): Promise<boolean> =>
+                    p === TEST_STATE_PATH && persistedStateJson !== ""
+            ),
+            mkdir: vi.fn(async (): Promise<void> => undefined),
+            read: vi.fn(async (): Promise<string> => persistedStateJson),
+            stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                if (p === TEST_STATE_PATH && persistedStateJson !== "") {
+                    return {
+                        ctime: t0,
+                        mtime: t0,
+                        size: persistedStateJson.length,
+                        type: "file"
+                    };
+                }
+                return null;
+            }),
+            write: vi.fn(async (_p: string, data: string): Promise<void> => {
+                persistedStateJson = data;
+            }),
+            writeBinary: vi.fn(async (): Promise<void> => undefined)
+        } as unknown as DataAdapter;
+
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        stateStore.upsertRecord(makeState("Parent", t0, t0, 0, "etag-parent-cached", true));
+        stateStore.upsertRecord(makeState("Parent/Sub", t0, t0, 0, "etag-sub-cached", true));
+        stateStore.upsertRecord(makeState("Parent/Sub/gone.md", t0, t0, 4, "e-gone", false));
+        await stateStore.save();
+
+        const abortController: AbortController = new AbortController();
+        const client: WebDavClient = {
+            downloadFileWithMetadata: vi.fn(async (): Promise<DownloadedFile> => {
+                abortController.abort();
+                throw new SyncCancelledError();
+            }),
+            getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+            getQuota: vi.fn(async (): Promise<RemoteQuotaInfo | null> => null)
+        } as unknown as WebDavClient;
+
+        const engine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            client,
+            stateStore,
+            { ...DEFAULT_SETTINGS }
+        );
+
+        const plan: SyncPlan = {
+            actions: [
+                {
+                    depth: 3,
+                    isDirectory: false,
+                    path: "Parent/Sub/gone.md",
+                    type: "prune_state"
+                },
+                {
+                    depth: 2,
+                    isDirectory: false,
+                    path: "Other/dl.md",
+                    type: "download"
+                }
+            ],
+            timestamp: t1,
+            warnings: []
+        };
+
+        const res: SyncResult = await engine.executePlan(
+            plan,
+            [],
+            [makeRemote("Other/dl.md", t1, 5, "e-dl", false)],
+            [],
+            abortController.signal
+        );
+        expect(res.cancelled).toBe(true);
+
+        // Reload state from disk to confirm checkpoint cleared ancestor directory ETags
+        const reloadedStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        const reloadedData = await reloadedStore.load();
+        expect(reloadedStore.getRecord("Parent/Sub/gone.md")).toBeUndefined();
+        expect(reloadedStore.getRecord("Parent/Sub")?.etag).toBe("");
+        expect(reloadedStore.getRecord("Parent")?.etag).toBe("");
+
+        // Next pruned walk must NOT prune Parent or Parent/Sub
+        const pruner = createDirectoryPruner(reloadedData.records, TEST_CONFIG_DIR);
+        expect(
+            pruner(makeRemote("Parent", t1, 0, "etag-parent-cached", true))
+        ).toBeNull();
+        expect(
+            pruner(makeRemote("Parent/Sub", t1, 0, "etag-sub-cached", true))
+        ).toBeNull();
+    });
+
+    it("refuses isDirectory type-confusion in file and directory deletion phases and never falls back to directory state ETags on file delete_remote (SEC-07)", async () => {
+        const errorSpy = vi.spyOn(log, "error").mockImplementation((): void => undefined);
+        const t0: number = 1728928000000;
+        const t1: number = 1728928060000;
+        const clientDeleteSpy = vi.fn(async (): Promise<void> => undefined);
+        const removeSpy = vi.fn(async (): Promise<void> => undefined);
+        const rmdirSpy = vi.fn(async (): Promise<void> => undefined);
+        const trashLocalSpy = vi.fn(async (): Promise<void> => undefined);
+
+        const adapter: DataAdapter = {
+            exists: vi.fn(async (): Promise<boolean> => true),
+            list: vi.fn(async (): Promise<ListedFiles> => ({ files: [], folders: [] })),
+            mkdir: vi.fn(async (): Promise<void> => undefined),
+            read: vi.fn(async (): Promise<string> => ""),
+            remove: removeSpy,
+            rmdir: rmdirSpy,
+            stat: vi.fn(async (): Promise<Stat | null> => null),
+            trashLocal: trashLocalSpy,
+            write: vi.fn(async (): Promise<void> => undefined)
+        } as unknown as DataAdapter;
+
+        const stateStore: SyncStateStore = new SyncStateStore(
+            adapter,
+            TEST_STATE_PATH,
+            TEST_CONFIG_DIR
+        );
+        stateStore.upsertRecord(makeState("RemoteDir", t0, t0, 0, "etag-rdir", true));
+        stateStore.upsertRecord(makeState("StateOnlyDir", t0, t0, 0, "etag-sdir", true));
+        stateStore.upsertRecord(
+            makeState("ReplacedByFile", t0, t0, 0, "etag-old-dir", true)
+        );
+        stateStore.upsertRecord(makeState("RemoteFile.md", t0, t0, 5, "etag-rf", false));
+        stateStore.upsertRecord(makeState("LocalFile.md", t0, t0, 5, "etag-lf", false));
+        stateStore.upsertRecord(makeState("LocalDir", t0, t0, 0, "etag-ldir", true));
+
+        const client: WebDavClient = {
+            deleteItem: clientDeleteSpy,
+            getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+            getQuota: vi.fn(async (): Promise<RemoteQuotaInfo | null> => null)
+        } as unknown as WebDavClient;
+
+        const engine: SyncEngine = new SyncEngine(
+            { adapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+            client,
+            stateStore,
+            { ...DEFAULT_SETTINGS }
+        );
+
+        try {
+            const plan: SyncPlan = {
+                actions: [
+                    // 1. File-typed delete_remote against directory in remoteItems
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "RemoteDir",
+                        type: "delete_remote"
+                    },
+                    // 2. File-typed delete_remote against directory present only in stateStore
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "StateOnlyDir",
+                        type: "delete_remote"
+                    },
+                    // 3. File-typed delete_remote against remote file with empty ETag when stateStore had a directory ETag
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "ReplacedByFile",
+                        type: "delete_remote"
+                    },
+                    // 4. Dir-typed delete_remote against file in remoteItems
+                    {
+                        depth: 1,
+                        isDirectory: true,
+                        path: "RemoteFile.md",
+                        type: "delete_remote"
+                    },
+                    // 5. Dir-typed delete_local against file in localItems
+                    {
+                        depth: 1,
+                        isDirectory: true,
+                        path: "LocalFile.md",
+                        type: "delete_local"
+                    },
+                    // 6. File-typed delete_local against directory in localItems
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "LocalDir",
+                        type: "delete_local"
+                    }
+                ],
+                timestamp: t1,
+                warnings: []
+            };
+
+            const res: SyncResult = await engine.executePlan(
+                plan,
+                [
+                    makeLocal("LocalFile.md", t0, 5, false),
+                    makeLocal("LocalDir", t0, 0, true)
+                ],
+                [
+                    makeRemote("RemoteDir", t0, 0, "etag-rdir", true),
+                    makeRemote("ReplacedByFile", t0, 5, "", false),
+                    makeRemote("RemoteFile.md", t0, 5, "etag-rf", false)
+                ]
+            );
+
+            expect(
+                res.errors.some((e: string) =>
+                    e.includes("File deletion refused on directory path: RemoteDir")
+                )
+            ).toBe(true);
+            expect(
+                res.errors.some((e: string) =>
+                    e.includes("File deletion refused on directory path: StateOnlyDir")
+                )
+            ).toBe(true);
+            expect(
+                res.errors.some((e: string) =>
+                    e.includes("Directory deletion refused on file path: RemoteFile.md")
+                )
+            ).toBe(true);
+            expect(
+                res.errors.some((e: string) =>
+                    e.includes("Directory deletion refused on file path: LocalFile.md")
+                )
+            ).toBe(true);
+            expect(
+                res.errors.some((e: string) =>
+                    e.includes("File deletion refused on directory path: LocalDir")
+                )
+            ).toBe(true);
+
+            // Only ReplacedByFile should have invoked client.deleteItem, and with undefined ETag (not "etag-old-dir")
+            expect(clientDeleteSpy).toHaveBeenCalledTimes(1);
+            expect(clientDeleteSpy).toHaveBeenCalledWith(
+                "ReplacedByFile",
+                false,
+                undefined,
+                undefined
+            );
+            expect(removeSpy).not.toHaveBeenCalled();
+            expect(rmdirSpy).not.toHaveBeenCalled();
+            expect(trashLocalSpy).not.toHaveBeenCalled();
+            expect(stateStore.getRecord("RemoteDir")).toBeDefined();
+            expect(stateStore.getRecord("StateOnlyDir")).toBeDefined();
+            expect(stateStore.getRecord("RemoteFile.md")).toBeDefined();
+            expect(stateStore.getRecord("LocalFile.md")).toBeDefined();
+            expect(stateStore.getRecord("LocalDir")).toBeDefined();
+            expect(stateStore.getRecord("ReplacedByFile")).toBeUndefined();
+        } finally {
+            errorSpy.mockRestore();
+        }
+    });
+
+    it("skips case-colliding duplicates in execution indexing so buildSyncPlan + executePlan operates strictly on first-seen remote and local entries without looping (SYNC-20)", async () => {
+        const warnSpy = vi.spyOn(log, "warn").mockImplementation((): void => undefined);
+        const t0: number = 1728928000000;
+        const t1: number = 1728928060000;
+        const firstRemoteBytes: ArrayBuffer = new TextEncoder().encode("first-remote-v1").buffer;
+        const secondRemoteBytes: ArrayBuffer = new TextEncoder().encode("second-duplicate-payload-99").buffer;
+        const firstLocalBytes: ArrayBuffer = new TextEncoder().encode("first-local").buffer;
+        const secondLocalBytes: ArrayBuffer = new TextEncoder().encode("second-local-skipped-dup").buffer;
+
+        try {
+            // 1. Remote case-colliding duplicates where second entry matches canonical local casing
+            const downloadedPaths: string[] = [];
+            const writtenPayloads: Map<string, ArrayBuffer> = new Map();
+            const remoteDupAdapter: DataAdapter = {
+                exists: vi.fn(async (p: string): Promise<boolean> => p === "notes" || p === "notes/dup.md"),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (): Promise<string> => ""),
+                stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                    if (p === "notes/dup.md") {
+                        const written = writtenPayloads.get(p);
+                        return {
+                            ctime: t0,
+                            mtime: written !== undefined ? t1 : t0,
+                            size: written !== undefined ? written.byteLength : 10,
+                            type: "file"
+                        };
+                    }
+                    if (p === "notes") {
+                        return { ctime: t0, mtime: t0, size: 0, type: "folder" };
+                    }
+                    return null;
+                }),
+                write: vi.fn(async (): Promise<void> => undefined),
+                writeBinary: vi.fn(async (p: string, data: ArrayBuffer): Promise<void> => {
+                    writtenPayloads.set(p, data);
+                })
+            } as unknown as DataAdapter;
+            const remoteDupStore: SyncStateStore = new SyncStateStore(
+                remoteDupAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            remoteDupStore.upsertRecord(makeState("notes/dup.md", t0, t0, 10, "etag-old", false));
+            const remoteDupClient: WebDavClient = {
+                createDirectory: vi.fn(async (): Promise<void> => undefined),
+                downloadFileWithMetadata: vi.fn(async (p: string): Promise<DownloadedFile> => {
+                    downloadedPaths.push(p);
+                    if (p === "notes/DUP.md") {
+                        return { content: firstRemoteBytes, etag: "etag-first", mtime: t1 };
+                    }
+                    return { content: secondRemoteBytes, etag: "etag-second", mtime: t1 };
+                }),
+                getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+                getQuota: vi.fn(async (): Promise<RemoteQuotaInfo | null> => null)
+            } as unknown as WebDavClient;
+            const remoteDupEngine: SyncEngine = new SyncEngine(
+                { adapter: remoteDupAdapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                remoteDupClient,
+                remoteDupStore,
+                { ...DEFAULT_SETTINGS }
+            );
+
+            const localBefore: LocalItem[] = [makeLocal("notes/dup.md", t0, 10, false)];
+            const remoteWithDup: RemoteItem[] = [
+                makeRemote("notes/DUP.md", t1, firstRemoteBytes.byteLength, "etag-first", false),
+                makeRemote("notes/dup.md", t1, secondRemoteBytes.byteLength, "etag-second", false)
+            ];
+            const plan1: SyncPlan = buildSyncPlan(
+                localBefore,
+                remoteWithDup,
+                remoteDupStore.getAll(),
+                t1,
+                TEST_CONFIG_DIR
+            );
+            const res1: SyncResult = await remoteDupEngine.executePlan(
+                plan1,
+                localBefore,
+                remoteWithDup
+            );
+            expect(res1.errors).toEqual([]);
+            expect(res1.downloaded).toBe(1);
+            expect(downloadedPaths).toEqual(["notes/DUP.md"]);
+            expect(writtenPayloads.get("notes/dup.md")).toBe(firstRemoteBytes);
+            expect(remoteDupStore.getRecord("notes/dup.md")?.etag).toBe("etag-first");
+
+            // Second buildSyncPlan must converge to noop (no infinite download loop)
+            const localAfter: LocalItem[] = [
+                makeLocal("notes/dup.md", t1, firstRemoteBytes.byteLength, false)
+            ];
+            const plan2: SyncPlan = buildSyncPlan(
+                localAfter,
+                remoteWithDup,
+                remoteDupStore.getAll(),
+                t1 + 1000,
+                TEST_CONFIG_DIR
+            );
+            expect(
+                plan2.actions.filter(
+                    (a: SyncAction) => a.path.toLowerCase() === "notes/dup.md"
+                ).map((a: SyncAction) => a.type)
+            ).toEqual(["noop"]);
+
+            // 2. Local case-colliding duplicates where second entry matches canonical folder casing
+            const readPaths: string[] = [];
+            const uploadedPayloads: Array<{ bytes: number; path: string }> = [];
+            const localDupAdapter: DataAdapter = {
+                exists: vi.fn(async (): Promise<boolean> => true),
+                mkdir: vi.fn(async (): Promise<void> => undefined),
+                read: vi.fn(async (): Promise<string> => ""),
+                readBinary: vi.fn(async (p: string): Promise<ArrayBuffer> => {
+                    readPaths.push(p);
+                    if (p === "Dir/Up.md") {
+                        return firstLocalBytes;
+                    }
+                    return secondLocalBytes;
+                }),
+                stat: vi.fn(async (p: string): Promise<Stat | null> => {
+                    if (p === "Dir/Up.md") {
+                        return {
+                            ctime: t1,
+                            mtime: t1,
+                            size: firstLocalBytes.byteLength,
+                            type: "file"
+                        };
+                    }
+                    if (p === "dir/Up.md") {
+                        return {
+                            ctime: t1,
+                            mtime: t1,
+                            size: secondLocalBytes.byteLength,
+                            type: "file"
+                        };
+                    }
+                    return null;
+                }),
+                write: vi.fn(async (): Promise<void> => undefined)
+            } as unknown as DataAdapter;
+            const localDupStore: SyncStateStore = new SyncStateStore(
+                localDupAdapter,
+                TEST_STATE_PATH,
+                TEST_CONFIG_DIR
+            );
+            localDupStore.upsertRecord(makeState("dir/anchor.md", t0, t0, 4, "etag-anchor", false));
+            const localDupClient: WebDavClient = {
+                createDirectory: vi.fn(async (): Promise<void> => undefined),
+                getCapabilities: (): WebDavTargetCapabilities => NEXTCLOUD_TARGET.capabilities,
+                getQuota: vi.fn(async (): Promise<RemoteQuotaInfo | null> => null),
+                uploadFile: vi.fn(
+                    async (p: string, content: ArrayBuffer, mtime: number): Promise<RemoteItem> => {
+                        uploadedPayloads.push({ bytes: content.byteLength, path: p });
+                        return makeRemote(p, mtime, content.byteLength, "etag-up-1", false);
+                    }
+                )
+            } as unknown as WebDavClient;
+            const localDupEngine: SyncEngine = new SyncEngine(
+                { adapter: localDupAdapter, configDir: TEST_CONFIG_DIR } as unknown as Vault,
+                localDupClient,
+                localDupStore,
+                { ...DEFAULT_SETTINGS }
+            );
+            const localWithDup: LocalItem[] = [
+                makeLocal("dir/anchor.md", t0, 4, false),
+                makeLocal("Dir/Up.md", t1, firstLocalBytes.byteLength, false),
+                makeLocal("dir/Up.md", t1, secondLocalBytes.byteLength, false)
+            ];
+            const remoteAnchor: RemoteItem[] = [
+                makeRemote("dir/anchor.md", t0, 4, "etag-anchor", false)
+            ];
+            const localDupPlan: SyncPlan = buildSyncPlan(
+                localWithDup,
+                remoteAnchor,
+                localDupStore.getAll(),
+                t1,
+                TEST_CONFIG_DIR
+            );
+            const localDupRes: SyncResult = await localDupEngine.executePlan(
+                localDupPlan,
+                localWithDup,
+                remoteAnchor
+            );
+            expect(localDupRes.errors).toEqual([]);
+            expect(localDupRes.uploaded).toBe(1);
+            expect(readPaths).toEqual(["Dir/Up.md"]);
+            expect(uploadedPayloads).toEqual([
+                { bytes: firstLocalBytes.byteLength, path: "dir/Up.md" }
+            ]);
+        } finally {
+            warnSpy.mockRestore();
+        }
     });
 });

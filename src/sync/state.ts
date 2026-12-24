@@ -17,12 +17,13 @@ import {
     AsyncOperationQueue,
     defineOwnProperty,
     isPlainRecord,
+    measureUtf8ByteLength,
     ParentDirEnsurer,
     readOwn,
     readVersionedJsonStoreRecord,
     resolvePluginStoreFilePath,
     sanitizePositiveTimestamp,
-    writeJsonStoreFile
+    writeSerializedJsonStoreFile
 } from "./storage";
 
 export type SyncStateMetadata = Omit<SyncStateData, "records">;
@@ -36,6 +37,10 @@ interface ParsedStateRecords {
 export const MAX_SYNCS_SINCE_FULL_WALK: number = 1000;
 
 const CURRENT_STATE_VERSION: number = 1;
+const EMPTY_STATE_JSON: string = JSON.stringify({
+    records: {},
+    version: CURRENT_STATE_VERSION
+});
 const IGNORE_RULES_SIGNATURE_REGEX: RegExp = /^[a-z0-9:_-]{1,64}$/;
 const MAX_RECORD_ETAG_LENGTH: number = 512;
 const MAX_STATE_RECORDS: number = util.MAX_WALK_ITEMS * 2;
@@ -336,15 +341,11 @@ export class SyncStateStore {
 
     public clear(): Promise<void> {
         return this.queue.enqueue(async (): Promise<void> => {
-            const emptyPayload: SyncStateData = {
-                records: {},
-                version: CURRENT_STATE_VERSION
-            };
-            await writeJsonStoreFile(
+            await writeSerializedJsonStoreFile(
                 this.adapter,
                 this.parentDirEnsurer,
                 this.stateFilePath,
-                emptyPayload
+                EMPTY_STATE_JSON
             );
             this.resetFields("");
         });
@@ -651,13 +652,24 @@ export class SyncStateStore {
         );
     }
 
-    private writeCurrentStateInternal(): Promise<void> {
+    private async writeCurrentStateInternal(): Promise<void> {
         // Use unformatted JSON to save space and I/O time on mobile
-        return writeJsonStoreFile(
+        const serialized: string = JSON.stringify(
+            this.buildStatePayload(false)
+        );
+        if (serialized.length * 3 > MAX_FILE_SIZE_BYTES) {
+            const byteLength: number = measureUtf8ByteLength(serialized);
+            if (byteLength > MAX_FILE_SIZE_BYTES) {
+                throw new Error(
+                    `Sync state size (${byteLength} bytes) exceeds maximum allowed file size (${MAX_FILE_SIZE_BYTES} bytes)`
+                );
+            }
+        }
+        await writeSerializedJsonStoreFile(
             this.adapter,
             this.parentDirEnsurer,
             this.stateFilePath,
-            this.buildStatePayload(false)
+            serialized
         );
     }
 }

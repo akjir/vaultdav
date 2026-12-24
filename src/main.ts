@@ -81,7 +81,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             getLifecycleVersion: (): number => this.lifecycleVersion,
             isPreviewingSync: (): boolean => this.isPreviewingSyncState(),
             isResettingSyncIndex: (): boolean =>
-                this.coordinator.isResettingSyncIndexState(),
+                this.isResettingSyncIndexState(),
             isSyncing: (): boolean => this.isSyncing,
             isUnloaded: (): boolean => this.isUnloaded,
             refreshSyncLogViews: (toolbarOnly: boolean): void => {
@@ -97,7 +97,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             isAutoSyncPaused: (): boolean => this.isAutoSyncPaused,
             isPreviewingSync: (): boolean => this.isPreviewingSyncState(),
             isResettingSyncIndex: (): boolean =>
-                this.coordinator.isResettingSyncIndexState(),
+                this.isResettingSyncIndexState(),
             isResolvingConflict: (): boolean =>
                 this.activeConflicts.isResolvingConflictState(),
             isSyncing: (): boolean => this.isSyncing,
@@ -114,6 +114,8 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             app: this.app,
             awaitAutoSyncEligibility: (skipLogPrefix: string): Promise<boolean> =>
                 this.scheduler.awaitAutoSyncEligibility(skipLogPrefix),
+            consumeVerifiedAutoSyncEligibility: (): boolean =>
+                this.scheduler.consumeVerifiedAutoSyncEligibility(),
             getFileManager: (): FileManager | null =>
                 this.app.fileManager ?? null,
             getLifecycleVersion: (): number => this.lifecycleVersion,
@@ -171,9 +173,17 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             hasSecretStorage: (): boolean =>
                 this.settingsStore.hasSecretStorage(),
             isUnloaded: (): boolean => this.isUnloaded,
-            restoreAppPassword: (stored: StoredAppPasswordResult): boolean =>
-                this.settingsStore.restoreAppPassword(stored),
+            restoreAppPassword: (
+                stored: StoredAppPasswordResult,
+                expectedCurrentPassword?: string
+            ): boolean =>
+                this.settingsStore.restoreAppPassword(
+                    stored,
+                    expectedCurrentPassword
+                ),
             saveSettings: (): Promise<void> => this.saveSettings(),
+            saveSettingsPersisted: (): Promise<boolean> =>
+                this.saveSettingsPersisted(),
             storeAppPasswordWithRollback: (
                 appPassword: string,
                 existingSecretId?: string
@@ -210,7 +220,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             isConfigured: (): boolean => this.isConfigured(),
             isPreviewingSync: (): boolean => this.isPreviewingSyncState(),
             isResettingSyncIndex: (): boolean =>
-                this.coordinator.isResettingSyncIndexState(),
+                this.isResettingSyncIndexState(),
             isResolvingConflict: (): boolean => this.isResolvingConflictState(),
             isSyncing: (): boolean => this.isSyncing,
             isUnloaded: (): boolean => this.isUnloaded,
@@ -218,18 +228,17 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
                 path: string,
                 isDirectory: boolean
             ): Promise<boolean> => this.openPathInNextcloud(path, isDirectory),
-            persistSettingsSnapshot: async (
-                snapshot: VaultDavSettings
-            ): Promise<void> => {
-                if (this.isUnloaded) {
-                    return;
-                }
-                this.coordinator.resetConfigFailureState();
-                await this.settingsStore.persistSettingsData(snapshot);
-            },
             reconcileSettingsTriggers: (): void => {
                 this.reconcileSettingsTriggers();
             },
+            runSerializedSettingsMutation: <T>(
+                mutator: (
+                    persistSnapshot: (
+                        snapshot: VaultDavSettings
+                    ) => Promise<boolean>
+                ) => Promise<T>
+            ): Promise<T> =>
+                this.runSerializedSettingsMutation(mutator),
             syncSinglePath: (
                 path: string,
                 isDirectory: boolean
@@ -312,6 +321,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
 
     public isPreviewingSyncState(): boolean {
         return this.coordinator.isPreviewingSyncState();
+    }
+
+    public isResettingSyncIndexState(): boolean {
+        return this.coordinator.isResettingSyncIndexState();
     }
 
     public isResolvingConflictState(): boolean {
@@ -546,14 +559,43 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         await this.activeConflicts.resolveActiveConflicts();
     }
 
+    private runSerializedSettingsMutation<T>(
+        mutator: (
+            persistSnapshot: (snapshot: VaultDavSettings) => Promise<boolean>
+        ) => Promise<T>
+    ): Promise<T> {
+        return this.settingsStore.runSerializedSettingsMutation(
+            (
+                persistSnapshot: (
+                    snapshot: VaultDavSettings
+                ) => Promise<boolean>
+            ): Promise<T> =>
+                mutator(
+                    (snapshot: VaultDavSettings): Promise<boolean> => {
+                        if (this.isUnloaded) {
+                            return Promise.resolve(false);
+                        }
+                        this.coordinator.resetConfigFailureState();
+                        return persistSnapshot(snapshot);
+                    }
+                )
+        );
+    }
+
     public async saveSettings(): Promise<void> {
+        await this.saveSettingsPersisted();
+    }
+
+    private async saveSettingsPersisted(): Promise<boolean> {
         if (this.isUnloaded) {
-            return;
+            return false;
         }
         const saveVersion: number = this.lifecycleVersion;
         this.coordinator.resetConfigFailureState();
         try {
-            await this.settingsStore.persistSettingsData(this.settings);
+            return await this.settingsStore.persistSettingsData(
+                (): VaultDavSettings => this.settings
+            );
         } finally {
             if (!this.isUnloaded && this.lifecycleVersion === saveVersion) {
                 this.reconcileSettingsTriggers();

@@ -24,6 +24,7 @@ export const TRAILING_SLASHES_REGEX: RegExp = /\/+$/;
 
 const CONFLICT_COPY_FILENAME_REGEX: RegExp =
     /^(.+)\.conflict-(\d{8}-\d{6})(?:-\d+)?(\.[^./]+)?$/i;
+const OBSIDIAN_MUTATED_SPACE_REGEX: RegExp = /[\u00a0\u202f]/;
 
 function buildConfigScopedFilePath(
     configDir: string,
@@ -183,6 +184,7 @@ export function isInvalidPathSegment(segment: string): boolean {
         trimmedSegment !== segment ||
         DOTS_ONLY_REGEX.test(trimmedSegment) ||
         TRAILING_DOT_OR_SPACE_REGEX.test(segment) ||
+        OBSIDIAN_MUTATED_SPACE_REGEX.test(segment) ||
         segment.includes(":") ||
         FORBIDDEN_OBJECT_KEYS.has(trimmedSegment.toLowerCase())
     );

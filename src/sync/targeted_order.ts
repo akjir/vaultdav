@@ -168,8 +168,8 @@ export function filterTargetedEvents(
             }
             routeEvent({
                 ...(preservedFsPath !== undefined ? { fsPath: preservedFsPath } : {}),
-                ...(rawEvent.hasLocalModification === true
-                    ? { hasLocalModification: true }
+                ...(typeof rawEvent.hasLocalModification === "boolean"
+                    ? { hasLocalModification: rawEvent.hasLocalModification }
                     : {}),
                 isDirectory: rawEvent.isDirectory,
                 ...(preservedOldFsPath !== undefined ? { oldFsPath: preservedOldFsPath } : {}),
@@ -198,6 +198,9 @@ export function filterTargetedEvents(
         );
         routeEvent({
             ...(preservedFsPath !== undefined ? { fsPath: preservedFsPath } : {}),
+            ...(typeof rawEvent.hasLocalModification === "boolean"
+                ? { hasLocalModification: rawEvent.hasLocalModification }
+                : {}),
             isDirectory: rawEvent.isDirectory,
             path: normalizedPath,
             timestamp: rawEvent.timestamp,

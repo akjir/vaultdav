@@ -12,7 +12,7 @@ import type {
     SyncStateData,
     SyncStateRecord
 } from "../src/types";
-import { util } from "../src/utilities";
+import { MAX_FILE_SIZE_BYTES, util } from "../src/utilities";
 
 const TEST_CONFIG_DIR: string = ".obsidian";
 const SYNC_STATE_FILE_PATH: string = util.getSyncStateFilePath(TEST_CONFIG_DIR);
@@ -2057,6 +2057,89 @@ describe("SyncStateStore", () => {
             expect(warnSpy).toHaveBeenCalledTimes(1);
         } finally {
             warnSpy.mockRestore();
+        }
+    });
+
+    it("rejects oversized save() payloads exceeding MAX_FILE_SIZE_BYTES without overwriting disk or double-stringifying (BUG-11)", async () => {
+        const { adapter, files } = createMockAdapter();
+        const store: SyncStateStore = new SyncStateStore(
+            adapter,
+            SYNC_STATE_FILE_PATH,
+            TEST_CONFIG_DIR
+        );
+
+        store.upsertRecord({
+            etag: "etag-initial",
+            isDirectory: false,
+            lastSyncTime: 1000,
+            localMtime: 1000,
+            path: "Notes/Initial.md",
+            remoteMtime: 1000,
+            size: 42
+        });
+        await store.save();
+        const initialOnDisk: string = files.get(SYNC_STATE_FILE_PATH) ?? "";
+        expect(initialOnDisk).toContain("etag-initial");
+
+        const writeSpy = vi.spyOn(adapter, "write");
+
+        // 1. Oversized ASCII payload (> MAX_FILE_SIZE_BYTES) fails fast before adapter.write()
+        const oversizedAscii: string = "x".repeat(MAX_FILE_SIZE_BYTES + 1);
+        const stringifySpy = vi
+            .spyOn(JSON, "stringify")
+            .mockReturnValueOnce(oversizedAscii);
+        try {
+            await expect(store.save()).rejects.toThrow(
+                `Sync state size (${MAX_FILE_SIZE_BYTES + 1} bytes) exceeds maximum allowed file size (${MAX_FILE_SIZE_BYTES} bytes)`
+            );
+            expect(writeSpy).not.toHaveBeenCalled();
+            expect(stringifySpy).toHaveBeenCalledTimes(1);
+            expect(files.get(SYNC_STATE_FILE_PATH)).toBe(initialOnDisk);
+        } finally {
+            stringifySpy.mockRestore();
+        }
+
+        // 2. Oversized multibyte UTF-8 payload (char length < MAX_FILE_SIZE_BYTES, UTF-8 bytes > MAX_FILE_SIZE_BYTES) fails fast
+        const multibyteCount: number = Math.floor(MAX_FILE_SIZE_BYTES / 3) + 1;
+        const oversizedUtf8: string = "€".repeat(multibyteCount);
+        const expectedUtf8Bytes: number = multibyteCount * 3;
+        expect(oversizedUtf8.length).toBeLessThan(MAX_FILE_SIZE_BYTES);
+        expect(expectedUtf8Bytes).toBeGreaterThan(MAX_FILE_SIZE_BYTES);
+
+        const utf8StringifySpy = vi
+            .spyOn(JSON, "stringify")
+            .mockReturnValueOnce(oversizedUtf8);
+        try {
+            await expect(store.save()).rejects.toThrow(
+                `Sync state size (${expectedUtf8Bytes} bytes) exceeds maximum allowed file size (${MAX_FILE_SIZE_BYTES} bytes)`
+            );
+            expect(writeSpy).not.toHaveBeenCalled();
+            expect(utf8StringifySpy).toHaveBeenCalledTimes(1);
+            expect(files.get(SYNC_STATE_FILE_PATH)).toBe(initialOnDisk);
+        } finally {
+            utf8StringifySpy.mockRestore();
+        }
+
+        // 3. Subsequent normal save succeeds (queue not poisoned) and stringifies exactly once
+        store.upsertRecord({
+            etag: "etag-after-reject",
+            isDirectory: false,
+            lastSyncTime: 2000,
+            localMtime: 2000,
+            path: "Notes/AfterReject.md",
+            remoteMtime: 2000,
+            size: 99
+        });
+        const normalStringifySpy = vi.spyOn(JSON, "stringify");
+        try {
+            await store.save();
+            expect(writeSpy).toHaveBeenCalledTimes(1);
+            expect(normalStringifySpy).toHaveBeenCalledTimes(1);
+            expect(files.get(SYNC_STATE_FILE_PATH)).toContain(
+                "etag-after-reject"
+            );
+        } finally {
+            normalStringifySpy.mockRestore();
         }
     });
 });

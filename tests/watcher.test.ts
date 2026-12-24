@@ -1434,4 +1434,302 @@ describe("VaultWatcher event coalescing, suppression, and debounce", () => {
 
         watcher.dispose();
     });
+
+    it("preserves surviving events at vacated rename sources during eviction (SYNC-09)", () => {
+        const flushed: QueuedVaultEvent[][] = [];
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 2,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushed.push(events);
+            }
+        });
+        const t0: number = 1_700_000_000_000;
+
+        const formatBatch = (batch: QueuedVaultEvent[] | undefined): string[] =>
+            (batch ?? [])
+                .map((evt: QueuedVaultEvent) =>
+                    evt.type === "rename"
+                        ? `rename:${evt.oldPath}->${evt.path}:${evt.isDirectory ? "dir" : "file"}`
+                        : `${evt.type}:${evt.path}:${evt.isDirectory ? "dir" : "file"}`
+                )
+                .sort();
+
+        // 1. mv a.md b.md -> create a.md -> rm b.md emits modify(a.md) instead of emptying queue
+        watcher.enqueueEvent("rename", "Notes/b.md", false, "Notes/a.md", t0);
+        watcher.enqueueEvent("create", "Notes/a.md", false, undefined, t0 + 10);
+        watcher.enqueueEvent("delete", "Notes/b.md", false, undefined, t0 + 20);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(1);
+        expect(formatBatch(flushed[0])).toEqual(["modify:Notes/a.md:file"]);
+
+        // 2a. Chained rename rotation: mv ch2.md ch3.md -> mv ch1.md ch2.md -> rm ch3.md preserves rename(ch1 -> ch2)
+        watcher.enqueueEvent("rename", "Notes/ch3.md", false, "Notes/ch2.md", t0 + 100);
+        watcher.enqueueEvent("rename", "Notes/ch2.md", false, "Notes/ch1.md", t0 + 110);
+        watcher.enqueueEvent("delete", "Notes/ch3.md", false, undefined, t0 + 120);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(2);
+        expect(formatBatch(flushed[1])).toEqual([
+            "rename:Notes/ch1.md->Notes/ch2.md:file"
+        ]);
+
+        // 2b. Chained rename rotation followed by rm ch2.md also restores overwritten delete(ch2.md)
+        watcher.enqueueEvent("rename", "Notes/rot3.md", false, "Notes/rot2.md", t0 + 200);
+        watcher.enqueueEvent("rename", "Notes/rot2.md", false, "Notes/rot1.md", t0 + 210);
+        watcher.enqueueEvent("delete", "Notes/rot3.md", false, undefined, t0 + 220);
+        watcher.enqueueEvent("delete", "Notes/rot2.md", false, undefined, t0 + 230);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(3);
+        expect(formatBatch(flushed[2])).toEqual([
+            "delete:Notes/rot1.md:file",
+            "delete:Notes/rot2.md:file"
+        ]);
+
+        // 3a. 2-file swap then delete: mv a tmp -> mv b a -> mv tmp b -> rm a preserves rename(a -> b)
+        watcher.enqueueEvent("rename", "Notes/tmp.md", false, "Notes/swap-a.md", t0 + 300);
+        watcher.enqueueEvent("rename", "Notes/swap-a.md", false, "Notes/swap-b.md", t0 + 310);
+        watcher.enqueueEvent("rename", "Notes/swap-b.md", false, "Notes/tmp.md", t0 + 320);
+        watcher.enqueueEvent("delete", "Notes/swap-a.md", false, undefined, t0 + 330);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(4);
+        expect(formatBatch(flushed[3])).toEqual([
+            "rename:Notes/swap-a.md->Notes/swap-b.md:file"
+        ]);
+
+        // 3b. 2-file swap then delete both ends emits delete for both original files
+        watcher.enqueueEvent("rename", "Notes/tmp2.md", false, "Notes/sw2-a.md", t0 + 400);
+        watcher.enqueueEvent("rename", "Notes/sw2-a.md", false, "Notes/sw2-b.md", t0 + 410);
+        watcher.enqueueEvent("rename", "Notes/sw2-b.md", false, "Notes/tmp2.md", t0 + 420);
+        watcher.enqueueEvent("delete", "Notes/sw2-a.md", false, undefined, t0 + 430);
+        watcher.enqueueEvent("delete", "Notes/sw2-b.md", false, undefined, t0 + 440);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(5);
+        expect(formatBatch(flushed[4])).toEqual([
+            "delete:Notes/sw2-a.md:file",
+            "delete:Notes/sw2-b.md:file"
+        ]);
+
+        // 4. Overwriting rename: mv a b -> mv c a -> mv d b preserves rename(c -> a) and rename(d -> b)
+        watcher.enqueueEvent("rename", "Notes/ow-b.md", false, "Notes/ow-a.md", t0 + 500);
+        watcher.enqueueEvent("rename", "Notes/ow-a.md", false, "Notes/ow-c.md", t0 + 510);
+        watcher.enqueueEvent("rename", "Notes/ow-b.md", false, "Notes/ow-d.md", t0 + 520);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(6);
+        expect(formatBatch(flushed[5])).toEqual([
+            "rename:Notes/ow-c.md->Notes/ow-a.md:file",
+            "rename:Notes/ow-d.md->Notes/ow-b.md:file"
+        ]);
+
+        // 5. Type-flip create over rename with surviving create at vacated source:
+        // mv a.md b (file) -> create a.md -> create b (dir) -> modify(a.md) + create(b, dir)
+        watcher.enqueueEvent("rename", "Notes/flip-b", false, "Notes/flip-a.md", t0 + 600);
+        watcher.enqueueEvent("create", "Notes/flip-a.md", false, undefined, t0 + 610);
+        watcher.enqueueEvent("create", "Notes/flip-b", true, undefined, t0 + 620);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(7);
+        expect(formatBatch(flushed[6])).toEqual([
+            "create:Notes/flip-b:dir",
+            "modify:Notes/flip-a.md:file"
+        ]);
+
+        // 6. Vacated directory rename source colliding with later file modify preserves directory deletion on delete
+        watcher.enqueueEvent("rename", "Notes/mvdir-b", true, "Notes/mvdir-a", t0 + 700);
+        watcher.enqueueEvent("modify", "Notes/mvdir-a", false, undefined, t0 + 710);
+        watcher.enqueueEvent("delete", "Notes/mvdir-b", true, undefined, t0 + 720);
+        watcher.enqueueEvent("delete", "Notes/mvdir-a", false, undefined, t0 + 730);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(8);
+        expect(formatBatch(flushed[7])).toEqual([
+            "delete:Notes/mvdir-a:dir"
+        ]);
+
+        watcher.dispose();
+    });
+
+    it("preserves directory deletion across dir-to-file type flips in create, modify, rename, and ignore rebuilds (SYNC-17)", () => {
+        const flushed: QueuedVaultEvent[][] = [];
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 2,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushed.push(events);
+            }
+        });
+        const t0: number = 1_700_000_000_000;
+
+        // 1. delete(dir) -> create(file) -> delete(file) restores delete(dir, isDirectory: true)
+        watcher.enqueueEvent("delete", "Notes/DirFlip1", true, undefined, t0);
+        watcher.enqueueEvent("create", "Notes/DirFlip1", false, undefined, t0 + 10);
+        watcher.enqueueEvent("delete", "Notes/DirFlip1", false, undefined, t0 + 20);
+
+        // 2. delete(dir) -> create(file) -> rename(file -> Other.md) -> delete(Other.md) restores delete(dir, isDirectory: true)
+        watcher.enqueueEvent("delete", "Notes/DirFlip2", true, undefined, t0 + 30);
+        watcher.enqueueEvent("create", "Notes/DirFlip2", false, undefined, t0 + 40);
+        watcher.enqueueEvent("rename", "Notes/Other.md", false, "Notes/DirFlip2", t0 + 50);
+        watcher.enqueueEvent("delete", "Notes/Other.md", false, undefined, t0 + 60);
+
+        // 3. delete(dir) -> modify(file) -> delete(file) restores delete(dir, isDirectory: true)
+        watcher.enqueueEvent("delete", "Notes/DirFlip3", true, undefined, t0 + 70);
+        watcher.enqueueEvent("modify", "Notes/DirFlip3", false, undefined, t0 + 80);
+        watcher.enqueueEvent("delete", "Notes/DirFlip3", false, undefined, t0 + 90);
+
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(1);
+        const batch1ByLower: Map<string, QueuedVaultEvent> = new Map<
+            string,
+            QueuedVaultEvent
+        >(
+            (flushed[0] ?? []).map((evt: QueuedVaultEvent) => [
+                evt.path.toLowerCase(),
+                evt
+            ])
+        );
+        expect(batch1ByLower.size).toBe(3);
+        expect(batch1ByLower.get("notes/dirflip1")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/DirFlip1",
+            type: "delete"
+        });
+        expect(batch1ByLower.get("notes/dirflip2")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/DirFlip2",
+            type: "delete"
+        });
+        expect(batch1ByLower.get("notes/dirflip3")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/DirFlip3",
+            type: "delete"
+        });
+
+        // 4. rebuildForExcludedPredicate with delete(dir) -> rename(Ignored/f.md -> DirToFile, file) -> delete(file)
+        watcher.enqueueEvent("delete", "Notes/DirToFile", true, undefined, t0 + 200);
+        watcher.enqueueEvent(
+            "rename",
+            "Notes/DirToFile",
+            false,
+            "Ignored/f.md",
+            t0 + 210
+        );
+        watcher.setCustomIgnoreMatchers(
+            util.compileIgnorePatterns(["Ignored/**"])
+        );
+        watcher.enqueueEvent("delete", "Notes/DirToFile", false, undefined, t0 + 220);
+
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(2);
+        expect(flushed[1]).toEqual([
+            expect.objectContaining({
+                isDirectory: true,
+                path: "Notes/DirToFile",
+                type: "delete"
+            })
+        ]);
+
+        watcher.dispose();
+    });
+
+    it("clears overwrittenTargetByKey on case-variant round-trips and case-only cancellations (SYNC-18)", () => {
+        const flushed: QueuedVaultEvent[][] = [];
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 2,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushed.push(events);
+            }
+        });
+        const t0: number = 1_700_000_000_000;
+
+        const formatBatch = (batch: QueuedVaultEvent[] | undefined): string[] =>
+            (batch ?? [])
+                .map((evt: QueuedVaultEvent) =>
+                    evt.type === "rename"
+                        ? `rename:${evt.oldPath}->${evt.path}`
+                        : `${evt.type}:${evt.path}`
+                )
+                .sort();
+
+        // 1. rt-a.md -> rt-b.md -> delete rt-a.md -> rt-b.md -> RT-A.md -> rt-d.md must NOT emit spurious delete(rt-a.md)
+        watcher.enqueueEvent("rename", "Notes/rt-b.md", false, "Notes/rt-a.md", t0);
+        watcher.enqueueEvent("delete", "Notes/rt-a.md", false, undefined, t0 + 10);
+        watcher.enqueueEvent("rename", "Notes/RT-A.md", false, "Notes/rt-b.md", t0 + 20);
+        watcher.enqueueEvent("rename", "Notes/rt-d.md", false, "Notes/RT-A.md", t0 + 30);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(1);
+        expect(formatBatch(flushed[0])).toEqual([
+            "rename:Notes/rt-a.md->Notes/rt-d.md"
+        ]);
+
+        // 2. Case-variant round-trip with intervening rename + case-only return -> create + delete leaves no phantom delete
+        watcher.enqueueEvent("rename", "Notes/rt2-b.md", false, "Notes/rt2-a.md", t0 + 100);
+        watcher.enqueueEvent("delete", "Notes/rt2-a.md", false, undefined, t0 + 110);
+        watcher.enqueueEvent("rename", "Notes/RT2-A.md", false, "Notes/rt2-b.md", t0 + 120);
+        watcher.enqueueEvent("rename", "Notes/rt2-a.md", false, "Notes/RT2-A.md", t0 + 130);
+        watcher.enqueueEvent("create", "Notes/rt2-a.md", false, undefined, t0 + 140);
+        watcher.enqueueEvent("delete", "Notes/rt2-a.md", false, undefined, t0 + 150);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(1);
+
+        // 3. Direct applyRenameCaseOnly cancellation clears overwrittenTargetByKey left by vacated-source eviction
+        watcher.enqueueEvent("rename", "Notes/co-b.md", false, "Notes/co-a.md", t0 + 200);
+        watcher.enqueueEvent("rename", "Notes/CO-A.md", false, "Notes/co-a.md", t0 + 210);
+        watcher.enqueueEvent("delete", "Notes/co-b.md", false, undefined, t0 + 220);
+        watcher.enqueueEvent("rename", "Notes/co-a.md", false, "Notes/CO-A.md", t0 + 230);
+        watcher.enqueueEvent("create", "Notes/co-a.md", false, undefined, t0 + 240);
+        watcher.enqueueEvent("delete", "Notes/co-a.md", false, undefined, t0 + 250);
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(1);
+
+        watcher.dispose();
+    });
+
+    it("preserves original delete across case-only rename followed by type-flip create and delete (SYNC-19)", () => {
+        const flushed: QueuedVaultEvent[][] = [];
+        const watcher: VaultWatcher = new VaultWatcher({
+            configDir: ".obsidian",
+            debounceSeconds: 2,
+            isSyncing: (): boolean => false,
+            onFlush: (events: QueuedVaultEvent[]): void => {
+                flushed.push(events);
+            }
+        });
+        const t0: number = 1_700_000_000_000;
+
+        // 1. File -> Dir: case-only rename(file -> FILE) -> create(FILE, dir) -> delete(FILE, dir) emits delete(file, false)
+        watcher.enqueueEvent("rename", "Notes/ITEM", false, "Notes/item", t0);
+        watcher.enqueueEvent("create", "Notes/ITEM", true, undefined, t0 + 10);
+        watcher.enqueueEvent("delete", "Notes/ITEM", true, undefined, t0 + 20);
+
+        // 2. Dir -> File: case-only rename(folder -> FOLDER) -> create(FOLDER, file) -> delete(FOLDER, file) emits delete(folder, true)
+        watcher.enqueueEvent("rename", "Notes/FOLDER", true, "Notes/folder", t0 + 30);
+        watcher.enqueueEvent("create", "Notes/FOLDER", false, undefined, t0 + 40);
+        watcher.enqueueEvent("delete", "Notes/FOLDER", false, undefined, t0 + 50);
+
+        vi.advanceTimersByTime(2000);
+        expect(flushed).toHaveLength(1);
+        const byLower: Map<string, QueuedVaultEvent> = new Map<
+            string,
+            QueuedVaultEvent
+        >(
+            (flushed[0] ?? []).map((evt: QueuedVaultEvent) => [
+                evt.path.toLowerCase(),
+                evt
+            ])
+        );
+        expect(byLower.size).toBe(2);
+        expect(byLower.get("notes/item")).toMatchObject({
+            isDirectory: false,
+            path: "Notes/item",
+            type: "delete"
+        });
+        expect(byLower.get("notes/folder")).toMatchObject({
+            isDirectory: true,
+            path: "Notes/folder",
+            type: "delete"
+        });
+
+        watcher.dispose();
+    });
 });

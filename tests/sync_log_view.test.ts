@@ -14,7 +14,8 @@ import type {
 import { util } from "../src/utilities";
 import {
     addSafeBytes,
-    normalizeRunSummaryMetrics
+    normalizeRunSummaryMetrics,
+    shouldAutoFollowLatestRun
 } from "../src/ui/sync_log_model";
 import {
     calculateTotalTransferBytes,
@@ -32,6 +33,7 @@ import {
     SYNC_LOG_VIEW_TYPE,
     SyncLogView
 } from "../src/ui/sync_log_view";
+import { SyncLogWorkspaceController } from "../src/ui/sync_log_workspace";
 import {
     TFile as MockTFile,
     TFolder as MockTFolder,
@@ -4714,5 +4716,626 @@ describe("SyncLogView and formatting helpers", () => {
         ).toBe(1);
 
         await view.onClose();
+    });
+
+    it("guards scrollable modal lists and conflict editor against Flexbox 0px collapse in styles.css", async () => {
+        const fsModuleName: string = "node:fs";
+        const fs = (await import(fsModuleName)) as {
+            readFileSync: (path: string, enc: "utf-8") => string;
+        };
+        const cssText: string = fs.readFileSync("styles.css", "utf-8");
+
+        expect(cssText).toMatch(
+            /\.vaultdav-safety-list\s*\{[^}]*\bflex-shrink\s*:\s*0\b/
+        );
+        expect(cssText).toMatch(
+            /\.vaultdav-safety-list\s*\{[^}]*\bmin-width\s*:\s*0\b/
+        );
+        expect(cssText).toMatch(
+            /\.vaultdav-conflict-diff\s*\{[^}]*\bflex-shrink\s*:\s*0\b/
+        );
+        expect(cssText).toMatch(
+            /\.vaultdav-conflict-editor\s*\{[^}]*\bflex-shrink\s*:\s*0\b/
+        );
+        expect(cssText).toMatch(
+            /\.vaultdav-preview-list\s*\{[^}]*\bflex-shrink\s*:\s*0\b/
+        );
+    });
+
+    it("prefers activeWindow.navigator.clipboard for Copy summary in popout windows and falls back cleanly", async () => {
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const warnSpy = vi
+            .spyOn(log, "warn")
+            .mockImplementation((): void => undefined);
+
+        const sampleRun: SyncRunRecord = createSampleRun({
+            events: [
+                {
+                    isDirectory: false,
+                    kind: "upload",
+                    path: "Notes/Popout.md",
+                    size: 64
+                }
+            ],
+            id: "run-popout-copy",
+            summary: {
+                ...createEmptyRunSummary(),
+                bytesUploaded: 64,
+                uploaded: 1
+            }
+        });
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFiles: (): TFile[] => []
+            },
+            workspace: {
+                openLinkText: vi.fn().mockResolvedValue(undefined)
+            }
+        } as unknown as App;
+        const plugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [sampleRun],
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue([sampleRun]),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const origClipboard: Clipboard = navigator.clipboard;
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            plugin
+        );
+
+        const clickCopyAndFlush = async (): Promise<void> => {
+            const copyBtn: HTMLButtonElement | undefined = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>("button")
+            ).find((btn: HTMLButtonElement) => btn.textContent === "Copy summary");
+            expect(copyBtn).toBeDefined();
+            copyBtn?.click();
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+        };
+
+        try {
+            await view.onOpen();
+
+            // 1. Popout activeWindow clipboard succeeds even when main navigator.clipboard rejects with NotAllowedError
+            const mainWriteReject = vi
+                .fn()
+                .mockRejectedValue(
+                    new DOMException("Document is not focused.", "NotAllowedError")
+                );
+            const popoutWriteResolve = vi.fn().mockResolvedValue(undefined);
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: { writeText: mainWriteReject }
+            });
+            vi.stubGlobal("activeWindow", {
+                navigator: {
+                    clipboard: { writeText: popoutWriteResolve }
+                }
+            });
+
+            await clickCopyAndFlush();
+            expect(popoutWriteResolve).toHaveBeenCalledTimes(1);
+            expect(mainWriteReject).not.toHaveBeenCalled();
+            expect(notifySpy).toHaveBeenCalledWith(
+                "Sync summary copied to clipboard."
+            );
+
+            // 2. Falls back to navigator.clipboard when activeWindow lacks clipboard
+            notifySpy.mockClear();
+            warnSpy.mockClear();
+            const mainWriteResolve = vi.fn().mockResolvedValue(undefined);
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: { writeText: mainWriteResolve }
+            });
+            vi.stubGlobal("activeWindow", { navigator: {} });
+
+            await clickCopyAndFlush();
+            expect(mainWriteResolve).toHaveBeenCalledTimes(1);
+            expect(notifySpy).toHaveBeenCalledWith(
+                "Sync summary copied to clipboard."
+            );
+
+            // 3. Falls back to distinct navigator.clipboard when activeWindow clipboard rejects
+            notifySpy.mockClear();
+            warnSpy.mockClear();
+            mainWriteResolve.mockClear();
+            const popoutWriteReject = vi
+                .fn()
+                .mockRejectedValue(new Error("popout clipboard blocked"));
+            vi.stubGlobal("activeWindow", {
+                navigator: {
+                    clipboard: { writeText: popoutWriteReject }
+                }
+            });
+
+            await clickCopyAndFlush();
+            expect(popoutWriteReject).toHaveBeenCalledTimes(1);
+            expect(mainWriteResolve).toHaveBeenCalledTimes(1);
+            expect(warnSpy).toHaveBeenCalledTimes(1);
+            expect(notifySpy).toHaveBeenCalledWith(
+                "Sync summary copied to clipboard."
+            );
+
+            // 4. Same clipboard reference on activeWindow and navigator is not retried twice
+            notifySpy.mockClear();
+            warnSpy.mockClear();
+            const sharedWriteReject = vi
+                .fn()
+                .mockRejectedValue(new Error("shared clipboard failure"));
+            const sharedClipboard = { writeText: sharedWriteReject };
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: sharedClipboard
+            });
+            vi.stubGlobal("activeWindow", {
+                navigator: { clipboard: sharedClipboard }
+            });
+
+            await clickCopyAndFlush();
+            expect(sharedWriteReject).toHaveBeenCalledTimes(1);
+            expect(warnSpy).toHaveBeenCalledTimes(1);
+            expect(notifySpy).toHaveBeenCalledWith(
+                "Clipboard is unavailable on this device."
+            );
+
+            // 5. Notifies unavailable when both distinct clipboards reject
+            notifySpy.mockClear();
+            warnSpy.mockClear();
+            const distinctMainReject = vi
+                .fn()
+                .mockRejectedValue(new Error("main rejected"));
+            const distinctPopoutReject = vi
+                .fn()
+                .mockRejectedValue(new Error("popout rejected"));
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: { writeText: distinctMainReject }
+            });
+            vi.stubGlobal("activeWindow", {
+                navigator: {
+                    clipboard: { writeText: distinctPopoutReject }
+                }
+            });
+
+            await clickCopyAndFlush();
+            expect(distinctPopoutReject).toHaveBeenCalledTimes(1);
+            expect(distinctMainReject).toHaveBeenCalledTimes(1);
+            expect(warnSpy).toHaveBeenCalledTimes(2);
+            expect(notifySpy).toHaveBeenCalledWith(
+                "Clipboard is unavailable on this device."
+            );
+
+            // 6. Throwing activeWindow.navigator getter falls back cleanly to navigator.clipboard
+            notifySpy.mockClear();
+            warnSpy.mockClear();
+            const fallbackResolve = vi.fn().mockResolvedValue(undefined);
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: { writeText: fallbackResolve }
+            });
+            vi.stubGlobal("activeWindow", {
+                get navigator(): Navigator {
+                    throw new Error("detached popout window");
+                }
+            });
+
+            await clickCopyAndFlush();
+            expect(fallbackResolve).toHaveBeenCalledTimes(1);
+            expect(notifySpy).toHaveBeenCalledWith(
+                "Sync summary copied to clipboard."
+            );
+        } finally {
+            vi.unstubAllGlobals();
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: origClipboard
+            });
+            await view.onClose();
+        }
+    });
+
+    it("preserves auto-follow under filtered and searched run lists across non-matching runs while honoring manual selection and event inspection", async () => {
+        const makeUploadRun = (
+            id: string,
+            path: string,
+            finishedAt: number,
+            withError: boolean = false
+        ): SyncRunRecord =>
+            createSampleRun({
+                events: withError
+                    ? [
+                          {
+                              isDirectory: false,
+                              kind: "upload",
+                              path,
+                              size: 128
+                          },
+                          {
+                              isDirectory: false,
+                              kind: "error",
+                              message: "HTTP 500",
+                              path: "Notes/Error.md"
+                          }
+                      ]
+                    : [
+                          {
+                              isDirectory: false,
+                              kind: "upload",
+                              path,
+                              size: 128
+                          }
+                      ],
+                finishedAt,
+                id,
+                status: withError ? "partial" : "success",
+                summary: {
+                    ...createEmptyRunSummary(),
+                    bytesUploaded: 128,
+                    errors: withError ? 1 : 0,
+                    uploaded: 1
+                }
+            });
+        const makeNoopRun = (id: string, finishedAt: number): SyncRunRecord =>
+            createSampleRun({
+                events: [],
+                finishedAt,
+                id,
+                trigger: "auto"
+            });
+
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getFiles: (): TFile[] => []
+            },
+            workspace: {
+                openLinkText: vi.fn().mockResolvedValue(undefined)
+            }
+        } as unknown as App;
+
+        // Direct backward-compatible and visible-list unit checks for shouldAutoFollowLatestRun
+        const unitRun1: SyncRunRecord = makeUploadRun("u-1", "Notes/One.md", 1000);
+        const unitRun2Noop: SyncRunRecord = makeNoopRun("u-2", 2000);
+        const unitRun3: SyncRunRecord = makeUploadRun("u-3", "Notes/Three.md", 3000);
+        expect(
+            shouldAutoFollowLatestRun({
+                activeEventFilter: "all",
+                activeRunFilter: "changes",
+                eventSearchQuery: "",
+                isEventSearchFocused: false,
+                lastLatestRunId: "u-1",
+                queryLower: "",
+                runs: [unitRun2Noop, unitRun1],
+                selectedRunId: "u-1"
+            })
+        ).toBe(false);
+        expect(
+            shouldAutoFollowLatestRun({
+                activeEventFilter: "all",
+                activeRunFilter: "changes",
+                eventSearchQuery: "",
+                isEventSearchFocused: false,
+                lastLatestRunId: "u-1",
+                queryLower: "",
+                runs: [unitRun3, unitRun2Noop, unitRun1],
+                selectedRunId: "u-1"
+            })
+        ).toBe(true);
+        expect(
+            shouldAutoFollowLatestRun({
+                activeEventFilter: "all",
+                activeRunFilter: "changes",
+                eventSearchQuery: "",
+                filteredRuns: [unitRun3, unitRun1],
+                isEventSearchFocused: false,
+                lastLatestRunId: "u-2",
+                lastLatestVisibleRunId: "u-1",
+                queryLower: "",
+                runs: [unitRun3, unitRun2Noop, unitRun1],
+                selectedRunId: "u-1"
+            })
+        ).toBe(true);
+
+        // Trigger 1: [run-1 (upload)] -> filter Changes -> no-op run-2 arrives -> upload run-3 arrives -> auto-follows run-3
+        const t1Run1: SyncRunRecord = makeUploadRun(
+            "t1-run-1",
+            "Notes/T1First.md",
+            1_760_000_010_000
+        );
+        const t1Run2Noop: SyncRunRecord = makeNoopRun(
+            "t1-run-2",
+            1_760_000_020_000
+        );
+        const t1Run3: SyncRunRecord = makeUploadRun(
+            "t1-run-3",
+            "Notes/T1Third.md",
+            1_760_000_030_000
+        );
+        const t1Run4: SyncRunRecord = makeUploadRun(
+            "t1-run-4",
+            "Notes/T1Fourth.md",
+            1_760_000_040_000
+        );
+        let t1Runs: SyncRunRecord[] = [t1Run1];
+        const t1Plugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => t1Runs,
+            isSyncing: false,
+            loadSyncHistory: vi.fn(async (): Promise<SyncRunRecord[]> => t1Runs),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view1: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            t1Plugin
+        );
+        await view1.onOpen();
+        const t1ChangesChip: HTMLButtonElement | undefined = Array.from(
+            view1.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-history-section .vaultdav-log-chip"
+            )
+        ).find((btn: HTMLButtonElement) =>
+            (btn.textContent ?? "").startsWith("Changes")
+        );
+        expect(t1ChangesChip).toBeDefined();
+        t1ChangesChip?.click();
+
+        t1Runs = [t1Run2Noop, t1Run1];
+        view1.refresh();
+        expect(view1.contentEl.textContent).toContain("Notes/T1First.md");
+
+        t1Runs = [t1Run3, t1Run2Noop, t1Run1];
+        view1.refresh();
+        expect(view1.contentEl.textContent).toContain("Notes/T1Third.md");
+
+        // Selecting an older matching run still disables auto-follow
+        const t1RunButtons: HTMLButtonElement[] = Array.from(
+            view1.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-run-item"
+            )
+        );
+        expect(t1RunButtons).toHaveLength(2);
+        t1RunButtons[1]?.click();
+        expect(view1.contentEl.textContent).toContain("Notes/T1First.md");
+
+        t1Runs = [t1Run4, t1Run3, t1Run2Noop, t1Run1];
+        view1.refresh();
+        expect(view1.contentEl.textContent).toContain("Notes/T1First.md");
+        await view1.onClose();
+
+        // Trigger 2: [run-2 (noop), run-1 (upload)] -> filter Changes (selects run-1) -> run-3 (upload) arrives -> auto-follows run-3
+        const t2Run1: SyncRunRecord = makeUploadRun(
+            "t2-run-1",
+            "Notes/T2First.md",
+            1_760_000_010_000,
+            true
+        );
+        const t2Run2Noop: SyncRunRecord = makeNoopRun(
+            "t2-run-2",
+            1_760_000_020_000
+        );
+        const t2Run3: SyncRunRecord = makeUploadRun(
+            "t2-run-3",
+            "Notes/T2Third.md",
+            1_760_000_030_000,
+            true
+        );
+        const t2Run4: SyncRunRecord = makeUploadRun(
+            "t2-run-4",
+            "Notes/T2Fourth.md",
+            1_760_000_040_000
+        );
+        let t2Runs: SyncRunRecord[] = [t2Run2Noop, t2Run1];
+        const t2Plugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => t2Runs,
+            isSyncing: false,
+            loadSyncHistory: vi.fn(async (): Promise<SyncRunRecord[]> => t2Runs),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view2: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            t2Plugin
+        );
+        await view2.onOpen();
+        const t2ChangesChip: HTMLButtonElement | undefined = Array.from(
+            view2.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-history-section .vaultdav-log-chip"
+            )
+        ).find((btn: HTMLButtonElement) =>
+            (btn.textContent ?? "").startsWith("Changes")
+        );
+        expect(t2ChangesChip).toBeDefined();
+        t2ChangesChip?.click();
+        expect(view2.contentEl.textContent).toContain("Notes/T2First.md");
+
+        t2Runs = [t2Run3, t2Run2Noop, t2Run1];
+        view2.refresh();
+        expect(view2.contentEl.textContent).toContain("Notes/T2Third.md");
+
+        // Event inspection still blocks auto-follow under active run filter
+        const uploadsEventChip: HTMLButtonElement | undefined = Array.from(
+            view2.contentEl.querySelectorAll<HTMLButtonElement>(
+                ".vaultdav-log-details-section .vaultdav-log-chip"
+            )
+        ).find((btn: HTMLButtonElement) =>
+            (btn.textContent ?? "").startsWith("Uploads")
+        );
+        expect(uploadsEventChip).toBeDefined();
+        uploadsEventChip?.click();
+
+        t2Runs = [t2Run4, t2Run3, t2Run2Noop, t2Run1];
+        view2.refresh();
+        expect(view2.contentEl.textContent).toContain("Notes/T2Third.md");
+        expect(view2.contentEl.textContent).not.toContain("Notes/T2Fourth.md");
+
+        // Trigger 3: Run search filter auto-follows matching runs across non-matching runs
+        const searchRun1: SyncRunRecord = makeUploadRun(
+            "s-run-1",
+            "Projects/AlphaFirst.md",
+            1_760_000_050_000
+        );
+        const searchRun2: SyncRunRecord = makeUploadRun(
+            "s-run-2",
+            "Projects/BetaOther.md",
+            1_760_000_060_000
+        );
+        const searchRun3: SyncRunRecord = makeUploadRun(
+            "s-run-3",
+            "Projects/GammaOther.md",
+            1_760_000_070_000
+        );
+        const searchRun4: SyncRunRecord = makeUploadRun(
+            "s-run-4",
+            "Projects/AlphaLatest.md",
+            1_760_000_080_000
+        );
+        t2Runs = [searchRun2, searchRun1];
+        view2.refresh();
+        const runSearchInput: HTMLInputElement | null = view2.contentEl.querySelector(
+            ".vaultdav-log-run-search-input"
+        );
+        expect(runSearchInput).not.toBeNull();
+        if (runSearchInput !== null) {
+            runSearchInput.value = "Alpha";
+            runSearchInput.dispatchEvent(new Event("input"));
+        }
+        expect(view2.contentEl.textContent).toContain("Projects/AlphaFirst.md");
+
+        t2Runs = [searchRun3, searchRun2, searchRun1];
+        view2.refresh();
+        expect(view2.contentEl.textContent).toContain("Projects/AlphaFirst.md");
+
+        t2Runs = [searchRun4, searchRun3, searchRun2, searchRun1];
+        view2.refresh();
+        expect(view2.contentEl.textContent).toContain("Projects/AlphaLatest.md");
+
+        await view2.onClose();
+    });
+
+    it("disables Synchronize now, Preview, and Compare and resolve during local sync index reset and re-enables them afterward", async () => {
+        const sampleRun: SyncRunRecord = createSampleRun({ id: "run-reset-lock" });
+        const conflictFiles: TFile[] = [
+            createMockTFile("Notes/Locked.md", 1000, 100),
+            createMockTFile(
+                "Notes/Locked.conflict-20261224-120000.md",
+                2000,
+                120
+            )
+        ];
+        const mockApp: App = {
+            vault: {
+                configDir: ".obsidian",
+                getAbstractFileByPath: (): TFile | null => null,
+                getFiles: (): TFile[] => conflictFiles
+            },
+            workspace: {
+                openLinkText: vi.fn().mockResolvedValue(undefined)
+            }
+        } as unknown as App;
+
+        let resetting: boolean = false;
+        const mockPlugin: VaultDavPlugin = {
+            clearSyncHistory: vi.fn().mockResolvedValue(undefined),
+            getSyncHistoryRuns: (): SyncRunRecord[] => [sampleRun],
+            isAutoSyncPausedState: (): boolean => false,
+            isCancellingSync: (): boolean => false,
+            isPreviewingSyncState: (): boolean => false,
+            isResettingSyncIndexState: (): boolean => resetting,
+            isResolvingConflictState: (): boolean => false,
+            isSyncing: false,
+            loadSyncHistory: vi.fn().mockResolvedValue([sampleRun]),
+            previewSync: vi.fn().mockResolvedValue(null),
+            resolveActiveConflict: vi.fn().mockResolvedValue(true),
+            setAutoSyncPaused: vi.fn(),
+            triggerSync: vi.fn().mockResolvedValue(null)
+        } as unknown as VaultDavPlugin;
+
+        const view: SyncLogView = new SyncLogView(
+            new MockWorkspaceLeaf(mockApp) as unknown as WorkspaceLeaf,
+            mockPlugin
+        );
+        await view.onOpen();
+
+        const getActionButtons = (): {
+            previewBtn: HTMLButtonElement | undefined;
+            resolveBtn: HTMLButtonElement | undefined;
+            syncBtn: HTMLButtonElement | undefined;
+        } => {
+            const buttons: HTMLButtonElement[] = Array.from(
+                view.contentEl.querySelectorAll<HTMLButtonElement>("button")
+            );
+            return {
+                previewBtn: buttons.find(
+                    (btn: HTMLButtonElement) => btn.textContent === "Preview"
+                ),
+                resolveBtn: buttons.find(
+                    (btn: HTMLButtonElement) =>
+                        btn.textContent === "Compare and resolve"
+                ),
+                syncBtn: buttons.find(
+                    (btn: HTMLButtonElement) =>
+                        btn.textContent === "Synchronize now"
+                )
+            };
+        };
+
+        const initialBtns = getActionButtons();
+        expect(initialBtns.syncBtn?.disabled).toBe(false);
+        expect(initialBtns.previewBtn?.disabled).toBe(false);
+        expect(initialBtns.resolveBtn?.disabled).toBe(false);
+
+        const searchBefore: HTMLInputElement | null = view.contentEl.querySelector(
+            ".vaultdav-log-run-search-input"
+        );
+        resetting = true;
+        view.refreshSyncStatus();
+        expect(
+            view.contentEl.querySelector(".vaultdav-log-run-search-input")
+        ).toBe(searchBefore);
+        expect(initialBtns.syncBtn?.disabled).toBe(true);
+        expect(initialBtns.previewBtn?.disabled).toBe(true);
+        expect(initialBtns.resolveBtn?.disabled).toBe(true);
+
+        // Full re-render while resetting also keeps buttons disabled
+        view.refresh();
+        const renderedResetBtns = getActionButtons();
+        expect(renderedResetBtns.syncBtn?.disabled).toBe(true);
+        expect(renderedResetBtns.previewBtn?.disabled).toBe(true);
+        expect(renderedResetBtns.resolveBtn?.disabled).toBe(true);
+
+        // Completing reset re-enables buttons in place
+        resetting = false;
+        view.refreshSyncStatus();
+        expect(renderedResetBtns.syncBtn?.disabled).toBe(false);
+        expect(renderedResetBtns.previewBtn?.disabled).toBe(false);
+        expect(renderedResetBtns.resolveBtn?.disabled).toBe(false);
+
+        await view.onClose();
+    });
+
+    it("guards null app.workspace safely in SyncLogWorkspaceController", async () => {
+        const controller: SyncLogWorkspaceController =
+            new SyncLogWorkspaceController({
+                app: { workspace: null } as unknown as App,
+                getLifecycleVersion: (): number => 1,
+                isUnloaded: (): boolean => false
+            });
+
+        expect((): void => {
+            controller.refreshSyncLogViews();
+            controller.refreshSyncLogViews(true);
+            controller.resetSyncLogViewsAfterClear();
+        }).not.toThrow();
+        await expect(controller.openSyncLogView()).resolves.toBeUndefined();
     });
 });

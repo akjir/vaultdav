@@ -1,6 +1,7 @@
-import type { App } from "obsidian";
+import type { App, DataAdapter } from "obsidian";
 import { log } from "../log";
 import type {
+    ConfigSyncOptions,
     SyncRunRecord,
     SyncStateRecord,
     VaultDavSettings,
@@ -30,10 +31,14 @@ export class SyncStoreController {
     private activeResetController: AbortController | null = null;
     private hasLoadedStateStore: boolean = false;
     private historyStore: SyncHistoryStore | null = null;
+    private historyStoreAdapter: DataAdapter | null = null;
+    private historyStorePath: string = "";
     private readonly host: CoordinatorStoreHost;
     private isResettingSyncIndex: boolean = false;
     private pendingStateMetadataLoad: Promise<boolean> | null = null;
     private stateStore: SyncStateStore | null = null;
+    private stateStoreAdapter: DataAdapter | null = null;
+    private stateStorePath: string = "";
 
     public constructor(host: CoordinatorStoreHost) {
         this.host = host;
@@ -182,26 +187,44 @@ export class SyncStoreController {
     }
 
     public getHistoryStore(): SyncHistoryStore {
-        if (this.historyStore === null) {
-            const configDir: string = this.host.app.vault.configDir;
+        const adapter: DataAdapter = this.host.app.vault.adapter;
+        const configDir: string = this.host.app.vault.configDir;
+        const historyPath: string = util.getSyncHistoryFilePath(configDir);
+        if (
+            this.historyStore === null ||
+            this.historyStoreAdapter !== adapter ||
+            this.historyStorePath !== historyPath
+        ) {
             this.historyStore = new SyncHistoryStore(
-                this.host.app.vault.adapter,
-                util.getSyncHistoryFilePath(configDir),
+                adapter,
+                historyPath,
                 configDir
             );
+            this.historyStoreAdapter = adapter;
+            this.historyStorePath = historyPath;
         }
         return this.historyStore;
     }
 
     public getStateStore(): SyncStateStore {
-        if (this.stateStore === null) {
-            const configDir: string = this.host.app.vault.configDir;
+        const adapter: DataAdapter = this.host.app.vault.adapter;
+        const configDir: string = this.host.app.vault.configDir;
+        const statePath: string = util.getSyncStateFilePath(configDir);
+        if (
+            this.stateStore === null ||
+            this.stateStoreAdapter !== adapter ||
+            this.stateStorePath !== statePath
+        ) {
+            this.hasLoadedStateStore = false;
+            this.pendingStateMetadataLoad = null;
             this.stateStore = new SyncStateStore(
-                this.host.app.vault.adapter,
-                util.getSyncStateFilePath(configDir),
+                adapter,
+                statePath,
                 configDir,
                 util.sanitizeConfigSyncOptions(this.host.getSettings())
             );
+            this.stateStoreAdapter = adapter;
+            this.stateStorePath = statePath;
         }
         return this.stateStore;
     }
@@ -213,18 +236,41 @@ export class SyncStoreController {
     public initializeStores(): void {
         this.hasLoadedStateStore = false;
         this.pendingStateMetadataLoad = null;
+        const adapter: DataAdapter = this.host.app.vault.adapter;
         const configDir: string = this.host.app.vault.configDir;
-        this.stateStore = new SyncStateStore(
-            this.host.app.vault.adapter,
-            util.getSyncStateFilePath(configDir),
-            configDir,
-            util.sanitizeConfigSyncOptions(this.host.getSettings())
-        );
-        this.historyStore = new SyncHistoryStore(
-            this.host.app.vault.adapter,
-            util.getSyncHistoryFilePath(configDir),
-            configDir
-        );
+        const statePath: string = util.getSyncStateFilePath(configDir);
+        const configSyncOptions: Readonly<ConfigSyncOptions> =
+            util.sanitizeConfigSyncOptions(this.host.getSettings());
+        if (
+            this.stateStore !== null &&
+            this.stateStoreAdapter === adapter &&
+            this.stateStorePath === statePath
+        ) {
+            this.stateStore.setConfigSyncOptions(configSyncOptions);
+        } else {
+            this.stateStore = new SyncStateStore(
+                adapter,
+                statePath,
+                configDir,
+                configSyncOptions
+            );
+            this.stateStoreAdapter = adapter;
+            this.stateStorePath = statePath;
+        }
+        const historyPath: string = util.getSyncHistoryFilePath(configDir);
+        if (
+            this.historyStore === null ||
+            this.historyStoreAdapter !== adapter ||
+            this.historyStorePath !== historyPath
+        ) {
+            this.historyStore = new SyncHistoryStore(
+                adapter,
+                historyPath,
+                configDir
+            );
+            this.historyStoreAdapter = adapter;
+            this.historyStorePath = historyPath;
+        }
     }
 
     public isResettingSyncIndexState(): boolean {
@@ -309,8 +355,8 @@ export class SyncStoreController {
         }
 
         this.isResettingSyncIndex = true;
-        this.host.refreshSyncLogViews(true);
         try {
+            this.host.refreshSyncLogViews(true);
             const store: SyncStateStore = this.getStateStore();
             await store.clear();
             if (this.isStale(resetVersion)) {

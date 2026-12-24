@@ -86,6 +86,7 @@ export interface SyncLogViewPluginHost {
     isAutoSyncPausedState?: () => boolean;
     isCancellingSync?: () => boolean;
     isPreviewingSyncState?: () => boolean;
+    isResettingSyncIndexState?: () => boolean;
     isResolvingConflictState?: () => boolean;
     isSyncing: boolean;
     isUnloadedState?: () => boolean;
@@ -120,7 +121,7 @@ export class SyncLogView extends ItemView {
     private hasRenderedDetails: boolean = false;
     private isClearingHistory: boolean = false;
     private isViewOpen: boolean = false;
-    private lastLatestRunId: string | null = null;
+    private lastLatestVisibleRunId: string | null = null;
     private lifecycleVersion: number = 0;
     private readonly plugin: SyncLogViewPluginHost;
     private renderedDetailsRunId: string | null = null;
@@ -171,6 +172,16 @@ export class SyncLogView extends ItemView {
         this.runHistoryRefs = null;
         this.toolbarRefs = null;
         this.workspaceGridEl = null;
+    }
+
+    private filterRuns(queryLower: string): SyncRunRecord[] {
+        const getHaystack: ((run: SyncRunRecord) => string) | undefined =
+            queryLower !== ""
+                ? (run: SyncRunRecord): string => this.getRunSearchHaystack(run)
+                : undefined;
+        return this.runsCache.filter((run: SyncRunRecord): boolean =>
+            matchesRunFilter(run, this.activeRunFilter, queryLower, getHaystack)
+        );
     }
 
     public getDisplayText(): string {
@@ -300,6 +311,7 @@ export class SyncLogView extends ItemView {
         return (
             this.plugin.isSyncing ||
             this.isPreviewingSync() ||
+            this.plugin.isResettingSyncIndexState?.() === true ||
             (typeof this.plugin.isResolvingConflictState === "function" &&
                 this.plugin.isResolvingConflictState())
         );
@@ -423,29 +435,30 @@ export class SyncLogView extends ItemView {
             this.confirmingClear = false;
         }
 
-        const newestRunId: string | null = runs[0]?.id ?? null;
         const queryLower: string = this.runSearchQuery.trim().toLowerCase();
+        this.filteredRunsCache =
+            runs.length > 0 ? this.filterRuns(queryLower) : [];
+        const newestVisibleRunId: string | null =
+            this.filteredRunsCache[0]?.id ?? null;
         if (
-            newestRunId !== null &&
+            newestVisibleRunId !== null &&
             shouldAutoFollowLatestRun({
                 activeEventFilter: this.activeEventFilter,
                 activeRunFilter: this.activeRunFilter,
                 eventSearchQuery: this.eventSearchQuery,
-                getHaystack:
-                    queryLower !== ""
-                        ? (run: SyncRunRecord): string => this.getRunSearchHaystack(run)
-                        : undefined,
+                filteredRuns: this.filteredRunsCache,
                 isEventSearchFocused: savedSearchFocus?.target === "event",
-                lastLatestRunId: this.lastLatestRunId,
+                lastLatestRunId: this.lastLatestVisibleRunId,
+                lastLatestVisibleRunId: this.lastLatestVisibleRunId,
                 queryLower,
                 runs,
                 selectedRunId: this.selectedRunId
             })
         ) {
-            this.selectedRunId = newestRunId;
+            this.selectedRunId = newestVisibleRunId;
             this.resetEventInspectionState();
         }
-        this.lastLatestRunId = newestRunId;
+        this.lastLatestVisibleRunId = newestVisibleRunId;
 
         this.renderToolbarSection(container);
         this.activeConflictsEl = container.createDiv({ cls: "vaultdav-log-section" });
@@ -493,7 +506,12 @@ export class SyncLogView extends ItemView {
             this.selectedRunId !== null && this.selectedRunId === prevSelectedBeforeRender
                 ? savedEventsScrollTop
                 : undefined;
-        this.updateRunListView(false, savedRunListScrollTop, initialEventsScrollTop);
+        this.updateRunListView(
+            false,
+            savedRunListScrollTop,
+            initialEventsScrollTop,
+            false
+        );
         restoreSearchFocusSnapshot(
             savedSearchFocus,
             this.runHistoryRefs?.runSearchInputEl ?? null,
@@ -671,7 +689,7 @@ export class SyncLogView extends ItemView {
         this.isClearingHistory = false;
         this.confirmingClear = false;
         this.selectedRunId = null;
-        this.lastLatestRunId = null;
+        this.lastLatestVisibleRunId = null;
         this.activeRunFilter = "all";
         this.runSearchQuery = "";
         this.resetEventInspectionState();
@@ -727,17 +745,14 @@ export class SyncLogView extends ItemView {
     private updateRunListView(
         resetScroll: boolean,
         initialRunListScrollTop?: number,
-        initialEventsScrollTop?: number
+        initialEventsScrollTop?: number,
+        recomputeFilter: boolean = true
     ): void {
-        const queryLower: string = this.runSearchQuery.trim().toLowerCase();
-        const getHaystack: ((run: SyncRunRecord) => string) | undefined =
-            queryLower !== ""
-                ? (run: SyncRunRecord): string => this.getRunSearchHaystack(run)
-                : undefined;
-        this.filteredRunsCache = this.runsCache.filter(
-            (run: SyncRunRecord): boolean =>
-                matchesRunFilter(run, this.activeRunFilter, queryLower, getHaystack)
-        );
+        if (recomputeFilter) {
+            const queryLower: string = this.runSearchQuery.trim().toLowerCase();
+            this.filteredRunsCache = this.filterRuns(queryLower);
+            this.lastLatestVisibleRunId = this.filteredRunsCache[0]?.id ?? null;
+        }
 
         const prevSelectedId: string | null = this.selectedRunId;
         this.selectedRunId = resolveNextSelectedRunId(

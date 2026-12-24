@@ -1,3 +1,4 @@
+import { normalizePath } from "obsidian";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
 import {
@@ -11,6 +12,7 @@ import {
     type SkippedPathWarningTracker,
     SyncCancelledError
 } from "../src/types";
+import { isInvalidPathSegment } from "../src/util/paths";
 import {
     assertSafeRawServerPathname,
     buildIgnorePatternForPath,
@@ -4092,5 +4094,162 @@ describe("skipped-path diagnostic helpers", () => {
         expect(isExcludedNormalizedPath("second/a.md", "", mutableRules)).toBe(
             true
         );
+    });
+
+    it("rejects interior non-breaking spaces (\\u00A0 and \\u202F) consistently across path and WebDAV helpers", () => {
+        const macScreenshot: string =
+            "Screenshot 2026-01-01 at 10.00.00\u202fAM.png";
+        const nbspFolderFile: string = "My\u00a0Folder/secret.md";
+
+        // Confirm mock normalizePath mirrors Obsidian's NBSP/NNBSP -> space + NFC behavior
+        expect(normalizePath(macScreenshot)).toBe(
+            "Screenshot 2026-01-01 at 10.00.00 AM.png"
+        );
+        expect(normalizePath(nbspFolderFile)).toBe("My Folder/secret.md");
+        expect(normalizePath("Cafe\u0301/note.md")).toBe("Caf\u00e9/note.md");
+
+        expect(isInvalidPathSegment(macScreenshot)).toBe(true);
+        expect(isInvalidPathSegment("My\u00a0Folder")).toBe(true);
+        expect(isInvalidPathSegment("My Folder")).toBe(false);
+
+        for (const badPath of [macScreenshot, nbspFolderFile]) {
+            expect(util.normalizeVaultPath(badPath)).toBe("");
+            expect(util.encodeWebDavPath(badPath)).toBe("");
+            expect(util.isExcludedPath(badPath)).toBe(true);
+        }
+
+        const scope: NextcloudWebDavScope | null = createWebDavScope(
+            "alice",
+            "Vault",
+            []
+        );
+        expect(scope).not.toBeNull();
+        if (scope !== null) {
+            const encodedScreenshotHref: string =
+                "/remote.php/dav/files/alice/Vault/Screenshot%202026-01-01%20at%2010.00.00%E2%80%AFAM.png";
+            const encodedNbspFolderHref: string =
+                "/remote.php/dav/files/alice/Vault/My%C2%A0Folder";
+            const encodedNbspFileHref: string =
+                "/remote.php/dav/files/alice/Vault/My%C2%A0Folder/secret.md";
+
+            expect(
+                util.decodeWebDavHrefWithScope(encodedScreenshotHref, scope)
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope(encodedNbspFolderHref, scope)
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope(encodedNbspFileHref, scope)
+            ).toBeNull();
+
+            expect(
+                util.inspectInvalidWebDavHrefWithScope(
+                    encodedScreenshotHref,
+                    scope,
+                    ""
+                )
+            ).toBe(macScreenshot);
+            expect(
+                util.inspectInvalidWebDavHrefWithScope(
+                    encodedNbspFolderHref,
+                    scope,
+                    ""
+                )
+            ).toBe("My\u00a0Folder");
+        }
+
+        expect(createWebDavScope("alice", "Vault", ["My\u00a0Prefix"])).toBeNull();
+        expect(
+            createWebDavScope("alice", "Vault", ["My\u202fPrefix"])
+        ).toBeNull();
+    });
+
+    it("pins root-mounted Nextcloud scopes when prefixSegments is [] while preserving legacy unpinned decoding", () => {
+        const rootPinnedScope: NextcloudWebDavScope | null = createWebDavScope(
+            "alice",
+            "Vault",
+            []
+        );
+        expect(rootPinnedScope).not.toBeNull();
+        expect(rootPinnedScope?.prefixSegments).toEqual([]);
+        expect(Object.isFrozen(rootPinnedScope?.prefixSegments)).toBe(true);
+        if (rootPinnedScope !== null) {
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/remote.php/dav/files/alice/Vault/note.md",
+                    rootPinnedScope
+                )
+            ).toBe("note.md");
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/remote.php/dav/files/alice/Vault/",
+                    rootPinnedScope
+                )
+            ).toBe("");
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/other-tenant/remote.php/dav/files/alice/Vault/injected.md",
+                    rootPinnedScope
+                )
+            ).toBeNull();
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/other-tenant/remote.php/dav/files/alice/Vault/",
+                    rootPinnedScope
+                )
+            ).toBeNull();
+            expect(
+                util.inspectInvalidWebDavHrefWithScope(
+                    "/other-tenant/remote.php/dav/files/alice/Vault/bad:name.md",
+                    rootPinnedScope,
+                    ""
+                )
+            ).toBeNull();
+            expect(
+                util.inspectInvalidWebDavHrefWithScope(
+                    "/remote.php/dav/files/alice/Vault/bad:name.md",
+                    rootPinnedScope,
+                    ""
+                )
+            ).toBe("bad:name.md");
+        }
+
+        const rootDirPinnedScope: NextcloudWebDavScope | null =
+            createWebDavScope("alice", "", []);
+        expect(rootDirPinnedScope).not.toBeNull();
+        if (rootDirPinnedScope !== null) {
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/remote.php/dav/files/alice/",
+                    rootDirPinnedScope
+                )
+            ).toBe("");
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/other-tenant/remote.php/dav/files/alice/",
+                    rootDirPinnedScope
+                )
+            ).toBeNull();
+        }
+
+        // Legacy 2-arg createWebDavScope and 3-arg decodeWebDavHref remain unpinned
+        const legacyUnpinnedScope: NextcloudWebDavScope | null =
+            createWebDavScope("alice", "Vault");
+        expect(legacyUnpinnedScope?.prefixSegments).toBeUndefined();
+        if (legacyUnpinnedScope !== null) {
+            expect(
+                util.decodeWebDavHrefWithScope(
+                    "/other-tenant/remote.php/dav/files/alice/Vault/note.md",
+                    legacyUnpinnedScope
+                )
+            ).toBe("note.md");
+        }
+        expect(
+            util.decodeWebDavHref(
+                "/other-tenant/remote.php/dav/files/alice/Vault/note.md",
+                "alice",
+                "Vault"
+            )
+        ).toBe("note.md");
     });
 });

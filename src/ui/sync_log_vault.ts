@@ -34,13 +34,9 @@ export async function copyRunSummaryToClipboard(
         getVaultConfigDir(app),
         util.sanitizeConfigSyncOptions(settings)
     );
-    if (
-        typeof navigator !== "undefined" &&
-        navigator.clipboard !== undefined &&
-        typeof navigator.clipboard.writeText === "function"
-    ) {
+    for (const clipboard of getClipboardCandidates()) {
         try {
-            await navigator.clipboard.writeText(text);
+            await clipboard.writeText(text);
             log.notify("Sync summary copied to clipboard.");
             return;
         } catch (err: unknown) {
@@ -137,7 +133,7 @@ export async function openVaultPath(app: App, path: string): Promise<void> {
         return;
     }
     try {
-        if (app.workspace === undefined) {
+        if (app.workspace === undefined || app.workspace === null) {
             return;
         }
         if (typeof app.workspace.getLeaf === "function") {
@@ -157,6 +153,53 @@ export async function openVaultPath(app: App, path: string): Promise<void> {
     } catch (err: unknown) {
         log.warn("Failed to open vault file:", err);
         log.notify("Failed to open file in vault.");
+    }
+}
+
+function getActiveWindowNavigator(): Navigator | null {
+    try {
+        return typeof activeWindow !== "undefined" && activeWindow !== null
+            ? activeWindow.navigator
+            : null;
+    } catch {
+        return null;
+    }
+}
+
+function getClipboardCandidates(): Clipboard[] {
+    const candidates: Clipboard[] = [];
+    const activeClipboard: Clipboard | null = getWritableClipboard(
+        getActiveWindowNavigator()
+    );
+    if (activeClipboard !== null) {
+        candidates.push(activeClipboard);
+    }
+    const defaultClipboard: Clipboard | null =
+        typeof navigator !== "undefined"
+            ? getWritableClipboard(navigator)
+            : null;
+    if (defaultClipboard !== null && defaultClipboard !== activeClipboard) {
+        candidates.push(defaultClipboard);
+    }
+    return candidates;
+}
+
+function getWritableClipboard(
+    candidateNavigator: Navigator | null | undefined
+): Clipboard | null {
+    try {
+        if (
+            candidateNavigator === undefined ||
+            candidateNavigator === null ||
+            candidateNavigator.clipboard === undefined ||
+            candidateNavigator.clipboard === null ||
+            typeof candidateNavigator.clipboard.writeText !== "function"
+        ) {
+            return null;
+        }
+        return candidateNavigator.clipboard;
+    } catch {
+        return null;
     }
 }
 

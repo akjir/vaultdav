@@ -8,7 +8,7 @@ import path from "node:path";
 export const ADVISORY_PROD_LINE_LIMIT = 900;
 export const WHITESPACE_CHAR_REGEX = /\s/;
 
-const CONTROL_PAREN_KEYWORDS = new Set(["for", "if", "while", "with"]);
+const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "with"]);
 const EXPR_BRACE_PREDECESSORS = new Set(["keyword", "operator"]);
 const REGEX_ALLOWED_TOKENS = new Set([
     "arrow",
@@ -27,7 +27,6 @@ const REGEX_PREFIX_KEYWORDS = new Set([
     "delete",
     "in",
     "instanceof",
-    "of",
     "return",
     "throw",
     "typeof",
@@ -222,16 +221,27 @@ function advanceJsPunctuation(state, ch, next, index) {
         return index + 1;
     }
     if (ch === "(") {
-        const parenKind =
-            state.prevToken === "control_keyword" ? "control" : "expr";
-        state.parenStack.push(parenKind);
+        let parenKind = "expr";
+        if (state.prevToken === "for_keyword") {
+            parenKind = "for_control";
+        } else if (state.prevToken === "control_keyword") {
+            parenKind = "control";
+        }
+        state.parenStack.push({
+            braceDepth: state.braceStack.length,
+            bracketDepth: state.bracketDepth,
+            kind: parenKind
+        });
         state.prevToken = "operator";
         return index;
     }
     if (ch === ")") {
-        const parenKind = state.parenStack.pop();
+        const parenFrame = state.parenStack.pop();
+        const parenKind = parenFrame !== undefined ? parenFrame.kind : "";
         state.prevToken =
-            parenKind === "control" ? "block_close" : "operand";
+            parenKind === "control" || parenKind === "for_control"
+                ? "block_close"
+                : "operand";
         return index;
     }
     if (ch === "{") {
@@ -247,11 +257,22 @@ function advanceJsPunctuation(state, ch, next, index) {
         state.prevToken = braceKind === "expr" ? "operand" : "block_close";
         return index;
     }
+    if (ch === "[") {
+        state.bracketDepth += 1;
+        state.prevToken = "operator";
+        return index;
+    }
     if (ch === "]") {
+        if (state.bracketDepth > 0) {
+            state.bracketDepth -= 1;
+        }
         state.prevToken = "operand";
         return index;
     }
     if (ch === ";" || ch === ":") {
+        if (ch === ";" && isAtForControlTopLevel(state)) {
+            state.parenStack[state.parenStack.length - 1].kind = "control";
+        }
         state.prevToken = "stmt_sep";
         return index;
     }
@@ -453,6 +474,7 @@ function createJsScanState(includeBlockStripped) {
     return {
         blockStripped: includeBlockStripped ? createChunkStream() : null,
         braceStack: [],
+        bracketDepth: 0,
         code: createChunkStream(),
         commentLines: [""],
         inProp: false,
@@ -487,18 +509,33 @@ function flushWord(state, text, endIndex) {
         state.prevToken = "operand";
         return;
     }
-    if (word === "await" && state.prevToken === "control_keyword") {
+    if (word === "await" && state.prevToken === "for_keyword") {
         return;
     }
-    if (CONTROL_PAREN_KEYWORDS.has(word)) {
+    if (word === "for") {
+        state.prevToken = "for_keyword";
+    } else if (CONTROL_PAREN_KEYWORDS.has(word)) {
         state.prevToken = "control_keyword";
     } else if (STMT_KEYWORDS.has(word)) {
         state.prevToken = "stmt_keyword";
-    } else if (REGEX_PREFIX_KEYWORDS.has(word)) {
+    } else if (
+        REGEX_PREFIX_KEYWORDS.has(word) ||
+        (word === "of" && isAtForControlTopLevel(state))
+    ) {
         state.prevToken = "keyword";
     } else {
         state.prevToken = "operand";
     }
+}
+
+function isAtForControlTopLevel(state) {
+    const topParen = state.parenStack[state.parenStack.length - 1];
+    return (
+        topParen !== undefined &&
+        topParen.kind === "for_control" &&
+        topParen.braceDepth === state.braceStack.length &&
+        topParen.bracketDepth === state.bracketDepth
+    );
 }
 
 function isIdentChar(ch) {

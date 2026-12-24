@@ -41,6 +41,8 @@ export interface SyncSchedulerHost {
     ) => Promise<SyncResult | null>;
 }
 
+type EligibilityCheckOutcome = "allowed" | "blocked" | "ineligible" | "stale";
+
 interface PendingEligibilityProbe {
     controller: AbortController;
     promise: Promise<AutoSyncEligibility>;
@@ -68,6 +70,7 @@ export class SyncScheduler {
     private activeSyncOnResume: boolean = false;
     private autoSyncComponent: Component | null = null;
     private hasScheduledStartupSync: boolean = false;
+    private hasVerifiedWatcherEligibility: boolean = false;
     private readonly host: SyncSchedulerHost;
     private isLayoutReady: boolean = false;
     private lastFullSyncFinishedAt: number = 0;
@@ -80,6 +83,7 @@ export class SyncScheduler {
     private sawOfflineState: boolean = false;
     private startupSyncTimerId: number | null = null;
     private syncIntervalId: number | null = null;
+    private verifiedWatcherEligibilityVersion: number = -1;
 
     public constructor(host: SyncSchedulerHost) {
         this.host = host;
@@ -99,69 +103,10 @@ export class SyncScheduler {
     public async awaitAutoSyncEligibility(
         skipLogPrefix: string
     ): Promise<boolean> {
-        const probeVersion: number = this.host.getLifecycleVersion();
-        let probePromise: Promise<AutoSyncEligibility>;
-        if (
-            this.pendingEligibilityProbe !== null &&
-            this.pendingEligibilityProbe.version === probeVersion
-        ) {
-            probePromise = this.pendingEligibilityProbe.promise;
-        } else {
-            this.abortPendingEligibilityProbe();
-            const controller: AbortController = new AbortController();
-            const entry: PendingEligibilityProbe = {
-                controller,
-                promise: util
-                    .checkAutoSyncEligibility(
-                        this.host.getSettings(),
-                        undefined,
-                        controller.signal
-                    )
-                    .catch(
-                        (): AutoSyncEligibility => ({
-                            allowed: true,
-                            reason: ""
-                        })
-                    ),
-                version: probeVersion
-            };
-            this.pendingEligibilityProbe = entry;
-            probePromise = entry.promise;
-            void entry.promise.finally((): void => {
-                if (this.pendingEligibilityProbe === entry) {
-                    this.pendingEligibilityProbe = null;
-                }
-            });
-        }
-
-        const eligibility: AutoSyncEligibility = await probePromise;
-        if (
-            this.host.isUnloaded() ||
-            this.host.isSyncing() ||
-            this.host.isResolvingConflict() ||
-            this.host.isPreviewingSync?.() === true ||
-            this.host.isResettingSyncIndex?.() === true ||
-            this.host.getLifecycleVersion() !== probeVersion
-        ) {
-            return false;
-        }
-        if (this.host.isAutoSyncPaused()) {
-            log.debug(`${skipLogPrefix}: automatic sync is paused.`);
-            return false;
-        }
-        if (!eligibility.allowed) {
-            this.noteOfflineEligibilitySkip(eligibility.reason);
-            log.debug(`${skipLogPrefix}: ${eligibility.reason}`);
-            return false;
-        }
-        const postProbeSync: AutoSyncEligibility | null =
-            util.checkAutoSyncEligibilitySync(this.host.getSettings());
-        if (postProbeSync !== null && !postProbeSync.allowed) {
-            this.noteOfflineEligibilitySkip(postProbeSync.reason);
-            log.debug(`${skipLogPrefix}: ${postProbeSync.reason}`);
-            return false;
-        }
-        return true;
+        return (
+            (await this.evaluateAutoSyncEligibility(skipLogPrefix)) ===
+            "allowed"
+        );
     }
 
     private clearAutoSyncTimer(): void {
@@ -400,11 +345,7 @@ export class SyncScheduler {
             configSyncOptions: sanitizedConfigSyncOptions,
             customIgnoreMatchers,
             debounceSeconds: sanitizedDebounce,
-            isFlushDeferred: (): boolean =>
-                this.host.isResolvingConflict() ||
-                this.host.isPreviewingSync?.() === true ||
-                this.host.isResettingSyncIndex?.() === true ||
-                this.isCheckingEligibility(),
+            isFlushDeferred: (): boolean => this.shouldDeferWatcherFlush(),
             isSyncing: (): boolean => this.host.isSyncing(),
             onFlush: (events: QueuedVaultEvent[]): void => {
                 void this.host.triggerTargetedSync(events);
@@ -496,6 +437,106 @@ export class SyncScheduler {
         this.activeRealtimeIgnorePatterns = sanitizedIgnorePatterns;
     }
 
+    public consumeVerifiedAutoSyncEligibility(): boolean {
+        if (
+            !this.hasVerifiedWatcherEligibility ||
+            this.verifiedWatcherEligibilityVersion !==
+                this.host.getLifecycleVersion()
+        ) {
+            return false;
+        }
+        this.hasVerifiedWatcherEligibility = false;
+        return true;
+    }
+
+    private async evaluateAutoSyncEligibility(
+        skipLogPrefix: string
+    ): Promise<EligibilityCheckOutcome> {
+        const probeVersion: number = this.host.getLifecycleVersion();
+        let probePromise: Promise<AutoSyncEligibility>;
+        if (
+            this.pendingEligibilityProbe !== null &&
+            this.pendingEligibilityProbe.version === probeVersion
+        ) {
+            probePromise = this.pendingEligibilityProbe.promise;
+        } else {
+            this.abortPendingEligibilityProbe();
+            const controller: AbortController = new AbortController();
+            const entry: PendingEligibilityProbe = {
+                controller,
+                promise: Promise.resolve({ allowed: true, reason: "" }),
+                version: probeVersion
+            };
+            entry.promise = util
+                .checkAutoSyncEligibility(
+                    this.host.getSettings(),
+                    undefined,
+                    controller.signal
+                )
+                .catch(
+                    (): AutoSyncEligibility => ({
+                        allowed: true,
+                        reason: ""
+                    })
+                )
+                .then((result: AutoSyncEligibility): AutoSyncEligibility => {
+                    if (this.pendingEligibilityProbe === entry) {
+                        this.pendingEligibilityProbe = null;
+                    }
+                    return result;
+                });
+            this.pendingEligibilityProbe = entry;
+            probePromise = entry.promise;
+        }
+
+        const eligibility: AutoSyncEligibility = await probePromise;
+        if (
+            this.host.isUnloaded() ||
+            this.host.getLifecycleVersion() !== probeVersion
+        ) {
+            return "stale";
+        }
+        if (this.isWatcherBlockedByActiveOperation()) {
+            return "blocked";
+        }
+        if (this.host.isAutoSyncPaused()) {
+            log.debug(`${skipLogPrefix}: automatic sync is paused.`);
+            return "ineligible";
+        }
+        if (!eligibility.allowed) {
+            this.noteOfflineEligibilitySkip(eligibility.reason);
+            log.debug(`${skipLogPrefix}: ${eligibility.reason}`);
+            return "ineligible";
+        }
+        const postProbeSync: AutoSyncEligibility | null =
+            util.checkAutoSyncEligibilitySync(this.host.getSettings());
+        if (postProbeSync !== null && !postProbeSync.allowed) {
+            this.noteOfflineEligibilitySkip(postProbeSync.reason);
+            log.debug(`${skipLogPrefix}: ${postProbeSync.reason}`);
+            return "ineligible";
+        }
+        return "allowed";
+    }
+
+    private flushWatcherAfterVerifiedEligibility(probeVersion: number): void {
+        const watcher: VaultWatcher | null = this.realtimeWatcher;
+        if (
+            watcher === null ||
+            !watcher.hasPendingWork() ||
+            this.host.isUnloaded() ||
+            this.host.getLifecycleVersion() !== probeVersion
+        ) {
+            return;
+        }
+        this.hasVerifiedWatcherEligibility = true;
+        this.verifiedWatcherEligibilityVersion = probeVersion;
+        try {
+            watcher.flushNow();
+        } finally {
+            this.hasVerifiedWatcherEligibility = false;
+        }
+    }
+
     private handleOfflineEvent(): void {
         if (
             this.host.isUnloaded() ||
@@ -582,6 +623,15 @@ export class SyncScheduler {
         );
     }
 
+    private isWatcherBlockedByActiveOperation(): boolean {
+        return (
+            this.host.isSyncing() ||
+            this.host.isResolvingConflict() ||
+            this.host.isPreviewingSync?.() === true ||
+            this.host.isResettingSyncIndex?.() === true
+        );
+    }
+
     public markLayoutReady(): void {
         this.isLayoutReady = true;
         this.configureRealtimeSync();
@@ -658,6 +708,8 @@ export class SyncScheduler {
 
     public resetOnUnload(): void {
         this.isLayoutReady = false;
+        this.hasVerifiedWatcherEligibility = false;
+        this.verifiedWatcherEligibilityVersion = -1;
         this.abortPendingEligibilityProbe();
         this.clearAutoSyncTimer();
         this.clearRealtimeSync();
@@ -688,6 +740,66 @@ export class SyncScheduler {
             }
             void this.host.triggerSync("auto");
         }, delayMs);
+    }
+
+    private shouldDeferWatcherFlush(): boolean {
+        if (
+            this.isWatcherBlockedByActiveOperation() ||
+            this.isCheckingEligibility()
+        ) {
+            return true;
+        }
+        if (
+            this.hasVerifiedWatcherEligibility &&
+            this.verifiedWatcherEligibilityVersion ===
+                this.host.getLifecycleVersion()
+        ) {
+            return false;
+        }
+        if (this.host.isUnloaded() || this.host.isAutoSyncPaused()) {
+            return false;
+        }
+        const settings: VaultDavSettings = this.host.getSettings();
+        if (
+            !settings.enableRealtimeSync ||
+            sanitizeSyncDirection(settings.syncDirection) === "download_only"
+        ) {
+            return false;
+        }
+        if (util.checkAutoSyncEligibilitySync(settings) === null) {
+            this.startWatcherEligibilityProbe();
+            return true;
+        }
+        return false;
+    }
+
+    private startWatcherEligibilityProbe(): void {
+        const probeVersion: number = this.host.getLifecycleVersion();
+        void this.evaluateAutoSyncEligibility("Skipping real-time sync").then(
+            (outcome: EligibilityCheckOutcome): void => {
+                if (
+                    this.host.isUnloaded() ||
+                    this.host.getLifecycleVersion() !== probeVersion
+                ) {
+                    return;
+                }
+                switch (outcome) {
+                    case "allowed":
+                        this.flushWatcherAfterVerifiedEligibility(probeVersion);
+                        return;
+                    case "blocked":
+                    case "stale":
+                        return;
+                    case "ineligible":
+                        this.realtimeWatcher?.clearPendingWork();
+                        return;
+                    default: {
+                        const exhaustive: never = outcome;
+                        return exhaustive;
+                    }
+                }
+            }
+        );
     }
 
     public suppressLocalMutation(path: string): void {

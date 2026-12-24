@@ -524,7 +524,8 @@ export async function uploadFile(
     path: string,
     content: ArrayBuffer,
     localMtime: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    expectedEtag?: string
 ): Promise<RemoteItem> {
     const normalizedPath: string = ctx.resolveScopedPath(path, false, "PUT");
     const maxSingleUploadBytes: number = ctx.enforceChunkingThresholdOnSinglePut
@@ -540,8 +541,14 @@ export async function uploadFile(
     }
     const safeMtime: number = resolveUploadMtime(localMtime);
     const mtimeSeconds: number = Math.floor(safeMtime / 1000);
-    const uploadHeaders: Record<string, string> =
+    const baseUploadHeaders: Record<string, string> =
         ctx.buildSingleUploadHeaders(mtimeSeconds);
+    const safeIfMatchEtag: string =
+        expectedEtag !== undefined ? sanitizeIfMatchEtag(expectedEtag) : "";
+    const uploadHeaders: Record<string, string> =
+        safeIfMatchEtag !== ""
+            ? { ...baseUploadHeaders, "If-Match": `"${safeIfMatchEtag}"` }
+            : baseUploadHeaders;
     const hasUploadHeaders: boolean = Object.keys(uploadHeaders).length > 0;
     const response: RequestUrlResponse = await ctx.requestWithRetry(
         {

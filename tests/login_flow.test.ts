@@ -5,7 +5,15 @@ import type {
 } from "obsidian";
 import * as obsidian from "obsidian";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SyncCancelledError, WebDavTimeoutError } from "../src/types";
+import { log } from "../src/log";
+import { LoginFlowController, type LoginFlowHost } from "../src/login_flow";
+import { DEFAULT_SETTINGS } from "../src/settings_schema";
+import type { StoredAppPasswordResult } from "../src/settings_store";
+import {
+    SyncCancelledError,
+    type VaultDavSettings,
+    WebDavTimeoutError
+} from "../src/types";
 import { MAX_RETRY_AFTER_MS } from "../src/webdav/http";
 import {
     initiateLoginFlow,
@@ -452,12 +460,12 @@ describe("Nextcloud Login Flow v2 client", () => {
             { loginUrl: "", pollEndpoint: "https:///cloud.example.com/poll", pollToken: "tok" },
             { loginUrl: "", pollEndpoint: "https://u:p@cloud.example.com/poll", pollToken: "tok" },
             { loginUrl: "", pollEndpoint: "cloud.example.com/poll", pollToken: "tok" },
-            { loginUrl: "", pollEndpoint: "https://cloud.example.com/poll", pollToken: "" },
-            { loginUrl: "", pollEndpoint: "https://cloud.example.com/poll", pollToken: "bad token" },
-            { loginUrl: "", pollEndpoint: "https://cloud.example.com/poll", pollToken: "bad\ntok" },
+            { loginUrl: "", pollEndpoint: "https://cloud.example.com/login/v2/poll", pollToken: "" },
+            { loginUrl: "", pollEndpoint: "https://cloud.example.com/login/v2/poll", pollToken: "bad token" },
+            { loginUrl: "", pollEndpoint: "https://cloud.example.com/login/v2/poll", pollToken: "bad\ntok" },
             {
                 loginUrl: "",
-                pollEndpoint: "https://cloud.example.com/poll",
+                pollEndpoint: "https://cloud.example.com/login/v2/poll",
                 pollToken: "t".repeat(MAX_LOGIN_FLOW_TOKEN_LENGTH + 1)
             }
         ];
@@ -1089,5 +1097,396 @@ describe("Nextcloud Login Flow v2 client", () => {
         } finally {
             dateNowSpy.mockRestore();
         }
+    });
+
+    it("enforces exact Login Flow v2 path suffixes for login and poll.endpoint with and without subpath prefixes or index.php", async () => {
+        // 1. Valid root and subpath forms (with and without /index.php) succeed in initiateLoginFlow
+        const validInitCases: ReadonlyArray<{
+            login: string;
+            pollEndpoint: string;
+            serverUrl: string;
+        }> = [
+            {
+                login: "https://cloud.example.com/login/v2/flow/tok-1",
+                pollEndpoint: "https://cloud.example.com/login/v2/poll",
+                serverUrl: "https://cloud.example.com"
+            },
+            {
+                login: "https://cloud.example.com/index.php/login/v2/flow/tok-2",
+                pollEndpoint: "https://cloud.example.com/index.php/login/v2/poll",
+                serverUrl: "https://cloud.example.com"
+            },
+            {
+                login: "https://cloud.example.com/index.php/login/v2/flow/tok-3?redirect=%2Fapps",
+                pollEndpoint: "https://cloud.example.com/login/v2/poll",
+                serverUrl: "https://cloud.example.com"
+            },
+            {
+                login: "https://cloud.example.com/nextcloud/login/v2/flow/tok-4",
+                pollEndpoint: "https://cloud.example.com/nextcloud/login/v2/poll",
+                serverUrl: "https://cloud.example.com/nextcloud"
+            },
+            {
+                login: "https://cloud.example.com/nextcloud/index.php/login/v2/flow/tok-5",
+                pollEndpoint: "https://cloud.example.com/nextcloud/index.php/login/v2/poll",
+                serverUrl: "https://cloud.example.com/nextcloud"
+            },
+            {
+                login: "https://cloud.example.com/team/nc/index.php/login/v2/flow/tok-6",
+                pollEndpoint: "https://cloud.example.com/team/nc/login/v2/poll",
+                serverUrl: "https://cloud.example.com/team/nc/"
+            }
+        ];
+
+        for (const testCase of validInitCases) {
+            const spy = vi
+                .spyOn(obsidian, "requestUrl")
+                .mockResolvedValueOnce(
+                    createResponse(
+                        200,
+                        JSON.stringify({
+                            login: testCase.login,
+                            poll: {
+                                endpoint: testCase.pollEndpoint,
+                                token: "valid-token"
+                            }
+                        })
+                    )
+                );
+            await expect(
+                initiateLoginFlow(testCase.serverUrl),
+                `expected valid init for ${testCase.login} / ${testCase.pollEndpoint}`
+            ).resolves.toEqual({
+                loginUrl: testCase.login,
+                pollEndpoint: testCase.pollEndpoint,
+                pollToken: "valid-token"
+            });
+            spy.mockRestore();
+        }
+
+        // 2. Arbitrary same-origin paths, missing flow token, and extra segments are rejected for login
+        const invalidRootLogins: ReadonlyArray<string> = [
+            "https://cloud.example.com/other-app/action",
+            "https://cloud.example.com/other-app/internal-post",
+            "https://cloud.example.com/login/v2/flow",
+            "https://cloud.example.com/login/v2/flow/",
+            "https://cloud.example.com/index.php/login/v2/flow",
+            "https://cloud.example.com/index.php/login/v2/flow/",
+            "https://cloud.example.com/login/v2/flow/abc/extra",
+            "https://cloud.example.com/index.php/login/v2/flow/abc/extra",
+            "https://cloud.example.com/login/v2/poll",
+            "https://cloud.example.com/sub/login/v2/flow/abc",
+            "https://cloud.example.com/index.php/index.php/login/v2/flow/abc"
+        ];
+        for (const badLogin of invalidRootLogins) {
+            vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce(
+                createResponse(
+                    200,
+                    JSON.stringify({
+                        login: badLogin,
+                        poll: {
+                            endpoint: "https://cloud.example.com/login/v2/poll",
+                            token: "valid-token"
+                        }
+                    })
+                )
+            );
+            await expect(
+                initiateLoginFlow("https://cloud.example.com"),
+                `expected login rejection for ${badLogin}`
+            ).rejects.toThrow("Nextcloud sign-in returned an invalid response.");
+        }
+
+        // 3. Arbitrary same-origin paths and extra segments are rejected for poll.endpoint in initiateLoginFlow
+        const invalidRootEndpoints: ReadonlyArray<string> = [
+            "https://cloud.example.com/other-app/internal-post",
+            "https://cloud.example.com/other-app/action",
+            "https://cloud.example.com/login/v2/poll/extra",
+            "https://cloud.example.com/index.php/login/v2/poll/extra",
+            "https://cloud.example.com/login/v2/flow/abc",
+            "https://cloud.example.com/sub/login/v2/poll",
+            "https://cloud.example.com/index.php/index.php/login/v2/poll"
+        ];
+        for (const badEndpoint of invalidRootEndpoints) {
+            vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce(
+                createResponse(
+                    200,
+                    JSON.stringify({
+                        login: "https://cloud.example.com/login/v2/flow/abc",
+                        poll: {
+                            endpoint: badEndpoint,
+                            token: "valid-token"
+                        }
+                    })
+                )
+            );
+            await expect(
+                initiateLoginFlow("https://cloud.example.com"),
+                `expected poll.endpoint rejection for ${badEndpoint}`
+            ).rejects.toThrow("Nextcloud sign-in returned an invalid response.");
+        }
+
+        // 4. Subpath server rejects non-Login-Flow-v2 paths under the same subpath prefix
+        for (const badSubpathLogin of [
+            "https://cloud.example.com/nextcloud/other-app/action",
+            "https://cloud.example.com/nextcloud/sub/login/v2/flow/abc",
+            "https://cloud.example.com/nextcloud/login/v2/flow/",
+            "https://cloud.example.com/nextcloud/login/v2/flow/abc/extra"
+        ]) {
+            vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce(
+                createResponse(
+                    200,
+                    JSON.stringify({
+                        login: badSubpathLogin,
+                        poll: {
+                            endpoint: "https://cloud.example.com/nextcloud/login/v2/poll",
+                            token: "valid-token"
+                        }
+                    })
+                )
+            );
+            await expect(
+                initiateLoginFlow("https://cloud.example.com/nextcloud"),
+                `expected subpath login rejection for ${badSubpathLogin}`
+            ).rejects.toThrow("Nextcloud sign-in returned an invalid response.");
+        }
+
+        for (const badSubpathEndpoint of [
+            "https://cloud.example.com/nextcloud/other-app/internal-post",
+            "https://cloud.example.com/nextcloud/sub/login/v2/poll",
+            "https://cloud.example.com/nextcloud/login/v2/poll/extra"
+        ]) {
+            vi.spyOn(obsidian, "requestUrl").mockResolvedValueOnce(
+                createResponse(
+                    200,
+                    JSON.stringify({
+                        login: "https://cloud.example.com/nextcloud/login/v2/flow/abc",
+                        poll: {
+                            endpoint: badSubpathEndpoint,
+                            token: "valid-token"
+                        }
+                    })
+                )
+            );
+            await expect(
+                initiateLoginFlow("https://cloud.example.com/nextcloud"),
+                `expected subpath poll.endpoint rejection for ${badSubpathEndpoint}`
+            ).rejects.toThrow("Nextcloud sign-in returned an invalid response.");
+        }
+
+        // 5. Direct pollLoginFlow rejects non-poll endpoints without issuing any request
+        const directPollSpy = vi.spyOn(obsidian, "requestUrl");
+        for (const badDirectEndpoint of [
+            "https://cloud.example.com/other-app/internal-post",
+            "https://cloud.example.com/other-app/action",
+            "https://cloud.example.com/poll",
+            "https://cloud.example.com/login/v2/poll/extra",
+            "https://cloud.example.com/login/v2/flow/abc",
+            "https://cloud.example.com/nextcloud/other-app/internal-post"
+        ]) {
+            await expect(
+                pollLoginFlow({
+                    loginUrl: "https://cloud.example.com/login/v2/flow/abc",
+                    pollEndpoint: badDirectEndpoint,
+                    pollToken: "tok"
+                }),
+                `expected direct pollLoginFlow rejection for ${badDirectEndpoint}`
+            ).rejects.toThrow("Invalid Nextcloud sign-in poll configuration.");
+        }
+        expect(directPollSpy).not.toHaveBeenCalled();
+
+        // 6. Mutated init.pollEndpoint after initiateLoginFlow is rejected by resolvePollEndpointScope
+        directPollSpy.mockResolvedValueOnce(
+            createResponse(200, createValidInitJson("https://cloud.example.com/nextcloud"))
+        );
+        const registeredInit = await initiateLoginFlow("https://cloud.example.com/nextcloud");
+        directPollSpy.mockClear();
+        const mutableInit: { loginUrl: string; pollEndpoint: string; pollToken: string } =
+            registeredInit;
+        mutableInit.pollEndpoint = "https://cloud.example.com/nextcloud/other-app/internal-post";
+        await expect(pollLoginFlow(registeredInit)).rejects.toThrow(
+            "Invalid Nextcloud sign-in poll configuration."
+        );
+        mutableInit.pollEndpoint = "https://cloud.example.com/nextcloud/sub/login/v2/poll";
+        await expect(pollLoginFlow(registeredInit)).rejects.toThrow(
+            "Invalid Nextcloud sign-in poll configuration."
+        );
+        expect(directPollSpy).not.toHaveBeenCalled();
+
+        // 7. Direct pollLoginFlow accepts valid /login/v2/poll and /index.php/login/v2/poll (root and subpath)
+        for (const [endpoint, server] of [
+            ["https://cloud.example.com/login/v2/poll", "https://cloud.example.com"],
+            ["https://cloud.example.com/index.php/login/v2/poll", "https://cloud.example.com"],
+            ["https://cloud.example.com/nextcloud/login/v2/poll", "https://cloud.example.com/nextcloud"],
+            ["https://cloud.example.com/nextcloud/index.php/login/v2/poll", "https://cloud.example.com/nextcloud"]
+        ] as const) {
+            directPollSpy.mockResolvedValueOnce(
+                createResponse(
+                    200,
+                    JSON.stringify({
+                        appPassword: "pw-ok",
+                        loginName: "alice",
+                        server
+                    })
+                )
+            );
+            await expect(
+                pollLoginFlow({
+                    loginUrl: `${server}/login/v2/flow/abc`,
+                    pollEndpoint: endpoint,
+                    pollToken: "tok"
+                }),
+                `expected valid direct pollLoginFlow for ${endpoint}`
+            ).resolves.toEqual({
+                appPassword: "pw-ok",
+                loginName: "alice",
+                server
+            });
+        }
+    });
+});
+
+describe("LoginFlowController rollback and persistence safety", () => {
+    beforeEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    it("rolls back settings and restores appPassword with CAS on mid-save abort rejection and skipped unload save", async () => {
+        const initJson: string = createValidInitJson(
+            "https://cloud.example.com",
+            "/login/v2/flow/tok",
+            "poll-tok"
+        );
+        const credsJson: string = JSON.stringify({
+            appPassword: "generated-pw",
+            loginName: "bob",
+            server: "https://cloud.example.com/nextcloud"
+        });
+        const notifySpy = vi
+            .spyOn(log, "notify")
+            .mockImplementation((): void => undefined);
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+        vi.spyOn(window, "open").mockReturnValue(null);
+
+        // 1. Mid-save abort + saveSettingsPersisted rejection still rolls back settings and calls restoreAppPassword with CAS password
+        const settings: VaultDavSettings = {
+            ...DEFAULT_SETTINGS,
+            appPasswordSecret: "existing-slot",
+            url: "https://cloud.example.com",
+            username: "alice"
+        };
+        const storedResult: StoredAppPasswordResult = {
+            previousSecretValue: "prior-pw",
+            reusedExistingSlot: true,
+            secretId: "existing-slot"
+        };
+        const restoreSpy = vi.fn(
+            (
+                _stored: StoredAppPasswordResult,
+                _expectedCurrentPassword?: string
+            ): boolean => true
+        );
+        let rejectSave!: (err: Error) => void;
+        let markSaveStarted!: () => void;
+        const saveStarted: Promise<void> = new Promise<void>((resolve) => {
+            markSaveStarted = resolve;
+        });
+        let controller!: LoginFlowController;
+        const host: LoginFlowHost = {
+            cancelSignIn: (): void => {
+                controller.cancelSignIn();
+            },
+            getActiveTargetId: () => "nextcloud",
+            getLifecycleVersion: (): number => 1,
+            getSettings: (): VaultDavSettings => settings,
+            hasSecretStorage: (): boolean => true,
+            isUnloaded: (): boolean => false,
+            restoreAppPassword: restoreSpy,
+            saveSettings: async (): Promise<void> => undefined,
+            saveSettingsPersisted: (): Promise<boolean> => {
+                markSaveStarted();
+                return new Promise<boolean>((_resolve, reject) => {
+                    rejectSave = reject;
+                });
+            },
+            storeAppPasswordWithRollback: (): StoredAppPasswordResult =>
+                storedResult
+        };
+        controller = new LoginFlowController(host);
+
+        vi.spyOn(obsidian, "requestUrl")
+            .mockResolvedValueOnce(createResponse(200, initJson))
+            .mockResolvedValueOnce(createResponse(200, credsJson));
+        const abortedFlow: Promise<boolean> = controller.signInWithNextcloud();
+        await saveStarted;
+        controller.cancelSignIn();
+        rejectSave(new Error("ENOSPC"));
+
+        expect(await abortedFlow).toBe(false);
+        expect(settings.url).toBe("https://cloud.example.com");
+        expect(settings.username).toBe("alice");
+        expect(settings.appPasswordSecret).toBe("existing-slot");
+        expect(restoreSpy).toHaveBeenCalledTimes(1);
+        expect(restoreSpy).toHaveBeenCalledWith(storedResult, "generated-pw");
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(notifySpy).not.toHaveBeenCalledWith(
+            "Sign-in failed: could not save settings."
+        );
+
+        // 2. saveSettingsPersisted returning false (e.g. skipped after onunload) rolls back settings and restores secret with CAS
+        restoreSpy.mockClear();
+        notifySpy.mockClear();
+        errorSpy.mockClear();
+        let unloaded: boolean = false;
+        let resolveSkippedSave!: (persisted: boolean) => void;
+        let markSkippedSaveStarted!: () => void;
+        const skippedSaveStarted: Promise<void> = new Promise<void>(
+            (resolve) => {
+                markSkippedSaveStarted = resolve;
+            }
+        );
+        const unloadHost: LoginFlowHost = {
+            cancelSignIn: (): void => {
+                unloadController.cancelSignIn();
+            },
+            getActiveTargetId: () => "nextcloud",
+            getLifecycleVersion: (): number => (unloaded ? 2 : 1),
+            getSettings: (): VaultDavSettings => settings,
+            hasSecretStorage: (): boolean => true,
+            isUnloaded: (): boolean => unloaded,
+            restoreAppPassword: restoreSpy,
+            saveSettings: async (): Promise<void> => undefined,
+            saveSettingsPersisted: (): Promise<boolean> => {
+                markSkippedSaveStarted();
+                return new Promise<boolean>((resolve) => {
+                    resolveSkippedSave = resolve;
+                });
+            },
+            storeAppPasswordWithRollback: (): StoredAppPasswordResult =>
+                storedResult
+        };
+        const unloadController: LoginFlowController = new LoginFlowController(
+            unloadHost
+        );
+
+        vi.spyOn(obsidian, "requestUrl")
+            .mockResolvedValueOnce(createResponse(200, initJson))
+            .mockResolvedValueOnce(createResponse(200, credsJson));
+        const unloadedFlow: Promise<boolean> =
+            unloadController.signInWithNextcloud();
+        await skippedSaveStarted;
+        unloaded = true;
+        resolveSkippedSave(false);
+
+        expect(await unloadedFlow).toBe(false);
+        expect(settings.url).toBe("https://cloud.example.com");
+        expect(settings.username).toBe("alice");
+        expect(settings.appPasswordSecret).toBe("existing-slot");
+        expect(restoreSpy).toHaveBeenCalledTimes(1);
+        expect(restoreSpy).toHaveBeenCalledWith(storedResult, "generated-pw");
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(notifySpy).not.toHaveBeenCalledWith("Signed in to Nextcloud.");
     });
 });

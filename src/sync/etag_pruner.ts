@@ -182,8 +182,10 @@ export async function reconcileDirectoryEtags(
             record === undefined ||
             record.path !== normRemotePath ||
             record.isDirectory !== item.isDirectory ||
-            (!item.isDirectory &&
-                (item.isWeakEtag === true || isRemoteModified(item, record))) ||
+            item.isWeakEtag === true ||
+            (item.isDirectory
+                ? util.normalizeEtag(item.etag) === ""
+                : isRemoteModified(item, record)) ||
             (localMatch !== undefined &&
                 (localMatch.isDirectory !== item.isDirectory ||
                     util.normalizeVaultPath(localMatch.path) !==

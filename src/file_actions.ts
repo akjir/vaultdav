@@ -50,8 +50,12 @@ export interface FileMenuActionsHost {
         path: string,
         isDirectory: boolean
     ) => Promise<boolean>;
-    persistSettingsSnapshot: (snapshot: VaultDavSettings) => Promise<void>;
     reconcileSettingsTriggers: () => void;
+    runSerializedSettingsMutation: <T>(
+        mutator: (
+            persistSnapshot: (snapshot: VaultDavSettings) => Promise<boolean>
+        ) => Promise<T>
+    ) => Promise<T>;
     syncSinglePath: (
         path: string,
         isDirectory: boolean
@@ -69,6 +73,67 @@ export class FileMenuActions {
 
     public constructor(host: FileMenuActionsHost) {
         this.host = host;
+    }
+
+    private async applyExcludePathInQueue(
+        path: string,
+        pattern: string,
+        excludeVersion: number,
+        persistSnapshot: (snapshot: VaultDavSettings) => Promise<boolean>
+    ): Promise<boolean> {
+        if (this.isStale(excludeVersion)) {
+            return false;
+        }
+        const liveConfigDir: string = this.host.getConfigDir();
+        const matchers: ReadonlyArray<CompiledIgnoreRule> =
+            this.getCompiledIgnoreMatchers();
+        if (util.isExcludedPath(path, liveConfigDir, matchers)) {
+            return false;
+        }
+        if (matchers.length >= util.MAX_IGNORE_PATTERNS) {
+            log.notify("Ignore pattern limit reached.");
+            return false;
+        }
+        const currentSettings: VaultDavSettings = this.host.getSettings();
+        const previousPatterns: string = currentSettings.ignorePatterns;
+        const base: string = sanitizeIgnorePatterns(previousPatterns);
+        let candidate: string = pattern;
+        if (base.trim() !== "") {
+            candidate = base.endsWith("\n")
+                ? `${base}${pattern}`
+                : `${base}\n${pattern}`;
+        }
+        if (candidate.length > util.MAX_IGNORE_FILE_BYTES) {
+            log.notify("Ignore pattern size limit reached.");
+            return false;
+        }
+        const candidateSnapshot: VaultDavSettings = {
+            ...currentSettings,
+            ignorePatterns: candidate
+        };
+        let persisted: boolean = false;
+        try {
+            persisted = await persistSnapshot(candidateSnapshot);
+        } catch (err: unknown) {
+            if (this.isStale(excludeVersion)) {
+                return false;
+            }
+            this.host.configureRealtimeSync();
+            log.error("Failed to save ignore patterns:", err);
+            log.notify("Could not save ignore patterns.");
+            return false;
+        }
+        if (!persisted || this.isStale(excludeVersion)) {
+            return false;
+        }
+        const liveSettings: VaultDavSettings = this.host.getSettings();
+        if (liveSettings.ignorePatterns !== previousPatterns) {
+            return false;
+        }
+        liveSettings.ignorePatterns = candidate;
+        this.host.reconcileSettingsTriggers();
+        log.notify("Added to ignore patterns.");
+        return true;
     }
 
     public clearIgnoreCache(): void {
@@ -95,56 +160,20 @@ export class FileMenuActions {
             log.notify("Could not add ignore pattern for this path.");
             return false;
         }
-        const matchers: ReadonlyArray<CompiledIgnoreRule> =
-            this.getCompiledIgnoreMatchers();
-        if (util.isExcludedPath(path, configDir, matchers)) {
-            return false;
-        }
-        if (matchers.length >= util.MAX_IGNORE_PATTERNS) {
-            log.notify("Ignore pattern limit reached.");
-            return false;
-        }
-        const currentSettings: VaultDavSettings = this.host.getSettings();
-        const base: string = sanitizeIgnorePatterns(
-            currentSettings.ignorePatterns
-        );
-        let candidate: string = pattern;
-        if (base.trim() !== "") {
-            candidate = base.endsWith("\n")
-                ? `${base}${pattern}`
-                : `${base}\n${pattern}`;
-        }
-        if (candidate.length > util.MAX_IGNORE_FILE_BYTES) {
-            log.notify("Ignore pattern size limit reached.");
-            return false;
-        }
         const excludeVersion: number = this.host.getLifecycleVersion();
-        const previousPatterns: string = currentSettings.ignorePatterns;
-        const candidateSnapshot: VaultDavSettings = {
-            ...currentSettings,
-            ignorePatterns: candidate
-        };
-        try {
-            await this.host.persistSettingsSnapshot(candidateSnapshot);
-        } catch (err: unknown) {
-            if (this.isStale(excludeVersion)) {
-                return false;
-            }
-            this.host.configureRealtimeSync();
-            log.error("Failed to save ignore patterns:", err);
-            log.notify("Could not save ignore patterns.");
-            return false;
-        }
-        if (this.isStale(excludeVersion)) {
-            return false;
-        }
-        const liveSettings: VaultDavSettings = this.host.getSettings();
-        if (liveSettings.ignorePatterns === previousPatterns) {
-            liveSettings.ignorePatterns = candidate;
-            this.host.reconcileSettingsTriggers();
-        }
-        log.notify("Added to ignore patterns.");
-        return true;
+        return await this.host.runSerializedSettingsMutation(
+            (
+                persistSnapshot: (
+                    snapshot: VaultDavSettings
+                ) => Promise<boolean>
+            ): Promise<boolean> =>
+                this.applyExcludePathInQueue(
+                    path,
+                    pattern,
+                    excludeVersion,
+                    persistSnapshot
+                )
+        );
     }
 
     private getCompiledIgnoreMatchers(): ReadonlyArray<CompiledIgnoreRule> {
@@ -334,6 +363,7 @@ export class FileMenuActions {
         }
         return await this.host.triggerManualTargetedSync([
             {
+                hasLocalModification: false,
                 isDirectory: false,
                 path,
                 timestamp: Date.now(),

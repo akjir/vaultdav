@@ -18,6 +18,7 @@ import { resolveClientCapabilities } from "../webdav/targets/registry";
 import { bindPlanReservedConflictPaths } from "./conflicts";
 import {
     addProtectedAncestors,
+    addTaintedDirectoryChain,
     countTrackedFilesInStore,
     exceedsMaxFileSize,
     flushTaintedDirectoryEtags,
@@ -151,6 +152,7 @@ export async function executePlan(
     const taintedDirsLower: Set<string> = new Set<string>();
     const flushedDirsLower: Set<string> = new Set<string>();
     const deletedRemotePathsLower: Set<string> = new Set<string>();
+    const failedLocalRenameDestsLower: Set<string> = new Set<string>();
 
     const saveStateCheckpoint = async (): Promise<void> => {
         flushTaintedDirectoryEtags(
@@ -167,6 +169,7 @@ export async function executePlan(
         indexes.localMap,
         indexes.remoteMap,
         protectedDeleteDirsLower,
+        taintedDirsLower,
         now,
         customMatchers
     );
@@ -199,7 +202,8 @@ export async function executePlan(
         saveStateCheckpoint,
         cancelled,
         signal,
-        customMatchers
+        customMatchers,
+        failedLocalRenameDestsLower
     );
     cancelled = await executeFileDeletionPhase(
         runtime,
@@ -253,7 +257,8 @@ export async function executePlan(
         saveStateCheckpoint,
         cancelled,
         signal,
-        customMatchers
+        customMatchers,
+        failedLocalRenameDestsLower
     );
 
     if (cancelled || isSignalAborted(signal)) {
@@ -298,6 +303,7 @@ function bucketAndPreparePlanActions(
     localMap: ReadonlyMap<string, LocalItem>,
     remoteMap: ReadonlyMap<string, RemoteItem>,
     protectedDeleteDirsLower: Set<string>,
+    taintedDirsLower: Set<string>,
     now: number,
     customMatchers?: ReadonlyArray<CompiledIgnoreRule>
 ): BucketedPlanActions {
@@ -373,6 +379,11 @@ function bucketAndPreparePlanActions(
         }
         if (action.type === "prune_state") {
             runtime.stateStore.removeRecord(normActionPath);
+            addTaintedDirectoryChain(
+                taintedDirsLower,
+                normActionPath,
+                action.isDirectory
+            );
             stateDirty = true;
         } else if (action.type === "noop") {
             if (

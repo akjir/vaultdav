@@ -20,7 +20,8 @@ import { util } from "../src/utilities";
 import { MAX_CHUNKED_FILE_SIZE_BYTES, WebDavClient } from "../src/webdav/client";
 import {
     extractHeaderEtag,
-    extractHeaderEtagInfo
+    extractHeaderEtagInfo,
+    sanitizeIfMatchEtag
 } from "../src/webdav/http";
 import { STANDARD_WEBDAV_TARGET } from "../src/webdav/targets/webdav";
 import { walkRemote, type WebDavWalkContext } from "../src/webdav/walk";
@@ -7912,5 +7913,515 @@ ${childrenXml}
         );
         // Root (1) + first bounded wave (16) = 17 requests, NOT all 41
         expect(fetchedUrls.length).toBeLessThanOrEqual(17);
+    });
+
+    it("sanitizes If-Match ETags to RFC 9110 ASCII etagc and degrades safely in deleteItem, moveItem, and downloadFileChunked", async () => {
+        // 1. Direct sanitizeIfMatchEtag RFC 9110 Section 8.8.3 ASCII etagc checks
+        expect(sanitizeIfMatchEtag("abc-123!#~")).toBe("abc-123!#~");
+        expect(sanitizeIfMatchEtag('"strong_1!#"')).toBe("strong_1!#");
+        const invalidEtags: ReadonlyArray<string> = [
+            "",
+            "*",
+            'W/"weak"',
+            'w/"weak"',
+            "etag✓",
+            "etag\u0080",
+            "etag\u00ff",
+            '"café"',
+            "etag with space",
+            '"etag space"',
+            'a"b',
+            "etag\t1",
+            "etag\u00001",
+            "etag\n1",
+            "etag\u007f1"
+        ];
+        for (const badEtag of invalidEtags) {
+            expect(
+                sanitizeIfMatchEtag(badEtag),
+                `expected sanitizeIfMatchEtag to reject ${JSON.stringify(badEtag)}`
+            ).toBe("");
+        }
+
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 0);
+
+        // 2. moveItem omits If-Match and succeeds for non-ASCII and space-containing ETags
+        for (const badEtag of ["etag✓", "etag\u0080", "etag with space"]) {
+            let capturedIfMatch: string | undefined = "sentinel";
+            requestSpy.mockImplementationOnce(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    capturedIfMatch = param.headers?.["If-Match"];
+                    return createMockResponse(201);
+                }
+            );
+            await expect(
+                client.moveItem("a.md", "b.md", false, undefined, badEtag, false),
+                `moveItem expected safe degrade for ${JSON.stringify(badEtag)}`
+            ).resolves.toBe(true);
+            expect(capturedIfMatch).toBeUndefined();
+        }
+
+        // 3. deleteItem (file and directory) omits If-Match when server returns non-ASCII or space-containing ETags
+        for (const badEtag of ["etag✓", "etag with space"]) {
+            const fileDeleteHeaders: Array<Record<string, string> | undefined> = [];
+            requestSpy
+                .mockImplementationOnce((): RequestUrlResponsePromise =>
+                    createMockResponse(
+                        207,
+                        `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/note.md</d:href><d:propstat><d:prop><d:getetag>"${badEtag}"</d:getetag><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+                    )
+                )
+                .mockImplementationOnce(
+                    (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                        const param: RequestUrlParam =
+                            typeof req === "string" ? { url: req } : req;
+                        fileDeleteHeaders.push(param.headers);
+                        return createMockResponse(204);
+                    }
+                );
+            await expect(
+                client.deleteItem("note.md", false, undefined, `"${badEtag}"`, false),
+                `file deleteItem expected safe degrade for ${JSON.stringify(badEtag)}`
+            ).resolves.toBeUndefined();
+            expect(fileDeleteHeaders).toHaveLength(1);
+            expect(fileDeleteHeaders[0]?.["If-Match"]).toBeUndefined();
+
+            const dirDeleteHeaders: Array<Record<string, string> | undefined> = [];
+            requestSpy
+                .mockImplementationOnce((): RequestUrlResponsePromise =>
+                    createMockResponse(
+                        207,
+                        `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/EmptyDir/</d:href><d:propstat><d:prop><d:getetag>"${badEtag}"</d:getetag><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+                    )
+                )
+                .mockImplementationOnce(
+                    (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                        const param: RequestUrlParam =
+                            typeof req === "string" ? { url: req } : req;
+                        dirDeleteHeaders.push(param.headers);
+                        return createMockResponse(204);
+                    }
+                );
+            await expect(
+                client.deleteItem("EmptyDir", true),
+                `dir deleteItem expected safe degrade for ${JSON.stringify(badEtag)}`
+            ).resolves.toBeUndefined();
+            expect(dirDeleteHeaders).toHaveLength(1);
+            expect(dirDeleteHeaders[0]?.["If-Match"]).toBeUndefined();
+        }
+
+        // 4. downloadFileChunked omits If-Range and completes when server returns non-ASCII or space-containing ETags
+        const smallChunkClient: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                chunkSizeMB: 4 / (1024 * 1024)
+            },
+            0
+        );
+        for (const badEtag of ["etag✓", "etag\u0080", "etag with space"]) {
+            const capturedIfRanges: Array<string | undefined> = [];
+            requestSpy.mockImplementation(
+                (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                    const param: RequestUrlParam =
+                        typeof req === "string" ? { url: req } : req;
+                    capturedIfRanges.push(param.headers?.["If-Range"]);
+                    const range: string = param.headers?.["Range"] ?? "";
+                    if (range === "bytes=0-3") {
+                        return createMockResponse(
+                            206,
+                            "",
+                            { "Content-Range": "bytes 0-3/8", ETag: `"${badEtag}"` },
+                            new Uint8Array([1, 2, 3, 4]).buffer
+                        );
+                    }
+                    return createMockResponse(
+                        206,
+                        "",
+                        { "Content-Range": "bytes 4-7/8", ETag: `"${badEtag}"` },
+                        new Uint8Array([5, 6, 7, 8]).buffer
+                    );
+                }
+            );
+            const buf: ArrayBuffer = await smallChunkClient.downloadFileChunked(
+                "Notes/BadEtag.bin",
+                8,
+                undefined,
+                `"${badEtag}"`
+            );
+            expect(
+                new Uint8Array(buf),
+                `downloadFileChunked expected assembled bytes for ${JSON.stringify(badEtag)}`
+            ).toEqual(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+            expect(capturedIfRanges).toEqual([undefined, undefined]);
+        }
+    });
+
+    it("enforces RFC 9110 header token/value syntax and strict http(s):// trimmed URL validation in requestWithRetry", async () => {
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 0);
+
+        // 1. Reject invalid RFC 9110 header names (tokens only)
+        const invalidHeaderKeys: ReadonlyArray<string> = [
+            "",
+            " ",
+            " X-Leading",
+            "X-Trailing ",
+            "X Space",
+            "X-Colon:Inject",
+            "X/Slash",
+            "X=Equals",
+            "X(Paren)",
+            "X-NonAscii✓",
+            "X-Latin1\u00e9",
+            "X-Tab\tKey"
+        ];
+        for (const badKey of invalidHeaderKeys) {
+            await expect(
+                client.requestWithRetry(
+                    { headers: { [badKey]: "ok" }, method: "GET", path: "a.md" },
+                    false
+                ),
+                `expected header key rejection for ${JSON.stringify(badKey)}`
+            ).rejects.toThrow(/header/i);
+        }
+
+        // 2. Reject header values containing code units outside HTAB (0x09) and printable ASCII (0x20-0x7e)
+        const invalidHeaderValues: ReadonlyArray<string> = [
+            "val✓",
+            "val\u0080",
+            "val\u00ff",
+            "val\u007f",
+            "val\u0000",
+            "val\u000b",
+            "val\r\nX-Injected: 1",
+            "val\nline"
+        ];
+        for (const badVal of invalidHeaderValues) {
+            await expect(
+                client.requestWithRetry(
+                    { headers: { "X-Test": badVal }, method: "GET", path: "a.md" },
+                    false
+                ),
+                `expected header value rejection for ${JSON.stringify(badVal)}`
+            ).rejects.toThrow(/header/i);
+        }
+
+        // 3. Reject untrimmed whitespace URLs, scheme-without-// authority smuggling, and empty authority
+        const badUrls: ReadonlyArray<string> = [
+            "https:@cloud.example.com/remote.php/dav/files/alice/Vault/a.md",
+            "http:@cloud.example.com/remote.php/dav/files/alice/Vault/a.md",
+            "https:cloud.example.com/remote.php/dav/files/alice/Vault/a.md",
+            " https://cloud.example.com/remote.php/dav/files/alice/Vault/a.md",
+            "https://cloud.example.com/remote.php/dav/files/alice/Vault/a.md ",
+            "\u00a0https://cloud.example.com/remote.php/dav/files/alice/Vault/a.md",
+            "https:///@cloud.example.com/remote.php/dav/files/alice/Vault/a.md",
+            "https:///cloud.example.com/remote.php/dav/files/alice/Vault/a.md"
+        ];
+        for (const badUrl of badUrls) {
+            await expect(
+                client.requestWithRetry({ method: "GET", path: "a.md" }, false, badUrl),
+                `expected URL rejection for ${JSON.stringify(badUrl)}`
+            ).rejects.toThrow();
+        }
+        expect(requestSpy).not.toHaveBeenCalled();
+
+        // 4. Valid RFC 9110 token name and HTAB/printable-ASCII header value succeed
+        let capturedHeaders: Record<string, string> | undefined = undefined;
+        requestSpy.mockImplementationOnce(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                capturedHeaders = param.headers;
+                return createMockResponse(200);
+            }
+        );
+        const validTokenKey: string = "X-Token!#$%&'*+-.^_`|~09";
+        const validTabValue: string = "part1\tpart2 !~";
+        await client.requestWithRetry(
+            { headers: { [validTokenKey]: validTabValue }, method: "GET", path: "a.md" },
+            false
+        );
+        expect(capturedHeaders?.[validTokenKey]).toBe(validTabValue);
+    });
+
+    it("aborts in-flight sibling PROPFIND requests immediately on first wave failure while preserving root error and external cancellation", async () => {
+        // 1. Direct walkRemote wave failure aborts sibling signals immediately and surfaces root error (not SyncCancelledError)
+        const externalController: AbortController = new AbortController();
+        const startedDirs: string[] = [];
+        const siblingSignals: Map<string, AbortSignal> = new Map<string, AbortSignal>();
+        const siblingAbortedEvents: string[] = [];
+
+        const failDirARef: { reject: ((err: Error) => void) | null } = {
+            reject: null
+        };
+        let resolveWaveReady: (() => void) | null = null;
+        const waveReady: Promise<void> = new Promise<void>((resolve): void => {
+            resolveWaveReady = resolve;
+        });
+        const walkCtx: WebDavWalkContext = {
+            buildResourceUrl: (path: string, isDirectory: boolean): string =>
+                `https://cloud.example.com/remote.php/dav/files/alice/Vault/SubVault/${path}${isDirectory ? "/" : ""}`,
+            configDir: ".obsidian",
+            configDirLower: ".obsidian",
+            expectedOrigin: "https://cloud.example.com",
+            listDirectoryWithSelf: (
+                dirPath: string,
+                signal?: AbortSignal
+            ) => {
+                startedDirs.push(dirPath);
+                if (dirPath === "") {
+                    const dirs: RemoteItem[] = [
+                        "DirA",
+                        "DirB",
+                        "DirC",
+                        "DirD",
+                        "DirE",
+                        "DirF"
+                    ].map((name: string): RemoteItem => ({
+                        etag: `"e-${name}"`,
+                        href: `/remote.php/dav/files/alice/Vault/SubVault/${name}/`,
+                        isDirectory: true,
+                        mtime: 0,
+                        path: name,
+                        size: 0
+                    }));
+                    return Promise.resolve({
+                        items: dirs,
+                        self: {
+                            etag: '"root"',
+                            href: "/remote.php/dav/files/alice/Vault/SubVault/",
+                            isDirectory: true,
+                            mtime: 0,
+                            path: "",
+                            size: 0
+                        }
+                    });
+                }
+                if (signal !== undefined) {
+                    siblingSignals.set(dirPath, signal);
+                }
+                if (startedDirs.length === 5) {
+                    resolveWaveReady?.();
+                }
+                if (dirPath === "DirA") {
+                    return new Promise((_, reject: (reason?: unknown) => void): void => {
+                        failDirARef.reject = reject;
+                    });
+                }
+                return new Promise((_resolve, reject: (reason?: unknown) => void): void => {
+                    if (signal?.aborted === true) {
+                        siblingAbortedEvents.push(dirPath);
+                        reject(new SyncCancelledError());
+                        return;
+                    }
+                    signal?.addEventListener(
+                        "abort",
+                        (): void => {
+                            siblingAbortedEvents.push(dirPath);
+                            reject(new SyncCancelledError());
+                        },
+                        { once: true }
+                    );
+                });
+            }
+        };
+
+        const walkPromise = walkRemote(walkCtx, {
+            signal: externalController.signal
+        });
+        await waveReady;
+        expect(startedDirs).toEqual(["", "DirA", "DirB", "DirC", "DirD"]);
+        expect(failDirARef.reject).not.toBeNull();
+
+        const rootFailure: Error = new Error("WebDAV PROPFIND DirA failed (HTTP 500)");
+        failDirARef.reject?.(rootFailure);
+
+        let caught: unknown = null;
+        try {
+            await walkPromise;
+        } catch (err: unknown) {
+            caught = err;
+        }
+        expect(caught).toBe(rootFailure);
+        expect(caught).not.toBeInstanceOf(SyncCancelledError);
+        expect(externalController.signal.aborted).toBe(false);
+        expect(siblingSignals.get("DirB")?.aborted).toBe(true);
+        expect(siblingSignals.get("DirC")?.aborted).toBe(true);
+        expect(siblingSignals.get("DirD")?.aborted).toBe(true);
+        expect(siblingAbortedEvents.sort()).toEqual(["DirB", "DirC", "DirD"]);
+        expect(startedDirs).not.toContain("DirE");
+        expect(startedDirs).not.toContain("DirF");
+
+        // 2. End-to-end WebDavClient.walkRemote() fails immediately without waiting for hanging sibling timeout
+        const client: WebDavClient = new WebDavClient(DEFAULT_TEST_SETTINGS, 0);
+        const requestSpy = vi.spyOn(obsidian, "requestUrl");
+        requestSpy.mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const param: RequestUrlParam =
+                    typeof req === "string" ? { url: req } : req;
+                if (param.url.endsWith("/SubVault/")) {
+                    return createMockResponse(
+                        207,
+                        `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/DirFail/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response><d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/DirHang/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+                    );
+                }
+                if (param.url.endsWith("/DirFail/")) {
+                    return createMockResponse(500);
+                }
+                return new Promise<never>(() => undefined) as unknown as RequestUrlResponsePromise;
+            }
+        );
+        await expect(client.walkRemote()).rejects.toThrow(
+            "WebDAV PROPFIND DirFail failed (HTTP 500)"
+        );
+
+        // 3. External signal abort mid-wave still throws SyncCancelledError and aborts sibling signals
+        const extAbortController: AbortController = new AbortController();
+        const extSiblingSignals: AbortSignal[] = [];
+        let resolveExtReady: (() => void) | null = null;
+        const extReady: Promise<void> = new Promise<void>((resolve): void => {
+            resolveExtReady = resolve;
+        });
+        const extWalkCtx: WebDavWalkContext = {
+            ...walkCtx,
+            listDirectoryWithSelf: (
+                dirPath: string,
+                signal?: AbortSignal
+            ) => {
+                if (dirPath === "") {
+                    return Promise.resolve({
+                        items: ["Dir1", "Dir2"].map(
+                            (name: string): RemoteItem => ({
+                                etag: `"e-${name}"`,
+                                href: `/remote.php/dav/files/alice/Vault/SubVault/${name}/`,
+                                isDirectory: true,
+                                mtime: 0,
+                                path: name,
+                                size: 0
+                            })
+                        ),
+                        self: {
+                            etag: '"root"',
+                            href: "/remote.php/dav/files/alice/Vault/SubVault/",
+                            isDirectory: true,
+                            mtime: 0,
+                            path: "",
+                            size: 0
+                        }
+                    });
+                }
+                if (signal !== undefined) {
+                    extSiblingSignals.push(signal);
+                }
+                if (extSiblingSignals.length === 2) {
+                    resolveExtReady?.();
+                }
+                return new Promise((_resolve, reject: (reason?: unknown) => void): void => {
+                    signal?.addEventListener(
+                        "abort",
+                        (): void => reject(new SyncCancelledError()),
+                        { once: true }
+                    );
+                });
+            }
+        };
+        const extWalkPromise = walkRemote(extWalkCtx, {
+            signal: extAbortController.signal
+        });
+        await extReady;
+        expect(extSiblingSignals).toHaveLength(2);
+        extAbortController.abort();
+        await expect(extWalkPromise).rejects.toBeInstanceOf(SyncCancelledError);
+        expect(extSiblingSignals.every((sig: AbortSignal) => sig.aborted)).toBe(
+            true
+        );
+    });
+
+    it("attaches sanitized If-Match header on uploadFile for strong ETags, omits it for weak/empty/invalid ETags, and propagates HTTP 412", async () => {
+        const capturedParams: RequestUrlParam[] = [];
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (req: RequestUrlParam | string): RequestUrlResponsePromise => {
+                capturedParams.push(typeof req === "string" ? { url: req } : req);
+                return createMockResponse(204, "", { ETag: '"etag-v2"' });
+            }
+        );
+
+        const nextcloudClient: WebDavClient = new WebDavClient(
+            DEFAULT_TEST_SETTINGS,
+            1
+        );
+        const payload: ArrayBuffer = new Uint8Array([1, 2, 3]).buffer;
+
+        // 1. Strong ETag attaches quoted If-Match alongside X-OC-Mtime
+        await nextcloudClient.uploadFile(
+            "Notes/Guarded.md",
+            payload,
+            1728928291000,
+            undefined,
+            '"etag-v1"'
+        );
+        expect(capturedParams[0]?.headers?.["If-Match"]).toBe('"etag-v1"');
+        expect(capturedParams[0]?.headers?.["X-OC-Mtime"]).toBe("1728928291");
+
+        // 2. Standard WebDAV target (empty base headers) still attaches If-Match
+        const webdavClient: WebDavClient = new WebDavClient(
+            { ...DEFAULT_TEST_SETTINGS, target: "webdav" },
+            1
+        );
+        await webdavClient.uploadFile(
+            "Notes/Guarded.md",
+            payload,
+            1728928291000,
+            undefined,
+            "etag-strong"
+        );
+        expect(capturedParams[1]?.headers?.["If-Match"]).toBe('"etag-strong"');
+
+        // 3. Omitted, weak, empty, wildcard, and invalid ETags omit If-Match
+        const nonAttachableEtags: ReadonlyArray<string | undefined> = [
+            undefined,
+            "",
+            '""',
+            'W/"weak-1"',
+            'w/"weak-2"',
+            "*",
+            "bad\r\netag"
+        ];
+        for (const rawEtag of nonAttachableEtags) {
+            const indexBefore: number = capturedParams.length;
+            await nextcloudClient.uploadFile(
+                "Notes/NoIfMatch.md",
+                payload,
+                1728928291000,
+                undefined,
+                rawEtag
+            );
+            expect(
+                capturedParams[indexBefore]?.headers?.["If-Match"],
+                `expected If-Match omitted for ${String(rawEtag)}`
+            ).toBeUndefined();
+        }
+
+        // 4. HTTP 412 Precondition Failed propagates without retries
+        let attempts412: number = 0;
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (): RequestUrlResponsePromise => {
+                attempts412 += 1;
+                return createMockResponse(412);
+            }
+        );
+        await expect(
+            nextcloudClient.uploadFile(
+                "Notes/Stale.md",
+                payload,
+                1728928291000,
+                undefined,
+                "etag-stale"
+            )
+        ).rejects.toThrow(/412 Precondition Failed/);
+        expect(attempts412).toBe(1);
     });
 });

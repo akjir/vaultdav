@@ -7,7 +7,7 @@
 - **Toolchain & Docs:** ESBuild, Obsidian API `>=1.13.2`, TDD tests in `tests/`. Keep `README.md`, `manifest.json`, `versions.json`, `CHANGELOG.md`, `vaultdav.code-workspace`, and `AGENTS.md` (< `24,000` bytes) synced (`update-documentation`, `vaultdav-dev-workflow`).
 
 ## Architecture & Naming
-- `src/{main,file_actions,login_flow,types,log}.ts`: `Plugin` facade, `file-menu` actions, Login Flow v2 controller, strict types/errors/guards, redacting `log.*` logger/`Notice`/sanitizer.
+- `src/{main,file_actions,login_flow,types,log,log_redact}.ts`: `Plugin` facade, `file-menu` actions, Login Flow v2 controller, strict types/errors/guards, redacting `log.*` logger/`Notice`/URL sanitizer.
 - `src/{settings,settings_schema,settings_definitions,settings_controls,settings_store}.ts`: `VaultDavSettingTab`, defaults/`sanitizeSettings()`, `getSettingDefinitions()`, controls, `SecretStorage` store.
 - `src/utilities.ts` & `src/util/{paths,ignore,webdav_url,webdav_href,eligibility}.ts`: `util.*` facade, vault paths, linear ignore globs, WebDAV URLs/hrefs, auto-sync eligibility probes.
 - `src/webdav/{client,http,discovery,mutations,transfers,walk,xml_dom,xml_parser,xml_quota}.ts` & `src/webdav/targets/{types,webdav,nextcloud,nextcloud_login_flow,registry}.ts`: `WebDavClient` facade, `requestUrl` transport, discovery/quota/mutations, chunked/range transfers, ETag walker, `207` XML/quota parsers, Login Flow v2 client, target descriptors/registry.

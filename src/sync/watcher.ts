@@ -122,6 +122,11 @@ export class VaultWatcher {
         }
     }
 
+    public clearPendingWork(): void {
+        this.cancelTimer();
+        this.coalescer.clear();
+    }
+
     public dispose(): void {
         this.active = false;
         this.cancelTimer();
@@ -268,8 +273,20 @@ export class VaultWatcher {
         );
     }
 
+    public flushNow(): void {
+        if (!this.active || !this.coalescer.hasPendingWork()) {
+            return;
+        }
+        this.cancelTimer();
+        this.flush();
+    }
+
     public getPendingCount(): number {
         return this.coalescer.getPendingCount();
+    }
+
+    public hasPendingWork(): boolean {
+        return this.active && this.coalescer.hasPendingWork();
     }
 
     public isActive(): boolean {

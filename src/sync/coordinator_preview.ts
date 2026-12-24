@@ -97,12 +97,12 @@ export class SyncPreviewRunner {
         const controller: AbortController = new AbortController();
         this.activePreviewController = controller;
         this.isPreviewingSync = true;
-        this.host.reportProgress("Previewing sync changes...");
-        this.host.refreshSyncLogViews(true);
 
         let summary: SyncPreviewSummary | null = null;
         let shouldApply: boolean = false;
         try {
+            this.host.reportProgress("Previewing sync changes...");
+            this.host.refreshSyncLogViews(true);
             const engine: SyncEngine = this.host.createSyncEngine(
                 creds.appPassword,
                 false

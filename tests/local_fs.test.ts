@@ -904,3 +904,250 @@ describe("Wave 3A: isMetadataEqual and flushTaintedDirectoryEtags fixes", () => 
         expect(walkLocal).toBe(localWalkModule.walkLocal);
     });
 });
+
+describe("Wave 2A: local_fs SYNC-03, SYNC-08, and PERF-04 hardening", () => {
+    it("aborts deleteLocalItem when local file size or mtime changed on disk (SYNC-03) and succeeds when unchanged", async () => {
+        const trashFileSpy = vi.fn(async (): Promise<void> => undefined);
+        const trashLocalSpy = vi.fn(async (): Promise<void> => undefined);
+        const removeSpy = vi.fn(async (): Promise<void> => undefined);
+        const currentStat: { value: Stat } = {
+            value: { ctime: TEST_TIME_MS, mtime: TEST_TIME_MS + 500, size: 12, type: "file" }
+        };
+        const mockFile: MockTFile = new MockTFile();
+        mockFile.path = "Note.md";
+        mockFile.name = "Note.md";
+
+        const adapter: Partial<DataAdapter> = {
+            exists: async (): Promise<boolean> => true,
+            remove: removeSpy,
+            stat: async (): Promise<Stat | null> => currentStat.value,
+            trashLocal: trashLocalSpy
+        };
+        const ctx: LocalFsContext = createLocalFsContext(adapter, {
+            fileManager: {
+                trashFile: trashFileSpy
+            } as unknown as FileManager,
+            getAbstractFileByPath: (path: string): TAbstractFile | null =>
+                path === "Note.md" ? (mockFile as unknown as TAbstractFile) : null
+        });
+
+        // Size mismatch aborts before any deletion call
+        await expect(
+            deleteLocalItem(ctx, "Note.md", false, undefined, undefined, undefined, 99, TEST_TIME_MS)
+        ).rejects.toThrow("Local file delete aborted because file changed on disk: Note.md");
+        expect(trashFileSpy).not.toHaveBeenCalled();
+        expect(trashLocalSpy).not.toHaveBeenCalled();
+        expect(removeSpy).not.toHaveBeenCalled();
+
+        // Second-precision mtime mismatch aborts before any deletion call
+        await expect(
+            deleteLocalItem(
+                ctx,
+                "Note.md",
+                false,
+                undefined,
+                undefined,
+                undefined,
+                12,
+                TEST_TIME_MS - 2000
+            )
+        ).rejects.toThrow("Local file delete aborted because file changed on disk: Note.md");
+        expect(trashFileSpy).not.toHaveBeenCalled();
+
+        // Matching size and second-precision mtime (ignoring ms) deletes normally
+        await deleteLocalItem(
+            ctx,
+            "Note.md",
+            false,
+            undefined,
+            undefined,
+            undefined,
+            12,
+            TEST_TIME_MS + 100
+        );
+        expect(trashFileSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("probes safeFsPath before normalizedPath and guards native FileManager fallback against distinct NFD/NFC or case-colliding files (SYNC-08)", async () => {
+        const nfdFile: string = "cafe\u0301.md";
+        const nfcFile: string = "caf\u00e9.md";
+        const existsOrder: string[] = [];
+        const trashFileSpy = vi.fn(async (): Promise<void> => undefined);
+        const renameFileSpy = vi.fn(async (): Promise<void> => undefined);
+        const adapterTrashCalls: string[] = [];
+        const adapterRenameCalls: Array<[string, string]> = [];
+        const nfcMockFile: MockTFile = new MockTFile();
+        nfcMockFile.path = nfcFile;
+        nfcMockFile.name = nfcFile;
+
+        // 1. Both NFD and NFC files exist as distinct files on disk (Linux ext4 collision)
+        const collidingAdapter: Partial<DataAdapter> = {
+            exists: async (path: string): Promise<boolean> => {
+                existsOrder.push(path);
+                return path === nfdFile || path === nfcFile;
+            },
+            rename: async (oldPath: string, newPath: string): Promise<void> => {
+                adapterRenameCalls.push([oldPath, newPath]);
+            },
+            stat: async (path: string): Promise<Stat | null> => {
+                if (path === nfdFile) {
+                    return { ctime: TEST_TIME_MS, mtime: TEST_TIME_MS, size: 10, type: "file" };
+                }
+                if (path === nfcFile) {
+                    return {
+                        ctime: TEST_TIME_MS + 5000,
+                        mtime: TEST_TIME_MS + 5000,
+                        size: 999,
+                        type: "file"
+                    };
+                }
+                return null;
+            },
+            trashLocal: async (path: string): Promise<void> => {
+                adapterTrashCalls.push(path);
+            }
+        };
+        const collidingCtx: LocalFsContext = createLocalFsContext(collidingAdapter, {
+            fileManager: {
+                renameFile: renameFileSpy,
+                trashFile: trashFileSpy
+            } as unknown as FileManager,
+            getAbstractFileByPath: (path: string): TAbstractFile | null =>
+                path === nfcFile ? (nfcMockFile as unknown as TAbstractFile) : null
+        });
+
+        await deleteLocalItem(collidingCtx, nfcFile, false, nfdFile);
+        expect(existsOrder[0]).toBe(nfdFile);
+        expect(trashFileSpy).not.toHaveBeenCalled();
+        expect(adapterTrashCalls).toEqual([nfdFile]);
+
+        existsOrder.length = 0;
+        const localNfdItem: LocalItem = {
+            ...makeLocal(nfcFile, TEST_TIME_MS, 10),
+            fsPath: nfdFile
+        };
+        await renameLocalFile(collidingCtx, nfcFile, "Moved.md", localNfdItem);
+        expect(existsOrder[0]).toBe(nfdFile);
+        expect(renameFileSpy).not.toHaveBeenCalled();
+        expect(adapterRenameCalls).toEqual([[nfdFile, "Moved.md"]]);
+
+        // 2. Distinct case-colliding files (note.md vs Note.md) refuse wrong FileManager target
+        const upperMockFile: MockTFile = new MockTFile();
+        upperMockFile.path = "Note.md";
+        upperMockFile.name = "Note.md";
+        const caseAdapterTrashCalls: string[] = [];
+        const caseAdapter: Partial<DataAdapter> = {
+            exists: async (path: string): Promise<boolean> =>
+                path === "note.md" || path === "Note.md",
+            stat: async (path: string): Promise<Stat | null> =>
+                path === "note.md"
+                    ? { ctime: TEST_TIME_MS, mtime: TEST_TIME_MS, size: 10, type: "file" }
+                    : path === "Note.md"
+                      ? { ctime: TEST_TIME_MS, mtime: TEST_TIME_MS, size: 25, type: "file" }
+                      : null,
+            trashLocal: async (path: string): Promise<void> => {
+                caseAdapterTrashCalls.push(path);
+            }
+        };
+        const caseCtx: LocalFsContext = createLocalFsContext(caseAdapter, {
+            fileManager: {
+                trashFile: trashFileSpy
+            } as unknown as FileManager,
+            getAbstractFileByPath: (path: string): TAbstractFile | null =>
+                path === "Note.md" ? (upperMockFile as unknown as TAbstractFile) : null
+        });
+        await deleteLocalItem(caseCtx, "Note.md", false, "note.md");
+        expect(trashFileSpy).not.toHaveBeenCalled();
+        expect(caseAdapterTrashCalls).toEqual(["note.md"]);
+
+        // 3. Alias filesystem (same stat for NFD and NFC, e.g. APFS) allows native FileManager fallback
+        const aliasStat: Stat = { ctime: TEST_TIME_MS, mtime: TEST_TIME_MS, size: 10, type: "file" };
+        const aliasAdapter: Partial<DataAdapter> = {
+            exists: async (path: string): Promise<boolean> =>
+                path === nfdFile || path === nfcFile,
+            stat: async (): Promise<Stat | null> => aliasStat,
+            trashLocal: async (path: string): Promise<void> => {
+                adapterTrashCalls.push(path);
+            }
+        };
+        const aliasCtx: LocalFsContext = createLocalFsContext(aliasAdapter, {
+            fileManager: {
+                renameFile: renameFileSpy,
+                trashFile: trashFileSpy
+            } as unknown as FileManager,
+            getAbstractFileByPath: (path: string): TAbstractFile | null =>
+                path === nfcFile ? (nfcMockFile as unknown as TAbstractFile) : null
+        });
+        await deleteLocalItem(aliasCtx, nfcFile, false, nfdFile);
+        expect(trashFileSpy).toHaveBeenCalledTimes(1);
+        expect(trashFileSpy).toHaveBeenCalledWith(nfcMockFile);
+
+        await renameLocalFile(aliasCtx, nfcFile, "AliasMoved.md", localNfdItem);
+        expect(renameFileSpy).toHaveBeenCalledTimes(1);
+        expect(renameFileSpy).toHaveBeenCalledWith(nfcMockFile, "AliasMoved.md");
+    });
+
+    it("uses an O(1) leaf-first probe in createLocalDirectory when nested folder already exists (PERF-04)", async () => {
+        const existsCalls: string[] = [];
+        const statCalls: string[] = [];
+        const mkdirCalls: string[] = [];
+
+        const existingLeafAdapter: Partial<DataAdapter> = {
+            exists: async (path: string): Promise<boolean> => {
+                existsCalls.push(path);
+                return path === "a/b/c/d";
+            },
+            mkdir: async (path: string): Promise<void> => {
+                mkdirCalls.push(path);
+            },
+            stat: async (path: string): Promise<Stat | null> => {
+                statCalls.push(path);
+                return { ctime: TEST_TIME_MS, mtime: TEST_TIME_MS, size: 0, type: "folder" };
+            }
+        };
+
+        await createLocalDirectory(createLocalFsContext(existingLeafAdapter), "a/b/c/d");
+        expect(existsCalls).toEqual(["a/b/c/d"]);
+        expect(statCalls).toEqual(["a/b/c/d"]);
+        expect(mkdirCalls).toEqual([]);
+
+        // Existing non-folder at leaf fails immediately without probing ancestors
+        const fileLeafExistsCalls: string[] = [];
+        const fileLeafAdapter: Partial<DataAdapter> = {
+            exists: async (path: string): Promise<boolean> => {
+                fileLeafExistsCalls.push(path);
+                return path === "a/b/c";
+            },
+            mkdir: async (): Promise<void> => undefined,
+            stat: async (): Promise<Stat | null> => ({
+                ctime: TEST_TIME_MS,
+                mtime: TEST_TIME_MS,
+                size: 8,
+                type: "file"
+            })
+        };
+        await expect(
+            createLocalDirectory(createLocalFsContext(fileLeafAdapter), "a/b/c")
+        ).rejects.toThrow(/not a directory/i);
+        expect(fileLeafExistsCalls).toEqual(["a/b/c"]);
+
+        // Missing leaf falls back to top-down creation
+        const createdDirs: Set<string> = new Set<string>(["x"]);
+        const missingMkdirCalls: string[] = [];
+        const missingLeafAdapter: Partial<DataAdapter> = {
+            exists: async (path: string): Promise<boolean> => createdDirs.has(path),
+            mkdir: async (path: string): Promise<void> => {
+                missingMkdirCalls.push(path);
+                createdDirs.add(path);
+            },
+            stat: async (): Promise<Stat | null> => ({
+                ctime: TEST_TIME_MS,
+                mtime: TEST_TIME_MS,
+                size: 0,
+                type: "folder"
+            })
+        };
+        await createLocalDirectory(createLocalFsContext(missingLeafAdapter), "x/y/z");
+        expect(missingMkdirCalls).toEqual(["x/y", "x/y/z"]);
+    });
+});

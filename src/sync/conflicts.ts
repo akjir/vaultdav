@@ -4,6 +4,7 @@ import type {
     CompiledIgnoreRule,
     ConflictOutcome,
     ConflictResolutionDecision,
+    DownloadedFile,
     LocalItem,
     RemoteItem,
     SyncAction,
@@ -11,17 +12,27 @@ import type {
     SyncLogEvent
 } from "../types";
 import { util } from "../utilities";
-import { executeInteractiveConflictChoice, promptInteractiveConflict } from "./conflict_interactive";
+import { MAX_CHUNKED_FILE_SIZE_BYTES } from "../webdav/transfers";
+import {
+    executeInteractiveConflictChoice,
+    executeLazyInteractiveConflictChoice,
+    isOversizedForInteractiveDiff,
+    promptInteractiveConflict,
+    promptLazyInteractiveConflict
+} from "./conflict_interactive";
 import {
     assertLocalUnchangedBeforeConflictWrite,
     type ConflictBufferData,
     type ConflictContext,
+    type ConflictLocalSnapshot,
     ConflictPromptQueue,
     type ConflictRunParams,
     isLargeBufferConflict,
     loadConflictBufferData,
+    prepareConflictLocalSnapshot,
     type PreparedConflictBuffers,
     requireConflictBuffer,
+    shouldUseSequentialKeepBoth,
     uploadAndRecordConflictFile,
     upsertConflictFileState,
     validateConflictMetadataSizes
@@ -32,8 +43,14 @@ import {
     resolveAvailableConflictCopyPath,
     type ResolvedConflictCopyPath
 } from "./conflict_paths";
-import { getOversizedFileSize, OversizedFileSkipError, resolveMaxFileSizeBytes } from "./engine_helpers";
+import {
+    assertWithinMaxFileSize,
+    getOversizedFileSize,
+    OversizedFileSkipError,
+    resolveMaxFileSizeBytes
+} from "./engine_helpers";
 import { writeLocalFileAndResolveMtime } from "./local_fs";
+import { downloadContent } from "./transfers";
 
 export { bindPlanReservedConflictPaths, type ConflictContext, ConflictPromptQueue };
 
@@ -143,33 +160,111 @@ async function executeBufferConflict(
     ctx: ConflictContext,
     params: ConflictRunParams
 ): Promise<ConflictOutcome> {
-    const prepared: PreparedConflictBuffers = await loadConflictBufferData(ctx, params);
+    const localSnapshot: ConflictLocalSnapshot =
+        await prepareConflictLocalSnapshot(ctx, params);
+
+    if (
+        params.interactiveResolver !== null &&
+        isOversizedForInteractiveDiff(localSnapshot, params.remote)
+    ) {
+        const decision: ConflictResolutionDecision =
+            await promptLazyInteractiveConflict(
+                params.interactiveResolver,
+                params,
+                localSnapshot
+            );
+        const lazyOutcome: ConflictOutcome | null =
+            await executeLazyInteractiveConflictChoice(
+                ctx,
+                decision,
+                params,
+                localSnapshot
+            );
+        if (lazyOutcome !== null) {
+            return lazyOutcome;
+        }
+        return await executeKeepBothAfterLocalSnapshot(
+            ctx,
+            params,
+            localSnapshot
+        );
+    }
+
+    if (
+        params.interactiveResolver === null &&
+        shouldUseSequentialKeepBoth(localSnapshot, params.local, params.remote)
+    ) {
+        return await executeSequentialKeepBothConflict(
+            ctx,
+            params,
+            localSnapshot
+        );
+    }
+
+    const prepared: PreparedConflictBuffers = await loadConflictBufferData(
+        ctx,
+        params,
+        localSnapshot
+    );
     if (prepared.kind === "identical") {
         return prepared.outcome;
     }
     const buffers: ConflictBufferData = prepared.buffers;
 
     if (params.interactiveResolver !== null) {
-        const decision: ConflictResolutionDecision = await promptInteractiveConflict(
-            params.interactiveResolver, params.normalizedPath, buffers, params.signal
-        );
-        const interactiveOutcome: ConflictOutcome | null = await executeInteractiveConflictChoice(
-            ctx, decision, params, buffers
-        );
+        const decision: ConflictResolutionDecision =
+            await promptInteractiveConflict(
+                params.interactiveResolver,
+                params.normalizedPath,
+                buffers,
+                params.signal
+            );
+        const interactiveOutcome: ConflictOutcome | null =
+            await executeInteractiveConflictChoice(
+                ctx,
+                decision,
+                params,
+                buffers
+            );
         if (interactiveOutcome !== null) {
             return interactiveOutcome;
         }
+        return await executeKeepBothConflict(ctx, params, buffers, true);
     }
 
-    return await executeKeepBothConflict(ctx, params, buffers);
+    return await executeKeepBothConflict(ctx, params, buffers, false);
+}
+
+async function executeKeepBothAfterLocalSnapshot(
+    ctx: ConflictContext,
+    params: ConflictRunParams,
+    localSnapshot: ConflictLocalSnapshot
+): Promise<ConflictOutcome> {
+    if (shouldUseSequentialKeepBoth(localSnapshot, params.local, params.remote)) {
+        return await executeSequentialKeepBothConflict(
+            ctx,
+            params,
+            localSnapshot
+        );
+    }
+    const prepared: PreparedConflictBuffers = await loadConflictBufferData(
+        ctx,
+        params,
+        localSnapshot
+    );
+    if (prepared.kind === "identical") {
+        return prepared.outcome;
+    }
+    return await executeKeepBothConflict(ctx, params, prepared.buffers, false);
 }
 
 async function executeKeepBothConflict(
     ctx: ConflictContext,
     params: ConflictRunParams,
-    buffers: ConflictBufferData
+    buffers: ConflictBufferData,
+    localCheckedAfterLoad: boolean
 ): Promise<ConflictOutcome> {
-    if (params.interactiveResolver === null) {
+    if (!localCheckedAfterLoad) {
         await assertLocalUnchangedBeforeConflictWrite(ctx, params, buffers);
     }
     const resolvedCopy: ResolvedConflictCopyPath = await resolveAvailableConflictCopyPath(ctx, params);
@@ -226,6 +321,130 @@ async function executeNewestWinsConflict(
         bytesUploaded: 0,
         resolution: "newest_wins_remote",
         size: downloadedSize
+    };
+}
+
+async function executeSequentialKeepBothConflict(
+    ctx: ConflictContext,
+    params: ConflictRunParams,
+    localSnapshot: ConflictLocalSnapshot
+): Promise<ConflictOutcome> {
+    util.throwIfAborted(params.signal);
+    if (
+        params.remote.isWeakEtag === true &&
+        Number.isFinite(params.remote.size) &&
+        params.remote.size > util.MAX_FILE_SIZE_BYTES
+    ) {
+        throw new Error(
+            `Download refused: weak ETag prevents safe multi-range download above ${util.MAX_FILE_SIZE_BYTES} bytes (${params.remote.size} bytes): ${params.normalizedPath}`
+        );
+    }
+    const maxFileSizeBytes: number = resolveMaxFileSizeBytes(
+        ctx.settings.maxFileSizeMB
+    );
+    let localBuffer: ArrayBuffer | null = await ctx.vault.adapter.readBinary(
+        localSnapshot.localReadPath
+    );
+    util.throwIfAborted(params.signal);
+    const localByteLength: number = localBuffer.byteLength;
+    assertWithinMaxFileSize(
+        params.normalizedPath,
+        localByteLength,
+        maxFileSizeBytes
+    );
+    if (localByteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
+        throw new Error(
+            `Conflict resolution refused on oversized file buffer: ${params.normalizedPath}`
+        );
+    }
+
+    const resolvedCopy: ResolvedConflictCopyPath =
+        await resolveAvailableConflictCopyPath(ctx, params);
+    const conflictBuffers: ConflictBufferData = {
+        effectiveRemoteEtag: util.normalizeEtag(params.remote.etag),
+        effectiveRemoteIsWeakEtag: params.remote.isWeakEtag === true,
+        effectiveRemoteMtime: util.toSecondPrecision(params.remote.mtime),
+        localBuffer,
+        localByteLength,
+        localReadPath: localSnapshot.localReadPath,
+        preReadStat: localSnapshot.preReadStat,
+        remoteBuffer: null,
+        remoteByteLength: 0,
+        resolvedLocalMtime: localSnapshot.resolvedLocalMtime
+    };
+    const conflictBytesUploaded: number = await persistConflictCopy(
+        ctx,
+        params,
+        conflictBuffers,
+        resolvedCopy
+    );
+    localBuffer = null;
+    conflictBuffers.localBuffer = null;
+
+    util.throwIfAborted(params.signal);
+    const remoteDownloadPath: string =
+        util.normalizeVaultPath(params.remote.path) || params.normalizedPath;
+    let downloadedRemote: DownloadedFile | null = await downloadContent(
+        ctx,
+        remoteDownloadPath,
+        params.normalizedPath,
+        params.remote.size,
+        params.fileIndex,
+        params.totalFiles,
+        params.remote.etag,
+        params.signal,
+        params.remote.isWeakEtag
+    );
+    util.throwIfAborted(params.signal);
+    let remoteBuffer: ArrayBuffer | null = downloadedRemote.content;
+    const remoteByteLength: number = remoteBuffer.byteLength;
+    const effectiveRemoteEtag: string =
+        downloadedRemote.etag !== ""
+            ? downloadedRemote.etag
+            : util.normalizeEtag(params.remote.etag);
+    const effectiveRemoteMtime: number =
+        downloadedRemote.mtime > 0
+            ? downloadedRemote.mtime
+            : util.toSecondPrecision(params.remote.mtime);
+    downloadedRemote = null;
+
+    assertWithinMaxFileSize(
+        params.normalizedPath,
+        remoteByteLength,
+        maxFileSizeBytes
+    );
+    if (remoteByteLength > MAX_CHUNKED_FILE_SIZE_BYTES) {
+        throw new Error(
+            `Conflict resolution refused on oversized file buffer: ${params.normalizedPath}`
+        );
+    }
+
+    await assertLocalUnchangedBeforeConflictWrite(ctx, params, conflictBuffers);
+    const resolvedMainMtime: number = await writeLocalFileAndResolveMtime(
+        ctx,
+        conflictBuffers.localReadPath,
+        params.normalizedPath,
+        remoteBuffer,
+        effectiveRemoteMtime
+    );
+    remoteBuffer = null;
+
+    upsertConflictFileState(
+        ctx,
+        params.normalizedPath,
+        effectiveRemoteEtag,
+        params.now,
+        resolvedMainMtime,
+        effectiveRemoteMtime,
+        remoteByteLength,
+        util.normalizeRemoteFileId(params.remote.remoteFileId)
+    );
+    return {
+        bytesDownloaded: remoteByteLength,
+        bytesUploaded: conflictBytesUploaded,
+        conflictCopyPath: resolvedCopy.conflictPath,
+        resolution: "keep_both",
+        size: localByteLength
     };
 }
 

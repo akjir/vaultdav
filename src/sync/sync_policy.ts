@@ -262,7 +262,11 @@ export function isRemoteModified(
     const remoteEtag: string = util.normalizeEtag(remote.etag);
     const stateEtag: string = util.normalizeEtag(state.etag);
     if (remoteEtag !== "" && stateEtag !== "") {
-        return remoteEtag !== stateEtag || remote.size !== state.size;
+        const etagOrSizeChanged: boolean =
+            remoteEtag !== stateEtag || remote.size !== state.size;
+        if (remote.isWeakEtag !== true || etagOrSizeChanged) {
+            return etagOrSizeChanged;
+        }
     }
     if (remote.size !== state.size) {
         return true;

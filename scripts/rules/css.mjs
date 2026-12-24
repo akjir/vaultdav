@@ -27,26 +27,32 @@ const CSS_FOCUS_VISIBLE_PSEUDO_REGEX = /:focus-visible(?=$|[^a-zA-Z0-9_-])/i;
 const CSS_FORBIDDEN_SELECTOR_RULES = [
     {
         format: (sel) => `forbidden universal '*' selector in '${sel}'`,
-        pattern: /(?:^|[\s>+~,(])\*(?!\s*=)/
+        pattern: /(?:^|[\s>+~,(])\*(?!\s*=)/,
+        raw: false
     },
     {
         format: (sel) => `forbidden ID selector in '${sel}'`,
-        pattern: /#[a-zA-Z_-]/
+        pattern: /#[a-zA-Z_-]/,
+        raw: false
     },
     {
         format: (sel) => `forbidden attribute-substring [class*=] selector in '${sel}'`,
-        pattern: /\[\s*class\s*\*\s*=/i
+        pattern: /\[\s*class\s*\*\s*=/i,
+        raw: true
     },
     {
         format: (sel) =>
             `forbidden :has() pseudo-class selector in '${sel}' (toggle explicit state classes instead)`,
-        pattern: /:has\s*\(/i
+        pattern: /:has\s*\(/i,
+        raw: false
     }
 ];
 const CSS_IMPORT_RULE_REGEX = /^@import\b/i;
 const CSS_IMPORTANT_REGEX = /!\s*important\b/i;
 const CSS_INERT_MOTION_VALUE_REGEX = /^(?:none|0(?:\.0+)?(?:m?s)?)$/i;
 const CSS_KEYFRAMES_REGEX = /^@(?:-[a-z]+-)?keyframes\s+["']?([^\s{"']+)["']?/i;
+const CSS_MEDIA_NOT_KEYWORD_REGEX = /(?:^|[\s(])not(?:$|[\s(])/i;
+const CSS_MEDIA_RULE_PREFIX_REGEX = /^@media(?=\s|\()/i;
 const CSS_MOTION_PROPERTY_REGEX =
     /^(?:animation(?:-(?:name|duration))?|transition(?:-(?:property|duration))?)$/i;
 const CSS_NAMED_COLORS = new Set(
@@ -70,14 +76,14 @@ const CSS_NAMED_COLORS = new Set(
         .join(" ")
         .split(" ")
 );
-const CSS_OUTLINE_NONE_WORD_REGEX = /^none$/i;
+const CSS_OUTLINE_NONE_WORD_REGEX = /^(?:none|initial|unset)$/i;
 const CSS_OUTLINE_ZERO_REGEX = /^0(?:\.0+)?(?:[a-z%]+)?$/i;
 const CSS_PHYSICAL_PROP_REGEX =
     /^(?:(?:margin|padding)-(?:left|right)|border-(?:left|right)(?:-[a-z]+)?)$/i;
 const CSS_PHYSICAL_TEXT_ALIGN_REGEX = /^(?:left|right)\b/i;
 const CSS_PROPERTY_AT_RULE_REGEX = /^@property\s+([^\s{]+)/i;
-const CSS_REDUCED_MOTION_MEDIA_REGEX =
-    /^@media\b[\s\S]*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/i;
+const CSS_REDUCED_MOTION_FEATURE_REGEX =
+    /\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/i;
 const CSS_SCOPED_KEYFRAME_REGEX = /^vaultdav-[a-z0-9-]+$/i;
 const CSS_SCOPED_SELECTOR_REGEX = /^\.vaultdav-[a-z0-9-]+(?=$|[^a-zA-Z0-9_-])/;
 const CSS_SELECTOR_CLASS_REGEX =
@@ -517,6 +523,21 @@ function isOutlineSuppression(prop, normalizedValue) {
     return false;
 }
 
+function isReducedMotionMediaHeader(header) {
+    if (!CSS_MEDIA_RULE_PREFIX_REGEX.test(header)) {
+        return false;
+    }
+    const queryList = header.slice(6).trim();
+    const branches = splitTopLevelCss(queryList, ",", 1, false);
+    return branches.some((branch) => {
+        const match = CSS_REDUCED_MOTION_FEATURE_REGEX.exec(branch.text);
+        if (match === null) {
+            return false;
+        }
+        return !CSS_MEDIA_NOT_KEYWORD_REGEX.test(branch.text.slice(0, match.index));
+    });
+}
+
 function markReducedMotionDeclaration(ctx, ruleFrame, blockStack) {
     if (ruleFrame.isReducedMotionMedia) {
         ruleFrame.hasEffectiveDeclaration = true;
@@ -542,7 +563,7 @@ function openCssBlock(blockStack, bufferStartLine, openLine, buffer, handlers) {
                     false,
                     openLine,
                     "",
-                    CSS_REDUCED_MOTION_MEDIA_REGEX.test(header),
+                    isReducedMotionMediaHeader(header),
                     null
                 )
             );
@@ -579,7 +600,7 @@ function openCssBlock(blockStack, bufferStartLine, openLine, buffer, handlers) {
                     true,
                     openLine,
                     "",
-                    CSS_REDUCED_MOTION_MEDIA_REGEX.test(header),
+                    isReducedMotionMediaHeader(header),
                     parentRule
                 )
             );
@@ -801,8 +822,10 @@ function validateCssSelectors(ctx, lineNumber, rawHeader, parentRule) {
             const expectedPrefix = isNested ? ".vaultdav- or &" : ".vaultdav-";
             pushCssError(ctx, selectorLine, `unscoped CSS selector '${selector}' (must start with ${expectedPrefix})`);
         }
+        const strippedSelector = stripCssBracketsAndQuotes(selector);
         for (const rule of CSS_FORBIDDEN_SELECTOR_RULES) {
-            if (rule.pattern.test(selector)) {
+            const target = rule.raw ? selector : strippedSelector;
+            if (rule.pattern.test(target)) {
                 pushCssError(ctx, selectorLine, rule.format(selector));
             }
         }

@@ -396,16 +396,44 @@ async function executeSingleDirDeletion(
             );
         }
         if (action.type === "delete_local") {
+            const localItem: LocalItem | undefined =
+                indexes.localMap.get(normalizedDir);
+            const stateRecord: SyncStateRecord | undefined =
+                runtime.stateStore.getRecord(normalizedDir);
+            if (
+                (localItem !== undefined && !localItem.isDirectory) ||
+                (localItem === undefined &&
+                    stateRecord !== undefined &&
+                    !stateRecord.isDirectory)
+            ) {
+                throw new Error(
+                    `Directory deletion refused on file path: ${normalizedDir}`
+                );
+            }
             await runtime.deleteLocalItem(
                 normalizedDir,
                 true,
-                resolveLocalFsPath(normalizedDir, indexes.localMap.get(normalizedDir)),
+                resolveLocalFsPath(normalizedDir, localItem),
                 signal,
                 customMatchers
             );
             result.summary.deletedLocalDirs += 1;
             result.events.push({ isDirectory: true, kind: "delete_local", path: normalizedDir });
         } else if (action.type === "delete_remote") {
+            const remoteItem: RemoteItem | undefined =
+                indexes.remoteMap.get(normalizedDir);
+            const stateRecord: SyncStateRecord | undefined =
+                runtime.stateStore.getRecord(normalizedDir);
+            if (
+                (remoteItem !== undefined && !remoteItem.isDirectory) ||
+                (remoteItem === undefined &&
+                    stateRecord !== undefined &&
+                    !stateRecord.isDirectory)
+            ) {
+                throw new Error(
+                    `Directory deletion refused on file path: ${normalizedDir}`
+                );
+            }
             const remoteDeleteDir: string = resolveRemotePathCasing(
                 normalizedDir,
                 indexes.remoteMap,
@@ -462,27 +490,82 @@ async function executeSingleFileDeletion(
             true
         );
         if (action.type === "delete_local") {
-            await runtime.deleteLocalItem(
+            const localItem: LocalItem | undefined =
+                indexes.localMap.get(normalizedPath);
+            const stateRecord: SyncStateRecord | undefined =
+                runtime.stateStore.getRecord(normalizedPath);
+            if (
+                localItem?.isDirectory === true ||
+                (localItem === undefined && stateRecord?.isDirectory === true)
+            ) {
+                throw new Error(
+                    `File deletion refused on directory path: ${normalizedPath}`
+                );
+            }
+            const fileState: SyncStateRecord | undefined =
+                stateRecord !== undefined && !stateRecord.isDirectory
+                    ? stateRecord
+                    : undefined;
+            const fileLocal: LocalItem | undefined =
+                localItem !== undefined && !localItem.isDirectory
+                    ? localItem
+                    : undefined;
+            const expectedLocalSize: number | undefined =
+                fileState?.size ?? fileLocal?.size;
+            const expectedLocalMtime: number | undefined =
+                fileState?.localMtime ?? fileLocal?.mtime;
+            const localFsPath: string = resolveLocalFsPath(
                 normalizedPath,
-                false,
-                resolveLocalFsPath(normalizedPath, indexes.localMap.get(normalizedPath)),
-                signal,
-                customMatchers
+                localItem
             );
+            if (
+                expectedLocalSize !== undefined ||
+                expectedLocalMtime !== undefined
+            ) {
+                await runtime.deleteLocalItem(
+                    normalizedPath,
+                    false,
+                    localFsPath,
+                    signal,
+                    customMatchers,
+                    expectedLocalSize,
+                    expectedLocalMtime
+                );
+            } else {
+                await runtime.deleteLocalItem(
+                    normalizedPath,
+                    false,
+                    localFsPath,
+                    signal,
+                    customMatchers
+                );
+            }
             result.deletedLocal += 1;
             result.summary.deletedLocal += 1;
             result.events.push({ isDirectory: false, kind: "delete_local", path: normalizedPath });
         } else if (action.type === "delete_remote") {
+            const remoteItem: RemoteItem | undefined =
+                indexes.remoteMap.get(normalizedPath);
+            const stateRecord: SyncStateRecord | undefined =
+                runtime.stateStore.getRecord(normalizedPath);
+            if (
+                remoteItem?.isDirectory === true ||
+                (remoteItem === undefined && stateRecord?.isDirectory === true)
+            ) {
+                throw new Error(
+                    `File deletion refused on directory path: ${normalizedPath}`
+                );
+            }
             const remoteDeletePath: string = resolveRemotePathCasing(
                 normalizedPath,
                 indexes.remoteMap,
                 indexes.remoteDirCasingByLower
             );
-            const remoteItem: RemoteItem | undefined = indexes.remoteMap.get(normalizedPath);
-            const stateRecord: SyncStateRecord | undefined =
-                runtime.stateStore.getRecord(normalizedPath);
             const expectedDeleteEtag: string =
-                util.normalizeEtag(remoteItem?.etag) || util.normalizeEtag(stateRecord?.etag);
+                util.normalizeEtag(remoteItem?.etag) ||
+                (stateRecord !== undefined && !stateRecord.isDirectory
+                    ? util.normalizeEtag(stateRecord.etag)
+                    : "");
             await deleteRemoteFileItem(
                 runtime.client,
                 remoteDeletePath,
@@ -553,11 +636,12 @@ function indexLocalPlanItems(
         if (norm === "") {
             continue;
         }
-        localMap.set(norm, item);
         const lower: string = norm.toLowerCase();
-        if (!localLowerMap.has(lower)) {
-            localLowerMap.set(lower, item);
+        if (localLowerMap.has(lower)) {
+            continue;
         }
+        localMap.set(norm, item);
+        localLowerMap.set(lower, item);
         const lastSlash: number = norm.lastIndexOf("/");
         if (!item.isDirectory && lastSlash === -1) {
             continue;
@@ -609,11 +693,12 @@ function indexRemotePlanItems(
         if (norm === "") {
             continue;
         }
-        remoteMap.set(norm, item);
         const lower: string = norm.toLowerCase();
-        if (!remoteLowerMap.has(lower)) {
-            remoteLowerMap.set(lower, item);
+        if (remoteLowerMap.has(lower)) {
+            continue;
         }
+        remoteMap.set(norm, item);
+        remoteLowerMap.set(lower, item);
         const lastSlash: number = norm.lastIndexOf("/");
         if (!item.isDirectory && lastSlash === -1) {
             continue;

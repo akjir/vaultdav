@@ -777,7 +777,11 @@ export class TFolder extends TAbstractFile {
 }
 
 export function normalizePath(path: string): string {
-    const replaced: string = path.replace(/\\/g, "/").replace(/\/+/g, "/");
+    const replaced: string = path
+        .replace(/\\/g, "/")
+        .replace(/\/+/g, "/")
+        .replace(/[\u00a0\u202f]/g, " ")
+        .normalize("NFC");
     const trimmed: string = replaced.replace(/^\/+/, "").replace(/\/+$/, "");
     return trimmed === "" ? "/" : trimmed;
 }

@@ -61,7 +61,9 @@ export interface PlanExecutorRuntime extends SyncTransferExecutors {
         isDirectory: boolean,
         fsPath?: string,
         signal?: AbortSignal,
-        customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+        customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+        expectedLocalSize?: number,
+        expectedLocalMtime?: number
     ) => Promise<void>;
     readonly renameLocalFile: (
         oldPath: string,
@@ -149,7 +151,8 @@ export async function executeLocalRenamePhase(
     saveStateCheckpoint: () => Promise<void>,
     initialCancelled: boolean,
     signal?: AbortSignal,
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    failedLocalRenameDestsLower?: Set<string>
 ): Promise<boolean> {
     if (initialCancelled || isSignalAborted(signal)) {
         return true;
@@ -224,7 +227,8 @@ export async function executeLocalRenamePhase(
                 normOld,
                 normNew,
                 protectedDeleteDirsLower,
-                taintedDirsLower
+                taintedDirsLower,
+                failedLocalRenameDestsLower
             );
             if (isSyncCancelledError(err) || isSignalAborted(signal)) {
                 return true;
@@ -257,7 +261,8 @@ export async function executeTransferPhase(
     saveStateCheckpoint: () => Promise<void>,
     initialCancelled: boolean,
     signal?: AbortSignal,
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    failedLocalRenameDestsLower?: ReadonlySet<string>
 ): Promise<boolean> {
     if (initialCancelled || isSignalAborted(signal)) {
         return true;
@@ -285,7 +290,8 @@ export async function executeTransferPhase(
                 now,
                 maybeCheckpointState,
                 signal,
-                customMatchers
+                customMatchers,
+                failedLocalRenameDestsLower
             )
     );
 
@@ -492,7 +498,8 @@ async function executeSingleTransferAction(
     now: number,
     maybeCheckpointState: () => Promise<void>,
     signal?: AbortSignal,
-    customMatchers?: ReadonlyArray<CompiledIgnoreRule>
+    customMatchers?: ReadonlyArray<CompiledIgnoreRule>,
+    failedLocalRenameDestsLower?: ReadonlySet<string>
 ): Promise<void> {
     const normalizedTransferPath: string =
         util.normalizeVaultPath(action.path) || action.path;
@@ -529,6 +536,18 @@ async function executeSingleTransferAction(
             });
             await maybeCheckpointState();
         } else if (action.type === "download") {
+            if (
+                failedLocalRenameDestsLower?.has(
+                    normalizedTransferPath.toLowerCase()
+                ) === true
+            ) {
+                addTaintedDirectoryChain(
+                    taintedDirsLower,
+                    normalizedTransferPath,
+                    false
+                );
+                return;
+            }
             const downloadedSize: number = await runtime.executeDownload(
                 action.path,
                 indexes.remoteMap,
@@ -632,13 +651,17 @@ function taintLocalRenameFailure(
     normOld: string,
     normNew: string,
     protectedDeleteDirsLower: Set<string>,
-    taintedDirsLower: Set<string>
+    taintedDirsLower: Set<string>,
+    failedLocalRenameDestsLower?: Set<string>
 ): void {
     if (normOld !== "") {
         addProtectedAncestors(protectedDeleteDirsLower, normOld);
         addTaintedDirectoryChain(taintedDirsLower, normOld, false);
     } else if (typeof action.oldPath === "string" && action.oldPath !== "") {
         addTaintedDirectoryChain(taintedDirsLower, action.oldPath, false);
+    }
+    if (normNew !== "") {
+        failedLocalRenameDestsLower?.add(normNew.toLowerCase());
     }
     addTaintedDirectoryChain(taintedDirsLower, normNew || action.path, false);
 }

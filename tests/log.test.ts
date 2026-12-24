@@ -797,4 +797,136 @@ describe("log", () => {
         expect(serialized).toContain("[Truncated]");
         expect(serialized).not.toContain("dag-secret");
     });
+
+    it("redacts hash-route query params, nested raw and percent-encoded URLs, and comma/semicolon/bracket delimited URLs in plain text", () => {
+        // 1. Hash spans with ? before sensitive parameter keys
+        expect(
+            redactSensitiveText(
+                "https://cloud.example.com/#/login?token=secret123&safe=1"
+            )
+        ).toBe("https://cloud.example.com/#/login?token=[REDACTED]&safe=1");
+        expect(
+            redactSensitiveText(
+                "https://cloud.example.com/?a=1#/auth?password=pw999&pollToken=pt777&ok=yes"
+            )
+        ).toBe(
+            "https://cloud.example.com/?a=1#/auth?password=[REDACTED]&pollToken=[REDACTED]&ok=yes"
+        );
+
+        // 2. Nested raw and percent-encoded URLs and credentials inside non-sensitive param values
+        expect(
+            redactSensitiveText(
+                "https://cloud.example.com/redirect?next=https://cloud.example.com/poll?token=secret123&safe=1"
+            )
+        ).toBe(
+            "https://cloud.example.com/redirect?next=https://cloud.example.com/poll?token=[REDACTED]&safe=1"
+        );
+        expect(
+            redactSensitiveText(
+                "https://cloud.example.com/redirect?next=https://bob:pw456@other.example.com/poll?token=secret123&safe=1"
+            )
+        ).toBe(
+            "https://cloud.example.com/redirect?next=https://[REDACTED]@other.example.com/poll?token=[REDACTED]&safe=1"
+        );
+        const encodedNestedRedacted: string = redactSensitiveText(
+            "https://cloud.example.com/redirect?next=https%3A%2F%2Fbob%3Apw456%40other.example.com%2Fp%3Ftoken%3Dsec&safe=1"
+        );
+        expect(encodedNestedRedacted).toBe(
+            "https://cloud.example.com/redirect?next=https%3A%2F%2F[REDACTED]%40other.example.com%2Fp%3Ftoken%3D[REDACTED]&safe=1"
+        );
+        expect(encodedNestedRedacted).not.toContain("bob");
+        expect(encodedNestedRedacted).not.toContain("pw456");
+        expect(encodedNestedRedacted).not.toContain("sec");
+
+        // Safe percent-encoded nested URLs are preserved verbatim
+        const safeNestedUrl: string =
+            "https://cloud.example.com/redirect?next=https%3A%2F%2Fother.example.com%2Fp%3Fpage%3D1";
+        expect(redactSensitiveText(safeNestedUrl)).toBe(safeNestedUrl);
+
+        // Userinfo + query params, IPv6 hosts, and already-redacted placeholders remain fully redacted
+        expect(
+            redactSensitiveText(
+                "https://alice:pw123@cloud.example.com/dav?token=secret123&safe=1"
+            )
+        ).toBe("https://[REDACTED]@cloud.example.com/dav?token=[REDACTED]&safe=1");
+        expect(
+            redactSensitiveText("https://[::1]:8443/dav?token=secret123")
+        ).toBe("https://[::1]:8443/dav?token=[REDACTED]");
+        expect(
+            redactSensitiveText(
+                "https://cloud.example.com/dav?token=[REDACTED]&password=secret123"
+            )
+        ).toBe(
+            "https://cloud.example.com/dav?token=[REDACTED]&password=[REDACTED]"
+        );
+
+        // 3. Comma, semicolon, and square-bracket URL delimiters do not get swallowed into [REDACTED]
+        expect(
+            redactSensitiveText(
+                "url=https://cloud.example.com/dav?token=secret123, status=401"
+            )
+        ).toBe("url=https://cloud.example.com/dav?token=[REDACTED], status=401");
+        expect(
+            redactSensitiveText(
+                "url=https://cloud.example.com/dav?token=secret123; retry=1"
+            )
+        ).toBe("url=https://cloud.example.com/dav?token=[REDACTED]; retry=1");
+        expect(
+            redactSensitiveText(
+                "[https://cloud.example.com/dav?token=secret123]"
+            )
+        ).toBe("[https://cloud.example.com/dav?token=[REDACTED]]");
+        expect(
+            redactSensitiveText(
+                "https://cloud.example.com/dav?token=secret123[0]"
+            )
+        ).toBe("https://cloud.example.com/dav?token=[REDACTED][0]");
+
+        // Bounded recursion depth keeps performance linear on large encoded query payloads
+        const largeEncodedPayload: string = `https://cloud.example.com/r?${"a=%20&".repeat(10_000)}token=secret123`;
+        const startMs: number = performance.now();
+        const largeRedacted: string = redactSensitiveText(largeEncodedPayload);
+        const elapsedMs: number = performance.now() - startMs;
+        expect(elapsedMs).toBeLessThan(200);
+        expect(largeRedacted.endsWith("token=[REDACTED]")).toBe(true);
+    });
+
+    it("redacts percent-encoded Base64/Bearer characters (%2B, %2F, %3D) without over-matching %20, %26, or %23", () => {
+        expect(
+            redactSensitiveText("Basic%20abc%2Bdef%2Fghi%3D%3D")
+        ).toBe("Basic [REDACTED]");
+        expect(
+            redactSensitiveText("Basic%20abc%2bdef%2fghi%3d%20next")
+        ).toBe("Basic [REDACTED]%20next");
+        expect(
+            redactSensitiveText("Basic%20abc%2Bdef%3D%26safe=1")
+        ).toBe("Basic [REDACTED]%26safe=1");
+        expect(
+            redactSensitiveText("Basic%20abc%2Fdef%3D%23frag")
+        ).toBe("Basic [REDACTED]%23frag");
+        expect(
+            redactSensitiveText("Basic abc%2Bdef%2Fghi%3D%3D trailing")
+        ).toBe("Basic [REDACTED] trailing");
+
+        expect(
+            redactSensitiveText("Bearer%20tok%2B1%2F2%3D%3D")
+        ).toBe("Bearer [REDACTED]");
+        expect(
+            redactSensitiveText("Bearer%20tok%2b1%2f2%3d%20tail")
+        ).toBe("Bearer [REDACTED]%20tail");
+        expect(
+            redactSensitiveText("Bearer%20tok%2B1%26next=2")
+        ).toBe("Bearer [REDACTED]%26next=2");
+        expect(
+            redactSensitiveText("Bearer%20tok%2F2%23section")
+        ).toBe("Bearer [REDACTED]%23section");
+
+        // Linear runtime check against crafted percent-encoded auth payloads
+        const basicStress: string = `Basic ${"%2B".repeat(50_000)}!`;
+        const bearerStress: string = `Bearer ${"%2F".repeat(50_000)}!`;
+        const startMs: number = performance.now();
+        expect(redactSensitiveText(basicStress)).toBe("Basic [REDACTED]!");
+        expect(redactSensitiveText(bearerStress)).toBe("Bearer [REDACTED]!");
+        expect(performance.now() - startMs).toBeLessThan(200);
+    });
 });

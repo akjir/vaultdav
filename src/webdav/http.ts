@@ -38,6 +38,8 @@ const FORBIDDEN_HEADER_KEYS_LOWER: ReadonlySet<string> = new Set<string>([
     "constructor",
     "prototype"
 ]);
+const HTTP_HEADER_NAME_TOKEN_REGEX: RegExp = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const HTTP_OR_HTTPS_PROTOCOL_REGEX: RegExp = /^https?:\/\//i;
 const MAX_RETRY_AFTER_HEADER_LENGTH: number = 128;
 const MAX_TIMER_TIMEOUT_MS: number = 2_147_483_647;
 const RETRY_AFTER_HTTP_DATE_REGEX: RegExp =
@@ -72,21 +74,29 @@ const STATUS_ERROR_LABELS: ReadonlyMap<number, string> = new Map<
 ]);
 
 function assertUrlMatchesOrigin(url: string, expectedOrigin: string): void {
-    if (util.hasControlChars(url) || url.includes("\\")) {
+    if (
+        util.hasControlChars(url) ||
+        url.includes("\\") ||
+        url !== url.trim()
+    ) {
         throw new Error("WebDAV request URL is invalid");
     }
+    if (!HTTP_OR_HTTPS_PROTOCOL_REGEX.test(url)) {
+        throw new Error("WebDAV request refused: URL must use HTTP or HTTPS");
+    }
     const schemeSepIndex: number = url.indexOf("://");
-    if (schemeSepIndex !== -1) {
-        const afterScheme: string = url.slice(schemeSepIndex + 3);
-        const rawAuthority: string = afterScheme.slice(
-            0,
-            findAuthorityEnd(afterScheme)
+    const afterScheme: string = url.slice(schemeSepIndex + 3);
+    const rawAuthority: string = afterScheme.slice(
+        0,
+        findAuthorityEnd(afterScheme)
+    );
+    if (rawAuthority === "") {
+        throw new Error("WebDAV request URL is invalid");
+    }
+    if (rawAuthority.includes("@")) {
+        throw new Error(
+            "WebDAV request refused: URL must not contain embedded credentials"
         );
-        if (rawAuthority.includes("@")) {
-            throw new Error(
-                "WebDAV request refused: URL must not contain embedded credentials"
-            );
-        }
     }
     let parsed: URL | null = null;
     try {
@@ -128,10 +138,9 @@ function buildRequestHeaders(
     if (extraHeaders !== undefined) {
         for (const [key, value] of Object.entries(extraHeaders)) {
             if (
-                key.trim() === "" ||
-                util.hasControlChars(key) ||
+                !HTTP_HEADER_NAME_TOKEN_REGEX.test(key) ||
                 typeof value !== "string" ||
-                util.hasControlChars(value)
+                !isValidHttpHeaderValue(value)
             ) {
                 throw new Error("WebDAV request header is invalid");
             }
@@ -346,6 +355,26 @@ export function formatStatusError(
     return new Error(`WebDAV ${method} ${displayPath} failed (${statusLabel})`);
 }
 
+function isValidAsciiEtagContent(value: string): boolean {
+    for (let i: number = 0; i < value.length; i += 1) {
+        const code: number = value.charCodeAt(i);
+        if (code !== 0x21 && (code < 0x23 || code > 0x7e)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function isValidHttpHeaderValue(value: string): boolean {
+    for (let i: number = 0; i < value.length; i += 1) {
+        const code: number = value.charCodeAt(i);
+        if (code !== 0x09 && (code < 0x20 || code > 0x7e)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function parseEtagHeaderValue(value: unknown): ExtractedHeaderEtag | null {
     if (typeof value !== "string") {
         return null;
@@ -521,8 +550,7 @@ export function sanitizeIfMatchEtag(rawEtag?: string): string {
     if (
         normalized === "" ||
         normalized === "*" ||
-        util.hasControlChars(normalized) ||
-        normalized.includes('"')
+        !isValidAsciiEtagContent(normalized)
     ) {
         return "";
     }

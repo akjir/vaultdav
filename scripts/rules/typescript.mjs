@@ -13,6 +13,8 @@ import {
 } from "./utils.mjs";
 
 const BARREL_EXPORT_REGEX = /(?:^|[;{}\n])\s*export\s*\*\s*from(?=\s*["'])/g;
+const DYNAMIC_CODE_EXECUTION_REGEX =
+    /(?:^|[^.\w$])(?:(?:window|activeWindow|globalThis|self)\s*\.\s*)?eval\b|(?:^|[^.\w$])(?:new\s+)?(?:(?:window|activeWindow|globalThis|self)\s*\.\s*)?Function\s*\(/g;
 const DYNAMIC_IMPORT_CALL_REGEX = /(?:^|[^.\w$])import\s*\(/g;
 const LOOKBEHIND_REGEX = new RegExp("\\(\\?<" + "[=!]", "g");
 const MJS_FORBIDDEN_CODE_PATTERNS = [
@@ -27,7 +29,8 @@ const MJS_FORBIDDEN_MASKED_PATTERNS = [
         reason: "forbidden barrel export (* from)"
     },
     {
-        pattern: /\beval\s*\(|\bnew\s+Function\s*\(/g,
+        filter: isDynamicCodeExecutionMatch,
+        pattern: DYNAMIC_CODE_EXECUTION_REGEX,
         reason: "forbidden dynamic code execution"
     },
     {
@@ -54,7 +57,7 @@ const TS_FORBIDDEN_CODE_PATTERNS = [
         reason: "forbidden inline style mutation (use CSS classes in styles.css)"
     },
     {
-        pattern: /\battr\s*:\s*\{[^}]*["']style["']\s*:/gi,
+        pattern: /(?:\battr\s*:|\.setAttrs\s*\()\s*\{[^}]*["']style["']\s*:/gi,
         reason: "forbidden inline style mutation (use CSS classes in styles.css)"
     },
     {
@@ -81,7 +84,7 @@ const TS_FORBIDDEN_MASKED_PATTERNS = [
         reason: "forbidden DOM HTML sink"
     },
     {
-        pattern: /\bdocument\s*\.\s*write(?:ln)?\s*\(/g,
+        pattern: /\b(?:activeDocument|document|ownerDocument)\s*\.\s*write(?:ln)?\s*\(/g,
         reason: "forbidden DOM sink document.write"
     },
     {
@@ -90,20 +93,21 @@ const TS_FORBIDDEN_MASKED_PATTERNS = [
     },
     {
         pattern:
-            /\.style(?:\s*\.\s*[a-zA-Z_$][a-zA-Z0-9_$]*\s*=(?!=)|\s*\[[^\]]+\]\s*=(?!=)|\s*\.\s*(?:setProperty|cssText)\b)|\.setCssStyles\s*\(/g,
+            /\.style(?:\s*\.\s*[a-zA-Z_$][a-zA-Z0-9_$]*\s*=(?!=)|\s*\[[^\]]+\]\s*=(?!=)|\s*\.\s*(?:setProperty|cssText)\b)|\.setCss(?:Styles|Props)\s*\(/g,
         reason: "forbidden inline style mutation (use CSS classes in styles.css)"
     },
     {
-        pattern: /\battr\s*:\s*\{[^}]*\bstyle\s*:/gi,
+        pattern: /(?:\battr\s*:|\.setAttrs\s*\()\s*\{[^}]*\bstyle\s*:/gi,
         reason: "forbidden inline style mutation (use CSS classes in styles.css)"
     },
     {
-        pattern: /\beval\s*\(|\bnew\s+Function\s*\(/g,
+        filter: isDynamicCodeExecutionMatch,
+        pattern: DYNAMIC_CODE_EXECUTION_REGEX,
         reason: "forbidden dynamic code execution"
     },
     {
         pattern:
-            /(?:^|[^.\w$])(?:(?:window|globalThis)\s*\.\s*)?(?:setTimeout|setInterval)\s*\(\s*["'`]/g,
+            /(?:^|[^.\w$])(?:(?:window|activeWindow|globalThis|self)\s*\.\s*)?(?:setTimeout|setInterval)\s*\(\s*["'`]/g,
         reason: "forbidden string timer execution"
     },
     {
@@ -112,7 +116,7 @@ const TS_FORBIDDEN_MASKED_PATTERNS = [
     },
     {
         pattern:
-            /(?:^|[^.\w$])(?:(?:window|globalThis)\s*\.\s*)?(?:fetch\s*\(|XMLHttpRequest\b)/g,
+            /(?:^|[^.\w$])(?:(?:window|activeWindow|globalThis|self)\s*\.\s*)?(?:fetch\s*\(|XMLHttpRequest\b)/g,
         reason: "forbidden fetch or XMLHttpRequest (use requestUrl)"
     },
     {
@@ -137,7 +141,8 @@ const TS_FORBIDDEN_MASKED_PATTERNS = [
         reason: "forbidden delete operator (use Map instead of deleting object properties)"
     },
     {
-        pattern: /\bfor\s*\([^;)]*\bin\b/g,
+        filter: isForInMatch,
+        pattern: /(?:^|[^.\w$])for\s*\(/g,
         reason: "forbidden for...in loop (use Object.entries/Object.keys or Map)"
     },
     {
@@ -146,7 +151,7 @@ const TS_FORBIDDEN_MASKED_PATTERNS = [
     },
     {
         pattern:
-            /(?:(?:^|[^.\w$])|\bglobalThis\s*\.\s*)(?:setTimeout|clearTimeout|setInterval|clearInterval)\s*\(/g,
+            /(?:^|[^.\w$])(?:(?:globalThis|self)\s*\.\s*)?(?:setTimeout|clearTimeout|setInterval|clearInterval)\s*\(/g,
         reason: "forbidden bare timer call (use window.setTimeout/clearTimeout/setInterval/clearInterval)"
     },
     {
@@ -158,8 +163,9 @@ const TS_FORBIDDEN_MASKED_PATTERNS = [
         reason: "forbidden debugger statement"
     },
     {
+        filter: isGlobalDocumentMatch,
         pattern:
-            /(?:^|[^.\w$])document\b|\b(?:window|globalThis)\s*\.\s*document\b/g,
+            /(?:^|[^.\w$])(?:(?:window|globalThis|self)\s*\.\s*)?document\b/g,
         reason: "forbidden global document reference (use activeDocument)"
     },
     {
@@ -189,6 +195,14 @@ const TS_FORBIDDEN_SUPPRESSION_PATTERNS = [
         reason: "forbidden eslint-disable directive"
     }
 ];
+const TS_MEMBER_MODIFIERS = new Set([
+    "abstract", "accessor", "declare", "get", "override",
+    "private", "protected", "public", "readonly", "set", "static"
+]);
+const TS_NEWLINE_EXPR_KEYWORDS = new Set([
+    "as", "await", "case", "delete", "in", "instanceof",
+    "new", "of", "return", "satisfies", "throw", "typeof", "yield"
+]);
 const TYPE_SPECIFIER_PREFIX_REGEX =
     /^type\s+(?!as\s+[A-Za-z_$][A-Za-z0-9_$]*$)/;
 
@@ -220,21 +234,11 @@ export function checkMjsRules(rootDir, files, errors, advisories) {
             }
         }
         checkFilePatterns(
-            relativePath,
-            scanned,
-            lineStarts,
-            MJS_FORBIDDEN_CODE_PATTERNS,
-            MJS_FORBIDDEN_MASKED_PATTERNS,
-            errors
+            relativePath, scanned, lineStarts, MJS_FORBIDDEN_CODE_PATTERNS, MJS_FORBIDDEN_MASKED_PATTERNS, errors
         );
         if (!isEsbuildConfig) {
             const relativeTargets = collectImports(
-                relativePath,
-                filePath,
-                scanned,
-                lineStarts,
-                importOptions,
-                errors
+                relativePath, filePath, scanned, lineStarts, importOptions, errors
             );
             scriptGraph.set(path.resolve(filePath), relativeTargets);
         }
@@ -269,20 +273,10 @@ export function checkTypeScriptRules(rootDir, files, errors, advisories) {
             );
         }
         checkFilePatterns(
-            relativePath,
-            scanned,
-            lineStarts,
-            TS_FORBIDDEN_CODE_PATTERNS,
-            TS_FORBIDDEN_MASKED_PATTERNS,
-            errors
+            relativePath, scanned, lineStarts, TS_FORBIDDEN_CODE_PATTERNS, TS_FORBIDDEN_MASKED_PATTERNS, errors
         );
         const runtimeTargets = collectImports(
-            relativePath,
-            filePath,
-            scanned,
-            lineStarts,
-            importOptions,
-            errors
+            relativePath, filePath, scanned, lineStarts, importOptions, errors
         );
         runtimeGraph.set(path.resolve(filePath), runtimeTargets);
     }
@@ -323,34 +317,10 @@ function checkCommentPatterns(relativePath, commentLines, patterns, errors) {
     }
 }
 
-function checkFilePatterns(
-    relativePath,
-    scanned,
-    lineStarts,
-    codePatterns,
-    maskedPatterns,
-    errors
-) {
-    checkCommentPatterns(
-        relativePath,
-        scanned.commentLines,
-        TS_FORBIDDEN_SUPPRESSION_PATTERNS,
-        errors
-    );
-    checkFullTextPatterns(
-        relativePath,
-        scanned.codeText,
-        lineStarts,
-        codePatterns,
-        errors
-    );
-    checkFullTextPatterns(
-        relativePath,
-        scanned.maskedCodeText,
-        lineStarts,
-        maskedPatterns,
-        errors
-    );
+function checkFilePatterns(relativePath, scanned, lineStarts, codePatterns, maskedPatterns, errors) {
+    checkCommentPatterns(relativePath, scanned.commentLines, TS_FORBIDDEN_SUPPRESSION_PATTERNS, errors);
+    checkFullTextPatterns(relativePath, scanned.codeText, lineStarts, codePatterns, errors);
+    checkFullTextPatterns(relativePath, scanned.maskedCodeText, lineStarts, maskedPatterns, errors);
 }
 
 function checkFullTextPatterns(relativePath, text, lineStarts, patterns, errors) {
@@ -359,16 +329,7 @@ function checkFullTextPatterns(relativePath, text, lineStarts, patterns, errors)
         entry.pattern.lastIndex = 0;
         let match = entry.pattern.exec(text);
         while (match !== null) {
-            const tokenOffset = skipLeadingStatementPrefix(
-                text,
-                match.index,
-                match.index + match[0].length
-            );
-            const lineNumber = indexToLineNumber(lineStarts, tokenOffset);
-            if (!reportedLines.has(lineNumber)) {
-                reportedLines.add(lineNumber);
-                errors.push(`${relativePath}:${lineNumber}: ${entry.reason}`);
-            }
+            recordFilteredMatch(relativePath, text, lineStarts, entry, match, reportedLines, errors);
             if (match[0].length === 0) {
                 entry.pattern.lastIndex += 1;
             }
@@ -377,96 +338,37 @@ function checkFullTextPatterns(relativePath, text, lineStarts, patterns, errors)
     }
 }
 
-function collectDynamicImports(
-    relativePath,
-    filePath,
-    scanned,
-    lineStarts,
-    options,
-    targets,
-    seen,
-    errors
-) {
+function collectDynamicImports(relativePath, filePath, scanned, lineStarts, options, targets, seen, errors) {
     const masked = scanned.maskedCodeText;
     const code = scanned.codeText;
     DYNAMIC_IMPORT_CALL_REGEX.lastIndex = 0;
     let match = DYNAMIC_IMPORT_CALL_REGEX.exec(masked);
     while (match !== null) {
         const openParenIndex = match.index + match[0].length - 1;
-        const tokenOffset = skipLeadingWhitespace(
-            masked,
-            match.index,
-            openParenIndex
-        );
+        const tokenOffset = skipLeadingWhitespace(masked, match.index, openParenIndex);
         const lineNumber = indexToLineNumber(lineStarts, tokenOffset);
         const closeParenIndex = findClosingParenIndex(masked, openParenIndex);
-        const rawArg =
-            closeParenIndex !== -1
-                ? code.slice(openParenIndex + 1, closeParenIndex).trim()
-                : "";
+        const rawArg = closeParenIndex !== -1 ? code.slice(openParenIndex + 1, closeParenIndex).trim() : "";
         const staticMatch = STATIC_STRING_ARG_REGEX.exec(rawArg);
         if (staticMatch === null) {
-            errors.push(
-                `${relativePath}:${lineNumber}: forbidden dynamic import() with non-static specifier`
-            );
+            errors.push(`${relativePath}:${lineNumber}: forbidden dynamic import() with non-static specifier`);
         } else {
             const specifier = staticMatch[1] ?? staticMatch[2] ?? "";
-            handleDynamicImportSpecifier(
-                relativePath,
-                filePath,
-                lineNumber,
-                specifier,
-                options,
-                targets,
-                seen,
-                errors
-            );
+            handleDynamicImportSpecifier(relativePath, filePath, lineNumber, specifier, options, targets, seen, errors);
         }
         match = DYNAMIC_IMPORT_CALL_REGEX.exec(masked);
     }
 }
 
-function collectImports(
-    relativePath,
-    filePath,
-    scanned,
-    lineStarts,
-    options,
-    errors
-) {
+function collectImports(relativePath, filePath, scanned, lineStarts, options, errors) {
     const targets = [];
     const seen = new Set();
-    collectStaticImports(
-        relativePath,
-        filePath,
-        scanned,
-        options,
-        targets,
-        seen,
-        errors
-    );
-    collectDynamicImports(
-        relativePath,
-        filePath,
-        scanned,
-        lineStarts,
-        options,
-        targets,
-        seen,
-        errors
-    );
+    collectStaticImports(relativePath, filePath, scanned, options, targets, seen, errors);
+    collectDynamicImports(relativePath, filePath, scanned, lineStarts, options, targets, seen, errors);
     return targets;
 }
 
-function collectStaticImports(
-    relativePath,
-    filePath,
-    scanned,
-    options,
-    targets,
-    seen,
-    errors
-) {
+function collectStaticImports(relativePath, filePath, scanned, options, targets, seen, errors) {
     const masked = scanned.maskedCodeText;
     const code = scanned.codeText;
     STATIC_IMPORT_EXPORT_HEAD_REGEX.lastIndex = 0;
@@ -474,31 +376,14 @@ function collectStaticImports(
     while (match !== null) {
         const keyword = match[1] ?? "";
         const afterKeywordIndex = match.index + match[0].length;
-        const parsed = parseStaticImportExportAt(
-            masked,
-            code,
-            keyword,
-            afterKeywordIndex
-        );
+        const parsed = parseStaticImportExportAt(masked, code, keyword, afterKeywordIndex);
         if (parsed !== null) {
-            options.validateSpecifier(
-                relativePath,
-                parsed.specifier,
-                errors,
-                filePath,
-                options.srcDir
-            );
+            options.validateSpecifier(relativePath, parsed.specifier, errors, filePath, options.srcDir);
             const isRuntime =
                 !options.allowTypeOnlySkip ||
                 (!parsed.isTopLevelType && !isAllTypeClause(parsed.clause));
             if (isRuntime && isRelativeSpecifier(parsed.specifier)) {
-                addResolvedTarget(
-                    filePath,
-                    parsed.specifier,
-                    options.extension,
-                    targets,
-                    seen
-                );
+                addResolvedTarget(filePath, parsed.specifier, options.extension, targets, seen);
             }
             if (parsed.endIndex > STATIC_IMPORT_EXPORT_HEAD_REGEX.lastIndex) {
                 STATIC_IMPORT_EXPORT_HEAD_REGEX.lastIndex = parsed.endIndex;
@@ -537,39 +422,16 @@ function findCycles(rootDir, graph, errors, label) {
     }
 }
 
-function handleDynamicImportSpecifier(
-    relativePath,
-    filePath,
-    lineNumber,
-    specifier,
-    options,
-    targets,
-    seen,
-    errors
-) {
+function handleDynamicImportSpecifier(relativePath, filePath, lineNumber, specifier, options, targets, seen, errors) {
     if (options.requireRelativeDynamicImport && !isRelativeSpecifier(specifier)) {
         if (specifier === "obsidian") {
-            errors.push(
-                `${relativePath}:${lineNumber}: forbidden dynamic import() with non-relative specifier '${specifier}'`
-            );
+            errors.push(`${relativePath}:${lineNumber}: forbidden dynamic import() with non-relative specifier '${specifier}'`);
         } else {
-            options.validateSpecifier(
-                relativePath,
-                specifier,
-                errors,
-                filePath,
-                options.srcDir
-            );
+            options.validateSpecifier(relativePath, specifier, errors, filePath, options.srcDir);
         }
         return;
     }
-    options.validateSpecifier(
-        relativePath,
-        specifier,
-        errors,
-        filePath,
-        options.srcDir
-    );
+    options.validateSpecifier(relativePath, specifier, errors, filePath, options.srcDir);
     if (isRelativeSpecifier(specifier)) {
         addResolvedTarget(filePath, specifier, options.extension, targets, seen);
     }
@@ -608,6 +470,81 @@ function isAllTypeClause(clause) {
     return items.every((item) => TYPE_SPECIFIER_PREFIX_REGEX.test(item));
 }
 
+function isDynamicCodeExecutionMatch(text, match) {
+    const matched = match[0];
+    if (matched.endsWith("(") || matched.includes(".")) {
+        return true;
+    }
+    const end = match.index + matched.length;
+    return !isPropertyKeyDeclaration(text, end - 4, end);
+}
+
+function isForInMatch(text, match) {
+    const openParen = match.index + match[0].length - 1;
+    const closeParen = findClosingParenIndex(text, openParen);
+    if (closeParen === -1) {
+        return false;
+    }
+    let depth = 0;
+    let hasLhs = false;
+    let prevWasDot = false;
+    let prevWord = "";
+    let firstOp = "";
+
+    for (let i = openParen + 1; i < closeParen; i += 1) {
+        const ch = text[i];
+        if (ch === "(" || ch === "[" || ch === "{") {
+            depth += 1;
+            continue;
+        }
+        if (ch === ")" || ch === "]" || ch === "}") {
+            depth = depth > 0 ? depth - 1 : 0;
+            if (depth === 0) {
+                hasLhs = true;
+                prevWasDot = false;
+                prevWord = "";
+            }
+            continue;
+        }
+        if (depth !== 0) {
+            continue;
+        }
+        if (ch === ";") {
+            return false;
+        }
+        if (!isIdentChar(ch)) {
+            if (!WHITESPACE_CHAR_REGEX.test(ch)) {
+                prevWasDot = ch === ".";
+                prevWord = "";
+            }
+            continue;
+        }
+        let end = i + 1;
+        while (end < closeParen && isIdentChar(text[end])) {
+            end += 1;
+        }
+        const word = text.slice(i, end);
+        const afterDecl = prevWord === "const" || prevWord === "let" || prevWord === "var";
+        if (!prevWasDot && hasLhs && !afterDecl && firstOp === "" && (word === "in" || word === "of")) {
+            firstOp = word;
+        }
+        hasLhs = hasLhs || (word !== "const" && word !== "let" && word !== "var");
+        prevWord = word;
+        prevWasDot = false;
+        i = end - 1;
+    }
+    return firstOp === "in";
+}
+
+function isGlobalDocumentMatch(text, match) {
+    const matched = match[0];
+    if (matched.includes(".")) {
+        return true;
+    }
+    const end = match.index + matched.length;
+    return !isPropertyKeyDeclaration(text, end - 8, end);
+}
+
 function isIdentChar(ch) {
     if (ch === undefined) {
         return false;
@@ -628,6 +565,45 @@ function isPathInsideDir(targetPath, baseDir) {
         !relative.startsWith(`..${path.sep}`) &&
         !path.isAbsolute(relative)
     );
+}
+
+function isPropertyKeyDeclaration(text, identStart, identEnd) {
+    const afterIdent = skipLeadingWhitespace(text, identEnd, text.length);
+    const colonPos =
+        text[afterIdent] === "?"
+            ? skipLeadingWhitespace(text, afterIdent + 1, text.length)
+            : afterIdent;
+    if (text[colonPos] !== ":" || text[colonPos + 1] === ":") {
+        return false;
+    }
+    let prev = identStart - 1;
+    let crossedNewline = false;
+    while (prev >= 0 && WHITESPACE_CHAR_REGEX.test(text[prev])) {
+        crossedNewline = crossedNewline || text[prev] === "\n";
+        prev -= 1;
+    }
+    if (prev < 0) {
+        return false;
+    }
+    const prevChar = text[prev];
+    if (prevChar === "{" || prevChar === "," || prevChar === ";" || prevChar === "(") {
+        return true;
+    }
+    if (crossedNewline && (prevChar === ">" || prevChar === "]" || prevChar === ")" || prevChar === "}")) {
+        return true;
+    }
+    if (!isIdentChar(prevChar)) {
+        return false;
+    }
+    let wordStart = prev;
+    while (wordStart > 0 && isIdentChar(text[wordStart - 1])) {
+        wordStart -= 1;
+    }
+    const prevWord = text.slice(wordStart, prev + 1);
+    if (TS_MEMBER_MODIFIERS.has(prevWord)) {
+        return true;
+    }
+    return crossedNewline && !TS_NEWLINE_EXPR_KEYWORDS.has(prevWord);
 }
 
 function isRelativeSpecifier(specifier) {
@@ -727,6 +703,18 @@ function recordCycle(rootDir, pathStack, nextNode, reported, errors, label) {
     if (!reported.has(cycleKey)) {
         reported.add(cycleKey);
         errors.push(`${label} circular import: ${cycleKey}`);
+    }
+}
+
+function recordFilteredMatch(relativePath, text, lineStarts, entry, match, reportedLines, errors) {
+    if (entry.filter !== undefined && !entry.filter(text, match)) {
+        return;
+    }
+    const tokenOffset = skipLeadingStatementPrefix(text, match.index, match.index + match[0].length);
+    const lineNumber = indexToLineNumber(lineStarts, tokenOffset);
+    if (!reportedLines.has(lineNumber)) {
+        reportedLines.add(lineNumber);
+        errors.push(`${relativePath}:${lineNumber}: ${entry.reason}`);
     }
 }
 

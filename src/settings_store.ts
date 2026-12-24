@@ -12,7 +12,6 @@ import {
     sanitizeSettings,
     sanitizeUsername
 } from "./settings_schema";
-import { AsyncOperationQueue } from "./sync/storage";
 import type { VaultDavSettings, WebDavClientConfig } from "./types";
 
 export interface ActiveCredentialsResult {
@@ -45,11 +44,44 @@ const MAX_MIGRATION_SECRET_ATTEMPTS: number = 1000;
 
 export class SettingsStore {
     private readonly host: SettingsStoreHost;
-    private readonly saveSettingsQueue: AsyncOperationQueue =
-        new AsyncOperationQueue();
+    private settingsQueueTail: Promise<void> | null = null;
 
     public constructor(host: SettingsStoreHost) {
         this.host = host;
+    }
+
+    private enqueueSettingsTask<T>(task: () => Promise<T>): Promise<T> {
+        const previous: Promise<void> | null = this.settingsQueueTail;
+        if (previous === null) {
+            let resolveTail: () => void = (): void => undefined;
+            const currentTail: Promise<void> = new Promise<void>(
+                (resolve: () => void): void => {
+                    resolveTail = resolve;
+                }
+            );
+            this.settingsQueueTail = currentTail;
+            const nextPromise: Promise<T> = this.invokeTaskSafely(task);
+            const finalizeTail = (): void => {
+                if (this.settingsQueueTail === currentTail) {
+                    this.settingsQueueTail = null;
+                }
+                resolveTail();
+            };
+            void nextPromise.then(finalizeTail, finalizeTail);
+            return nextPromise;
+        }
+        const nextPromise: Promise<T> = previous.then(task, task);
+        const finalizeQueuedTail = (): void => {
+            if (this.settingsQueueTail === wrappedTail) {
+                this.settingsQueueTail = null;
+            }
+        };
+        const wrappedTail: Promise<void> = nextPromise.then(
+            finalizeQueuedTail,
+            finalizeQueuedTail
+        );
+        this.settingsQueueTail = wrappedTail;
+        return nextPromise;
     }
 
     private findAvailableSecretId(
@@ -157,6 +189,10 @@ export class SettingsStore {
 
     public hasSecretStorage(): boolean {
         return this.getSecretStorage() !== null;
+    }
+
+    private async invokeTaskSafely<T>(task: () => Promise<T>): Promise<T> {
+        return await task();
     }
 
     public isConfigured(settings: VaultDavSettings): boolean {
@@ -299,23 +335,30 @@ export class SettingsStore {
         }
     }
 
-    public persistSettingsData(settings: VaultDavSettings): Promise<void> {
+    public persistSettingsData(
+        settingsOrGetter: VaultDavSettings | (() => VaultDavSettings)
+    ): Promise<boolean> {
         if (this.host.isUnloaded()) {
-            return Promise.resolve();
+            return Promise.resolve(false);
         }
         const saveVersion: number = this.host.getLifecycleVersion();
-        const snapshot: VaultDavSettings = sanitizeSettings(
-            settings,
-            this.host.getConfigDir()
-        );
-        return this.saveSettingsQueue.enqueue(async (): Promise<void> => {
+        return this.enqueueSettingsTask(async (): Promise<boolean> => {
             if (
                 this.host.isUnloaded() ||
                 this.host.getLifecycleVersion() !== saveVersion
             ) {
-                return;
+                return false;
             }
+            const rawSettings: VaultDavSettings =
+                typeof settingsOrGetter === "function"
+                    ? settingsOrGetter()
+                    : settingsOrGetter;
+            const snapshot: VaultDavSettings = sanitizeSettings(
+                rawSettings,
+                this.host.getConfigDir()
+            );
             await this.host.saveData(snapshot);
+            return true;
         });
     }
 
@@ -390,7 +433,10 @@ export class SettingsStore {
         return this.findAvailableSecretId(storage, legacyAppPassword);
     }
 
-    public restoreAppPassword(stored: StoredAppPasswordResult): boolean {
+    public restoreAppPassword(
+        stored: StoredAppPasswordResult,
+        expectedCurrentPassword?: string
+    ): boolean {
         if (
             !stored.reusedExistingSlot ||
             stored.previousSecretValue === null
@@ -406,6 +452,19 @@ export class SettingsStore {
             return false;
         }
         try {
+            if (expectedCurrentPassword !== undefined) {
+                const expectedSanitized: string = sanitizeAppPassword(
+                    expectedCurrentPassword
+                );
+                const currentRaw: string | null = storage.getSecret(secretId);
+                if (
+                    expectedSanitized === "" ||
+                    typeof currentRaw !== "string" ||
+                    sanitizeAppPassword(currentRaw) !== expectedSanitized
+                ) {
+                    return false;
+                }
+            }
             storage.setSecret(secretId, stored.previousSecretValue);
             const verified: string | null = storage.getSecret(secretId);
             if (verified !== stored.previousSecretValue) {
@@ -421,6 +480,36 @@ export class SettingsStore {
             );
             return false;
         }
+    }
+
+    public runSerializedSettingsMutation<T>(
+        mutator: (
+            persistSnapshot: (snapshot: VaultDavSettings) => Promise<boolean>
+        ) => Promise<T>
+    ): Promise<T> {
+        const mutationVersion: number = this.host.getLifecycleVersion();
+        const persistSnapshot = async (
+            snapshot: VaultDavSettings
+        ): Promise<boolean> => {
+            if (
+                this.host.isUnloaded() ||
+                this.host.getLifecycleVersion() !== mutationVersion
+            ) {
+                return false;
+            }
+            const sanitized: VaultDavSettings = sanitizeSettings(
+                snapshot,
+                this.host.getConfigDir()
+            );
+            await this.host.saveData(sanitized);
+            return (
+                !this.host.isUnloaded() &&
+                this.host.getLifecycleVersion() === mutationVersion
+            );
+        };
+        return this.enqueueSettingsTask((): Promise<T> =>
+            mutator(persistSnapshot)
+        );
     }
 
     public storeAppPassword(

@@ -35,6 +35,7 @@ import {
 
 export interface ConflictBufferData {
     effectiveRemoteEtag: string;
+    effectiveRemoteIsWeakEtag?: boolean;
     effectiveRemoteMtime: number;
     localBuffer: ArrayBuffer | null;
     localByteLength: number;
@@ -49,6 +50,13 @@ export interface ConflictContext extends TransferContext, SyncFileTransferExecut
     readonly conflictPromptQueue: ConflictPromptQueue;
     readonly largeConflictGate?: TransferConcurrencyGate;
     readonly resolveConflictInteractive: ConflictResolutionHandler | null;
+}
+
+export interface ConflictLocalSnapshot {
+    readonly localReadPath: string;
+    readonly localSize: number;
+    readonly preReadStat: Stat | null;
+    readonly resolvedLocalMtime: number;
 }
 
 export interface ConflictRunParams {
@@ -85,29 +93,95 @@ export class ConflictPromptQueue {
     }
 }
 
+export async function assertLocalSnapshotUnchanged(
+    ctx: ConflictContext,
+    params: ConflictRunParams,
+    snapshot: ConflictLocalSnapshot,
+    operationLabel: "Conflict resolution" | "Interactive conflict resolution" = "Conflict resolution"
+): Promise<void> {
+    if (
+        snapshot.preReadStat === null &&
+        typeof ctx.vault.adapter.stat !== "function"
+    ) {
+        return;
+    }
+    util.throwIfAborted(params.signal);
+    const currentStat: Stat | null = await statLocalPathSafe(
+        ctx.vault.adapter,
+        snapshot.localReadPath
+    );
+    util.throwIfAborted(params.signal);
+    const changed: boolean =
+        snapshot.preReadStat !== null
+            ? currentStat === null ||
+              currentStat.type !== "file" ||
+              currentStat.mtime !== snapshot.preReadStat.mtime ||
+              currentStat.size !== snapshot.preReadStat.size
+            : currentStat !== null &&
+              (currentStat.type !== "file" ||
+                  currentStat.size !== snapshot.localSize);
+    if (changed) {
+        throw new Error(
+            `${operationLabel} aborted because local file changed on disk: ${params.normalizedPath}`
+        );
+    }
+}
+
 export async function assertLocalUnchangedBeforeConflictWrite(
     ctx: ConflictContext,
     params: ConflictRunParams,
     buffers: ConflictBufferData,
     operationLabel: "Conflict resolution" | "Interactive conflict resolution" = "Conflict resolution"
 ): Promise<void> {
-    if (buffers.preReadStat === null && typeof ctx.vault.adapter.stat !== "function") {
+    await assertLocalSnapshotUnchanged(
+        ctx,
+        params,
+        {
+            localReadPath: buffers.localReadPath,
+            localSize: buffers.localByteLength,
+            preReadStat: buffers.preReadStat,
+            resolvedLocalMtime: buffers.resolvedLocalMtime
+        },
+        operationLabel
+    );
+}
+
+export async function assertRemoteUnchangedBeforeConflictUpload(
+    ctx: ConflictContext,
+    params: ConflictRunParams,
+    expectedRemoteEtag: string,
+    expectedRemoteMtime: number,
+    expectedRemoteSize: number,
+    expectedRemoteIsWeakEtag: boolean = params.remote.isWeakEtag === true
+): Promise<void> {
+    if (typeof ctx.client.statRemote !== "function") {
         return;
     }
     util.throwIfAborted(params.signal);
-    const currentStat: Stat | null = await statLocalPathSafe(ctx.vault.adapter, buffers.localReadPath);
+    const remoteUploadPath: string = resolveRemotePathCasing(
+        params.normalizedPath,
+        params.remoteMap,
+        params.remoteDirCasingByLower
+    );
+    const remoteProbePath: string =
+        util.normalizeVaultPath(params.remote.path) || remoteUploadPath;
+    const currentRemote: RemoteItem | null = await ctx.client.statRemote(
+        remoteProbePath,
+        false,
+        params.signal
+    );
     util.throwIfAborted(params.signal);
-    const changed: boolean =
-        buffers.preReadStat !== null
-            ? currentStat === null ||
-              currentStat.type !== "file" ||
-              currentStat.mtime !== buffers.preReadStat.mtime ||
-              currentStat.size !== buffers.preReadStat.size
-            : currentStat !== null &&
-              (currentStat.type !== "file" || currentStat.size !== buffers.localByteLength);
-    if (changed) {
+    if (
+        hasRemoteChangedSinceSnapshot(
+            currentRemote,
+            expectedRemoteEtag,
+            expectedRemoteMtime,
+            expectedRemoteSize,
+            expectedRemoteIsWeakEtag
+        )
+    ) {
         throw new Error(
-            `${operationLabel} aborted because local file changed on disk: ${params.normalizedPath}`
+            `Interactive conflict resolution aborted because remote file changed: ${params.normalizedPath}`
         );
     }
 }
@@ -124,23 +198,14 @@ export function isLargeBufferConflict(local: LocalItem, remote: RemoteItem): boo
 
 export async function loadConflictBufferData(
     ctx: ConflictContext,
-    params: ConflictRunParams
+    params: ConflictRunParams,
+    preparedSnapshot?: ConflictLocalSnapshot
 ): Promise<PreparedConflictBuffers> {
-    const { local, normalizedPath, now, remote, signal } = params;
-    util.throwIfAborted(signal);
+    const { normalizedPath, now, remote, signal } = params;
     const maxFileSizeBytes: number = resolveMaxFileSizeBytes(ctx.settings.maxFileSizeMB);
-    const localReadPath: string = resolveLocalFsPath(normalizedPath, local);
-    const preReadStat: Stat | null =
-        typeof ctx.vault.adapter.stat === "function"
-            ? ((await ctx.vault.adapter.stat(localReadPath)) ?? null)
-            : null;
-    util.throwIfAborted(signal);
-    validatePreReadLocalFileStat(preReadStat, normalizedPath, maxFileSizeBytes, "Conflict resolution");
-    const rawLocalMtime: number =
-        preReadStat !== null && Number.isFinite(preReadStat.mtime) && preReadStat.mtime > 0
-            ? preReadStat.mtime
-            : local.mtime;
-    const resolvedLocalMtime: number = util.toSecondPrecision(rawLocalMtime);
+    const localSnapshot: ConflictLocalSnapshot =
+        preparedSnapshot ?? (await prepareConflictLocalSnapshot(ctx, params));
+    const { localReadPath, preReadStat, resolvedLocalMtime } = localSnapshot;
     const remoteDownloadPath: string = util.normalizeVaultPath(remote.path) || normalizedPath;
 
     const { downloadedRemote, localBuffer } = await readConflictBufferPair(
@@ -151,6 +216,8 @@ export async function loadConflictBufferData(
     const remoteBuffer: ArrayBuffer = downloadedRemote.content;
     const effectiveRemoteEtag: string =
         downloadedRemote.etag !== "" ? downloadedRemote.etag : util.normalizeEtag(remote.etag);
+    const effectiveRemoteIsWeakEtag: boolean =
+        remote.isWeakEtag === true || downloadedRemote.isWeakEtag === true;
     const effectiveRemoteMtime: number =
         downloadedRemote.mtime > 0 ? downloadedRemote.mtime : util.toSecondPrecision(remote.mtime);
 
@@ -192,6 +259,7 @@ export async function loadConflictBufferData(
     return {
         buffers: {
             effectiveRemoteEtag,
+            effectiveRemoteIsWeakEtag,
             effectiveRemoteMtime,
             localBuffer,
             localByteLength: localBuffer.byteLength,
@@ -202,6 +270,43 @@ export async function loadConflictBufferData(
             resolvedLocalMtime
         },
         kind: "conflict"
+    };
+}
+
+export async function prepareConflictLocalSnapshot(
+    ctx: ConflictContext,
+    params: ConflictRunParams
+): Promise<ConflictLocalSnapshot> {
+    const { local, normalizedPath, signal } = params;
+    util.throwIfAborted(signal);
+    const maxFileSizeBytes: number = resolveMaxFileSizeBytes(ctx.settings.maxFileSizeMB);
+    const localReadPath: string = resolveLocalFsPath(normalizedPath, local);
+    const preReadStat: Stat | null =
+        typeof ctx.vault.adapter.stat === "function"
+            ? ((await ctx.vault.adapter.stat(localReadPath)) ?? null)
+            : null;
+    util.throwIfAborted(signal);
+    validatePreReadLocalFileStat(
+        preReadStat,
+        normalizedPath,
+        maxFileSizeBytes,
+        "Conflict resolution"
+    );
+    const rawLocalMtime: number =
+        preReadStat !== null && Number.isFinite(preReadStat.mtime) && preReadStat.mtime > 0
+            ? preReadStat.mtime
+            : local.mtime;
+    const localSize: number =
+        preReadStat !== null
+            ? preReadStat.size
+            : Number.isFinite(local.size) && local.size > 0
+              ? local.size
+              : 0;
+    return {
+        localReadPath,
+        localSize,
+        preReadStat,
+        resolvedLocalMtime: util.toSecondPrecision(rawLocalMtime)
     };
 }
 
@@ -224,6 +329,13 @@ export async function readConflictBufferPair(
             remote.etag, signal, remote.isWeakEtag
         );
         util.throwIfAborted(signal);
+        await verifyLocalBeforeLargeConflictRead(
+            ctx,
+            localReadPath,
+            normalizedPath,
+            preReadStat,
+            signal
+        );
         const localBuffer: ArrayBuffer = await ctx.vault.adapter.readBinary(localReadPath);
         util.throwIfAborted(signal);
         return { downloadedRemote, localBuffer };
@@ -242,19 +354,62 @@ export function requireConflictBuffer(
     return buffer;
 }
 
+export function shouldUseSequentialKeepBoth(
+    localSnapshot: ConflictLocalSnapshot,
+    local: LocalItem,
+    remote: RemoteItem
+): boolean {
+    const preReadStat: Stat | null = localSnapshot.preReadStat;
+    const isLarge: boolean =
+        isLargeBufferConflict(local, remote) ||
+        (preReadStat !== null &&
+            Number.isFinite(preReadStat.size) &&
+            preReadStat.size > PARALLEL_DOWNLOAD_THRESHOLD_BYTES);
+    if (!isLarge) {
+        return false;
+    }
+    const effectiveRemoteSize: number =
+        Number.isFinite(remote.size) && remote.size > 0 ? remote.size : 0;
+    const hasKnownDifferentSizes: boolean =
+        preReadStat !== null &&
+        effectiveRemoteSize > 0 &&
+        preReadStat.size !== effectiveRemoteSize;
+    const exceedsByteCompareCap: boolean =
+        Math.max(localSnapshot.localSize, effectiveRemoteSize) >
+        util.MAX_FILE_SIZE_BYTES;
+    return hasKnownDifferentSizes || exceedsByteCompareCap;
+}
+
 export async function uploadAndRecordConflictFile(
     ctx: ConflictContext,
     params: ConflictRunParams,
     targetPath: string,
     content: ArrayBuffer,
     uploadMtime: number,
-    recordedLocalMtime: number
+    recordedLocalMtime: number,
+    expectedEtag?: string
 ): Promise<void> {
     const remoteUploadPath: string = resolveRemotePathCasing(
         targetPath, params.remoteMap, params.remoteDirCasingByLower
     );
+    const remoteSourcePath: string =
+        util.normalizeVaultPath(params.remote.path) || params.normalizedPath;
+    const normalizedExpectedEtag: string | undefined =
+        targetPath === params.normalizedPath &&
+        remoteUploadPath === remoteSourcePath &&
+        expectedEtag !== undefined &&
+        expectedEtag !== ""
+            ? util.normalizeEtag(expectedEtag) || undefined
+            : undefined;
     const uploaded: RemoteItem = await uploadContent(
-        ctx, remoteUploadPath, content, uploadMtime, params.fileIndex, params.totalFiles, params.signal
+        ctx,
+        remoteUploadPath,
+        content,
+        uploadMtime,
+        params.fileIndex,
+        params.totalFiles,
+        params.signal,
+        normalizedExpectedEtag
     );
     const remoteFileId: string | undefined =
         util.normalizeRemoteFileId(uploaded.remoteFileId) ??
@@ -305,6 +460,46 @@ export function validateConflictMetadataSizes(
             `Conflict resolution refused on oversized remote file (${remote.size} bytes exceeds ${MAX_CHUNKED_FILE_SIZE_BYTES} bytes): ${normalizedPath}`
         );
     }
+}
+
+function hasRemoteChangedSinceSnapshot(
+    currentRemote: RemoteItem | null,
+    expectedRemoteEtag: string,
+    expectedRemoteMtime: number,
+    expectedRemoteSize: number,
+    expectedRemoteIsWeakEtag: boolean
+): boolean {
+    if (currentRemote === null || currentRemote.isDirectory) {
+        return true;
+    }
+    if (
+        !Number.isFinite(currentRemote.size) ||
+        currentRemote.size < 0 ||
+        currentRemote.size !== expectedRemoteSize
+    ) {
+        return true;
+    }
+    const expectedEtag: string = util.normalizeEtag(expectedRemoteEtag);
+    const currentEtag: string = util.normalizeEtag(currentRemote.etag);
+    if (
+        expectedEtag !== "" &&
+        currentEtag !== "" &&
+        currentEtag !== expectedEtag
+    ) {
+        return true;
+    }
+    const hasStrongEtagPair: boolean =
+        expectedEtag !== "" &&
+        currentEtag !== "" &&
+        !expectedRemoteIsWeakEtag &&
+        currentRemote.isWeakEtag !== true;
+    if (!hasStrongEtagPair) {
+        return (
+            util.toSecondPrecision(currentRemote.mtime) !==
+            util.toSecondPrecision(expectedRemoteMtime)
+        );
+    }
+    return false;
 }
 
 async function readSmallConflictBufferPair(
@@ -363,4 +558,37 @@ async function readSmallConflictBufferPair(
         throw new SyncCancelledError();
     }
     return { downloadedRemote: remoteResult.value, localBuffer: localResult.value };
+}
+
+async function verifyLocalBeforeLargeConflictRead(
+    ctx: ConflictContext,
+    localReadPath: string,
+    normalizedPath: string,
+    preReadStat: Stat | null,
+    signal: AbortSignal | undefined
+): Promise<void> {
+    if (typeof ctx.vault.adapter.stat !== "function") {
+        return;
+    }
+    const freshStat: Stat | null =
+        (await ctx.vault.adapter.stat(localReadPath)) ?? null;
+    util.throwIfAborted(signal);
+    validatePreReadLocalFileStat(
+        freshStat,
+        normalizedPath,
+        resolveMaxFileSizeBytes(ctx.settings.maxFileSizeMB),
+        "Conflict resolution"
+    );
+    if (
+        preReadStat !== null &&
+        (freshStat === null ||
+            freshStat.type !== "file" ||
+            freshStat.size !== preReadStat.size ||
+            util.toSecondPrecision(freshStat.mtime) !==
+                util.toSecondPrecision(preReadStat.mtime))
+    ) {
+        throw new Error(
+            `Conflict resolution aborted because local file changed on disk: ${normalizedPath}`
+        );
+    }
 }

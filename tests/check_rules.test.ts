@@ -1341,4 +1341,426 @@ describe("scripts/check-rules.mjs automated rule checker", () => {
         expect(badTsText).toContain("src/escape.ts:27: forbidden DOM HTML sink");
         expect(badTsText).toContain("src/escape.ts:28: forbidden native DOM creation call");
     });
+
+    it("disambiguates contextual 'of' division outside for(...) from for...of regex iterables (SEC-08a)", () => {
+        const badRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "src/of_division.ts": [
+                "export function check(): number {",
+                "    const of = 10;",
+                '    const a = of / 2; fetch("https://evil.example"); const b = 1 / 2;',
+                '    if (of / 2 > 1) { fetch("https://evil2.example"); const c = 1 / 2; void c; }',
+                '    for (let i = 0; i < of / 2; i += 1) { fetch("https://evil3.example"); const d = 1 / 2; void d; }',
+                '    for (const x of [of / 2]) { fetch("https://evil4.example"); const e = x / 2; void e; }',
+                "    return a + b;",
+                "}",
+                ""
+            ].join("\n"),
+            "styles.css": VALID_CSS
+        });
+        const badResult: RuleCheckResult = runCheckRulesInProcess(badRoot);
+        const badText: string = badResult.errors.join("\n");
+        expect(badResult.exitCode).toBe(1);
+        expect(badText).toContain("src/of_division.ts:3: forbidden fetch or XMLHttpRequest");
+        expect(badText).toContain("src/of_division.ts:4: forbidden fetch or XMLHttpRequest");
+        expect(badText).toContain("src/of_division.ts:5: forbidden fetch or XMLHttpRequest");
+        expect(badText).toContain("src/of_division.ts:6: forbidden fetch or XMLHttpRequest");
+
+        const goodRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "src/for_of_regex.ts": [
+                "export async function scan(input: string, asyncGen: (m: RegExpExecArray | null) => AsyncIterable<string>): Promise<number> {",
+                "    let total = 0;",
+                '    for (const part of /fetch("x")/.exec(input) ?? []) {',
+                "        total += part.length;",
+                "    }",
+                '    for await (const part of asyncGen(/eval("1")/.exec(input))) {',
+                "        total += part.length;",
+                "    }",
+                "    return total;",
+                "}",
+                ""
+            ].join("\n"),
+            "styles.css": VALID_CSS
+        });
+        const goodResult: RuleCheckResult = runCheckRulesInProcess(goodRoot);
+        expect(goodResult.exitCode, goodResult.errors.join("\n")).toBe(0);
+    });
+
+    it("detects activeDocument/ownerDocument.write, activeWindow/self sinks, direct Function(), and indirect eval (SEC-08b)", () => {
+        const badRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "scripts/bad_dynamic.mjs": [
+                'const f1 = Function("return 1");',
+                'const e1 = (0, eval)("1");',
+                "const e2 = globalThis.eval;",
+                'const f2 = globalThis.Function("return 2");',
+                "void f1; void e1; void e2; void f2;",
+                ""
+            ].join("\n"),
+            "src/sinks_bad.ts": [
+                "export async function sinks(el: HTMLElement): Promise<void> {",
+                '    activeDocument.write("<b>x</b>");',
+                '    activeDocument.writeln("<b>y</b>");',
+                '    el.ownerDocument.write("<b>z</b>");',
+                '    el.ownerDocument.writeln("<b>w</b>");',
+                '    await activeWindow.fetch("https://evil.example");',
+                '    await self.fetch("https://evil.example");',
+                "    const x1 = new activeWindow.XMLHttpRequest();",
+                "    const x2 = new self.XMLHttpRequest();",
+                '    activeWindow.setTimeout("alert(1)", 0);',
+                '    activeWindow.setInterval("alert(1)", 0);',
+                '    self.setTimeout("alert(1)", 0);',
+                "    self.setTimeout(() => undefined, 10);",
+                "    self.clearTimeout(1);",
+                "    self.setInterval(() => undefined, 10);",
+                "    self.clearInterval(1);",
+                '    const fn1 = Function("return 1");',
+                '    const fn2 = window.Function("return 2");',
+                '    const fn3 = activeWindow.Function("return 3");',
+                '    const fn4 = self.Function("return 4");',
+                '    const ev1 = (0, eval)("1");',
+                "    const ev2 = eval;",
+                '    const ev3 = window.eval("1");',
+                '    const ev4 = activeWindow.eval("1");',
+                '    const ev5 = self.eval("1");',
+                "    const ev6 = el.isConnected ? eval : undefined;",
+                "    const ev7 = { eval };",
+                "    const ev8 = { eval: eval };",
+                "    void x1; void x2; void fn1; void fn2; void fn3; void fn4; void ev1; void ev2; void ev3; void ev4; void ev5; void ev6; void ev7; void ev8;",
+                "}",
+                ""
+            ].join("\n"),
+            "styles.css": VALID_CSS
+        });
+        const badResult: RuleCheckResult = runCheckRulesInProcess(badRoot);
+        const badText: string = badResult.errors.join("\n");
+        expect(badResult.exitCode).toBe(1);
+        expect(badText).toContain("scripts/bad_dynamic.mjs:1: forbidden dynamic code execution");
+        expect(badText).toContain("scripts/bad_dynamic.mjs:2: forbidden dynamic code execution");
+        expect(badText).toContain("scripts/bad_dynamic.mjs:3: forbidden dynamic code execution");
+        expect(badText).toContain("scripts/bad_dynamic.mjs:4: forbidden dynamic code execution");
+        expect(badText).toContain("src/sinks_bad.ts:2: forbidden DOM sink document.write");
+        expect(badText).toContain("src/sinks_bad.ts:3: forbidden DOM sink document.write");
+        expect(badText).toContain("src/sinks_bad.ts:4: forbidden DOM sink document.write");
+        expect(badText).toContain("src/sinks_bad.ts:5: forbidden DOM sink document.write");
+        expect(badText).toContain("src/sinks_bad.ts:6: forbidden fetch or XMLHttpRequest");
+        expect(badText).toContain("src/sinks_bad.ts:7: forbidden fetch or XMLHttpRequest");
+        expect(badText).toContain("src/sinks_bad.ts:8: forbidden fetch or XMLHttpRequest");
+        expect(badText).toContain("src/sinks_bad.ts:9: forbidden fetch or XMLHttpRequest");
+        expect(badText).toContain("src/sinks_bad.ts:10: forbidden string timer execution");
+        expect(badText).toContain("src/sinks_bad.ts:11: forbidden string timer execution");
+        expect(badText).toContain("src/sinks_bad.ts:12: forbidden string timer execution");
+        expect(badText).toContain("src/sinks_bad.ts:13: forbidden bare timer call");
+        expect(badText).toContain("src/sinks_bad.ts:14: forbidden bare timer call");
+        expect(badText).toContain("src/sinks_bad.ts:15: forbidden bare timer call");
+        expect(badText).toContain("src/sinks_bad.ts:16: forbidden bare timer call");
+        expect(badText).toContain("src/sinks_bad.ts:17: forbidden dynamic code execution");
+        expect(badText).toContain("src/sinks_bad.ts:18: forbidden dynamic code execution");
+        expect(badText).toContain("src/sinks_bad.ts:19: forbidden dynamic code execution");
+        expect(badText).toContain("src/sinks_bad.ts:20: forbidden dynamic code execution");
+        expect(badText).toContain("src/sinks_bad.ts:21: forbidden dynamic code execution");
+        expect(badText).toContain("src/sinks_bad.ts:22: forbidden dynamic code execution");
+        expect(badText).toContain("src/sinks_bad.ts:23: forbidden dynamic code execution");
+        expect(badText).toContain("src/sinks_bad.ts:24: forbidden dynamic code execution");
+        expect(badText).toContain("src/sinks_bad.ts:25: forbidden dynamic code execution");
+        expect(badText).toContain("src/sinks_bad.ts:26: forbidden dynamic code execution");
+        expect(badText).toContain("src/sinks_bad.ts:27: forbidden dynamic code execution");
+        expect(badText).toContain("src/sinks_bad.ts:28: forbidden dynamic code execution");
+
+        const goodRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "scripts/good_eval_prop.mjs": [
+                "export function run(engine) {",
+                '    return engine.eval("x");',
+                "}",
+                ""
+            ].join("\n"),
+            "src/sinks_good.ts": [
+                "export function safe(engine: { eval: (s: string) => number; self: { fetch: () => void; setTimeout: (fn: () => void, ms: number) => void } }, val: unknown): number {",
+                "    const evaluator = engine.eval('expr');",
+                "    engine.self.fetch();",
+                "    engine.self.setTimeout(() => undefined, 0);",
+                "    const timerId = window.setTimeout(() => undefined, 10);",
+                "    window.clearTimeout(timerId);",
+                "    const winTimer = activeWindow.setTimeout(() => undefined, 10);",
+                "    activeWindow.clearTimeout(winTimer);",
+                "    const isFn = val instanceof Function;",
+                "    return isFn ? evaluator : 0;",
+                "}",
+                ""
+            ].join("\n"),
+            "styles.css": VALID_CSS
+        });
+        const goodResult: RuleCheckResult = runCheckRulesInProcess(goodRoot);
+        expect(goodResult.exitCode, goodResult.errors.join("\n")).toBe(0);
+    });
+
+    it("rejects Obsidian setCssProps() and setAttrs({ style }) inline-style mutations (BUG-12a)", () => {
+        const badRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "src/obsidian_style_bad.ts": [
+                "export function bad(el: HTMLElement): void {",
+                '    el.setCssProps({ "--vaultdav-w": "10px" });',
+                '    el.setAttrs({ style: "color: red" });',
+                '    el.setAttrs({ "style": "margin: 0" });',
+                "    el.setAttrs({",
+                '        role: "button",',
+                '        "STYLE": "display: none"',
+                "    });",
+                "}",
+                ""
+            ].join("\n"),
+            "styles.css": VALID_CSS
+        });
+        const badResult: RuleCheckResult = runCheckRulesInProcess(badRoot);
+        const badText: string = badResult.errors.join("\n");
+        expect(badResult.exitCode).toBe(1);
+        expect(badText).toContain("src/obsidian_style_bad.ts:2: forbidden inline style mutation");
+        expect(badText).toContain("src/obsidian_style_bad.ts:3: forbidden inline style mutation");
+        expect(badText).toContain("src/obsidian_style_bad.ts:4: forbidden inline style mutation");
+        expect(badText).toContain("src/obsidian_style_bad.ts:5: forbidden inline style mutation");
+
+        const goodRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "src/obsidian_style_good.ts": [
+                "export function good(el: HTMLElement): void {",
+                '    el.setAttrs({ role: "button", title: "style: none", "data-style": "ok" });',
+                "}",
+                ""
+            ].join("\n"),
+            "styles.css": VALID_CSS
+        });
+        const goodResult: RuleCheckResult = runCheckRulesInProcess(goodRoot);
+        expect(goodResult.exitCode, goodResult.errors.join("\n")).toBe(0);
+    });
+
+    it("rejects CSS outline initial/unset suppressions and negated prefers-reduced-motion media queries (BUG-12b, BUG-12c)", () => {
+        const badOutlineRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "styles.css": [
+                ".vaultdav-initial {",
+                "    outline: initial;",
+                "}",
+                ".vaultdav-unset {",
+                "    outline: unset;",
+                "}",
+                ".vaultdav-style-initial {",
+                "    outline-style: initial;",
+                "}",
+                ".vaultdav-style-unset {",
+                "    outline-style: unset;",
+                "}",
+                ".vaultdav-btn-unset {",
+                "    box-shadow: none;",
+                "}",
+                ".vaultdav-btn-unset:focus-visible {",
+                "    outline: unset;",
+                "}",
+                ".vaultdav-btn-initial {",
+                "    box-shadow: none;",
+                "}",
+                ".vaultdav-btn-initial:focus-visible {",
+                "    outline: initial;",
+                "}",
+                ""
+            ].join("\n")
+        });
+        const badOutlineResult: RuleCheckResult = runCheckRulesInProcess(badOutlineRoot);
+        const badOutlineText: string = badOutlineResult.errors.join("\n");
+        expect(badOutlineResult.exitCode).toBe(1);
+        expect(badOutlineText).toContain("styles.css:2: forbidden focus outline suppression");
+        expect(badOutlineText).toContain("styles.css:5: forbidden focus outline suppression");
+        expect(badOutlineText).toContain("styles.css:8: forbidden focus outline suppression");
+        expect(badOutlineText).toContain("styles.css:11: forbidden focus outline suppression");
+        expect(badOutlineText).toContain("styles.css:17: forbidden focus outline suppression");
+        expect(badOutlineText).toContain("styles.css:23: forbidden focus outline suppression");
+        expect(badOutlineText).toContain("box-shadow reset on '.vaultdav-btn-unset'");
+        expect(badOutlineText).toContain("box-shadow reset on '.vaultdav-btn-initial'");
+
+        const badMotionRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "styles.css": [
+                ".vaultdav-anim {",
+                "    transition: opacity 150ms ease;",
+                "}",
+                "@media not (prefers-reduced-motion: reduce) {",
+                "    .vaultdav-anim {",
+                "        transition: none;",
+                "    }",
+                "}",
+                "@media not all and (prefers-reduced-motion: reduce) {",
+                "    .vaultdav-anim {",
+                "        transition: none;",
+                "    }",
+                "}",
+                "@media screen and (not (prefers-reduced-motion: reduce)) {",
+                "    .vaultdav-anim {",
+                "        transition: none;",
+                "    }",
+                "}",
+                ""
+            ].join("\n")
+        });
+        const badMotionResult: RuleCheckResult = runCheckRulesInProcess(badMotionRoot);
+        expect(badMotionResult.exitCode).toBe(1);
+        expect(badMotionResult.errors.join("\n")).toContain(
+            "'transition' requires a @media (prefers-reduced-motion: reduce) rule"
+        );
+
+        const goodScreenMotionRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "styles.css": [
+                ".vaultdav-anim {",
+                "    transition: opacity 150ms ease;",
+                "}",
+                "@media screen and (prefers-reduced-motion: reduce) {",
+                "    .vaultdav-anim {",
+                "        transition: none;",
+                "    }",
+                "}",
+                ""
+            ].join("\n")
+        });
+        const goodScreenMotionResult: RuleCheckResult =
+            runCheckRulesInProcess(goodScreenMotionRoot);
+        expect(
+            goodScreenMotionResult.exitCode,
+            goodScreenMotionResult.errors.join("\n")
+        ).toBe(0);
+
+        const goodCommaMotionRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "styles.css": [
+                ".vaultdav-anim {",
+                "    animation: vaultdav-fade 200ms ease;",
+                "}",
+                "@media not print, (prefers-reduced-motion: reduce) {",
+                "    .vaultdav-anim {",
+                "        animation: none;",
+                "    }",
+                "}",
+                ""
+            ].join("\n")
+        });
+        const goodCommaMotionResult: RuleCheckResult =
+            runCheckRulesInProcess(goodCommaMotionRoot);
+        expect(
+            goodCommaMotionResult.exitCode,
+            goodCommaMotionResult.errors.join("\n")
+        ).toBe(0);
+    });
+
+    it("eliminates false positives in CSS attribute selectors, TS for...of expressions, and document property keys while preserving true positives (BUG-12d)", () => {
+        const goodRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "src/no_false_positives.ts": [
+                "export interface DocHolder {",
+                "    document: Document;",
+                "    readonly title: string;",
+                "}",
+                "export interface MultilineDocHolder {",
+                "    title: string",
+                "    document?: Document",
+                "}",
+                "export function iterate(obj: Record<string, unknown>, a: string[], b: string[]): DocHolder {",
+                '    for (const item of ("x" in obj ? a : b)) {',
+                "        void item;",
+                "    }",
+                '    for (const item of "x" in obj ? a : b) {',
+                "        void item;",
+                "    }",
+                '    for (let i = ("x" in obj ? 0 : 1); i < a.length; i += 1) {',
+                "        void i;",
+                "    }",
+                '    const sample = { document: "x" };',
+                "    void sample;",
+                '    return { title: "ok", document: activeDocument };',
+                "}",
+                ""
+            ].join("\n"),
+            "styles.css": [
+                '.vaultdav-link[href="#section"] {',
+                "    color: var(--text-normal);",
+                "}",
+                '.vaultdav-item[data-glob="*"] {',
+                "    color: var(--text-normal);",
+                "}",
+                '.vaultdav-item[data-expr="a * b"] {',
+                "    color: var(--text-normal);",
+                "}",
+                '.vaultdav-item[data-x*="foo"] {',
+                "    color: var(--text-normal);",
+                "}",
+                '.vaultdav-item[data-note=":has(x)"] {',
+                "    color: var(--text-normal);",
+                "}",
+                ""
+            ].join("\n")
+        });
+        const goodResult: RuleCheckResult = runCheckRulesInProcess(goodRoot);
+        expect(goodResult.exitCode, goodResult.errors.join("\n")).toBe(0);
+
+        const badRoot: string = createFixtureWorkspace({
+            "AGENTS.md": VALID_AGENTS_MD,
+            "src/true_positives.ts": [
+                "export function bad(cond: boolean, fallback: Document, obj: Record<string, unknown>, val: unknown): Document {",
+                "    const d1 = cond ? document : fallback;",
+                "    const d2 = cond ?",
+                "        document :",
+                "        fallback;",
+                "    const d3 = cond ? fallback || document : fallback;",
+                "    const d4 = { document };",
+                "    const d5 = { document: document };",
+                "    const d6 = self.document;",
+                "    switch (val) {",
+                "        case document:",
+                "            break;",
+                "        default:",
+                "            break;",
+                "    }",
+                "    for (const key in obj) {",
+                "        void key;",
+                "    }",
+                "    for (const of in obj) {",
+                "        void of;",
+                "    }",
+                "    void d1; void d2; void d3; void d4; void d5; void d6;",
+                "    return fallback;",
+                "}",
+                ""
+            ].join("\n"),
+            "styles.css": [
+                '.vaultdav-item[data-x="1"] * {',
+                "    color: var(--text-normal);",
+                "}",
+                '.vaultdav-item[data-x="1"]#bad {',
+                "    color: var(--text-normal);",
+                "}",
+                '.vaultdav-item[data-x="1"]:has(.vaultdav-y) {',
+                "    color: var(--text-normal);",
+                "}",
+                '.vaultdav-item[class*="bad"] {',
+                "    color: var(--text-normal);",
+                "}",
+                ""
+            ].join("\n")
+        });
+        const badResult: RuleCheckResult = runCheckRulesInProcess(badRoot);
+        const badText: string = badResult.errors.join("\n");
+        expect(badResult.exitCode).toBe(1);
+        expect(badText).toContain("src/true_positives.ts:2: forbidden global document reference");
+        expect(badText).toContain("src/true_positives.ts:4: forbidden global document reference");
+        expect(badText).toContain("src/true_positives.ts:6: forbidden global document reference");
+        expect(badText).toContain("src/true_positives.ts:7: forbidden global document reference");
+        expect(badText).toContain("src/true_positives.ts:8: forbidden global document reference");
+        expect(badText).toContain("src/true_positives.ts:9: forbidden global document reference");
+        expect(badText).toContain("src/true_positives.ts:11: forbidden global document reference");
+        expect(badText).toContain("src/true_positives.ts:16: forbidden for...in loop");
+        expect(badText).toContain("src/true_positives.ts:19: forbidden for...in loop");
+        expect(badText).toContain("styles.css:1: forbidden universal '*' selector");
+        expect(badText).toContain("styles.css:4: forbidden ID selector");
+        expect(badText).toContain("styles.css:7: forbidden :has() pseudo-class selector");
+        expect(badText).toContain("styles.css:10: forbidden attribute-substring [class*=] selector");
+    });
 });

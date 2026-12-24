@@ -530,14 +530,16 @@ export class WebDavClient {
         path: string,
         content: ArrayBuffer,
         localMtime: number,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        expectedEtag?: string
     ): Promise<RemoteItem> {
         return runUploadFile(
             this.transferContext,
             path,
             content,
             localMtime,
-            signal
+            signal,
+            expectedEtag
         );
     }
 

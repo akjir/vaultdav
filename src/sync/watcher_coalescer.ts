@@ -35,42 +35,23 @@ export class WatcherEventCoalescer {
         }
         switch (existing.type) {
             case "delete":
-                if (
-                    this.tryCoalesceCaseRename(
-                        key,
-                        existing.path,
-                        path,
-                        existing.isDirectory,
-                        isDirectory,
-                        timestamp
-                    )
-                ) {
-                    return;
-                }
-                if (isDirectory && !this.overwrittenTargetByKey.has(key)) {
-                    this.overwrittenTargetByKey.set(key, {
-                        isDirectory: existing.isDirectory,
-                        path: existing.path
-                    });
-                }
-                this.setPendingEvent(key, {
-                    isDirectory,
+                this.coalesceDeleteThenCreate(
+                    key,
+                    existing.path,
+                    existing.isDirectory,
                     path,
-                    timestamp,
-                    type: isDirectory ? "create" : "modify"
-                });
+                    isDirectory,
+                    timestamp
+                );
                 return;
             case "create":
             case "modify":
-                if (
-                    existing.type === "modify" &&
-                    isDirectory &&
-                    !this.overwrittenTargetByKey.has(key)
-                ) {
-                    this.overwrittenTargetByKey.set(key, {
-                        isDirectory: existing.isDirectory,
-                        path: existing.path
-                    });
+                if (existing.type === "modify" && isDirectory) {
+                    this.recordOverwrittenTargetIfAbsent(
+                        key,
+                        existing.path,
+                        existing.isDirectory
+                    );
                 }
                 this.setPendingEvent(key, {
                     isDirectory,
@@ -80,13 +61,7 @@ export class WatcherEventCoalescer {
                 });
                 return;
             case "rename":
-                this.applyCreateOverRename(
-                    key,
-                    existing,
-                    path,
-                    isDirectory,
-                    timestamp
-                );
+                this.applyCreateOverRename(key, existing, path, isDirectory, timestamp);
                 return;
             default: {
                 const exhaustive: never = existing.type;
@@ -109,11 +84,21 @@ export class WatcherEventCoalescer {
                 existing.oldPath !== undefined &&
                 existing.oldPath.toLowerCase() !== key
             ) {
-                this.applyDelete(
+                this.applyDeleteBeforeExisting(
                     existing.oldPath,
                     existing.isDirectory,
                     timestamp
                 );
+            } else if (
+                existing.oldPath !== undefined &&
+                !this.pendingEvents.has(key)
+            ) {
+                this.setPendingEvent(key, {
+                    isDirectory: existing.isDirectory,
+                    path: existing.oldPath,
+                    timestamp,
+                    type: "delete"
+                });
             }
             this.applyCreate(path, isDirectory, timestamp);
             return;
@@ -121,11 +106,12 @@ export class WatcherEventCoalescer {
         if (existing.oldPath === path) {
             if (!isDirectory) {
                 this.overwrittenTargetByKey.delete(key);
-            } else if (!this.overwrittenTargetByKey.has(key)) {
-                this.overwrittenTargetByKey.set(key, {
-                    isDirectory: existing.isDirectory,
-                    path: existing.oldPath
-                });
+            } else {
+                this.recordOverwrittenTargetIfAbsent(
+                    key,
+                    existing.oldPath,
+                    existing.isDirectory
+                );
             }
             this.setPendingEvent(key, {
                 isDirectory,
@@ -135,17 +121,14 @@ export class WatcherEventCoalescer {
             });
             return;
         }
-        const nextEvent: QueuedVaultEvent = {
-            isDirectory,
-            oldPath: existing.oldPath,
+        this.setPendingRename(
+            key,
+            existing.oldPath,
             path,
+            isDirectory,
             timestamp,
-            type: "rename"
-        };
-        if (!isDirectory) {
-            nextEvent.hasLocalModification = true;
-        }
-        this.setPendingEvent(key, nextEvent);
+            !isDirectory
+        );
     }
 
     public applyDelete(
@@ -196,10 +179,69 @@ export class WatcherEventCoalescer {
                 this.restoreOverwrittenTarget(key, timestamp);
                 const origPath: string | undefined = existing.oldPath;
                 if (origPath !== undefined) {
-                    this.applyDelete(origPath, existing.isDirectory, timestamp);
+                    this.applyDeleteBeforeExisting(origPath, existing.isDirectory, timestamp);
                 }
                 return;
             }
+            default: {
+                const exhaustive: never = existing.type;
+                return exhaustive;
+            }
+        }
+    }
+
+    private applyDeleteBeforeExisting(
+        oldPath: string,
+        isDirectory: boolean,
+        timestamp: number
+    ): void {
+        const oldKey: string = oldPath.toLowerCase();
+        const existing: QueuedVaultEvent | undefined =
+            this.pendingEvents.get(oldKey);
+        if (existing === undefined) {
+            this.setPendingEvent(oldKey, {
+                isDirectory,
+                path: oldPath,
+                timestamp,
+                type: "delete"
+            });
+            return;
+        }
+        switch (existing.type) {
+            case "create":
+                this.coalesceDeleteThenCreate(
+                    oldKey,
+                    oldPath,
+                    isDirectory,
+                    existing.path,
+                    existing.isDirectory,
+                    Math.max(existing.timestamp, timestamp)
+                );
+                return;
+            case "rename":
+                this.recordOverwrittenTargetIfAbsent(oldKey, oldPath, isDirectory);
+                return;
+            case "modify":
+                if (isDirectory) {
+                    this.recordOverwrittenTargetIfAbsent(oldKey, oldPath, true);
+                    this.setPendingEvent(oldKey, {
+                        isDirectory: false,
+                        path: existing.path,
+                        timestamp: Math.max(existing.timestamp, timestamp),
+                        type: "create"
+                    });
+                }
+                return;
+            case "delete":
+                if (!existing.isDirectory && isDirectory) {
+                    this.setPendingEvent(oldKey, {
+                        isDirectory: true,
+                        path: oldPath,
+                        timestamp: Math.max(existing.timestamp, timestamp),
+                        type: "delete"
+                    });
+                }
+                return;
             default: {
                 const exhaustive: never = existing.type;
                 return exhaustive;
@@ -234,6 +276,16 @@ export class WatcherEventCoalescer {
                 });
                 return;
             case "delete":
+                if (existing.isDirectory) {
+                    this.recordOverwrittenTargetIfAbsent(key, existing.path, true);
+                    this.setPendingEvent(key, {
+                        isDirectory: false,
+                        path,
+                        timestamp,
+                        type: "create"
+                    });
+                    return;
+                }
                 this.setPendingEvent(key, {
                     isDirectory: false,
                     path,
@@ -255,81 +307,12 @@ export class WatcherEventCoalescer {
                     });
                     return;
                 }
-                this.setPendingEvent(key, {
-                    hasLocalModification: true,
-                    isDirectory: false,
-                    oldPath: existing.oldPath,
-                    path,
-                    timestamp,
-                    type: "rename"
-                });
+                this.setPendingRename(key, existing.oldPath, path, false, timestamp, true);
                 return;
             default: {
                 const exhaustive: never = existing.type;
                 return exhaustive;
             }
-        }
-    }
-
-    private applyRebuildRenameToDelete(
-        oldPath: string,
-        isDirectory: boolean,
-        timestamp: number
-    ): void {
-        const oldKey: string = oldPath.toLowerCase();
-        const existing: QueuedVaultEvent | undefined =
-            this.pendingEvents.get(oldKey);
-        if (existing === undefined) {
-            this.setPendingEvent(oldKey, {
-                isDirectory,
-                path: oldPath,
-                timestamp,
-                type: "delete"
-            });
-            return;
-        }
-        if (existing.type === "create") {
-            const mergedTimestamp: number = Math.max(
-                existing.timestamp,
-                timestamp
-            );
-            if (
-                this.tryCoalesceCaseRename(
-                    oldKey,
-                    oldPath,
-                    existing.path,
-                    isDirectory,
-                    existing.isDirectory,
-                    mergedTimestamp
-                )
-            ) {
-                return;
-            }
-            if (
-                existing.isDirectory &&
-                !this.overwrittenTargetByKey.has(oldKey)
-            ) {
-                this.overwrittenTargetByKey.set(oldKey, {
-                    isDirectory,
-                    path: oldPath
-                });
-            }
-            this.setPendingEvent(oldKey, {
-                isDirectory: existing.isDirectory,
-                path: existing.path,
-                timestamp: mergedTimestamp,
-                type: existing.isDirectory ? "create" : "modify"
-            });
-            return;
-        }
-        if (
-            existing.type === "rename" &&
-            !this.overwrittenTargetByKey.has(oldKey)
-        ) {
-            this.overwrittenTargetByKey.set(oldKey, {
-                isDirectory,
-                path: oldPath
-            });
         }
     }
 
@@ -371,13 +354,7 @@ export class WatcherEventCoalescer {
         const existing: QueuedVaultEvent | undefined =
             this.pendingEvents.get(key);
         if (existing === undefined || existing.type === "delete") {
-            this.setPendingEvent(key, {
-                isDirectory,
-                oldPath,
-                path: newPath,
-                timestamp,
-                type: "rename"
-            });
+            this.setPendingRename(key, oldPath, newPath, isDirectory, timestamp, false);
             return;
         }
         if (existing.type === "create") {
@@ -390,23 +367,14 @@ export class WatcherEventCoalescer {
             return;
         }
         if (existing.type === "modify") {
-            const renameEvent: QueuedVaultEvent = {
-                isDirectory,
-                oldPath,
-                path: newPath,
-                timestamp,
-                type: "rename"
-            };
-            if (!isDirectory) {
-                renameEvent.hasLocalModification = true;
-            }
-            this.setPendingEvent(key, renameEvent);
+            this.setPendingRename(key, oldPath, newPath, isDirectory, timestamp, !isDirectory);
             return;
         }
         const orig: string = existing.oldPath ?? oldPath;
         const modified: boolean =
             existing.hasLocalModification === true && !isDirectory;
         if (orig === newPath) {
+            this.overwrittenTargetByKey.delete(key);
             if (modified) {
                 this.setPendingEvent(key, {
                     isDirectory,
@@ -419,17 +387,7 @@ export class WatcherEventCoalescer {
             }
             return;
         }
-        const nextEvent: QueuedVaultEvent = {
-            isDirectory,
-            oldPath: orig,
-            path: newPath,
-            timestamp,
-            type: "rename"
-        };
-        if (modified) {
-            nextEvent.hasLocalModification = true;
-        }
-        this.setPendingEvent(key, nextEvent);
+        this.setPendingRename(key, orig, newPath, isDirectory, timestamp, modified);
     }
 
     private applyRenameDistinct(
@@ -488,14 +446,13 @@ export class WatcherEventCoalescer {
             resolvedHasLocalMod = modified;
         }
 
-        this.evictOverwrittenRenameSource(
-            newKey,
-            resolvedOldPath.toLowerCase(),
-            timestamp
-        );
+        const resolvedOldLower: string = resolvedOldPath.toLowerCase();
+        this.evictOverwrittenRenameSource(newKey, resolvedOldLower, timestamp);
         const priorAtNew: QueuedVaultEvent | undefined =
             this.pendingEvents.get(newKey);
-        if (
+        if (resolvedOldLower === newKey) {
+            this.overwrittenTargetByKey.delete(newKey);
+        } else if (
             priorAtNew !== undefined &&
             (priorAtNew.type === "delete" || priorAtNew.type === "modify")
         ) {
@@ -506,26 +463,23 @@ export class WatcherEventCoalescer {
         } else if (
             priorAtNew?.type === "rename" &&
             priorAtNew.oldPath !== undefined &&
-            priorAtNew.oldPath.toLowerCase() === newKey &&
-            !this.overwrittenTargetByKey.has(newKey)
+            priorAtNew.oldPath.toLowerCase() === newKey
         ) {
-            this.overwrittenTargetByKey.set(newKey, {
-                isDirectory: priorAtNew.isDirectory,
-                path: priorAtNew.oldPath
-            });
+            this.recordOverwrittenTargetIfAbsent(
+                newKey,
+                priorAtNew.oldPath,
+                priorAtNew.isDirectory
+            );
         }
 
-        const resolvedEvent: QueuedVaultEvent = {
+        this.setPendingRename(
+            newKey,
+            resolvedOldPath,
+            newPath,
             isDirectory,
-            oldPath: resolvedOldPath,
-            path: newPath,
             timestamp,
-            type: "rename"
-        };
-        if (resolvedHasLocalMod) {
-            resolvedEvent.hasLocalModification = true;
-        }
-        this.setPendingEvent(newKey, resolvedEvent);
+            resolvedHasLocalMod
+        );
         this.emitOverwrittenTarget(overwrittenAtOld, timestamp);
     }
 
@@ -533,6 +487,48 @@ export class WatcherEventCoalescer {
         this.pendingEvents.clear();
         this.overwrittenTargetByKey.clear();
         this.overflowed = false;
+    }
+
+    private coalesceDeleteThenCreate(
+        key: string,
+        deletedPath: string,
+        deletedIsDirectory: boolean,
+        createdPath: string,
+        createdIsDirectory: boolean,
+        timestamp: number
+    ): void {
+        if (
+            this.tryCoalesceCaseRename(
+                key,
+                deletedPath,
+                createdPath,
+                deletedIsDirectory,
+                createdIsDirectory,
+                timestamp
+            )
+        ) {
+            return;
+        }
+        if (deletedIsDirectory || createdIsDirectory) {
+            this.recordOverwrittenTargetIfAbsent(
+                key,
+                deletedPath,
+                deletedIsDirectory
+            );
+            this.setPendingEvent(key, {
+                isDirectory: createdIsDirectory,
+                path: createdPath,
+                timestamp,
+                type: "create"
+            });
+            return;
+        }
+        this.setPendingEvent(key, {
+            isDirectory: false,
+            path: createdPath,
+            timestamp,
+            type: "modify"
+        });
     }
 
     public consumeOverflow(): boolean {
@@ -559,7 +555,11 @@ export class WatcherEventCoalescer {
         timestamp: number
     ): void {
         if (target !== undefined) {
-            this.applyDelete(target.path, target.isDirectory, timestamp);
+            this.applyDeleteBeforeExisting(
+                target.path,
+                target.isDirectory,
+                timestamp
+            );
         }
     }
 
@@ -583,7 +583,11 @@ export class WatcherEventCoalescer {
             prevSourceLower !== newKey &&
             prevSourceLower !== excludedSourceLower
         ) {
-            this.applyDelete(prevSource, priorAtNew.isDirectory, timestamp);
+            this.applyDeleteBeforeExisting(
+                prevSource,
+                priorAtNew.isDirectory,
+                timestamp
+            );
         }
     }
 
@@ -621,17 +625,10 @@ export class WatcherEventCoalescer {
             if (rebuilt === undefined) {
                 continue;
             }
-            if (
-                rebuilt.type === "rename" &&
-                !this.overwrittenTargetByKey.has(key)
-            ) {
-                this.overwrittenTargetByKey.set(key, target);
+            if (rebuilt.type === "rename") {
+                this.recordOverwrittenTargetIfAbsent(key, target.path, target.isDirectory);
             } else if (rebuilt.type === "create") {
-                this.applyRebuildRenameToDelete(
-                    target.path,
-                    target.isDirectory,
-                    rebuilt.timestamp
-                );
+                this.applyDeleteBeforeExisting(target.path, target.isDirectory, rebuilt.timestamp);
             }
         }
     }
@@ -647,19 +644,11 @@ export class WatcherEventCoalescer {
                 return;
             }
             if (oldExcluded) {
-                this.applyCreate(
-                    event.path,
-                    event.isDirectory,
-                    event.timestamp
-                );
+                this.applyCreate(event.path, event.isDirectory, event.timestamp);
                 return;
             }
             if (newExcluded) {
-                this.applyRebuildRenameToDelete(
-                    event.oldPath,
-                    event.isDirectory,
-                    event.timestamp
-                );
+                this.applyDeleteBeforeExisting(event.oldPath, event.isDirectory, event.timestamp);
                 return;
             }
             const key: string = event.path.toLowerCase();
@@ -668,13 +657,13 @@ export class WatcherEventCoalescer {
             if (
                 existingAtKey !== undefined &&
                 (existingAtKey.type === "delete" ||
-                    existingAtKey.type === "modify") &&
-                !this.overwrittenTargetByKey.has(key)
+                    existingAtKey.type === "modify")
             ) {
-                this.overwrittenTargetByKey.set(key, {
-                    isDirectory: existingAtKey.isDirectory,
-                    path: existingAtKey.path
-                });
+                this.recordOverwrittenTargetIfAbsent(
+                    key,
+                    existingAtKey.path,
+                    existingAtKey.isDirectory
+                );
             }
             this.setPendingEvent(key, event);
             return;
@@ -691,6 +680,16 @@ export class WatcherEventCoalescer {
             if (!this.pendingEvents.has(key)) {
                 this.setPendingEvent(key, event);
             }
+        }
+    }
+
+    private recordOverwrittenTargetIfAbsent(
+        key: string,
+        path: string,
+        isDirectory: boolean
+    ): void {
+        if (!this.overwrittenTargetByKey.has(key)) {
+            this.overwrittenTargetByKey.set(key, { isDirectory, path });
         }
     }
 
@@ -723,6 +722,27 @@ export class WatcherEventCoalescer {
         this.pendingEvents.set(key, event);
     }
 
+    private setPendingRename(
+        key: string,
+        oldPath: string | undefined,
+        path: string,
+        isDirectory: boolean,
+        timestamp: number,
+        hasLocalModification: boolean
+    ): void {
+        const event: QueuedVaultEvent = {
+            isDirectory,
+            oldPath,
+            path,
+            timestamp,
+            type: "rename"
+        };
+        if (hasLocalModification && !isDirectory) {
+            event.hasLocalModification = true;
+        }
+        this.setPendingEvent(key, event);
+    }
+
     private tryCoalesceCaseRename(
         key: string,
         oldPath: string,
@@ -734,17 +754,14 @@ export class WatcherEventCoalescer {
         if (oldPath === newPath || oldIsDirectory !== newIsDirectory) {
             return false;
         }
-        const renameEvent: QueuedVaultEvent = {
-            isDirectory: newIsDirectory,
+        this.setPendingRename(
+            key,
             oldPath,
-            path: newPath,
+            newPath,
+            newIsDirectory,
             timestamp,
-            type: "rename"
-        };
-        if (!newIsDirectory) {
-            renameEvent.hasLocalModification = true;
-        }
-        this.setPendingEvent(key, renameEvent);
+            !newIsDirectory
+        );
         return true;
     }
 }

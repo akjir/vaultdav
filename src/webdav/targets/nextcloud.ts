@@ -304,19 +304,17 @@ function resolveNextcloudEndpoint(
         instanceBaseUrl,
         "Nextcloud server"
     );
-    const scopePrefix: ReadonlyArray<string> | undefined =
-        prefixSegments.length > 0 ? prefixSegments : undefined;
     const uploadsRootUrl: string = `${instanceBaseUrl}${UPLOADS_DAV_MARKER}${rootUrl.slice(markerIndex + FILES_DAV_MARKER.length)}`;
     const expectedOrigin: string = new URL(rootUrl).origin;
     const rootScope: NextcloudWebDavScope | null = util.createWebDavScope(
         input.username,
         "",
-        scopePrefix
+        prefixSegments
     );
     const baseScope: NextcloudWebDavScope | null = util.createWebDavScope(
         input.username,
         input.remoteBaseDir,
-        scopePrefix
+        prefixSegments
     );
     if (rootScope === null || baseScope === null) {
         throw new Error("Invalid Nextcloud server URL");

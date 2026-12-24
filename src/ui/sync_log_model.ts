@@ -23,9 +23,11 @@ export interface AutoFollowCheckOptions {
     activeEventFilter: SyncLogFilter;
     activeRunFilter: SyncRunFilter;
     eventSearchQuery: string;
+    filteredRuns?: ReadonlyArray<SyncRunRecord>;
     getHaystack?: (run: SyncRunRecord) => string;
     isEventSearchFocused: boolean;
     lastLatestRunId: string | null;
+    lastLatestVisibleRunId?: string | null;
     queryLower: string;
     runs: ReadonlyArray<SyncRunRecord>;
     selectedRunId: string | null;
@@ -495,12 +497,26 @@ export function resolveNextSelectedRunId(
 export function shouldAutoFollowLatestRun(
     options: AutoFollowCheckOptions
 ): boolean {
-    const newestRun: SyncRunRecord | undefined = options.runs[0];
+    const previousLatestId: string | null =
+        options.lastLatestVisibleRunId !== undefined
+            ? options.lastLatestVisibleRunId
+            : options.lastLatestRunId;
+    const newestVisibleRun: SyncRunRecord | undefined =
+        options.filteredRuns !== undefined
+            ? options.filteredRuns[0]
+            : options.runs.find((run: SyncRunRecord): boolean =>
+                  matchesRunFilter(
+                      run,
+                      options.activeRunFilter,
+                      options.queryLower,
+                      options.getHaystack
+                  )
+              );
     if (
-        newestRun === undefined ||
-        options.lastLatestRunId === null ||
-        newestRun.id === options.lastLatestRunId ||
-        options.selectedRunId !== options.lastLatestRunId
+        newestVisibleRun === undefined ||
+        previousLatestId === null ||
+        newestVisibleRun.id === previousLatestId ||
+        options.selectedRunId !== previousLatestId
     ) {
         return false;
     }
@@ -508,19 +524,24 @@ export function shouldAutoFollowLatestRun(
         options.isEventSearchFocused ||
         options.eventSearchQuery.trim() !== "" ||
         options.activeEventFilter !== "all";
-    if (
-        isInspectingEvents &&
-        options.selectedRunId !== null &&
-        options.runs.some(
-            (run: SyncRunRecord): boolean => run.id === options.selectedRunId
-        )
-    ) {
-        return false;
+    if (!isInspectingEvents || options.selectedRunId === null) {
+        return true;
     }
-    return matchesRunFilter(
-        newestRun,
-        options.activeRunFilter,
-        options.queryLower,
-        options.getHaystack
-    );
+    const selectedStillVisible: boolean =
+        options.filteredRuns !== undefined
+            ? options.filteredRuns.some(
+                  (run: SyncRunRecord): boolean =>
+                      run.id === options.selectedRunId
+              )
+            : options.runs.some(
+                  (run: SyncRunRecord): boolean =>
+                      run.id === options.selectedRunId &&
+                      matchesRunFilter(
+                          run,
+                          options.activeRunFilter,
+                          options.queryLower,
+                          options.getHaystack
+                      )
+              );
+    return !selectedStillVisible;
 }

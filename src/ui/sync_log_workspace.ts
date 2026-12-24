@@ -19,6 +19,7 @@ export class SyncLogWorkspaceController {
     private forEachSyncLogView(visitor: (view: SyncLogView) => void): void {
         if (
             this.host.app.workspace === undefined ||
+            this.host.app.workspace === null ||
             typeof this.host.app.workspace.getLeavesOfType !== "function"
         ) {
             return;
@@ -43,6 +44,7 @@ export class SyncLogWorkspaceController {
         if (
             this.host.isUnloaded() ||
             this.host.app.workspace === undefined ||
+            this.host.app.workspace === null ||
             typeof this.host.app.workspace.getLeavesOfType !== "function"
         ) {
             return Promise.resolve();

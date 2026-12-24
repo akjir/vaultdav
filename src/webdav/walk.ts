@@ -1,13 +1,15 @@
 import { log, redactSensitiveText } from "../log";
-import type {
-    CompiledIgnoreRule,
-    ConfigSyncOptions,
-    MultiStatusParseOptions,
-    MultiStatusResult,
-    RemoteItem,
-    RemoteWalkOptions,
-    SkippedPathWarningTracker,
-    SyncLogEvent
+import {
+    type CompiledIgnoreRule,
+    type ConfigSyncOptions,
+    isSyncCancelledError,
+    type MultiStatusParseOptions,
+    type MultiStatusResult,
+    type RemoteItem,
+    type RemoteWalkOptions,
+    type SkippedPathWarningTracker,
+    SyncCancelledError,
+    type SyncLogEvent
 } from "../types";
 import { util } from "../utilities";
 
@@ -130,6 +132,67 @@ async function fetchWalkDirectory(
         self: result.self,
         warnings: dirWarnings
     };
+}
+
+async function fetchWalkWave(
+    ctx: WebDavWalkContext,
+    wave: ReadonlyArray<string>,
+    state: WalkLoopState,
+    runController: AbortController,
+    signal?: AbortSignal
+): Promise<WalkDirectoryFetchResult[]> {
+    let waveFailed: boolean = false;
+    let hasWaveError: boolean = false;
+    let waveRootError: unknown = undefined;
+
+    const tasks: Array<() => Promise<WalkDirectoryFetchResult | null>> =
+        wave.map(
+            (dirPath: string) =>
+                async (): Promise<WalkDirectoryFetchResult | null> => {
+                    util.throwIfAborted(signal);
+                    if (waveFailed) {
+                        return null;
+                    }
+                    try {
+                        return await fetchWalkDirectory(
+                            ctx,
+                            dirPath,
+                            state.walkTracker,
+                            state.customIgnoreMatchers,
+                            state.configSyncOptions,
+                            runController.signal
+                        );
+                    } catch (err: unknown) {
+                        if (signal?.aborted === true) {
+                            throw isSyncCancelledError(err)
+                                ? err
+                                : new SyncCancelledError();
+                        }
+                        if (waveFailed) {
+                            return null;
+                        }
+                        waveFailed = true;
+                        hasWaveError = true;
+                        waveRootError = err;
+                        runController.abort();
+                        throw err;
+                    }
+                }
+        );
+
+    const rawResults: Array<WalkDirectoryFetchResult | null> =
+        await util.runConcurrent(tasks, WALK_CONCURRENCY, signal);
+    util.throwIfAborted(signal);
+    if (hasWaveError) {
+        throw waveRootError;
+    }
+    const waveResults: WalkDirectoryFetchResult[] = [];
+    for (const entry of rawResults) {
+        if (entry !== null) {
+            waveResults.push(entry);
+        }
+    }
+    return waveResults;
 }
 
 function ingestPrunedDescendants(
@@ -356,6 +419,69 @@ function resolveMaxWalkItems(rawLimit?: number): number {
     return util.MAX_WALK_ITEMS;
 }
 
+async function runWalkLoop(
+    ctx: WebDavWalkContext,
+    options: RemoteWalkOptions | undefined,
+    state: WalkLoopState,
+    runController: AbortController,
+    signal?: AbortSignal
+): Promise<void> {
+    let currentQueue: string[] = [""];
+    let isRootBatch: boolean = true;
+
+    while (currentQueue.length > 0) {
+        util.throwIfAborted(signal);
+        const batch: string[] = currentQueue;
+        currentQueue = [];
+
+        if (isRootBatch && state.activePruneFn !== undefined) {
+            const rootFetch: WalkDirectoryFetchResult =
+                await fetchWalkDirectory(
+                    ctx,
+                    "",
+                    state.walkTracker,
+                    state.customIgnoreMatchers,
+                    state.configSyncOptions,
+                    runController.signal
+                );
+            util.throwIfAborted(signal);
+            assertRootEntryIsDirectory(rootFetch);
+            if (
+                rootFetch.self === null ||
+                rootFetch.self.isWeakEtag === true ||
+                util.normalizeEtag(rootFetch.self.etag) === ""
+            ) {
+                state.activePruneFn = undefined;
+                options?.onFullWalkFallback?.();
+            }
+            processWalkWaveResults(ctx, [rootFetch], currentQueue, state);
+            isRootBatch = false;
+            continue;
+        }
+
+        for (
+            let offset: number = 0;
+            offset < batch.length;
+            offset += WALK_WAVE_SIZE
+        ) {
+            util.throwIfAborted(signal);
+            const wave: string[] = batch.slice(offset, offset + WALK_WAVE_SIZE);
+            const waveResults: WalkDirectoryFetchResult[] = await fetchWalkWave(
+                ctx,
+                wave,
+                state,
+                runController,
+                signal
+            );
+            if (isRootBatch && offset === 0) {
+                assertRootEntryIsDirectory(waveResults[0]);
+            }
+            processWalkWaveResults(ctx, waveResults, currentQueue, state);
+        }
+        isRootBatch = false;
+    }
+}
+
 function tryRegisterWalkPath(
     itemPath: string,
     lowerPath: string,
@@ -414,67 +540,23 @@ export async function walkRemote(
         visitedLowerDirs: new Set<string>([""]),
         walkTracker: util.createSkippedPathWarningTracker()
     };
-    let currentQueue: string[] = [""];
-    let isRootBatch: boolean = true;
-
-    while (currentQueue.length > 0) {
-        util.throwIfAborted(signal);
-        const batch: string[] = currentQueue;
-        currentQueue = [];
-
-        if (isRootBatch && state.activePruneFn !== undefined) {
-            const rootFetch: WalkDirectoryFetchResult =
-                await fetchWalkDirectory(
-                    ctx,
-                    "",
-                    state.walkTracker,
-                    state.customIgnoreMatchers,
-                    state.configSyncOptions,
-                    signal
-                );
-            util.throwIfAborted(signal);
-            assertRootEntryIsDirectory(rootFetch);
-            if (
-                rootFetch.self === null ||
-                rootFetch.self.isWeakEtag === true ||
-                util.normalizeEtag(rootFetch.self.etag) === ""
-            ) {
-                state.activePruneFn = undefined;
-                options?.onFullWalkFallback?.();
-            }
-            processWalkWaveResults(ctx, [rootFetch], currentQueue, state);
-            isRootBatch = false;
-            continue;
+    const runController: AbortController = new AbortController();
+    const handleParentAbort = (): void => {
+        runController.abort();
+    };
+    if (signal !== undefined) {
+        if (signal.aborted) {
+            throw new SyncCancelledError();
         }
+        signal.addEventListener("abort", handleParentAbort, { once: true });
+    }
 
-        for (
-            let offset: number = 0;
-            offset < batch.length;
-            offset += WALK_WAVE_SIZE
-        ) {
-            util.throwIfAborted(signal);
-            const wave: string[] = batch.slice(offset, offset + WALK_WAVE_SIZE);
-            const tasks: Array<() => Promise<WalkDirectoryFetchResult>> =
-                wave.map(
-                    (dirPath: string) =>
-                        (): Promise<WalkDirectoryFetchResult> =>
-                            fetchWalkDirectory(
-                                ctx,
-                                dirPath,
-                                state.walkTracker,
-                                state.customIgnoreMatchers,
-                                state.configSyncOptions,
-                                signal
-                            )
-                );
-            const waveResults: WalkDirectoryFetchResult[] =
-                await util.runConcurrent(tasks, WALK_CONCURRENCY, signal);
-            if (isRootBatch && offset === 0) {
-                assertRootEntryIsDirectory(waveResults[0]);
-            }
-            processWalkWaveResults(ctx, waveResults, currentQueue, state);
+    try {
+        await runWalkLoop(ctx, options, state, runController, signal);
+    } finally {
+        if (signal !== undefined) {
+            signal.removeEventListener("abort", handleParentAbort);
         }
-        isRootBatch = false;
     }
 
     if (state.walkTracker.omitted > 0) {

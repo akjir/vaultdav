@@ -23,8 +23,12 @@ export interface LoginFlowHost {
     getSettings: () => VaultDavSettings;
     hasSecretStorage: () => boolean;
     isUnloaded: () => boolean;
-    restoreAppPassword: (stored: StoredAppPasswordResult) => boolean;
-    saveSettings: () => Promise<void>;
+    restoreAppPassword: (
+        stored: StoredAppPasswordResult,
+        expectedCurrentPassword?: string
+    ) => boolean;
+    saveSettings?: () => Promise<void>;
+    saveSettingsPersisted: () => Promise<boolean>;
     storeAppPasswordWithRollback: (
         appPassword: string,
         existingSecretId?: string
@@ -53,22 +57,27 @@ export class LoginFlowController {
         settings.username = credentials.loginName;
         settings.appPasswordSecret = stored.secretId;
         try {
-            await this.host.saveSettings();
+            const persisted: boolean = await this.host.saveSettingsPersisted();
+            if (!persisted) {
+                this.rollbackSignedInCredentials(
+                    credentials,
+                    stored,
+                    prevUrl,
+                    prevUsername,
+                    prevSecretId
+                );
+                return false;
+            }
             return !this.isLoginFlowStale(flowVersion, signal);
         } catch (saveErr: unknown) {
+            this.rollbackSignedInCredentials(
+                credentials,
+                stored,
+                prevUrl,
+                prevUsername,
+                prevSecretId
+            );
             if (!this.isLoginFlowStale(flowVersion, signal)) {
-                const currentSettings: VaultDavSettings =
-                    this.host.getSettings();
-                if (currentSettings.url === credentials.server) {
-                    currentSettings.url = prevUrl;
-                }
-                if (currentSettings.username === credentials.loginName) {
-                    currentSettings.username = prevUsername;
-                }
-                if (currentSettings.appPasswordSecret === stored.secretId) {
-                    currentSettings.appPasswordSecret = prevSecretId;
-                    this.host.restoreAppPassword(stored);
-                }
                 log.error(
                     "Failed to save Nextcloud sign-in settings:",
                     saveErr
@@ -108,6 +117,26 @@ export class LoginFlowController {
         log.error("Failed to open Nextcloud sign-in page.");
         log.notify("Could not open the sign-in page in your browser.");
         return false;
+    }
+
+    private rollbackSignedInCredentials(
+        credentials: NextcloudLoginFlowCredentials,
+        stored: StoredAppPasswordResult,
+        prevUrl: string,
+        prevUsername: string,
+        prevSecretId: string
+    ): void {
+        const currentSettings: VaultDavSettings = this.host.getSettings();
+        if (currentSettings.url === credentials.server) {
+            currentSettings.url = prevUrl;
+        }
+        if (currentSettings.username === credentials.loginName) {
+            currentSettings.username = prevUsername;
+        }
+        if (currentSettings.appPasswordSecret === stored.secretId) {
+            currentSettings.appPasswordSecret = prevSecretId;
+            this.host.restoreAppPassword(stored, credentials.appPassword);
+        }
     }
 
     public async signInWithNextcloud(

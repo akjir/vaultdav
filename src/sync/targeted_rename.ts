@@ -20,6 +20,7 @@ import {
     isRemoteModified,
     isResultAborted,
     isSignalAborted,
+    recordConflictOutcome,
     recordRemoteModifiedDeleteWarning,
     resolveRemotePathCasing
 } from "./engine_helpers";
@@ -55,6 +56,11 @@ import {
     type TargetedSyncEvent
 } from "./targeted_order";
 
+interface CaseOnlyConflictResult {
+    readonly alreadyUploadedNewPath: boolean;
+    readonly proceed: boolean;
+}
+
 interface FallbackRenameParams {
     readonly effectiveNewFsPath: string | undefined;
     readonly fileIndex: number;
@@ -71,6 +77,28 @@ interface FallbackRenameParams {
     readonly oldRemotePath: string;
     readonly oldState: SyncStateRecord | undefined;
     readonly preprobed: TargetedPreprobedItem | undefined;
+}
+
+class CaseOnlyConflictRemoteMap extends Map<string, RemoteItem> {
+    private remainingLookups: number;
+    private readonly singleKey: string;
+
+    public constructor(key: string, item: RemoteItem, maxLookups: number) {
+        super([[key, item]]);
+        this.singleKey = key;
+        this.remainingLookups = maxLookups;
+    }
+
+    public override get(key: string): RemoteItem | undefined {
+        const value: RemoteItem | undefined = super.get(key);
+        if (value !== undefined && key === this.singleKey) {
+            this.remainingLookups -= 1;
+            if (this.remainingLookups <= 0) {
+                this.delete(key);
+            }
+        }
+        return value;
+    }
 }
 
 export async function dispatchRemappedTargetedRename(
@@ -163,7 +191,15 @@ export async function executeTargetedFileEvent(
             );
             return;
         }
-        await executeTargetedCreateOrModify(fileEvent.path, fileIndex, ctx, fileEvent.fsPath);
+        await executeTargetedCreateOrModify(
+            fileEvent.path,
+            fileIndex,
+            ctx,
+            fileEvent.fsPath,
+            fileEvent.hasLocalModification === false
+                ? { explicitNoLocalEdit: true }
+                : undefined
+        );
     } catch (err: unknown) {
         if (isSyncCancelledError(err) || isSignalAborted(ctx.signal)) {
             taintTargetedCancelPaths(
@@ -317,7 +353,8 @@ async function executeFallbackTargetedRename(
         effectiveNewFsPath,
         {
             forceLocalModified: !isDir && !isCaseOnlyRename,
-            ...(preprobed !== undefined ? { preprobed } : {})
+            ...(preprobed !== undefined ? { preprobed } : {}),
+            ...(isDir && isCaseOnlyRename ? { useExactDirCasing: true } : {})
         }
     );
     if (!synced) {
@@ -595,6 +632,11 @@ async function resolveCaseOnlyModifiedRemoteRename(
     const staleRemoteFile: string = util.normalizeVaultPath(oldRemote.path) || oldRemotePath;
     addProtectedAndTaintedAncestors(oldPath, ctx.protectedDeleteDirsLower, ctx.taintedDirsLower);
     addTaintedDirectoryChain(ctx.taintedDirsLower, staleRemoteFile, false);
+    await ensureRemoteAncestors(newPath, ctx);
+    util.throwIfAborted(ctx.signal);
+    if (isResultAborted(ctx.result) || isDownloadOnlySyncDirection(ctx)) {
+        return;
+    }
 
     const localNewItem: LocalItem = buildLocalFileItemFromStat(
         newPath,
@@ -603,40 +645,26 @@ async function resolveCaseOnlyModifiedRemoteRename(
     );
     const localMod: boolean = hasLocalModification || isLocalModified(localNewItem, oldState);
     const localMap: Map<string, LocalItem> = new Map<string, LocalItem>([[newPath, localNewItem]]);
-    const remoteMap: Map<string, RemoteItem> = new Map<string, RemoteItem>([[newPath, oldRemote]]);
-    let staleEtag: string =
+    const staleEtag: string =
         util.normalizeEtag(oldRemote.etag) || util.normalizeEtag(oldState.etag);
-    let staleIsWeak: boolean = oldRemote.isWeakEtag === true;
+    const staleIsWeak: boolean = oldRemote.isWeakEtag === true;
+    let alreadyUploadedNewPath: boolean = false;
 
     try {
         if (localMod) {
-            const outcome: ConflictOutcome | null = await executeTargetedConflict(
-                newPath,
-                localMap,
-                remoteMap,
-                fileIndex,
-                ctx
+            const resolution: CaseOnlyConflictResult = await runCaseOnlyLocalModifiedConflict(
+                newPath, staleRemoteFile, localNewItem, oldRemote, localMap, fileIndex, ctx
             );
-            util.throwIfAborted(ctx.signal);
-            if (outcome === null || isResultAborted(ctx.result)) {
+            if (!resolution.proceed) {
                 return;
             }
-            if (
-                outcome.resolution === "interactive_local" ||
-                outcome.resolution === "interactive_merged" ||
-                outcome.resolution === "newest_wins_local"
-            ) {
-                staleEtag = util.normalizeEtag(ctx.runtime.stateStore.getRecord(newPath)?.etag);
-                staleIsWeak = false;
-            }
+            alreadyUploadedNewPath = resolution.alreadyUploadedNewPath;
         } else {
+            const remoteMap: Map<string, RemoteItem> = new Map<string, RemoteItem>([
+                [newPath, oldRemote]
+            ]);
             await executeTargetedDownload(
-                newPath,
-                remoteMap,
-                localMap,
-                fileIndex,
-                ctx,
-                effectiveNewFsPath
+                newPath, remoteMap, localMap, fileIndex, ctx, effectiveNewFsPath
             );
             util.throwIfAborted(ctx.signal);
             if (isResultAborted(ctx.result)) {
@@ -654,37 +682,80 @@ async function resolveCaseOnlyModifiedRemoteRename(
     if (isDownloadOnlySyncDirection(ctx)) {
         return;
     }
-    const { effectiveFsPath: refreshedFsPath, stat: refreshedStat } =
-        await statWithFsPathFallback(ctx.runtime.vault, newPath, effectiveNewFsPath, ctx.signal);
-    if (isResultAborted(ctx.result) || refreshedStat === null) {
+    if (
+        !alreadyUploadedNewPath &&
+        !(await uploadCaseOnlyResolvedFile(newPath, effectiveNewFsPath, fileIndex, ctx))
+    ) {
         return;
     }
-    await ensureRemoteAncestors(newPath, ctx);
-    util.throwIfAborted(ctx.signal);
-    if (isResultAborted(ctx.result) || isDownloadOnlySyncDirection(ctx)) {
-        return;
-    }
-    const freshLocalMap: Map<string, LocalItem> = new Map<string, LocalItem>([
-        [newPath, buildLocalFileItemFromStat(newPath, refreshedStat, refreshedFsPath)]
-    ]);
-    const uploadedSize: number = await ctx.runtime.executeUpload(
-        newPath,
-        freshLocalMap,
-        ctx.now,
-        fileIndex,
-        ctx.totalFiles,
-        new Map<string, RemoteItem>(),
-        ctx.remoteDirCasingByLower,
-        ctx.signal,
-        ctx.customMatchers
-    );
-    recordTargetedFileTransfer(ctx, "upload", newPath, uploadedSize);
-    addTaintedDirectoryChain(ctx.taintedDirsLower, newPath, false);
     util.throwIfAborted(ctx.signal);
     if (isResultAborted(ctx.result)) {
         return;
     }
     await deleteAndRecordTargetedRemoteFile(staleRemoteFile, staleEtag, staleIsWeak, ctx);
+}
+
+async function runCaseOnlyLocalModifiedConflict(
+    newPath: string,
+    staleRemoteFile: string,
+    localNewItem: LocalItem,
+    oldRemote: RemoteItem,
+    localMap: ReadonlyMap<string, LocalItem>,
+    fileIndex: number,
+    ctx: TargetedSyncContext
+): Promise<CaseOnlyConflictResult> {
+    if (
+        ctx.runtime.settings.conflictStrategy === "newest_wins" &&
+        util.toSecondPrecision(localNewItem.mtime) >= util.toSecondPrecision(oldRemote.mtime)
+    ) {
+        const uploadedSize: number = await ctx.runtime.executeUpload(
+            newPath, localMap, ctx.now, fileIndex, ctx.totalFiles,
+            new Map<string, RemoteItem>(), ctx.remoteDirCasingByLower, ctx.signal, ctx.customMatchers
+        );
+        recordConflictOutcome(
+            { bytesDownloaded: 0, bytesUploaded: uploadedSize, resolution: "newest_wins_local", size: uploadedSize },
+            newPath,
+            ctx.result,
+            ctx.taintedDirsLower
+        );
+        util.throwIfAborted(ctx.signal);
+        return { alreadyUploadedNewPath: true, proceed: !isResultAborted(ctx.result) };
+    }
+    const isNewestWins: boolean =
+        ctx.runtime.settings.conflictStrategy === "newest_wins";
+    const suppressUploadIfMatch: boolean =
+        !isNewestWins &&
+        (!Number.isFinite(oldRemote.size) || oldRemote.size <= util.MAX_FILE_SIZE_BYTES);
+    const conflictRemote: RemoteItem = {
+        etag: oldRemote.etag,
+        href: oldRemote.href,
+        isDirectory: false,
+        ...(oldRemote.isWeakEtag === true || suppressUploadIfMatch
+            ? { isWeakEtag: true }
+            : {}),
+        mtime: oldRemote.mtime,
+        path: staleRemoteFile,
+        size: oldRemote.size
+    };
+    const conflictRemoteMap: ReadonlyMap<string, RemoteItem> = isNewestWins
+        ? new Map<string, RemoteItem>([[newPath, conflictRemote]])
+        : new CaseOnlyConflictRemoteMap(
+              newPath,
+              conflictRemote,
+              typeof ctx.runtime.client.statRemote === "function" ? 2 : 1
+          );
+    const outcome: ConflictOutcome | null = await executeTargetedConflict(
+        newPath, localMap, conflictRemoteMap, fileIndex, ctx
+    );
+    util.throwIfAborted(ctx.signal);
+    if (outcome === null || isResultAborted(ctx.result)) {
+        return { alreadyUploadedNewPath: false, proceed: false };
+    }
+    const alreadyUploadedNewPath: boolean =
+        outcome.resolution === "interactive_local" ||
+        outcome.resolution === "interactive_merged" ||
+        outcome.resolution === "newest_wins_local";
+    return { alreadyUploadedNewPath, proceed: true };
 }
 
 function skipTargetedOversizedRename(
@@ -705,4 +776,27 @@ function skipTargetedOversizedRename(
     addProtectedAndTaintedAncestors(oldPath, ctx.protectedDeleteDirsLower, ctx.taintedDirsLower);
     addProtectedAndTaintedAncestors(newPath, ctx.protectedDeleteDirsLower, ctx.taintedDirsLower);
     recordTargetedOversizedWarning(warningPath, warningSize, ctx);
+}
+
+async function uploadCaseOnlyResolvedFile(
+    newPath: string,
+    effectiveNewFsPath: string | undefined,
+    fileIndex: number,
+    ctx: TargetedSyncContext
+): Promise<boolean> {
+    const { effectiveFsPath: refreshedFsPath, stat: refreshedStat } =
+        await statWithFsPathFallback(ctx.runtime.vault, newPath, effectiveNewFsPath, ctx.signal);
+    if (isResultAborted(ctx.result) || refreshedStat === null || isDownloadOnlySyncDirection(ctx)) {
+        return false;
+    }
+    const freshLocalMap: Map<string, LocalItem> = new Map<string, LocalItem>([
+        [newPath, buildLocalFileItemFromStat(newPath, refreshedStat, refreshedFsPath)]
+    ]);
+    const uploadedSize: number = await ctx.runtime.executeUpload(
+        newPath, freshLocalMap, ctx.now, fileIndex, ctx.totalFiles,
+        new Map<string, RemoteItem>(), ctx.remoteDirCasingByLower, ctx.signal, ctx.customMatchers
+    );
+    recordTargetedFileTransfer(ctx, "upload", newPath, uploadedSize);
+    addTaintedDirectoryChain(ctx.taintedDirsLower, newPath, false);
+    return true;
 }

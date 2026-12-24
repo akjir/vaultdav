@@ -3082,4 +3082,104 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(signInBtn?.buttonEl.textContent).toBe("Sign in with Nextcloud");
         tab.hide();
     });
+
+    it("returns persistence status from persistSettingsData(), enforces CAS in restoreAppPassword(), and serializes runSerializedSettingsMutation() with live snapshots", async () => {
+        const secretStorage: MockSecretStorage = new MockSecretStorage();
+        let unloaded: boolean = false;
+        let lifecycleVersion: number = 1;
+        const savedSnapshots: Array<Record<string, unknown>> = [];
+        let releaseFirstSave!: () => void;
+        let firstSavePending: boolean = false;
+        const saveDataMock = vi.fn(async (data: unknown): Promise<void> => {
+            if (firstSavePending) {
+                firstSavePending = false;
+                await new Promise<void>((resolve) => {
+                    releaseFirstSave = resolve;
+                });
+            }
+            savedSnapshots.push({ ...(data as Record<string, unknown>) });
+        });
+        const store: SettingsStore = new SettingsStore({
+            getConfigDir: (): string => ".obsidian",
+            getLifecycleVersion: (): number => lifecycleVersion,
+            getSecretStorage: () =>
+                secretStorage as unknown as App["secretStorage"],
+            getVaultName: (): string => "MyVault",
+            isUnloaded: (): boolean => unloaded,
+            loadData: async (): Promise<unknown> => ({}),
+            saveData: saveDataMock
+        });
+
+        // 1. persistSettingsData() returns true when written and false when unloaded or skipped on reload
+        expect(await store.persistSettingsData({ ...DEFAULT_SETTINGS })).toBe(
+            true
+        );
+        unloaded = true;
+        expect(await store.persistSettingsData({ ...DEFAULT_SETTINGS })).toBe(
+            false
+        );
+        unloaded = false;
+
+        firstSavePending = true;
+        const firstWrite: Promise<boolean> = store.persistSettingsData({
+            ...DEFAULT_SETTINGS,
+            syncInterval: 5
+        });
+        const queuedWrite: Promise<boolean> = store.persistSettingsData({
+            ...DEFAULT_SETTINGS,
+            syncInterval: 10
+        });
+        lifecycleVersion = 2;
+        releaseFirstSave();
+        expect(await firstWrite).toBe(true);
+        expect(await queuedWrite).toBe(false);
+
+        // 2. restoreAppPassword() CAS guard prevents clobbering a newer unrelated secret write
+        secretStorage.setSecret("slot-a", "prior-password");
+        const stored: StoredAppPasswordResult | null =
+            store.storeAppPasswordWithRollback("signin-password", "slot-a");
+        expect(stored).not.toBeNull();
+        expect(secretStorage.getSecret("slot-a")).toBe("signin-password");
+
+        secretStorage.setSecret("slot-a", "newer-unrelated-password");
+        expect(store.restoreAppPassword(stored!, "signin-password")).toBe(
+            false
+        );
+        expect(secretStorage.getSecret("slot-a")).toBe(
+            "newer-unrelated-password"
+        );
+
+        secretStorage.setSecret("slot-a", "signin-password");
+        expect(store.restoreAppPassword(stored!, "signin-password")).toBe(true);
+        expect(secretStorage.getSecret("slot-a")).toBe("prior-password");
+
+        // 3. runSerializedSettingsMutation() + persistSettingsData(() => live) preserve concurrent changes without stale overwrite
+        const liveSettings = { ...DEFAULT_SETTINGS };
+        savedSnapshots.length = 0;
+        firstSavePending = true;
+        const mutationPromise: Promise<boolean> =
+            store.runSerializedSettingsMutation(async (persistSnapshot) => {
+                const candidate = {
+                    ...liveSettings,
+                    ignorePatterns: "/a.md"
+                };
+                const ok: boolean = await persistSnapshot(candidate);
+                if (ok) {
+                    liveSettings.ignorePatterns = "/a.md";
+                }
+                return ok;
+            });
+        liveSettings.syncInterval = 20;
+        const liveSavePromise: Promise<boolean> = store.persistSettingsData(
+            () => liveSettings
+        );
+        releaseFirstSave();
+        expect(await mutationPromise).toBe(true);
+        expect(await liveSavePromise).toBe(true);
+        expect(savedSnapshots).toHaveLength(2);
+        expect(savedSnapshots[1]).toMatchObject({
+            ignorePatterns: "/a.md",
+            syncInterval: 20
+        });
+    });
 });

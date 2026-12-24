@@ -7,7 +7,10 @@ import {
     ConflictPromptQueue,
     executeConflict
 } from "../src/sync/conflicts";
+import { MAX_DIFF_TEXT_BYTES } from "../src/sync/diff";
 import {
+    isRemoteModified,
+    OversizedFileSkipError,
     PARALLEL_DOWNLOAD_THRESHOLD_BYTES,
     TRANSFER_CONCURRENCY
 } from "../src/sync/engine_helpers";
@@ -19,22 +22,25 @@ import {
     executeDownload,
     executeUpload,
     TransferConcurrencyGate,
-    type TransferContext
+    type TransferContext,
+    uploadContent,
+    validatePreReadLocalFileStat
 } from "../src/sync/transfers";
-import type {
-    CompiledIgnoreRule,
-    ConfigSyncOptions,
-    ConflictModalContext,
-    ConflictResolutionDecision,
-    ConflictResolutionHandler,
-    DownloadedFile,
-    LocalItem,
-    RemoteItem,
-    SyncAction,
-    SyncPlan,
-    SyncStateRecord,
-    VaultDavSettings,
-    WebDavTargetCapabilities
+import {
+    type CompiledIgnoreRule,
+    type ConfigSyncOptions,
+    type ConflictModalContext,
+    type ConflictResolutionDecision,
+    type ConflictResolutionHandler,
+    type DownloadedFile,
+    type LocalItem,
+    type RemoteItem,
+    type SyncAction,
+    SyncCancelledError,
+    type SyncPlan,
+    type SyncStateRecord,
+    type VaultDavSettings,
+    type WebDavTargetCapabilities
 } from "../src/types";
 import { util } from "../src/utilities";
 import type { WebDavClient } from "../src/webdav/client";
@@ -1324,45 +1330,123 @@ describe("Wave 4A: planner, transfers, and conflicts", () => {
             expect(writeSpy).not.toHaveBeenCalled();
         });
 
-        it("succeeds on brand-new downloads when a permissive mock adapter returns unchanged stat before and after download", async () => {
-            const writeSpy = vi.fn(async (): Promise<void> => undefined);
-            const ctx: TransferContext = createTransferContext({
-                adapter: {
-                    exists: async (): Promise<boolean> => true,
-                    stat: async (): Promise<Stat | null> => ({
+        it("fails closed on brand-new downloads before downloading when disk already has a file, folder, or symlink (SYNC-02)", async () => {
+            const preExistingCases: ReadonlyArray<{
+                expectedError: RegExp;
+                label: string;
+                stat: Stat;
+            }> = [
+                {
+                    expectedError: /appeared on disk/i,
+                    label: "pre-existing file",
+                    stat: { ctime: T1, mtime: T1, size: 3, type: "file" }
+                },
+                {
+                    expectedError: /Download refused on directory path/i,
+                    label: "pre-existing folder",
+                    stat: { ctime: T1, mtime: T1, size: 0, type: "folder" }
+                },
+                {
+                    expectedError: /Download refused on non-file path/i,
+                    label: "pre-existing symlink",
+                    stat: {
                         ctime: T1,
                         mtime: T1,
-                        size: 3,
-                        type: "file"
-                    }),
-                    writeBinary: writeSpy
-                },
-                client: {
-                    downloadFileWithMetadata:
-                        async (): Promise<DownloadedFile> => ({
-                            content: createBytes("remote-new"),
-                            etag: "e-new",
-                            mtime: T2
-                        })
+                        size: 0,
+                        type: "symlink" as unknown as Stat["type"]
+                    }
                 }
-            });
+            ];
 
-            const downloadedBytes: number = await executeDownload(
-                ctx,
-                "BrandNewStub.md",
-                new Map<string, RemoteItem>([
-                    [
+            for (const testCase of preExistingCases) {
+                const downloadSpy = vi.fn(
+                    async (): Promise<DownloadedFile> => ({
+                        content: createBytes("remote-new"),
+                        etag: "e-new",
+                        mtime: T2
+                    })
+                );
+                const writeSpy = vi.fn(async (): Promise<void> => undefined);
+                const ctx: TransferContext = createTransferContext({
+                    adapter: {
+                        exists: async (): Promise<boolean> => true,
+                        stat: async (): Promise<Stat | null> => testCase.stat,
+                        writeBinary: writeSpy
+                    },
+                    client: {
+                        downloadFileWithMetadata: downloadSpy
+                    }
+                });
+
+                await expect(
+                    executeDownload(
+                        ctx,
                         "BrandNewStub.md",
-                        makeRemote("BrandNewStub.md", T2, 10, "e-new")
-                    ]
-                ]),
-                T2,
-                1,
-                1,
-                new Map<string, LocalItem>()
-            );
-            expect(downloadedBytes).toBe(10);
-            expect(writeSpy).toHaveBeenCalledTimes(1);
+                        new Map<string, RemoteItem>([
+                            [
+                                "BrandNewStub.md",
+                                makeRemote("BrandNewStub.md", T2, 10, "e-new")
+                            ]
+                        ]),
+                        T2,
+                        1,
+                        1,
+                        new Map<string, LocalItem>()
+                    ),
+                    `expected fail-closed rejection for ${testCase.label}`
+                ).rejects.toThrow(testCase.expectedError);
+                expect(downloadSpy).not.toHaveBeenCalled();
+                expect(writeSpy).not.toHaveBeenCalled();
+            }
+
+            // Also fail closed post-download if a folder or symlink appears during download
+            for (const midType of [
+                { expectedError: /Download refused on directory path/i, type: "folder" },
+                { expectedError: /Download refused on non-file path/i, type: "symlink" }
+            ]) {
+                const diskState: { stat: Stat | null } = { stat: null };
+                const writeSpy = vi.fn(async (): Promise<void> => undefined);
+                const ctx: TransferContext = createTransferContext({
+                    adapter: {
+                        stat: async (): Promise<Stat | null> => diskState.stat,
+                        writeBinary: writeSpy
+                    },
+                    client: {
+                        downloadFileWithMetadata:
+                            async (): Promise<DownloadedFile> => {
+                                diskState.stat = {
+                                    ctime: T2,
+                                    mtime: T2,
+                                    size: 0,
+                                    type: midType.type as unknown as Stat["type"]
+                                };
+                                return {
+                                    content: createBytes("remote-new"),
+                                    etag: "e-new",
+                                    mtime: T2
+                                };
+                            }
+                    }
+                });
+
+                await expect(
+                    executeDownload(
+                        ctx,
+                        "MidAppear.md",
+                        new Map<string, RemoteItem>([
+                            [
+                                "MidAppear.md",
+                                makeRemote("MidAppear.md", T2, 10, "e-new")
+                            ]
+                        ]),
+                        T2,
+                        1,
+                        1,
+                        new Map<string, LocalItem>()
+                    )
+                ).rejects.toThrow(midType.expectedError);
+                expect(writeSpy).not.toHaveBeenCalled();
+            }
         });
     });
 
@@ -1850,6 +1934,1608 @@ describe("Wave 4A: planner, transfers, and conflicts", () => {
                             action.oldPath === "DupB.md")
                 )
             ).toBe(false);
+        });
+    });
+
+    describe("Wave 2A: SYNC-05 weak ETag detection, SEC-06 pre-read hardening, PERF-01/PERF-03 gate behavior, and uploadContent If-Match", () => {
+        it("detects weak-ETag remote edits with same byte length and newer mtime in isRemoteModified and buildSyncPlan (SYNC-05)", () => {
+            const baseState: SyncStateRecord = makeState("a.md", T0, T0, 10, "weak-1");
+            const weakSameSizeNewerMtime: RemoteItem = makeRemote("a.md", T2, 10, "weak-1", {
+                isWeakEtag: true
+            });
+            const weakSameSizeSameMtime: RemoteItem = makeRemote(
+                "a.md",
+                T0 + 500,
+                10,
+                "weak-1",
+                { isWeakEtag: true }
+            );
+            const strongSameSizeNewerMtime: RemoteItem = makeRemote("a.md", T2, 10, "weak-1");
+
+            expect(isRemoteModified(weakSameSizeNewerMtime, baseState)).toBe(true);
+            expect(isRemoteModified(weakSameSizeSameMtime, baseState)).toBe(false);
+            expect(isRemoteModified(strongSameSizeNewerMtime, baseState)).toBe(false);
+
+            const plan: SyncPlan = buildSyncPlan(
+                [
+                    makeLocal("download.md", T0, 10),
+                    makeLocal("conflict.md", T1, 15),
+                    makeLocal("rename-old.md", T0, 10)
+                ],
+                [
+                    makeRemote("download.md", T2, 10, "w-dl", { isWeakEtag: true }),
+                    makeRemote("conflict.md", T2, 10, "w-cf", { isWeakEtag: true }),
+                    makeRemote("deleted-locally.md", T2, 10, "w-del", { isWeakEtag: true }),
+                    makeRemote("rename-new.md", T2, 10, "w-ren", {
+                        isWeakEtag: true,
+                        remoteFileId: "fid-weak-ren"
+                    })
+                ],
+                {
+                    "conflict.md": makeState("conflict.md", T0, T0, 10, "w-cf"),
+                    "deleted-locally.md": makeState("deleted-locally.md", T0, T0, 10, "w-del"),
+                    "download.md": makeState("download.md", T0, T0, 10, "w-dl"),
+                    "rename-old.md": makeState("rename-old.md", T0, T0, 10, "w-ren", {
+                        remoteFileId: "fid-weak-ren"
+                    })
+                },
+                T2
+            );
+
+            expect(plan.actions).toContainEqual({
+                depth: 1,
+                isDirectory: false,
+                path: "download.md",
+                type: "download"
+            });
+            expect(plan.actions).toContainEqual(
+                expect.objectContaining({
+                    depth: 1,
+                    isDirectory: false,
+                    path: "conflict.md",
+                    type: "conflict"
+                })
+            );
+            // Must NOT emit false delete_remote when remote weak-ETag file changed mtime
+            expect(plan.actions).toContainEqual({
+                depth: 1,
+                isDirectory: false,
+                path: "deleted-locally.md",
+                type: "download"
+            });
+            expect(
+                plan.actions.some(
+                    (action: SyncAction): boolean =>
+                        action.path === "deleted-locally.md" &&
+                        action.type === "delete_remote"
+                )
+            ).toBe(false);
+            // Remote rename with weak ETag + same size + newer mtime triggers follow-up download
+            expect(plan.actions).toContainEqual({
+                depth: 1,
+                isDirectory: false,
+                oldPath: "rename-old.md",
+                path: "rename-new.md",
+                type: "rename_local"
+            });
+            expect(plan.actions).toContainEqual({
+                depth: 1,
+                isDirectory: false,
+                path: "rename-new.md",
+                type: "download"
+            });
+        });
+
+        it("enforces strict file allowlist and finite non-negative size in validatePreReadLocalFileStat (SEC-06)", () => {
+            expect(() =>
+                validatePreReadLocalFileStat(
+                    {
+                        ctime: T1,
+                        mtime: T1,
+                        size: 10,
+                        type: "symlink" as unknown as Stat["type"]
+                    },
+                    "Link.md",
+                    0,
+                    "Upload"
+                )
+            ).toThrow("Upload refused on non-file path: Link.md");
+
+            expect(() =>
+                validatePreReadLocalFileStat(
+                    {
+                        ctime: T1,
+                        mtime: T1,
+                        size: 10,
+                        type: "symlink" as unknown as Stat["type"]
+                    },
+                    "Link.md",
+                    0,
+                    "Conflict resolution"
+                )
+            ).toThrow("Conflict resolution refused on non-file path: Link.md");
+
+            for (const invalidSize of [
+                Number.NaN,
+                -1,
+                Number.POSITIVE_INFINITY,
+                Number.NEGATIVE_INFINITY
+            ]) {
+                expect(
+                    () =>
+                        validatePreReadLocalFileStat(
+                            { ctime: T1, mtime: T1, size: invalidSize, type: "file" },
+                            "BadSize.md",
+                            0,
+                            "Upload"
+                        ),
+                    `expected invalid size=${String(invalidSize)} to throw`
+                ).toThrow("Upload refused on invalid file size metadata: BadSize.md");
+            }
+        });
+
+        it("holds TransferConcurrencyGate across both download and writeBinary in executeDownload (PERF-01)", async () => {
+            const gate: TransferConcurrencyGate = new TransferConcurrencyGate(
+                TRANSFER_CONCURRENCY
+            );
+            const largeSize: number = PARALLEL_DOWNLOAD_THRESHOLD_BYTES + 1024;
+            const order: string[] = [];
+            let markWriteStarted!: () => void;
+            const writeStarted: Promise<void> = new Promise<void>((resolve) => {
+                markWriteStarted = resolve;
+            });
+            let releaseWrite!: () => void;
+
+            const ctx: TransferContext = createTransferContext({
+                adapter: {
+                    stat: async (): Promise<Stat | null> => null,
+                    writeBinary: async (path: string): Promise<void> => {
+                        order.push(`write-start:${path}`);
+                        if (path === "large1.bin") {
+                            markWriteStarted();
+                            await new Promise<void>((resolve) => {
+                                releaseWrite = resolve;
+                            });
+                        }
+                        order.push(`write-end:${path}`);
+                    }
+                },
+                client: {
+                    downloadFileChunked: async (path: string): Promise<ArrayBuffer> => {
+                        order.push(`download:${path}`);
+                        return createFakeBuffer(largeSize);
+                    },
+                    getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                        NEXTCLOUD_TARGET.capabilities
+                },
+                transferGate: gate
+            });
+            const remoteMap: Map<string, RemoteItem> = new Map<string, RemoteItem>([
+                ["large1.bin", makeRemote("large1.bin", T2, largeSize, "e-1")],
+                ["large2.bin", makeRemote("large2.bin", T2, largeSize, "e-2")]
+            ]);
+
+            const dl1: Promise<number> = executeDownload(ctx, "large1.bin", remoteMap, T2);
+            await writeStarted;
+            const dl2: Promise<number> = executeDownload(ctx, "large2.bin", remoteMap, T2);
+            await Promise.resolve();
+            await Promise.resolve();
+
+            // large2.bin must NOT start downloading while large1.bin is still inside writeBinary
+            expect(order).toEqual(["download:large1.bin", "write-start:large1.bin"]);
+
+            releaseWrite();
+            await Promise.all([dl1, dl2]);
+            expect(order).toEqual([
+                "download:large1.bin",
+                "write-start:large1.bin",
+                "write-end:large1.bin",
+                "download:large2.bin",
+                "write-start:large2.bin",
+                "write-end:large2.bin"
+            ]);
+        });
+
+        it("skips redundant post-gate stat in executeUpload when uncontended and re-stats when queued (PERF-03)", async () => {
+            // 1. Direct TransferConcurrencyGate waited flag check
+            const directGate: TransferConcurrencyGate = new TransferConcurrencyGate(1);
+            const waitedFlags: boolean[] = [];
+            let releaseFirst!: () => void;
+            const firstRun: Promise<void> = directGate.run(1, async (waited: boolean) => {
+                waitedFlags.push(waited);
+                await new Promise<void>((resolve) => {
+                    releaseFirst = resolve;
+                });
+            });
+            const secondRun: Promise<void> = directGate.run(1, async (waited: boolean) => {
+                waitedFlags.push(waited);
+            });
+            releaseFirst();
+            await Promise.all([firstRun, secondRun]);
+            expect(waitedFlags).toEqual([false, true]);
+
+            // 2. Uncontended executeUpload calls stat once
+            const uncontendedGate: TransferConcurrencyGate = new TransferConcurrencyGate(
+                TRANSFER_CONCURRENCY
+            );
+            const uncontendedStatSpy = vi.fn(
+                async (): Promise<Stat | null> => ({
+                    ctime: T1,
+                    mtime: T1,
+                    size: 5,
+                    type: "file"
+                })
+            );
+            const uncontendedCtx: TransferContext = createTransferContext({
+                adapter: {
+                    readBinary: async (): Promise<ArrayBuffer> => createBytes("hello"),
+                    stat: uncontendedStatSpy
+                },
+                client: {
+                    uploadFile: async (
+                        path: string,
+                        content: ArrayBuffer,
+                        mtime: number
+                    ): Promise<RemoteItem> =>
+                        makeRemote(path, mtime, content.byteLength, "e-1")
+                },
+                transferGate: uncontendedGate
+            });
+            await executeUpload(
+                uncontendedCtx,
+                "Fast.md",
+                new Map<string, LocalItem>([["Fast.md", makeLocal("Fast.md", T1, 5)]]),
+                T2
+            );
+            expect(uncontendedStatSpy).toHaveBeenCalledTimes(1);
+
+            // 3. Contended executeUpload calls stat twice (pre-gate + post-wait re-stat)
+            const contendedGate: TransferConcurrencyGate = new TransferConcurrencyGate(
+                TRANSFER_CONCURRENCY
+            );
+            let releaseBlocker!: () => void;
+            const blocker: Promise<void> = contendedGate.run(
+                TRANSFER_CONCURRENCY,
+                async (): Promise<void> => {
+                    await new Promise<void>((resolve) => {
+                        releaseBlocker = resolve;
+                    });
+                }
+            );
+            const contendedStatSpy = vi.fn(
+                async (): Promise<Stat | null> => ({
+                    ctime: T1,
+                    mtime: T1,
+                    size: 5,
+                    type: "file"
+                })
+            );
+            const contendedCtx: TransferContext = createTransferContext({
+                adapter: {
+                    readBinary: async (): Promise<ArrayBuffer> => createBytes("hello"),
+                    stat: contendedStatSpy
+                },
+                client: {
+                    uploadFile: async (
+                        path: string,
+                        content: ArrayBuffer,
+                        mtime: number
+                    ): Promise<RemoteItem> =>
+                        makeRemote(path, mtime, content.byteLength, "e-2")
+                },
+                transferGate: contendedGate
+            });
+            const queuedUpload: Promise<number> = executeUpload(
+                contendedCtx,
+                "Queued.md",
+                new Map<string, LocalItem>([["Queued.md", makeLocal("Queued.md", T1, 5)]]),
+                T2
+            );
+            await Promise.resolve();
+            await Promise.resolve();
+            releaseBlocker();
+            await Promise.all([blocker, queuedUpload]);
+            expect(contendedStatSpy).toHaveBeenCalledTimes(2);
+        });
+
+        it("forwards expectedEtag from uploadContent to client.uploadFile only when non-empty", async () => {
+            const uploadSpy = vi.fn(
+                async (
+                    path: string,
+                    content: ArrayBuffer,
+                    mtime: number
+                ): Promise<RemoteItem> => makeRemote(path, mtime, content.byteLength, "e-up")
+            );
+            const ctx: TransferContext = createTransferContext({
+                adapter: {},
+                client: { uploadFile: uploadSpy }
+            });
+            const content: ArrayBuffer = createBytes("data");
+
+            await uploadContent(ctx, "A.md", content, T1, 1, 1);
+            expect(uploadSpy).toHaveBeenLastCalledWith("A.md", content, T1, undefined);
+            expect(uploadSpy.mock.calls[0]?.length).toBe(4);
+
+            await uploadContent(ctx, "B.md", content, T1, 1, 1, undefined, "");
+            expect(uploadSpy).toHaveBeenLastCalledWith("B.md", content, T1, undefined);
+            expect(uploadSpy.mock.calls[1]?.length).toBe(4);
+
+            await uploadContent(ctx, "C.md", content, T1, 1, 1, undefined, "etag-c");
+            expect(uploadSpy).toHaveBeenLastCalledWith(
+                "C.md",
+                content,
+                T1,
+                undefined,
+                "etag-c"
+            );
+            expect(uploadSpy.mock.calls[2]?.length).toBe(5);
+        });
+    });
+
+    describe("Wave 2B-1: BUG-05 post-download stat guard, SYNC-04 remote TOCTOU & If-Match, and PERF-02 lazy interactive & sequential keep_both", () => {
+        it("re-stats local file after large remote download and rejects oversized, modified, or non-file mutations before readBinary (BUG-05)", async () => {
+            const sixMb: number = PARALLEL_DOWNLOAD_THRESHOLD_BYTES + 1024 * 1024;
+            const cases: ReadonlyArray<{
+                expectedError: RegExp | typeof OversizedFileSkipError;
+                label: string;
+                maxFileSizeMB: number;
+                mutate: (state: { stat: Stat | null }) => void;
+            }> = [
+                {
+                    expectedError: OversizedFileSkipError,
+                    label: "grew above maxFileSizeMB",
+                    maxFileSizeMB: 10,
+                    mutate: (state): void => {
+                        state.stat = {
+                            ctime: T1,
+                            mtime: T2,
+                            size: 12 * 1024 * 1024,
+                            type: "file"
+                        };
+                    }
+                },
+                {
+                    expectedError: /oversized local file/i,
+                    label: "grew above 1 GiB hard limit",
+                    maxFileSizeMB: 0,
+                    mutate: (state): void => {
+                        state.stat = {
+                            ctime: T1,
+                            mtime: T2,
+                            size: MAX_CHUNKED_FILE_SIZE_BYTES + 1,
+                            type: "file"
+                        };
+                    }
+                },
+                {
+                    expectedError:
+                        /Conflict resolution aborted because local file changed on disk: LargeRace\.bin/,
+                    label: "mtime modified during large download",
+                    maxFileSizeMB: 0,
+                    mutate: (state): void => {
+                        state.stat = {
+                            ctime: T1,
+                            mtime: T2,
+                            size: sixMb,
+                            type: "file"
+                        };
+                    }
+                },
+                {
+                    expectedError:
+                        /Conflict resolution aborted because local file changed on disk: LargeRace\.bin/,
+                    label: "size modified during large download",
+                    maxFileSizeMB: 0,
+                    mutate: (state): void => {
+                        state.stat = {
+                            ctime: T1,
+                            mtime: T1,
+                            size: sixMb + 64,
+                            type: "file"
+                        };
+                    }
+                },
+                {
+                    expectedError:
+                        /Conflict resolution aborted because local file changed on disk: LargeRace\.bin/,
+                    label: "deleted during large download",
+                    maxFileSizeMB: 0,
+                    mutate: (state): void => {
+                        state.stat = null;
+                    }
+                },
+                {
+                    expectedError: /refused on directory path/i,
+                    label: "replaced with folder during large download",
+                    maxFileSizeMB: 0,
+                    mutate: (state): void => {
+                        state.stat = {
+                            ctime: T1,
+                            mtime: T1,
+                            size: 0,
+                            type: "folder"
+                        };
+                    }
+                }
+            ];
+
+            for (const testCase of cases) {
+                const diskState: { stat: Stat | null } = {
+                    stat: { ctime: T1, mtime: T1, size: sixMb, type: "file" }
+                };
+                const readSpy = vi.fn(
+                    async (): Promise<ArrayBuffer> => createFakeBuffer(sixMb)
+                );
+                const writeSpy = vi.fn(async (): Promise<void> => undefined);
+                const uploadSpy = vi.fn();
+                const ctx: ConflictContext = createConflictContext({
+                    adapter: {
+                        exists: async (): Promise<boolean> => true,
+                        readBinary: readSpy,
+                        stat: async (): Promise<Stat | null> => diskState.stat,
+                        writeBinary: writeSpy
+                    },
+                    client: {
+                        downloadFileChunked: async (): Promise<ArrayBuffer> => {
+                            testCase.mutate(diskState);
+                            return createFakeBuffer(sixMb);
+                        },
+                        getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                            NEXTCLOUD_TARGET.capabilities,
+                        uploadFile: uploadSpy
+                    },
+                    settings: {
+                        conflictStrategy: "keep_both",
+                        maxFileSizeMB: testCase.maxFileSizeMB
+                    }
+                });
+
+                await expect(
+                    executeConflict(
+                        ctx,
+                        {
+                            depth: 1,
+                            isDirectory: false,
+                            path: "LargeRace.bin",
+                            type: "conflict"
+                        },
+                        new Map<string, LocalItem>([
+                            ["LargeRace.bin", makeLocal("LargeRace.bin", T1, sixMb)]
+                        ]),
+                        new Map<string, RemoteItem>([
+                            [
+                                "LargeRace.bin",
+                                makeRemote("LargeRace.bin", T2, sixMb, "e-rem")
+                            ]
+                        ]),
+                        new Set<string>(["LargeRace.bin"]),
+                        T2
+                    ),
+                    `BUG-05 must abort before readBinary when local ${testCase.label}`
+                ).rejects.toThrow(testCase.expectedError);
+                expect(readSpy).not.toHaveBeenCalled();
+                expect(writeSpy).not.toHaveBeenCalled();
+                expect(uploadSpy).not.toHaveBeenCalled();
+            }
+        });
+
+        it("aborts interactive keep_local and merge before local write or upload when remote changes during modal wait, and sends If-Match only for strong ETags (SYNC-04)", async () => {
+            const localBytes: ArrayBuffer = createBytes("local-body");
+            const remoteBytes: ArrayBuffer = createBytes("remote-body!");
+            const mergedBytes: ArrayBuffer = createBytes("merged-body");
+
+            // 1. Concurrent remote mutations abort keep_local and merge before writeBinary / uploadFile
+            const remoteMutations: ReadonlyArray<{
+                choice: ConflictResolutionDecision;
+                initialRemote: RemoteItem;
+                label: string;
+                mutatedRemote: RemoteItem | null;
+            }> = [
+                {
+                    choice: { choice: "keep_local" },
+                    initialRemote: makeRemote(
+                        "Sync04.md",
+                        T1,
+                        remoteBytes.byteLength,
+                        "etag-v1"
+                    ),
+                    label: "keep_local with changed strong ETag",
+                    mutatedRemote: makeRemote(
+                        "Sync04.md",
+                        T2,
+                        remoteBytes.byteLength,
+                        "etag-v2"
+                    )
+                },
+                {
+                    choice: { choice: "keep_local" },
+                    initialRemote: makeRemote(
+                        "Sync04.md",
+                        T1,
+                        remoteBytes.byteLength,
+                        "weak-1",
+                        { isWeakEtag: true }
+                    ),
+                    label: "keep_local with weak ETag same size newer mtime",
+                    mutatedRemote: makeRemote(
+                        "Sync04.md",
+                        T2,
+                        remoteBytes.byteLength,
+                        "weak-1",
+                        { isWeakEtag: true }
+                    )
+                },
+                {
+                    choice: { choice: "keep_local" },
+                    initialRemote: makeRemote(
+                        "Sync04.md",
+                        T1,
+                        remoteBytes.byteLength,
+                        "etag-v1"
+                    ),
+                    label: "keep_local when remote deleted",
+                    mutatedRemote: null
+                },
+                {
+                    choice: { choice: "keep_local" },
+                    initialRemote: makeRemote(
+                        "Sync04.md",
+                        T1,
+                        remoteBytes.byteLength,
+                        "etag-v1"
+                    ),
+                    label: "keep_local when remote replaced with directory",
+                    mutatedRemote: makeRemote("Sync04.md", T2, 0, "dir-e", {
+                        isDirectory: true
+                    })
+                },
+                {
+                    choice: { choice: "merge", mergedContent: mergedBytes },
+                    initialRemote: makeRemote(
+                        "Sync04.md",
+                        T1,
+                        remoteBytes.byteLength,
+                        "etag-v1"
+                    ),
+                    label: "merge with changed strong ETag (must not clobber local file)",
+                    mutatedRemote: makeRemote(
+                        "Sync04.md",
+                        T2,
+                        remoteBytes.byteLength + 5,
+                        "etag-v2"
+                    )
+                },
+                {
+                    choice: { choice: "merge", mergedContent: mergedBytes },
+                    initialRemote: makeRemote(
+                        "Sync04.md",
+                        T1,
+                        remoteBytes.byteLength,
+                        ""
+                    ),
+                    label: "merge with empty ETag and newer mtime",
+                    mutatedRemote: makeRemote(
+                        "Sync04.md",
+                        T2,
+                        remoteBytes.byteLength,
+                        ""
+                    )
+                }
+            ];
+
+            for (const testCase of remoteMutations) {
+                let currentRemote: RemoteItem | null = testCase.initialRemote;
+                const writeSpy = vi.fn(async (): Promise<void> => undefined);
+                const uploadSpy = vi.fn(
+                    async (
+                        path: string,
+                        content: ArrayBuffer,
+                        mtime: number,
+                        _signal?: AbortSignal,
+                        _expectedEtag?: string
+                    ): Promise<RemoteItem> =>
+                        makeRemote(path, mtime, content.byteLength, "etag-up")
+                );
+                const ctx: ConflictContext = createConflictContext({
+                    adapter: {
+                        readBinary: async (): Promise<ArrayBuffer> => localBytes,
+                        stat: async (): Promise<Stat | null> => ({
+                            ctime: T1,
+                            mtime: T1,
+                            size: localBytes.byteLength,
+                            type: "file"
+                        }),
+                        writeBinary: writeSpy
+                    },
+                    client: {
+                        downloadFileWithMetadata:
+                            async (): Promise<DownloadedFile> => ({
+                                content: remoteBytes,
+                                etag: testCase.initialRemote.etag,
+                                ...(testCase.initialRemote.isWeakEtag === true
+                                    ? { isWeakEtag: true }
+                                    : {}),
+                                mtime: testCase.initialRemote.mtime
+                            }),
+                        statRemote: async (): Promise<RemoteItem | null> =>
+                            currentRemote,
+                        uploadFile: uploadSpy
+                    },
+                    resolveConflictInteractive:
+                        async (): Promise<ConflictResolutionDecision> => {
+                            currentRemote = testCase.mutatedRemote;
+                            return testCase.choice;
+                        },
+                    settings: { conflictStrategy: "interactive" }
+                });
+
+                await expect(
+                    executeConflict(
+                        ctx,
+                        {
+                            depth: 1,
+                            isDirectory: false,
+                            path: "Sync04.md",
+                            type: "conflict"
+                        },
+                        new Map<string, LocalItem>([
+                            [
+                                "Sync04.md",
+                                makeLocal("Sync04.md", T1, localBytes.byteLength)
+                            ]
+                        ]),
+                        new Map<string, RemoteItem>([
+                            ["Sync04.md", testCase.initialRemote]
+                        ]),
+                        new Set<string>(["Sync04.md"]),
+                        T2
+                    ),
+                    `SYNC-04 must abort ${testCase.label}`
+                ).rejects.toThrow(
+                    "Interactive conflict resolution aborted because remote file changed: Sync04.md"
+                );
+                expect(writeSpy).not.toHaveBeenCalled();
+                expect(uploadSpy).not.toHaveBeenCalled();
+            }
+
+            // 2. Strong ETag sends If-Match on keep_local and merge; weak ETag and keep_both conflict copy omit If-Match
+            const uploadExpectations: ReadonlyArray<{
+                choice: ConflictResolutionDecision;
+                expectedArgCount: number;
+                expectedIfMatch: string | undefined;
+                isWeakEtag: boolean;
+                label: string;
+            }> = [
+                {
+                    choice: { choice: "keep_local" },
+                    expectedArgCount: 5,
+                    expectedIfMatch: "strong-etag",
+                    isWeakEtag: false,
+                    label: "keep_local strong ETag sends If-Match"
+                },
+                {
+                    choice: { choice: "merge", mergedContent: mergedBytes },
+                    expectedArgCount: 5,
+                    expectedIfMatch: "strong-etag",
+                    isWeakEtag: false,
+                    label: "merge strong ETag sends If-Match"
+                },
+                {
+                    choice: { choice: "keep_local" },
+                    expectedArgCount: 4,
+                    expectedIfMatch: undefined,
+                    isWeakEtag: true,
+                    label: "keep_local weak ETag omits If-Match"
+                },
+                {
+                    choice: { choice: "keep_both" },
+                    expectedArgCount: 4,
+                    expectedIfMatch: undefined,
+                    isWeakEtag: false,
+                    label: "keep_both conflict copy omits If-Match"
+                }
+            ];
+
+            for (const item of uploadExpectations) {
+                const remoteItem: RemoteItem = makeRemote(
+                    "IfMatch.md",
+                    T1,
+                    remoteBytes.byteLength,
+                    "strong-etag",
+                    item.isWeakEtag ? { isWeakEtag: true } : {}
+                );
+                const uploadSpy = vi.fn(
+                    async (
+                        path: string,
+                        content: ArrayBuffer,
+                        mtime: number,
+                        _signal?: AbortSignal,
+                        _expectedEtag?: string
+                    ): Promise<RemoteItem> =>
+                        makeRemote(path, mtime, content.byteLength, "etag-up")
+                );
+                const ctx: ConflictContext = createConflictContext({
+                    adapter: {
+                        exists: async (path: string): Promise<boolean> =>
+                            path === "IfMatch.md",
+                        readBinary: async (): Promise<ArrayBuffer> => localBytes,
+                        stat: async (path: string): Promise<Stat | null> =>
+                            path === "IfMatch.md"
+                                ? {
+                                      ctime: T1,
+                                      mtime: T1,
+                                      size: localBytes.byteLength,
+                                      type: "file"
+                                  }
+                                : null,
+                        writeBinary: async (): Promise<void> => undefined
+                    },
+                    client: {
+                        downloadFileWithMetadata:
+                            async (): Promise<DownloadedFile> => ({
+                                content: remoteBytes,
+                                etag: remoteItem.etag,
+                                ...(item.isWeakEtag ? { isWeakEtag: true } : {}),
+                                mtime: remoteItem.mtime
+                            }),
+                        statRemote: async (): Promise<RemoteItem | null> =>
+                            remoteItem,
+                        uploadFile: uploadSpy
+                    },
+                    resolveConflictInteractive:
+                        async (): Promise<ConflictResolutionDecision> =>
+                            item.choice,
+                    settings: { conflictStrategy: "interactive" }
+                });
+
+                await executeConflict(
+                    ctx,
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "IfMatch.md",
+                        type: "conflict"
+                    },
+                    new Map<string, LocalItem>([
+                        [
+                            "IfMatch.md",
+                            makeLocal("IfMatch.md", T1, localBytes.byteLength)
+                        ]
+                    ]),
+                    new Map<string, RemoteItem>([["IfMatch.md", remoteItem]]),
+                    new Set<string>(["IfMatch.md"]),
+                    T2
+                );
+                expect(uploadSpy, item.label).toHaveBeenCalledTimes(1);
+                expect(uploadSpy.mock.calls[0]?.length, item.label).toBe(
+                    item.expectedArgCount
+                );
+                expect(uploadSpy.mock.calls[0]?.[4], item.label).toBe(
+                    item.expectedIfMatch
+                );
+            }
+
+            // 3. Case-only rename conflict probes params.remote.path ("Note.md") and omits If-Match when uploading new casing ("note.md")
+            {
+                const remoteOldCase: RemoteItem = makeRemote(
+                    "Note.md",
+                    T1,
+                    remoteBytes.byteLength,
+                    "etag-old-case"
+                );
+                const oneShotRemoteMap: Map<string, RemoteItem> = new Map<
+                    string,
+                    RemoteItem
+                >([["note.md", remoteOldCase]]);
+                const originalGet = oneShotRemoteMap.get.bind(oneShotRemoteMap);
+                oneShotRemoteMap.get = (key: string): RemoteItem | undefined => {
+                    const found: RemoteItem | undefined = originalGet(key);
+                    if (found !== undefined && key === "note.md") {
+                        oneShotRemoteMap.delete(key);
+                    }
+                    return found;
+                };
+                const probedPaths: string[] = [];
+                const caseUploadSpy = vi.fn(
+                    async (
+                        path: string,
+                        content: ArrayBuffer,
+                        mtime: number,
+                        _signal?: AbortSignal,
+                        _expectedEtag?: string
+                    ): Promise<RemoteItem> =>
+                        makeRemote(path, mtime, content.byteLength, "etag-new-case")
+                );
+                const ctx: ConflictContext = createConflictContext({
+                    adapter: {
+                        readBinary: async (): Promise<ArrayBuffer> => localBytes,
+                        stat: async (): Promise<Stat | null> => ({
+                            ctime: T1,
+                            mtime: T1,
+                            size: localBytes.byteLength,
+                            type: "file"
+                        })
+                    },
+                    client: {
+                        downloadFileWithMetadata:
+                            async (): Promise<DownloadedFile> => ({
+                                content: remoteBytes,
+                                etag: "etag-old-case",
+                                mtime: T1
+                            }),
+                        statRemote: async (
+                            probePath: string
+                        ): Promise<RemoteItem | null> => {
+                            probedPaths.push(probePath);
+                            return probePath === "Note.md" ? remoteOldCase : null;
+                        },
+                        uploadFile: caseUploadSpy
+                    },
+                    resolveConflictInteractive:
+                        async (): Promise<ConflictResolutionDecision> => ({
+                            choice: "keep_local"
+                        }),
+                    settings: { conflictStrategy: "interactive" }
+                });
+
+                const outcome = await executeConflict(
+                    ctx,
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "note.md",
+                        type: "conflict"
+                    },
+                    new Map<string, LocalItem>([
+                        ["note.md", makeLocal("note.md", T1, localBytes.byteLength)]
+                    ]),
+                    oneShotRemoteMap,
+                    new Set<string>(["note.md"]),
+                    T2
+                );
+                expect(outcome?.resolution).toBe("interactive_local");
+                expect(probedPaths).toEqual(["Note.md"]);
+                expect(caseUploadSpy).toHaveBeenCalledTimes(1);
+                expect(caseUploadSpy.mock.calls[0]?.[0]).toBe("note.md");
+                expect(caseUploadSpy.mock.calls[0]?.length).toBe(4);
+            }
+        });
+
+        it("uses lazy interactive conflict resolution for files > MAX_DIFF_TEXT_BYTES with undefined modal buffers and zero wasted I/O (PERF-02)", async () => {
+            const twoMb: number = MAX_DIFF_TEXT_BYTES + 1024 * 1024;
+            const threeMb: number = twoMb + 1024 * 1024;
+
+            // 1. Cancel / abort: modal sees undefined buffers, ZERO readBinary and ZERO download
+            {
+                const controller: AbortController = new AbortController();
+                const readSpy = vi.fn(
+                    async (): Promise<ArrayBuffer> => createFakeBuffer(twoMb)
+                );
+                const downloadSpy = vi.fn(
+                    async (): Promise<DownloadedFile> => ({
+                        content: createFakeBuffer(threeMb),
+                        etag: "e-rem",
+                        mtime: T2
+                    })
+                );
+                const uploadSpy = vi.fn();
+                const writeSpy = vi.fn();
+                let seenLocalContent: ArrayBuffer | undefined = createBytes("sentinel");
+                let seenRemoteContent: ArrayBuffer | undefined = createBytes("sentinel");
+                let seenLocalSize: number = -1;
+                let seenRemoteSize: number = -1;
+                const ctx: ConflictContext = createConflictContext({
+                    adapter: {
+                        readBinary: readSpy,
+                        stat: async (): Promise<Stat | null> => ({
+                            ctime: T1,
+                            mtime: T1,
+                            size: twoMb,
+                            type: "file"
+                        }),
+                        writeBinary: writeSpy
+                    },
+                    client: {
+                        downloadFileWithMetadata: downloadSpy,
+                        uploadFile: uploadSpy
+                    },
+                    resolveConflictInteractive: async (
+                        modal: ConflictModalContext
+                    ): Promise<ConflictResolutionDecision> => {
+                        seenLocalContent = modal.localContent;
+                        seenRemoteContent = modal.remoteContent;
+                        seenLocalSize = modal.localSize;
+                        seenRemoteSize = modal.remoteSize;
+                        controller.abort();
+                        return { choice: "keep_both" };
+                    },
+                    settings: { conflictStrategy: "interactive" }
+                });
+
+                await expect(
+                    executeConflict(
+                        ctx,
+                        {
+                            depth: 1,
+                            isDirectory: false,
+                            path: "BigModal.bin",
+                            type: "conflict"
+                        },
+                        new Map<string, LocalItem>([
+                            ["BigModal.bin", makeLocal("BigModal.bin", T1, twoMb)]
+                        ]),
+                        new Map<string, RemoteItem>([
+                            [
+                                "BigModal.bin",
+                                makeRemote("BigModal.bin", T2, threeMb, "e-rem")
+                            ]
+                        ]),
+                        new Set<string>(["BigModal.bin"]),
+                        T2,
+                        1,
+                        1,
+                        undefined,
+                        undefined,
+                        undefined,
+                        controller.signal
+                    )
+                ).rejects.toThrow(SyncCancelledError);
+                expect(seenLocalContent).toBeUndefined();
+                expect(seenRemoteContent).toBeUndefined();
+                expect(seenLocalSize).toBe(twoMb);
+                expect(seenRemoteSize).toBe(threeMb);
+                expect(readSpy).not.toHaveBeenCalled();
+                expect(downloadSpy).not.toHaveBeenCalled();
+                expect(uploadSpy).not.toHaveBeenCalled();
+                expect(writeSpy).not.toHaveBeenCalled();
+            }
+
+            // 2. keep_local: ZERO remote download, checks remote TOCTOU, forwards If-Match
+            {
+                const remoteItem: RemoteItem = makeRemote(
+                    "BigLocal.bin",
+                    T2,
+                    threeMb,
+                    "etag-big",
+                    { remoteFileId: "fid-big-local" }
+                );
+                const readSpy = vi.fn(
+                    async (): Promise<ArrayBuffer> => createFakeBuffer(twoMb)
+                );
+                const downloadSpy = vi.fn();
+                const uploadSpy = vi.fn(
+                    async (
+                        path: string,
+                        content: ArrayBuffer,
+                        mtime: number,
+                        _signal?: AbortSignal,
+                        _expectedEtag?: string
+                    ): Promise<RemoteItem> =>
+                        makeRemote(path, mtime, content.byteLength, "etag-up")
+                );
+                const ctx: ConflictContext = createConflictContext({
+                    adapter: {
+                        readBinary: readSpy,
+                        stat: async (): Promise<Stat | null> => ({
+                            ctime: T1,
+                            mtime: T1,
+                            size: twoMb,
+                            type: "file"
+                        })
+                    },
+                    client: {
+                        downloadFileChunked: downloadSpy,
+                        downloadFileWithMetadata: downloadSpy,
+                        statRemote: async (): Promise<RemoteItem | null> =>
+                            remoteItem,
+                        uploadFile: uploadSpy
+                    },
+                    resolveConflictInteractive: async (
+                        modal: ConflictModalContext
+                    ): Promise<ConflictResolutionDecision> => {
+                        expect(modal.localContent).toBeUndefined();
+                        expect(modal.remoteContent).toBeUndefined();
+                        return { choice: "keep_local" };
+                    },
+                    settings: { conflictStrategy: "interactive" }
+                });
+
+                const outcome = await executeConflict(
+                    ctx,
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "BigLocal.bin",
+                        type: "conflict"
+                    },
+                    new Map<string, LocalItem>([
+                        ["BigLocal.bin", makeLocal("BigLocal.bin", T1, twoMb)]
+                    ]),
+                    new Map<string, RemoteItem>([["BigLocal.bin", remoteItem]]),
+                    new Set<string>(["BigLocal.bin"]),
+                    T2
+                );
+                expect(outcome).toEqual({
+                    bytesDownloaded: 0,
+                    bytesUploaded: twoMb,
+                    resolution: "interactive_local",
+                    size: twoMb
+                });
+                expect(downloadSpy).not.toHaveBeenCalled();
+                expect(readSpy).toHaveBeenCalledTimes(1);
+                expect(uploadSpy).toHaveBeenCalledTimes(1);
+                expect(uploadSpy.mock.calls[0]?.[4]).toBe("etag-big");
+                expect(
+                    ctx.stateStore.getRecord("BigLocal.bin")?.remoteFileId
+                ).toBe("fid-big-local");
+            }
+
+            // 3. keep_remote: ZERO local readBinary, downloads remote and writes locally
+            {
+                const readSpy = vi.fn();
+                const writeSpy = vi.fn(async (): Promise<void> => undefined);
+                const downloadSpy = vi.fn(
+                    async (): Promise<DownloadedFile> => ({
+                        content: createFakeBuffer(threeMb),
+                        etag: "etag-big-rem",
+                        mtime: T2
+                    })
+                );
+                const ctx: ConflictContext = createConflictContext({
+                    adapter: {
+                        readBinary: readSpy,
+                        stat: async (): Promise<Stat | null> => ({
+                            ctime: T1,
+                            mtime: T1,
+                            size: twoMb,
+                            type: "file"
+                        }),
+                        writeBinary: writeSpy
+                    },
+                    client: {
+                        downloadFileWithMetadata: downloadSpy
+                    },
+                    resolveConflictInteractive: async (
+                        modal: ConflictModalContext
+                    ): Promise<ConflictResolutionDecision> => {
+                        expect(modal.localContent).toBeUndefined();
+                        expect(modal.remoteContent).toBeUndefined();
+                        return { choice: "keep_remote" };
+                    },
+                    settings: { conflictStrategy: "interactive" }
+                });
+
+                const outcome = await executeConflict(
+                    ctx,
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "BigRemote.bin",
+                        type: "conflict"
+                    },
+                    new Map<string, LocalItem>([
+                        ["BigRemote.bin", makeLocal("BigRemote.bin", T1, twoMb)]
+                    ]),
+                    new Map<string, RemoteItem>([
+                        [
+                            "BigRemote.bin",
+                            makeRemote("BigRemote.bin", T2, threeMb, "etag-big-rem")
+                        ]
+                    ]),
+                    new Set<string>(["BigRemote.bin"]),
+                    T2
+                );
+                expect(outcome).toEqual({
+                    bytesDownloaded: threeMb,
+                    bytesUploaded: 0,
+                    resolution: "interactive_remote",
+                    size: threeMb
+                });
+                expect(readSpy).not.toHaveBeenCalled();
+                expect(downloadSpy).toHaveBeenCalledTimes(1);
+                expect(writeSpy).toHaveBeenCalledTimes(1);
+            }
+
+            // 4. keep_local remote TOCTOU aborts BEFORE readBinary and uploadFile
+            {
+                let currentRemote: RemoteItem = makeRemote(
+                    "BigRace.bin",
+                    T1,
+                    threeMb,
+                    "etag-old"
+                );
+                const readSpy = vi.fn();
+                const uploadSpy = vi.fn();
+                const ctx: ConflictContext = createConflictContext({
+                    adapter: {
+                        readBinary: readSpy,
+                        stat: async (): Promise<Stat | null> => ({
+                            ctime: T1,
+                            mtime: T1,
+                            size: twoMb,
+                            type: "file"
+                        })
+                    },
+                    client: {
+                        statRemote: async (): Promise<RemoteItem | null> =>
+                            currentRemote,
+                        uploadFile: uploadSpy
+                    },
+                    resolveConflictInteractive:
+                        async (): Promise<ConflictResolutionDecision> => {
+                            currentRemote = makeRemote(
+                                "BigRace.bin",
+                                T2,
+                                threeMb,
+                                "etag-new"
+                            );
+                            return { choice: "keep_local" };
+                        },
+                    settings: { conflictStrategy: "interactive" }
+                });
+
+                await expect(
+                    executeConflict(
+                        ctx,
+                        {
+                            depth: 1,
+                            isDirectory: false,
+                            path: "BigRace.bin",
+                            type: "conflict"
+                        },
+                        new Map<string, LocalItem>([
+                            ["BigRace.bin", makeLocal("BigRace.bin", T1, twoMb)]
+                        ]),
+                        new Map<string, RemoteItem>([
+                            [
+                                "BigRace.bin",
+                                makeRemote("BigRace.bin", T1, threeMb, "etag-old")
+                            ]
+                        ]),
+                        new Set<string>(["BigRace.bin"]),
+                        T2
+                    )
+                ).rejects.toThrow(
+                    "Interactive conflict resolution aborted because remote file changed: BigRace.bin"
+                );
+                expect(readSpy).not.toHaveBeenCalled();
+                expect(uploadSpy).not.toHaveBeenCalled();
+            }
+
+            // 5. merge in lazy mode rejects missing mergedContent and supports valid mergedContent with If-Match and zero remote download
+            {
+                const invalidCtx: ConflictContext = createConflictContext({
+                    adapter: {
+                        stat: async (): Promise<Stat | null> => ({
+                            ctime: T1,
+                            mtime: T1,
+                            size: twoMb,
+                            type: "file"
+                        })
+                    },
+                    client: {},
+                    resolveConflictInteractive:
+                        async (): Promise<ConflictResolutionDecision> => ({
+                            choice: "merge"
+                        }),
+                    settings: { conflictStrategy: "interactive" }
+                });
+                await expect(
+                    executeConflict(
+                        invalidCtx,
+                        {
+                            depth: 1,
+                            isDirectory: false,
+                            path: "BigMerge.bin",
+                            type: "conflict"
+                        },
+                        new Map<string, LocalItem>([
+                            ["BigMerge.bin", makeLocal("BigMerge.bin", T1, twoMb)]
+                        ]),
+                        new Map<string, RemoteItem>([
+                            [
+                                "BigMerge.bin",
+                                makeRemote("BigMerge.bin", T2, threeMb, "e-m")
+                            ]
+                        ]),
+                        new Set<string>(["BigMerge.bin"]),
+                        T2
+                    )
+                ).rejects.toThrow(/missing valid ArrayBuffer/i);
+
+                const mergedBytes: ArrayBuffer = createBytes("custom-merged");
+                const downloadSpy = vi.fn();
+                const readSpy = vi.fn();
+                const writeSpy = vi.fn(async (): Promise<void> => undefined);
+                const mergeUploadSpy = vi.fn(
+                    async (
+                        path: string,
+                        content: ArrayBuffer,
+                        mtime: number,
+                        _signal?: AbortSignal,
+                        _expectedEtag?: string
+                    ): Promise<RemoteItem> =>
+                        makeRemote(path, mtime, content.byteLength, "e-merged")
+                );
+                const remoteItem: RemoteItem = makeRemote(
+                    "BigMerge.bin",
+                    T2,
+                    threeMb,
+                    "etag-m"
+                );
+                const validCtx: ConflictContext = createConflictContext({
+                    adapter: {
+                        readBinary: readSpy,
+                        stat: async (): Promise<Stat | null> => ({
+                            ctime: T1,
+                            mtime: T1,
+                            size: twoMb,
+                            type: "file"
+                        }),
+                        writeBinary: writeSpy
+                    },
+                    client: {
+                        downloadFileWithMetadata: downloadSpy,
+                        statRemote: async (): Promise<RemoteItem | null> =>
+                            remoteItem,
+                        uploadFile: mergeUploadSpy
+                    },
+                    resolveConflictInteractive:
+                        async (): Promise<ConflictResolutionDecision> => ({
+                            choice: "merge",
+                            mergedContent: mergedBytes
+                        }),
+                    settings: { conflictStrategy: "interactive" }
+                });
+
+                const outcome = await executeConflict(
+                    validCtx,
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "BigMerge.bin",
+                        type: "conflict"
+                    },
+                    new Map<string, LocalItem>([
+                        ["BigMerge.bin", makeLocal("BigMerge.bin", T1, twoMb)]
+                    ]),
+                    new Map<string, RemoteItem>([["BigMerge.bin", remoteItem]]),
+                    new Set<string>(["BigMerge.bin"]),
+                    T2
+                );
+                expect(outcome).toEqual({
+                    bytesDownloaded: 0,
+                    bytesUploaded: mergedBytes.byteLength,
+                    resolution: "interactive_merged",
+                    size: mergedBytes.byteLength
+                });
+                expect(downloadSpy).not.toHaveBeenCalled();
+                expect(readSpy).not.toHaveBeenCalled();
+                expect(writeSpy).toHaveBeenCalledTimes(1);
+                expect(mergeUploadSpy.mock.calls[0]?.[4]).toBe("etag-m");
+            }
+
+            // 6. lazy interactive keep_both on >5 MiB differing-size conflict runs sequential keep_both
+            {
+                const sixMb: number = PARALLEL_DOWNLOAD_THRESHOLD_BYTES + 1024 * 1024;
+                const eightMb: number = sixMb + 2 * 1024 * 1024;
+                const order: string[] = [];
+                const ctx: ConflictContext = createConflictContext({
+                    adapter: {
+                        exists: async (path: string): Promise<boolean> =>
+                            path === "BigInteractiveBoth.bin",
+                        readBinary: async (path: string): Promise<ArrayBuffer> => {
+                            order.push(`read:${path}`);
+                            return createFakeBuffer(sixMb);
+                        },
+                        stat: async (path: string): Promise<Stat | null> =>
+                            path === "BigInteractiveBoth.bin"
+                                ? {
+                                      ctime: T1,
+                                      mtime: T1,
+                                      size: sixMb,
+                                      type: "file"
+                                  }
+                                : null,
+                        writeBinary: async (path: string): Promise<void> => {
+                            order.push(`write:${path}`);
+                        }
+                    },
+                    client: {
+                        downloadFileChunked: async (
+                            path: string
+                        ): Promise<ArrayBuffer> => {
+                            order.push(`download:${path}`);
+                            return createFakeBuffer(eightMb);
+                        },
+                        getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                            NEXTCLOUD_TARGET.capabilities,
+                        uploadFile: async (
+                            path: string,
+                            content: ArrayBuffer,
+                            mtime: number
+                        ): Promise<RemoteItem> => {
+                            order.push(`upload:${path}`);
+                            return makeRemote(
+                                path,
+                                mtime,
+                                content.byteLength,
+                                "e-copy"
+                            );
+                        }
+                    },
+                    resolveConflictInteractive: async (
+                        modal: ConflictModalContext
+                    ): Promise<ConflictResolutionDecision> => {
+                        order.push("modal");
+                        expect(modal.localContent).toBeUndefined();
+                        expect(modal.remoteContent).toBeUndefined();
+                        return { choice: "keep_both" };
+                    },
+                    settings: { conflictStrategy: "interactive" }
+                });
+
+                const outcome = await executeConflict(
+                    ctx,
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "BigInteractiveBoth.bin",
+                        type: "conflict"
+                    },
+                    new Map<string, LocalItem>([
+                        [
+                            "BigInteractiveBoth.bin",
+                            makeLocal("BigInteractiveBoth.bin", T1, sixMb)
+                        ]
+                    ]),
+                    new Map<string, RemoteItem>([
+                        [
+                            "BigInteractiveBoth.bin",
+                            makeRemote(
+                                "BigInteractiveBoth.bin",
+                                T2,
+                                eightMb,
+                                "e-rem"
+                            )
+                        ]
+                    ]),
+                    new Set<string>(["BigInteractiveBoth.bin"]),
+                    T2
+                );
+                expect(outcome?.resolution).toBe("keep_both");
+                expect(order).toEqual([
+                    "modal",
+                    "read:BigInteractiveBoth.bin",
+                    "write:BigInteractiveBoth.conflict-20261014-190500.bin",
+                    "upload:BigInteractiveBoth.conflict-20261014-190500.bin",
+                    "download:BigInteractiveBoth.bin",
+                    "write:BigInteractiveBoth.bin"
+                ]);
+            }
+        });
+
+        it("runs sequential keep_both for large differing-size or >50 MiB conflicts while preserving <=50 MiB equal-size byte-equality optimization (PERF-02)", async () => {
+            const sixMb: number = PARALLEL_DOWNLOAD_THRESHOLD_BYTES + 1024 * 1024;
+            const eightMb: number = sixMb + 2 * 1024 * 1024;
+
+            // 1. Large differing-size keep_both: reads & uploads local conflict copy BEFORE downloading remote
+            {
+                const order: string[] = [];
+                const ctx: ConflictContext = createConflictContext({
+                    adapter: {
+                        exists: async (path: string): Promise<boolean> =>
+                            path === "DiffLarge.bin",
+                        readBinary: async (path: string): Promise<ArrayBuffer> => {
+                            order.push(`read:${path}`);
+                            return createFakeBuffer(sixMb);
+                        },
+                        stat: async (path: string): Promise<Stat | null> =>
+                            path === "DiffLarge.bin"
+                                ? {
+                                      ctime: T1,
+                                      mtime: T1,
+                                      size: sixMb,
+                                      type: "file"
+                                  }
+                                : null,
+                        writeBinary: async (path: string): Promise<void> => {
+                            order.push(`write:${path}`);
+                        }
+                    },
+                    client: {
+                        downloadFileChunked: async (
+                            path: string
+                        ): Promise<ArrayBuffer> => {
+                            order.push(`download:${path}`);
+                            return createFakeBuffer(eightMb);
+                        },
+                        getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                            NEXTCLOUD_TARGET.capabilities,
+                        uploadFile: async (
+                            path: string,
+                            content: ArrayBuffer,
+                            mtime: number
+                        ): Promise<RemoteItem> => {
+                            order.push(`upload:${path}`);
+                            return makeRemote(
+                                path,
+                                mtime,
+                                content.byteLength,
+                                "etag-copy"
+                            );
+                        }
+                    },
+                    settings: { conflictStrategy: "keep_both" }
+                });
+
+                const outcome = await executeConflict(
+                    ctx,
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "DiffLarge.bin",
+                        type: "conflict"
+                    },
+                    new Map<string, LocalItem>([
+                        ["DiffLarge.bin", makeLocal("DiffLarge.bin", T1, sixMb)]
+                    ]),
+                    new Map<string, RemoteItem>([
+                        [
+                            "DiffLarge.bin",
+                            makeRemote("DiffLarge.bin", T2, eightMb, "etag-rem")
+                        ]
+                    ]),
+                    new Set<string>(["DiffLarge.bin"]),
+                    T2
+                );
+                expect(outcome).toEqual({
+                    bytesDownloaded: eightMb,
+                    bytesUploaded: sixMb,
+                    conflictCopyPath: "DiffLarge.conflict-20261014-190500.bin",
+                    resolution: "keep_both",
+                    size: sixMb
+                });
+                expect(order).toEqual([
+                    "read:DiffLarge.bin",
+                    "write:DiffLarge.conflict-20261014-190500.bin",
+                    "upload:DiffLarge.conflict-20261014-190500.bin",
+                    "download:DiffLarge.bin",
+                    "write:DiffLarge.bin"
+                ]);
+            }
+
+            // 2. Huge (> 50 MiB) equal-size keep_both also runs sequentially to avoid dual-buffer OOM
+            {
+                const sixtyMb: number = util.MAX_FILE_SIZE_BYTES + 10 * 1024 * 1024;
+                const order: string[] = [];
+                const ctx: ConflictContext = createConflictContext({
+                    adapter: {
+                        exists: async (path: string): Promise<boolean> =>
+                            path === "HugeEqual.bin",
+                        readBinary: async (path: string): Promise<ArrayBuffer> => {
+                            order.push(`read:${path}`);
+                            return createFakeBuffer(sixtyMb);
+                        },
+                        stat: async (path: string): Promise<Stat | null> =>
+                            path === "HugeEqual.bin"
+                                ? {
+                                      ctime: T1,
+                                      mtime: T1,
+                                      size: sixtyMb,
+                                      type: "file"
+                                  }
+                                : null,
+                        writeBinary: async (path: string): Promise<void> => {
+                            order.push(`write:${path}`);
+                        }
+                    },
+                    client: {
+                        downloadFileChunked: async (
+                            path: string
+                        ): Promise<ArrayBuffer> => {
+                            order.push(`download:${path}`);
+                            return createFakeBuffer(sixtyMb);
+                        },
+                        getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                            NEXTCLOUD_TARGET.capabilities,
+                        uploadFile: async (
+                            path: string,
+                            content: ArrayBuffer,
+                            mtime: number
+                        ): Promise<RemoteItem> => {
+                            order.push(`upload:${path}`);
+                            return makeRemote(
+                                path,
+                                mtime,
+                                content.byteLength,
+                                "etag-copy"
+                            );
+                        }
+                    },
+                    settings: { conflictStrategy: "keep_both" }
+                });
+
+                const outcome = await executeConflict(
+                    ctx,
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "HugeEqual.bin",
+                        type: "conflict"
+                    },
+                    new Map<string, LocalItem>([
+                        ["HugeEqual.bin", makeLocal("HugeEqual.bin", T1, sixtyMb)]
+                    ]),
+                    new Map<string, RemoteItem>([
+                        [
+                            "HugeEqual.bin",
+                            makeRemote("HugeEqual.bin", T2, sixtyMb, "etag-rem")
+                        ]
+                    ]),
+                    new Set<string>(["HugeEqual.bin"]),
+                    T2
+                );
+                expect(outcome?.resolution).toBe("keep_both");
+                expect(order).toEqual([
+                    "read:HugeEqual.bin",
+                    "write:HugeEqual.conflict-20261014-190500.bin",
+                    "upload:HugeEqual.conflict-20261014-190500.bin",
+                    "download:HugeEqual.bin",
+                    "write:HugeEqual.bin"
+                ]);
+            }
+
+            // 3. Equal-size <= 50 MiB still runs byte-equality check and returns identical without conflict copy
+            {
+                const sameBuf: ArrayBuffer = createBytes("same-content-bytes");
+                const uploadSpy = vi.fn();
+                const writeSpy = vi.fn();
+                const ctx: ConflictContext = createConflictContext({
+                    adapter: {
+                        readBinary: async (): Promise<ArrayBuffer> => sameBuf,
+                        stat: async (): Promise<Stat | null> => ({
+                            ctime: T1,
+                            mtime: T1,
+                            size: sixMb,
+                            type: "file"
+                        }),
+                        writeBinary: writeSpy
+                    },
+                    client: {
+                        downloadFileChunked: async (): Promise<ArrayBuffer> =>
+                            sameBuf,
+                        getCapabilities: (): Readonly<WebDavTargetCapabilities> =>
+                            NEXTCLOUD_TARGET.capabilities,
+                        uploadFile: uploadSpy
+                    },
+                    settings: { conflictStrategy: "keep_both" }
+                });
+
+                const outcome = await executeConflict(
+                    ctx,
+                    {
+                        depth: 1,
+                        isDirectory: false,
+                        path: "SameLarge.bin",
+                        type: "conflict"
+                    },
+                    new Map<string, LocalItem>([
+                        ["SameLarge.bin", makeLocal("SameLarge.bin", T1, sixMb)]
+                    ]),
+                    new Map<string, RemoteItem>([
+                        [
+                            "SameLarge.bin",
+                            makeRemote("SameLarge.bin", T2, sixMb, "etag-same")
+                        ]
+                    ]),
+                    new Set<string>(["SameLarge.bin"]),
+                    T2
+                );
+                expect(outcome?.resolution).toBe("identical");
+                expect(uploadSpy).not.toHaveBeenCalled();
+                expect(writeSpy).not.toHaveBeenCalled();
+            }
         });
     });
 });

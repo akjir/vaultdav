@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Prevent path aliasing and custom-ignore bypasses on filenames containing non-breaking spaces, pin root-mounted Nextcloud WebDAV paths strictly to the server root, validate Nextcloud sign-in endpoints and HTTP header/ETag values, and close log redaction gaps for hash parameters, nested URLs, and percent-encoded credentials.
+- Protect local and remote files against concurrent edit overwrites during downloads, deletions, interactive conflict resolution, and failed local renames, and restore saved credentials safely if saving Nextcloud sign-in settings fails or is interrupted.
+- Fix weak ETag change detection, nested weak or empty directory ETag pruning, decomposed Unicode and case-mismatched local file targeting, atomic directory moves across custom-ignored paths, case-only rename handling, single-file bidirectional reconciliation, and real-time event coalescing edge cases.
+- Prevent cross-reload sync index overwrites, lost ignore-pattern edits, dropped real-time edits during battery eligibility checks, coordinator lock deadlocks, stalled sibling scans on error, oversized sync index writes, and cleared status bar errors after quiet automatic syncs.
+- Reduce peak memory usage during concurrent large downloads and large file conflict resolution, and eliminate redundant filesystem probes during uploads and downloads.
+- Fix modal list collapse on compact viewports, clipboard copying from popout windows, filtered run auto-follow, and disabled action button states during sync index resets in the sync log.
+
 ## [1.7.0] - 2026-12-20
 
 ### Added

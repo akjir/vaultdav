@@ -37,6 +37,7 @@ import {
     recordTargetedFileTransfer,
     recordTargetedRemoteModifiedDeleteSkip,
     recordTargetedTypeConflict,
+    resolveRemoteDirPathCasing,
     resolveTargetedRemoteSourcePath,
     shouldSkipTargetedPath,
     skipTargetedOversizedFile,
@@ -53,8 +54,10 @@ export type {
 };
 
 export interface TargetedCreateOrModifyOptions {
+    readonly explicitNoLocalEdit?: boolean;
     readonly forceLocalModified?: boolean;
     readonly preprobed?: TargetedPreprobedItem;
+    readonly useExactDirCasing?: boolean;
 }
 
 export interface TargetedPreprobedItem {
@@ -107,9 +110,8 @@ export async function ensureRemoteAncestors(
         if (isResultAborted(ctx.result)) {
             return;
         }
-        const remoteAncestorPath: string = resolveRemotePathCasing(
+        const remoteAncestorPath: string = resolveRemoteDirPathCasing(
             ancestor,
-            undefined,
             ctx.remoteDirCasingByLower
         );
         const existingRecord: SyncStateRecord | undefined =
@@ -129,9 +131,8 @@ export async function ensureRemoteAncestors(
             continue;
         }
         const ensureTask: Promise<void> = (async (): Promise<void> => {
-            const targetRemoteDir: string = resolveRemotePathCasing(
+            const targetRemoteDir: string = resolveRemoteDirPathCasing(
                 ancestor,
-                undefined,
                 ctx.remoteDirCasingByLower
             );
             await ctx.runtime.client.createDirectory(targetRemoteDir, ctx.signal);
@@ -286,11 +287,17 @@ export async function executeTargetedCreateOrModify(
     if (preprobed !== undefined) {
         remoteItem = preprobed.remoteItem;
     } else {
-        const remoteProbePath: string = resolveRemotePathCasing(
-            normalizedPath,
-            undefined,
-            ctx.remoteDirCasingByLower
-        );
+        const remoteProbePath: string =
+            isDir && options?.useExactDirCasing !== true
+                ? resolveRemoteDirPathCasing(
+                      normalizedPath,
+                      ctx.remoteDirCasingByLower
+                  )
+                : resolveRemotePathCasing(
+                      normalizedPath,
+                      undefined,
+                      ctx.remoteDirCasingByLower
+                  );
         remoteItem = await ctx.runtime.client.statRemote(remoteProbePath, isDir, ctx.signal);
         util.throwIfAborted(ctx.signal);
         if (isResultAborted(ctx.result)) {
@@ -315,21 +322,28 @@ export async function executeTargetedCreateOrModify(
         if (isResultAborted(ctx.result) || isDownloadOnlySyncDirection(ctx)) {
             return false;
         }
+        let resolvedRemoteDirPath: string = normalizedPath;
         if (remoteItem === null) {
-            const remoteDirPath: string = resolveRemotePathCasing(
-                normalizedPath,
-                undefined,
-                ctx.remoteDirCasingByLower
-            );
-            await ctx.runtime.client.createDirectory(remoteDirPath, ctx.signal);
-            ctx.remoteDirCasingByLower.set(normalizedPath.toLowerCase(), remoteDirPath);
+            resolvedRemoteDirPath =
+                options?.useExactDirCasing === true
+                    ? resolveRemotePathCasing(
+                          normalizedPath,
+                          undefined,
+                          ctx.remoteDirCasingByLower
+                      )
+                    : resolveRemoteDirPathCasing(
+                          normalizedPath,
+                          ctx.remoteDirCasingByLower
+                      );
+            await ctx.runtime.client.createDirectory(resolvedRemoteDirPath, ctx.signal);
+            ctx.remoteDirCasingByLower.set(normalizedPath.toLowerCase(), resolvedRemoteDirPath);
             recordTargetedDirEvent(ctx, "create_remote_dir", normalizedPath);
         } else {
-            const normRemoteDir: string =
+            resolvedRemoteDirPath =
                 util.normalizeVaultPath(remoteItem.path) || normalizedPath;
-            ctx.remoteDirCasingByLower.set(normalizedPath.toLowerCase(), normRemoteDir);
+            ctx.remoteDirCasingByLower.set(normalizedPath.toLowerCase(), resolvedRemoteDirPath);
         }
-        upsertTargetedDirRecord(ctx, normalizedPath, remoteItem?.mtime ?? ctx.now);
+        upsertTargetedDirRecord(ctx, resolvedRemoteDirPath, remoteItem?.mtime ?? ctx.now);
         addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, true);
         return true;
     }
@@ -349,6 +363,7 @@ export async function executeTargetedCreateOrModify(
             state,
             fileIndex,
             options?.forceLocalModified === true,
+            options?.explicitNoLocalEdit === true,
             ctx
         );
         return true;
@@ -474,7 +489,14 @@ export async function executeTargetedDelete(
             [normalizedPath, remoteItem]
         ]);
         try {
-            await executeTargetedDownload(normalizedPath, remoteMap, undefined, fileIndex, ctx, fsPath);
+            await executeTargetedDownload(
+                normalizedPath,
+                remoteMap,
+                new Map<string, LocalItem>(),
+                fileIndex,
+                ctx,
+                fsPath
+            );
         } catch (err: unknown) {
             if (isOversizedFileSkipError(err)) {
                 skipTargetedOversizedFile(normalizedPath, err.fileSize, ctx);
@@ -577,6 +599,7 @@ async function executeTargetedFileTransfer(
     state: SyncStateRecord | undefined,
     fileIndex: number,
     forceLocalModified: boolean,
+    explicitNoLocalEdit: boolean,
     ctx: TargetedSyncContext
 ): Promise<void> {
     const localItem: LocalItem = buildLocalFileItemFromStat(
@@ -588,11 +611,11 @@ async function executeTargetedFileTransfer(
         [normalizedPath, localItem]
     ]);
     const remoteMap: Map<string, RemoteItem> = new Map<string, RemoteItem>();
+    const syncDirection: SyncDirection = sanitizeSyncDirection(
+        ctx.runtime.settings.syncDirection
+    );
     if (remoteItem !== null) {
         remoteMap.set(normalizedPath, remoteItem);
-        const syncDirection: SyncDirection = sanitizeSyncDirection(
-            ctx.runtime.settings.syncDirection
-        );
         const handled: boolean = await resolveTargetedExistingRemoteFile(
             normalizedPath,
             localItem,
@@ -609,6 +632,15 @@ async function executeTargetedFileTransfer(
         if (handled) {
             return;
         }
+    } else if (
+        state !== undefined &&
+        !state.isDirectory &&
+        explicitNoLocalEdit &&
+        syncDirection === "bidirectional" &&
+        !isLocalModified(localItem, state)
+    ) {
+        await reconcileTargetedRemoteDeletion(normalizedPath, localItem, ctx);
+        return;
     }
 
     await ensureRemoteAncestors(normalizedPath, ctx);
@@ -629,6 +661,39 @@ async function executeTargetedFileTransfer(
     );
     recordTargetedFileTransfer(ctx, "upload", normalizedPath, uploadedSize);
     addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, false);
+}
+
+async function reconcileTargetedRemoteDeletion(
+    normalizedPath: string,
+    localItem: LocalItem,
+    ctx: TargetedSyncContext
+): Promise<void> {
+    if (isResultAborted(ctx.result)) {
+        return;
+    }
+    if (typeof ctx.runtime.deleteLocalItem !== "function") {
+        addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, false);
+        return;
+    }
+    await ctx.runtime.deleteLocalItem(
+        normalizedPath,
+        false,
+        resolveLocalFsPath(normalizedPath, localItem),
+        ctx.signal,
+        ctx.customMatchers,
+        localItem.size,
+        localItem.mtime
+    );
+    ctx.runtime.stateStore.removeRecord(normalizedPath);
+    ctx.result.deletedLocal += 1;
+    ctx.result.summary.deletedLocal += 1;
+    ctx.result.events.push({
+        isDirectory: false,
+        kind: "delete_local",
+        path: normalizedPath
+    });
+    addTaintedDirectoryChain(ctx.taintedDirsLower, normalizedPath, false);
+    util.throwIfAborted(ctx.signal);
 }
 
 async function resolveTargetedExistingRemoteFile(

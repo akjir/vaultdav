@@ -347,10 +347,7 @@ function locateNextcloudDavIndex(
     scope: NextcloudWebDavScope,
     resolvePart: (part: string) => string | null
 ): number {
-    if (
-        scope.prefixSegments !== undefined &&
-        scope.prefixSegments.length > 0
-    ) {
+    if (scope.prefixSegments !== undefined) {
         const prefixLen: number = scope.prefixSegments.length;
         if (parts.length < prefixLen + 4 + scope.baseSegments.length) {
             return -1;

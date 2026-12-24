@@ -30,6 +30,55 @@ interface MigratedDescendant {
     suffix: string;
 }
 
+export function hasExcludedMigratedDescendant(
+    oldPath: string,
+    newPath: string,
+    ctx: TargetedSyncContext
+): boolean {
+    if (ctx.customMatchers.length === 0) {
+        return false;
+    }
+    const oldPathLower: string = oldPath.toLowerCase();
+    const oldSegmentCount: number = util.countNormalizedPathDepth(oldPath);
+    const newPrefix: string = `${newPath}/`;
+    if (ctx.stateChildrenByParentLower !== null) {
+        return hasExcludedDescendantInStateIndex(
+            ctx.stateChildrenByParentLower,
+            oldPathLower,
+            oldSegmentCount,
+            newPrefix,
+            ctx
+        );
+    }
+    let foundExcluded: boolean = false;
+    ctx.runtime.stateStore.forEachRecord(
+        (record: Readonly<SyncStateRecord>): void => {
+            if (foundExcluded) {
+                return;
+            }
+            const suffix: string | null = extractDescendantSuffix(
+                record.path,
+                oldPathLower,
+                oldSegmentCount
+            );
+            if (suffix === null) {
+                return;
+            }
+            if (
+                util.isExcludedNormalizedPath(
+                    `${newPrefix}${suffix}`,
+                    ctx.runtime.configDirLower,
+                    ctx.customMatchers,
+                    ctx.runtime.configSyncOptions
+                )
+            ) {
+                foundExcluded = true;
+            }
+        }
+    );
+    return foundExcluded;
+}
+
 export function isInvalidAtomicMoveTarget(
     sourcePath: string,
     destPath: string,
@@ -60,7 +109,8 @@ export async function tryAtomicTargetedMove(
 ): Promise<boolean> {
     if (
         isDownloadOnlySyncDirection(ctx) ||
-        isInvalidAtomicMoveTarget(oldPath, newPath, isDir)
+        isInvalidAtomicMoveTarget(oldPath, newPath, isDir) ||
+        (isDir && hasExcludedMigratedDescendant(oldPath, newPath, ctx))
     ) {
         return false;
     }
@@ -260,6 +310,56 @@ function getOrBuildStateChildrenIndex(
     );
     ctx.stateChildrenByParentLower = index;
     return index;
+}
+
+function hasExcludedDescendantInStateIndex(
+    index: ReadonlyMap<string, ReadonlyMap<string, string>>,
+    oldPathLower: string,
+    oldSegmentCount: number,
+    newPrefix: string,
+    ctx: TargetedSyncContext
+): boolean {
+    const visitedDirsLower: Set<string> = new Set<string>([oldPathLower]);
+    const stack: string[] = [oldPathLower];
+    while (stack.length > 0) {
+        const dirLower: string | undefined = stack.pop();
+        if (dirLower === undefined) {
+            continue;
+        }
+        const children: ReadonlyMap<string, string> | undefined =
+            index.get(dirLower);
+        if (children === undefined) {
+            continue;
+        }
+        for (const [childLower, childPath] of children.entries()) {
+            if (index.has(childLower) && !visitedDirsLower.has(childLower)) {
+                visitedDirsLower.add(childLower);
+                stack.push(childLower);
+            }
+            const record: SyncStateRecord | undefined =
+                ctx.runtime.stateStore.getRecord(childPath);
+            if (record === undefined) {
+                continue;
+            }
+            const suffix: string | null = extractDescendantSuffix(
+                record.path,
+                oldPathLower,
+                oldSegmentCount
+            );
+            if (
+                suffix !== null &&
+                util.isExcludedNormalizedPath(
+                    `${newPrefix}${suffix}`,
+                    ctx.runtime.configDirLower,
+                    ctx.customMatchers,
+                    ctx.runtime.configSyncOptions
+                )
+            ) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 function migrateMovedDirectoryState(

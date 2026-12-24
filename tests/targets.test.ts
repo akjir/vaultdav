@@ -557,6 +557,61 @@ describe("WebDAV target registry and descriptors", () => {
             )
         ).toBeNull();
 
+        // Root-mounted Nextcloud pins prefixSegments to [] and rejects foreign subpath prefixes
+        const rootEndpoint: ResolvedWebDavEndpoint = NEXTCLOUD_TARGET.resolveEndpoint({
+            remoteBaseDir: "Vault",
+            url: "https://cloud.example.com",
+            username: "alice"
+        });
+        expect(rootEndpoint.baseScope.kind).toBe("nextcloud");
+        expect(rootEndpoint.rootScope.kind).toBe("nextcloud");
+        if (rootEndpoint.baseScope.kind === "nextcloud") {
+            expect(rootEndpoint.baseScope.prefixSegments).toEqual([]);
+        }
+        if (rootEndpoint.rootScope.kind === "nextcloud") {
+            expect(rootEndpoint.rootScope.prefixSegments).toEqual([]);
+        }
+        expect(
+            util.decodeWebDavHrefWithScope(
+                "/remote.php/dav/files/alice/Vault/note.md",
+                rootEndpoint.baseScope
+            )
+        ).toBe("note.md");
+        expect(
+            util.decodeWebDavHrefWithScope(
+                "/remote.php/dav/files/alice/",
+                rootEndpoint.rootScope
+            )
+        ).toBe("");
+        expect(
+            util.decodeWebDavHrefWithScope(
+                "/other-tenant/remote.php/dav/files/alice/Vault/injected.md",
+                rootEndpoint.baseScope
+            )
+        ).toBeNull();
+        expect(
+            util.decodeWebDavHrefWithScope(
+                "/other-tenant/remote.php/dav/files/alice/",
+                rootEndpoint.rootScope
+            )
+        ).toBeNull();
+
+        const pastedRootDavEndpoint: ResolvedWebDavEndpoint =
+            NEXTCLOUD_TARGET.resolveEndpoint({
+                remoteBaseDir: "Vault",
+                url: "https://cloud.example.com/remote.php/dav/files/alice/",
+                username: "alice"
+            });
+        if (pastedRootDavEndpoint.baseScope.kind === "nextcloud") {
+            expect(pastedRootDavEndpoint.baseScope.prefixSegments).toEqual([]);
+        }
+        expect(
+            util.decodeWebDavHrefWithScope(
+                "/other-tenant/remote.php/dav/files/alice/Vault/injected.md",
+                pastedRootDavEndpoint.baseScope
+            )
+        ).toBeNull();
+
         for (const badUrl of [
             "https://cloud.example.com/nextcloud/../escape",
             "https://cloud.example.com/nextcloud/%2e%2e/escape",

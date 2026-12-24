@@ -21,6 +21,8 @@ import {
     parseRetryAfterMs
 } from "../http";
 
+type LoginFlowUrlKind = "login" | "poll" | "server";
+
 interface MonotonicClock {
     elapsedMs: number;
     lastNow: number;
@@ -114,23 +116,23 @@ function deriveInstanceBaseUrl(serverUrl: string): string {
 
 function derivePollEndpointPrefixSegments(
     pollSegments: ReadonlyArray<string>
-): ReadonlyArray<string> {
+): ReadonlyArray<string> | null {
     const len: number = pollSegments.length;
     if (
-        len >= 3 &&
-        pollSegments[len - 3]?.toLowerCase() === "login" &&
-        pollSegments[len - 2]?.toLowerCase() === "v2" &&
-        pollSegments[len - 1]?.toLowerCase() === "poll"
+        len < 3 ||
+        pollSegments[len - 3]?.toLowerCase() !== "login" ||
+        pollSegments[len - 2]?.toLowerCase() !== "v2" ||
+        pollSegments[len - 1]?.toLowerCase() !== "poll"
     ) {
-        const prefixEnd: number =
-            len >= 4 && pollSegments[len - 4]?.toLowerCase() === "index.php"
-                ? len - 4
-                : len - 3;
-        return prefixEnd > 0
-            ? Object.freeze(pollSegments.slice(0, prefixEnd))
-            : EMPTY_PREFIX_SEGMENTS;
+        return null;
     }
-    return EMPTY_PREFIX_SEGMENTS;
+    const prefixEnd: number =
+        len >= 4 && pollSegments[len - 4]?.toLowerCase() === "index.php"
+            ? len - 4
+            : len - 3;
+    return prefixEnd > 0
+        ? Object.freeze(pollSegments.slice(0, prefixEnd))
+        : EMPTY_PREFIX_SEGMENTS;
 }
 
 function formatRedactedError(
@@ -264,6 +266,56 @@ function isValidPollToken(value: unknown): value is string {
     );
 }
 
+function matchesLoginFlowSuffix(
+    pathSegments: ReadonlyArray<string>,
+    suffixStart: number,
+    isLoginFlow: boolean
+): boolean {
+    let index: number = suffixStart;
+    if (pathSegments[index]?.toLowerCase() === "index.php") {
+        index += 1;
+    }
+    const remaining: number = pathSegments.length - index;
+    if (isLoginFlow) {
+        return (
+            remaining === 4 &&
+            pathSegments[index]?.toLowerCase() === "login" &&
+            pathSegments[index + 1]?.toLowerCase() === "v2" &&
+            pathSegments[index + 2]?.toLowerCase() === "flow" &&
+            (pathSegments[index + 3] ?? "") !== ""
+        );
+    }
+    return (
+        remaining === 3 &&
+        pathSegments[index]?.toLowerCase() === "login" &&
+        pathSegments[index + 1]?.toLowerCase() === "v2" &&
+        pathSegments[index + 2]?.toLowerCase() === "poll"
+    );
+}
+
+function matchesLoginFlowUrlPath(
+    pathSegments: ReadonlyArray<string>,
+    requiredPrefixSegments: ReadonlyArray<string>,
+    kind: LoginFlowUrlKind
+): boolean {
+    if (!hasRequiredPrefix(pathSegments, requiredPrefixSegments)) {
+        return false;
+    }
+    const suffixStart: number = requiredPrefixSegments.length;
+    switch (kind) {
+        case "server":
+            return true;
+        case "poll":
+            return matchesLoginFlowSuffix(pathSegments, suffixStart, false);
+        case "login":
+            return matchesLoginFlowSuffix(pathSegments, suffixStart, true);
+        default: {
+            const exhaustiveCheck: never = kind;
+            return exhaustiveCheck;
+        }
+    }
+}
+
 function parseLoginFlowCredentials(
     response: RequestUrlResponse,
     expectedOrigin: string,
@@ -280,7 +332,7 @@ function parseLoginFlowCredentials(
         throw new Error("Nextcloud sign-in returned invalid credentials.");
     }
     const validatedServer: string | null = validateLoginFlowUrl(
-        rawServer, expectedOrigin, false, requiredPrefixSegments
+        rawServer, expectedOrigin, false, requiredPrefixSegments, "server"
     );
     if (validatedServer === null) {
         throw new Error("Nextcloud sign-in returned invalid credentials.");
@@ -288,7 +340,9 @@ function parseLoginFlowCredentials(
     const server: string = sanitizeServerUrl(validatedServer);
     if (
         server === "" ||
-        validateLoginFlowUrl(server, expectedOrigin, false, requiredPrefixSegments) === null
+        validateLoginFlowUrl(
+            server, expectedOrigin, false, requiredPrefixSegments, "server"
+        ) === null
     ) {
         throw new Error("Nextcloud sign-in returned invalid credentials.");
     }
@@ -323,10 +377,10 @@ function parseLoginFlowInit(
     const rawEndpoint: unknown = Object.hasOwn(rawPoll, "endpoint") ? rawPoll.endpoint : undefined;
     const rawToken: unknown = Object.hasOwn(rawPoll, "token") ? rawPoll.token : undefined;
     const loginUrl: string | null = validateLoginFlowUrl(
-        rawLogin, expectedOrigin, true, requiredPrefixSegments
+        rawLogin, expectedOrigin, true, requiredPrefixSegments, "login"
     );
     const pollEndpoint: string | null = validateLoginFlowUrl(
-        rawEndpoint, expectedOrigin, false, requiredPrefixSegments
+        rawEndpoint, expectedOrigin, false, requiredPrefixSegments, "poll"
     );
     if (loginUrl === null || pollEndpoint === null || !isValidPollToken(rawToken)) {
         throw new Error("Nextcloud sign-in returned an invalid response.");
@@ -492,14 +546,19 @@ function resolvePollEndpointScope(init: NextcloudLoginFlowInit): PollEndpointSco
         return null;
     }
     const storedPrefix: ReadonlyArray<string> | undefined = INIT_SUBPATH_PREFIXES.get(init);
+    if (storedPrefix !== undefined) {
+        const validated: string | null = validateLoginFlowUrl(
+            init.pollEndpoint, parsedOrigin, false, storedPrefix, "poll"
+        );
+        return validated !== null
+            ? { expectedOrigin: parsedOrigin, prefixSegments: storedPrefix }
+            : null;
+    }
     const validated: string | null = validateLoginFlowUrl(
-        init.pollEndpoint, parsedOrigin, false, storedPrefix ?? EMPTY_PREFIX_SEGMENTS
+        init.pollEndpoint, parsedOrigin, false, EMPTY_PREFIX_SEGMENTS, "server"
     );
     if (validated === null) {
         return null;
-    }
-    if (storedPrefix !== undefined) {
-        return { expectedOrigin: parsedOrigin, prefixSegments: storedPrefix };
     }
     let pollSegments: string[] = [];
     try {
@@ -507,9 +566,14 @@ function resolvePollEndpointScope(init: NextcloudLoginFlowInit): PollEndpointSco
     } catch {
         return null;
     }
+    const derivedPrefix: ReadonlyArray<string> | null =
+        derivePollEndpointPrefixSegments(pollSegments);
+    if (derivedPrefix === null) {
+        return null;
+    }
     return {
         expectedOrigin: parsedOrigin,
-        prefixSegments: derivePollEndpointPrefixSegments(pollSegments)
+        prefixSegments: derivedPrefix
     };
 }
 
@@ -549,7 +613,8 @@ function validateLoginFlowUrl(
     raw: unknown,
     expectedOrigin: string,
     allowQuery: boolean,
-    requiredPrefixSegments: ReadonlyArray<string> = EMPTY_PREFIX_SEGMENTS
+    requiredPrefixSegments: ReadonlyArray<string> = EMPTY_PREFIX_SEGMENTS,
+    kind: LoginFlowUrlKind = "server"
 ): string | null {
     if (
         typeof raw !== "string" ||
@@ -596,7 +661,13 @@ function validateLoginFlowUrl(
         const pathSegments: string[] = util.assertSafeRawServerPathname(
             urlWithoutQuery, "Nextcloud server"
         );
-        return hasRequiredPrefix(pathSegments, requiredPrefixSegments) ? raw : null;
+        return matchesLoginFlowUrlPath(
+            pathSegments,
+            requiredPrefixSegments,
+            kind
+        )
+            ? raw
+            : null;
     } catch {
         return null;
     }
