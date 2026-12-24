@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.8.0] - 2026-12-24
 
 ### Added
 - Add a troubleshooting section in plugin settings with a redacted debug logging toggle and direct actions to open the sync log, preview sync changes, force a full remote scan, or reset the local sync index.
