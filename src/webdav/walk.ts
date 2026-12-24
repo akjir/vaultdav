@@ -12,6 +12,7 @@ import {
     type SyncLogEvent
 } from "../types";
 import { util } from "../utilities";
+import { resolveWebDavConcurrency } from "./http";
 
 export interface WebDavWalkContext {
     readonly buildResourceUrl: (path: string, isDirectory: boolean) => string;
@@ -24,6 +25,7 @@ export interface WebDavWalkContext {
         signal?: AbortSignal,
         parseOptions?: MultiStatusParseOptions
     ) => Promise<MultiStatusResult>;
+    readonly maxConcurrency?: number;
 }
 
 interface AdmittedWalkCandidate {
@@ -52,8 +54,7 @@ interface WalkLoopState {
     readonly walkTracker: SkippedPathWarningTracker;
 }
 
-const WALK_CONCURRENCY: number = 4;
-const WALK_WAVE_SIZE: number = WALK_CONCURRENCY * 4;
+const WALK_WAVE_MULTIPLIER: number = 4;
 
 function admitWalkCandidate(
     ctx: WebDavWalkContext,
@@ -139,6 +140,7 @@ async function fetchWalkWave(
     wave: ReadonlyArray<string>,
     state: WalkLoopState,
     runController: AbortController,
+    walkConcurrency: number,
     signal?: AbortSignal
 ): Promise<WalkDirectoryFetchResult[]> {
     let waveFailed: boolean = false;
@@ -181,7 +183,7 @@ async function fetchWalkWave(
         );
 
     const rawResults: Array<WalkDirectoryFetchResult | null> =
-        await util.runConcurrent(tasks, WALK_CONCURRENCY, signal);
+        await util.runConcurrent(tasks, walkConcurrency, signal);
     util.throwIfAborted(signal);
     if (hasWaveError) {
         throw waveRootError;
@@ -426,6 +428,8 @@ async function runWalkLoop(
     runController: AbortController,
     signal?: AbortSignal
 ): Promise<void> {
+    const walkConcurrency: number = resolveWebDavConcurrency(ctx.maxConcurrency);
+    const walkWaveSize: number = walkConcurrency * WALK_WAVE_MULTIPLIER;
     let currentQueue: string[] = [""];
     let isRootBatch: boolean = true;
 
@@ -462,15 +466,16 @@ async function runWalkLoop(
         for (
             let offset: number = 0;
             offset < batch.length;
-            offset += WALK_WAVE_SIZE
+            offset += walkWaveSize
         ) {
             util.throwIfAborted(signal);
-            const wave: string[] = batch.slice(offset, offset + WALK_WAVE_SIZE);
+            const wave: string[] = batch.slice(offset, offset + walkWaveSize);
             const waveResults: WalkDirectoryFetchResult[] = await fetchWalkWave(
                 ctx,
                 wave,
                 state,
                 runController,
+                walkConcurrency,
                 signal
             );
             if (isRootBatch && offset === 0) {

@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Add a troubleshooting section in plugin settings with a redacted debug logging toggle and direct actions to open the sync log, preview sync changes, force a full remote scan, or reset the local sync index.
+- Add configurable parallel WebDAV request concurrency (`1` to `5`) and WebDAV request timeout (`5` to `300` seconds) settings under transfers and history.
+- Add inline integer-range validation for all numeric plugin settings.
+
+### Changed
+- Reorganize plugin settings into clear domain sections with the connection test placed directly in the connection section, show trigger delay and cooldown inputs only when their corresponding trigger is enabled, and clarify `.vaultdavignore` and download-only real-time behavior in setting descriptions.
+
 ### Fixed
 - Prevent path aliasing and custom-ignore bypasses on filenames containing non-breaking spaces, pin root-mounted Nextcloud WebDAV paths strictly to the server root, validate Nextcloud sign-in endpoints and HTTP header/ETag values, and close log redaction gaps for hash parameters, nested URLs, and percent-encoded credentials.
 - Protect local and remote files against concurrent edit overwrites during downloads, deletions, interactive conflict resolution, and failed local renames, and restore saved credentials safely if saving Nextcloud sign-in settings fails or is interrupted.

@@ -12,20 +12,26 @@ import {
 import { buildSettingDefinitions } from "./settings_definitions";
 import {
     DEFAULT_APP_PASSWORD_SECRET_ID,
+    DEFAULT_CONCURRENCY,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_SETTINGS,
     hasEmbeddedUrlCredentials,
     MAX_CHUNKING_THRESHOLD_MB,
     MAX_CHUNK_SIZE_MB,
+    MAX_CONCURRENCY,
     MAX_MASS_DELETE_FILE_THRESHOLD,
     MAX_MASS_DELETE_PERCENT_THRESHOLD,
     MAX_REALTIME_DEBOUNCE_SECONDS,
+    MAX_REQUEST_TIMEOUT_SECONDS,
     MAX_RESUME_SYNC_COOLDOWN_SECONDS,
     MAX_SECRET_ID_LENGTH,
     MAX_STARTUP_SYNC_DELAY_SECONDS,
     MAX_SYNC_INTERVAL_MINUTES,
     MAX_SYNC_LOG_RETENTION_DAYS,
     MAX_USER_FILE_SIZE_MB,
+    MIN_CONCURRENCY,
     MIN_REALTIME_DEBOUNCE_SECONDS,
+    MIN_REQUEST_TIMEOUT_SECONDS,
     MIN_RESUME_SYNC_COOLDOWN_SECONDS,
     MIN_STARTUP_SYNC_DELAY_SECONDS,
     MIN_SYNC_LOG_RETENTION_DAYS,
@@ -34,14 +40,17 @@ import {
     sanitizeChunkingThresholdMB,
     sanitizeChunkSizeMB,
     sanitizeConflictStrategy,
+    sanitizeDebugLogging,
     sanitizeEnableRealtimeSync,
     sanitizeIgnorePatterns,
     sanitizeMassDeleteFileThreshold,
     sanitizeMassDeletePercentThreshold,
+    sanitizeMaxConcurrency,
     sanitizeMaxFileSizeMB,
     sanitizePauseAutoSyncOnLowBattery,
     sanitizeRealtimeDebounceSeconds,
     sanitizeRemoteBaseDir,
+    sanitizeRequestTimeoutSeconds,
     sanitizeResumeSyncCooldownSeconds,
     sanitizeSecretId,
     sanitizeServerTarget,
@@ -58,40 +67,50 @@ import {
     sanitizeSyncOnReconnect,
     sanitizeSyncOnResume,
     sanitizeSyncOnStartup,
-    sanitizeUsername
+    sanitizeUsername,
+    validateIntegerRange
 } from "./settings_schema";
 import type { VaultDavSettings } from "./types";
 import { getWebDavTarget } from "./webdav/targets/registry";
 
 export {
     DEFAULT_APP_PASSWORD_SECRET_ID,
+    DEFAULT_CONCURRENCY,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_SETTINGS,
     hasEmbeddedUrlCredentials,
     MAX_CHUNKING_THRESHOLD_MB,
     MAX_CHUNK_SIZE_MB,
+    MAX_CONCURRENCY,
     MAX_MASS_DELETE_FILE_THRESHOLD,
     MAX_MASS_DELETE_PERCENT_THRESHOLD,
     MAX_REALTIME_DEBOUNCE_SECONDS,
+    MAX_REQUEST_TIMEOUT_SECONDS,
     MAX_RESUME_SYNC_COOLDOWN_SECONDS,
     MAX_SECRET_ID_LENGTH,
     MAX_STARTUP_SYNC_DELAY_SECONDS,
     MAX_SYNC_INTERVAL_MINUTES,
     MAX_SYNC_LOG_RETENTION_DAYS,
     MAX_USER_FILE_SIZE_MB,
+    MIN_CONCURRENCY,
     MIN_REALTIME_DEBOUNCE_SECONDS,
+    MIN_REQUEST_TIMEOUT_SECONDS,
     MIN_RESUME_SYNC_COOLDOWN_SECONDS,
     MIN_STARTUP_SYNC_DELAY_SECONDS,
     MIN_SYNC_LOG_RETENTION_DAYS,
     resolveRemoteBaseDir,
     resolveWebDavUrlPreview,
     sanitizeConflictStrategy,
+    sanitizeDebugLogging,
     sanitizeEnableRealtimeSync,
     sanitizeIgnorePatterns,
     sanitizeMassDeleteFileThreshold,
     sanitizeMassDeletePercentThreshold,
+    sanitizeMaxConcurrency,
     sanitizeMaxFileSizeMB,
     sanitizePauseAutoSyncOnLowBattery,
     sanitizeRealtimeDebounceSeconds,
+    sanitizeRequestTimeoutSeconds,
     sanitizeResumeSyncCooldownSeconds,
     sanitizeSecretId,
     sanitizeServerTarget,
@@ -106,7 +125,8 @@ export {
     sanitizeSyncOnReconnect,
     sanitizeSyncOnResume,
     sanitizeSyncOnStartup,
-    sanitizeUsername
+    sanitizeUsername,
+    validateIntegerRange
 };
 
 function isSettingsKey(key: string): key is keyof VaultDavSettings {
@@ -137,10 +157,20 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 signal: AbortSignal
             ): Promise<string | null> =>
                 this.pluginInstance.browseRemoteFolders(initialPath, signal),
+            forceFullScan: (): Promise<unknown> =>
+                this.pluginInstance.triggerSync("manual", {
+                    forceFullWalk: true
+                }),
             getConfigDir: (): string => this.app.vault.configDir,
             getSettings: (): Readonly<VaultDavSettings> =>
                 this.pluginInstance.settings,
             getVaultName: (): string => this.app.vault.getName(),
+            openSyncLog: (): Promise<void> =>
+                this.pluginInstance.openSyncLogView(),
+            previewSync: (): Promise<unknown> =>
+                this.pluginInstance.previewSync(),
+            resetSyncIndex: (): Promise<boolean> =>
+                this.pluginInstance.resetSyncIndex(),
             setControlValue: (
                 key: DraftSettingKey,
                 value: string
@@ -166,8 +196,16 @@ export class VaultDavSettingTab extends PluginSettingTab {
 
     public getSettingDefinitions(): SettingDefinitionItem[] {
         return buildSettingDefinitions({
+            attachForceFullScanButton: (setting: Setting): (() => void) =>
+                this.controls.attachForceFullScanButton(setting),
+            attachOpenSyncLogButton: (setting: Setting): (() => void) =>
+                this.controls.attachOpenSyncLogButton(setting),
+            attachPreviewSyncButton: (setting: Setting): (() => void) =>
+                this.controls.attachPreviewSyncButton(setting),
             attachRemoteBaseDirControl: (setting: Setting): (() => void) =>
                 this.controls.attachRemoteBaseDirControl(setting),
+            attachResetSyncIndexButton: (setting: Setting): (() => void) =>
+                this.controls.attachResetSyncIndexButton(setting),
             attachResolvedUrlPreview: (setting: Setting): (() => void) =>
                 this.controls.attachResolvedUrlPreview(setting),
             attachServerUrlControl: (setting: Setting): (() => void) =>
@@ -210,6 +248,10 @@ export class VaultDavSettingTab extends PluginSettingTab {
                 this.pluginInstance.settings.conflictStrategy =
                     sanitizeConflictStrategy(value);
                 break;
+            case "debugLogging":
+                this.pluginInstance.settings.debugLogging =
+                    sanitizeDebugLogging(value);
+                break;
             case "enableRealtimeSync":
                 this.pluginInstance.settings.enableRealtimeSync =
                     sanitizeEnableRealtimeSync(value);
@@ -231,6 +273,10 @@ export class VaultDavSettingTab extends PluginSettingTab {
                         parseNumericInput(value)
                     );
                 break;
+            case "maxConcurrency":
+                this.pluginInstance.settings.maxConcurrency =
+                    sanitizeMaxConcurrency(parseNumericInput(value));
+                break;
             case "maxFileSizeMB":
                 this.pluginInstance.settings.maxFileSizeMB =
                     sanitizeMaxFileSizeMB(parseNumericInput(value));
@@ -251,6 +297,10 @@ export class VaultDavSettingTab extends PluginSettingTab {
                     );
                 this.controls.clearDraftIfExternal("remoteBaseDir");
                 shouldRefreshPreview = true;
+                break;
+            case "requestTimeoutSeconds":
+                this.pluginInstance.settings.requestTimeoutSeconds =
+                    sanitizeRequestTimeoutSeconds(parseNumericInput(value));
                 break;
             case "resumeSyncCooldownSeconds":
                 this.pluginInstance.settings.resumeSyncCooldownSeconds =
@@ -285,6 +335,9 @@ export class VaultDavSettingTab extends PluginSettingTab {
             case "syncDirection":
                 this.pluginInstance.settings.syncDirection =
                     sanitizeSyncDirection(value);
+                if (typeof this.refreshDomState === "function") {
+                    this.refreshDomState();
+                }
                 break;
             case "syncInterval":
                 this.pluginInstance.settings.syncInterval =

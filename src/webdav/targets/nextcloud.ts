@@ -14,6 +14,7 @@ import {
     MAX_CHUNKED_FILE_SIZE_BYTES,
     OCTET_STREAM_CONTENT_TYPE,
     reconcileUploadedRemoteItem,
+    resolveContextTransferTimeoutMs,
     resolveUploadMtime,
     type WebDavTransferContext
 } from "../transfers";
@@ -27,7 +28,6 @@ import type {
 const CHUNK_ASSEMBLY_TIMEOUT_MS: number = 300000;
 const CHUNK_CLEANUP_TIMEOUT_MS: number = 10000;
 const CHUNK_INDEX_PAD_LENGTH: number = 16;
-const CHUNK_UPLOAD_TIMEOUT_MS: number = 60000;
 const FILES_DAV_MARKER: string = "/remote.php/dav/files/";
 const MAX_MKCOL_COLLISION_ATTEMPTS: number = 2;
 const MAX_WEB_UI_URL_INPUT_LENGTH: number = 4_096;
@@ -174,13 +174,17 @@ async function cleanupTransferDir(
     transferDirUrl: string,
     normalizedPath: string
 ): Promise<void> {
+    const cleanupTimeoutMs: number = Math.min(
+        CHUNK_CLEANUP_TIMEOUT_MS,
+        resolveContextTransferTimeoutMs(ctx)
+    );
     try {
         await ctx.requestWithRetry(
             {
                 maxRetries: 0,
                 method: "DELETE",
                 path: normalizedPath,
-                timeoutMs: CHUNK_CLEANUP_TIMEOUT_MS
+                timeoutMs: cleanupTimeoutMs
             },
             true,
             transferDirUrl
@@ -200,6 +204,7 @@ async function createTransferDir(
     totalLengthHeaders: Record<string, string>,
     signal?: AbortSignal
 ): Promise<string> {
+    const uploadTimeoutMs: number = resolveContextTransferTimeoutMs(ctx);
     for (
         let mkcolAttempt: number = 0;
         mkcolAttempt < MAX_MKCOL_COLLISION_ATTEMPTS;
@@ -214,7 +219,7 @@ async function createTransferDir(
                 method: "MKCOL",
                 path: normalizedPath,
                 signal,
-                timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS
+                timeoutMs: uploadTimeoutMs
             },
             true,
             transferDirUrl
@@ -367,6 +372,11 @@ async function uploadNextcloudFileChunked(
     const chunkSizeBytes: number = getChunkSizeBytes(ctx.chunkSizeMB);
     const totalChunks: number =
         totalBytes === 0 ? 1 : Math.ceil(totalBytes / chunkSizeBytes);
+    const chunkUploadTimeoutMs: number = resolveContextTransferTimeoutMs(ctx);
+    const chunkAssemblyTimeoutMs: number = Math.max(
+        CHUNK_ASSEMBLY_TIMEOUT_MS,
+        chunkUploadTimeoutMs
+    );
     const destinationUrl: string = ctx.buildResourceUrl(normalizedPath, false);
     let inMovePhase: boolean = false;
     let moveResp: RequestUrlResponse | null = null;
@@ -397,7 +407,7 @@ async function uploadNextcloudFileChunked(
                     method: "PUT",
                     path: normalizedPath,
                     signal,
-                    timeoutMs: CHUNK_UPLOAD_TIMEOUT_MS
+                    timeoutMs: chunkUploadTimeoutMs
                 },
                 false,
                 chunkUrl
@@ -430,7 +440,7 @@ async function uploadNextcloudFileChunked(
                 retryOnNetworkError: false,
                 retryOnTimeout: false,
                 signal,
-                timeoutMs: CHUNK_ASSEMBLY_TIMEOUT_MS
+                timeoutMs: chunkAssemblyTimeoutMs
             },
             false,
             assembleUrl

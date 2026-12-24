@@ -1,10 +1,12 @@
 import { log } from "../log";
 import {
+    DEFAULT_CONCURRENCY,
     DEFAULT_SETTINGS,
     MAX_CHUNKING_THRESHOLD_MB,
     MAX_MASS_DELETE_FILE_THRESHOLD,
     MAX_MASS_DELETE_PERCENT_THRESHOLD,
-    MAX_USER_FILE_SIZE_MB
+    MAX_USER_FILE_SIZE_MB,
+    sanitizeMaxConcurrency
 } from "../settings_schema";
 import type {
     CompiledIgnoreRule,
@@ -30,7 +32,7 @@ export const OVERSIZED_FILE_WARNING_MESSAGE: string =
     "Skipped file exceeding maximum file size limit.";
 export const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: number = 5 * 1024 * 1024;
 export const STATE_CHECKPOINT_INTERVAL: number = 25;
-export const TRANSFER_CONCURRENCY: number = 4;
+export const TRANSFER_CONCURRENCY: number = DEFAULT_CONCURRENCY;
 export const WALK_STAT_CONCURRENCY: number = 5;
 
 const BYTES_PER_MB: number = 1024 * 1024;
@@ -322,6 +324,10 @@ export function resolveMaxWalkItems(rawLimit?: number): number {
         return Math.min(util.MAX_WALK_ITEMS, Math.floor(rawLimit));
     }
     return util.MAX_WALK_ITEMS;
+}
+
+export function resolveTransferConcurrency(value: unknown): number {
+    return sanitizeMaxConcurrency(value);
 }
 
 function isCountableTrackedFile(

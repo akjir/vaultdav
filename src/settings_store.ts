@@ -149,7 +149,9 @@ export class SettingsStore {
             appPassword,
             chunkSizeMB: resolvedSettings.chunkSizeMB,
             chunkingThresholdMB: resolvedSettings.chunkingThresholdMB,
+            maxConcurrency: resolvedSettings.maxConcurrency,
             remoteBaseDir: resolvedSettings.remoteBaseDir,
+            requestTimeoutSeconds: resolvedSettings.requestTimeoutSeconds,
             target: sanitizeServerTarget(resolvedSettings.serverTarget),
             url: resolvedSettings.url,
             username: resolvedSettings.username

@@ -182,14 +182,17 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
             chunkSizeMB: 10,
             chunkingThresholdMB: 90,
             conflictStrategy: "newest_wins",
+            debugLogging: false,
             enableRealtimeSync: false,
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxConcurrency: 4,
             maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
+            requestTimeoutSeconds: 30,
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
@@ -14036,5 +14039,38 @@ describe("VaultDavPlugin lifecycle, settings, and actions", () => {
         expect(files.get(statePath)).not.toContain("Notes/doc.md");
 
         plugin.onunload();
+    });
+
+    it("synchronizes log.debugEnabled with persisted debugLogging across onload, saveSettings, and onunload", async () => {
+        const { plugin } = createTestPlugin();
+        let savedData: Record<string, unknown> = {
+            debugLogging: true
+        };
+        vi.spyOn(plugin, "loadData").mockImplementation(
+            async (): Promise<unknown> => savedData
+        );
+        vi.spyOn(plugin, "saveData").mockImplementation(
+            async (data: unknown): Promise<void> => {
+                savedData = { ...(data as Record<string, unknown>) };
+            }
+        );
+
+        log.debugEnabled = false;
+        await plugin.onload();
+        expect(plugin.settings.debugLogging).toBe(true);
+        expect(log.debugEnabled).toBe(true);
+
+        plugin.settings.debugLogging = false;
+        await plugin.saveSettings();
+        expect(log.debugEnabled).toBe(false);
+        expect(savedData.debugLogging).toBe(false);
+
+        plugin.settings.debugLogging = true;
+        await plugin.saveSettings();
+        expect(log.debugEnabled).toBe(true);
+        expect(savedData.debugLogging).toBe(true);
+
+        plugin.onunload();
+        expect(log.debugEnabled).toBe(false);
     });
 });

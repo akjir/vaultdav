@@ -25,9 +25,9 @@ import {
     isSignalAborted,
     recordConflictOutcome,
     recordOversizedFileWarning,
+    resolveTransferConcurrency,
     STATE_CHECKPOINT_INTERVAL,
-    type SyncTransferExecutors,
-    TRANSFER_CONCURRENCY
+    type SyncTransferExecutors
 } from "./engine_helpers";
 import type { RenamedLocalFileResult } from "./local_fs";
 import type { SyncStateStore } from "./state";
@@ -78,6 +78,7 @@ export interface PlanExecutorRuntime extends SyncTransferExecutors {
     ) => Promise<RenamedLocalFileResult>;
     readonly settings: VaultDavSettings;
     readonly stateStore: SyncStateStore;
+    readonly transferConcurrency?: number;
 }
 
 export function assertPhasePathAllowed(
@@ -295,7 +296,11 @@ export async function executeTransferPhase(
             )
     );
 
-    const cancelled: boolean = await runConcurrentPhase(tasks, signal);
+    const cancelled: boolean = await runConcurrentPhase(
+        tasks,
+        signal,
+        runtime.transferConcurrency ?? runtime.settings.maxConcurrency
+    );
     if (
         appendOversizedSummaryWarning(transferOversizedTracker, result.events)
     ) {
@@ -331,10 +336,15 @@ export function recordPlanError(
 
 export async function runConcurrentPhase(
     tasks: ReadonlyArray<() => Promise<void>>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    concurrency?: number
 ): Promise<boolean> {
     try {
-        await util.runConcurrent(tasks, TRANSFER_CONCURRENCY, signal);
+        await util.runConcurrent(
+            tasks,
+            resolveTransferConcurrency(concurrency),
+            signal
+        );
         return false;
     } catch (err: unknown) {
         if (isSyncCancelledError(err) || isSignalAborted(signal)) {

@@ -11,33 +11,42 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { log } from "../src/log";
 import VaultDavPlugin from "../src/main";
 import {
+    DEFAULT_CONCURRENCY,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
     DEFAULT_SETTINGS,
     hasEmbeddedUrlCredentials,
     MAX_CHUNK_SIZE_MB,
     MAX_CHUNKING_THRESHOLD_MB,
+    MAX_CONCURRENCY,
     MAX_MASS_DELETE_FILE_THRESHOLD,
     MAX_MASS_DELETE_PERCENT_THRESHOLD,
     MAX_REALTIME_DEBOUNCE_SECONDS,
+    MAX_REQUEST_TIMEOUT_SECONDS,
     MAX_RESUME_SYNC_COOLDOWN_SECONDS,
     MAX_SECRET_ID_LENGTH,
     MAX_STARTUP_SYNC_DELAY_SECONDS,
     MAX_SYNC_INTERVAL_MINUTES,
     MAX_SYNC_LOG_RETENTION_DAYS,
     MAX_USER_FILE_SIZE_MB,
+    MIN_CONCURRENCY,
     MIN_REALTIME_DEBOUNCE_SECONDS,
+    MIN_REQUEST_TIMEOUT_SECONDS,
     MIN_RESUME_SYNC_COOLDOWN_SECONDS,
     MIN_STARTUP_SYNC_DELAY_SECONDS,
     MIN_SYNC_LOG_RETENTION_DAYS,
     resolveRemoteBaseDir,
     resolveWebDavUrlPreview,
     sanitizeConflictStrategy,
+    sanitizeDebugLogging,
     sanitizeEnableRealtimeSync,
     sanitizeIgnorePatterns,
     sanitizeMassDeleteFileThreshold,
     sanitizeMassDeletePercentThreshold,
+    sanitizeMaxConcurrency,
     sanitizeMaxFileSizeMB,
     sanitizePauseAutoSyncOnLowBattery,
     sanitizeRealtimeDebounceSeconds,
+    sanitizeRequestTimeoutSeconds,
     sanitizeResumeSyncCooldownSeconds,
     sanitizeSecretId,
     sanitizeServerTarget,
@@ -53,6 +62,7 @@ import {
     sanitizeSyncOnResume,
     sanitizeSyncOnStartup,
     sanitizeUsername,
+    validateIntegerRange,
     VaultDavSettingTab
 } from "../src/settings";
 import {
@@ -169,14 +179,17 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             "chunkSizeMB",
             "chunkingThresholdMB",
             "conflictStrategy",
+            "debugLogging",
             "enableRealtimeSync",
             "ignorePatterns",
             "massDeleteFileThreshold",
             "massDeletePercentThreshold",
+            "maxConcurrency",
             "maxFileSizeMB",
             "pauseAutoSyncOnLowBattery",
             "realtimeDebounceSeconds",
             "remoteBaseDir",
+            "requestTimeoutSeconds",
             "resumeSyncCooldownSeconds",
             "serverTarget",
             "startupSyncDelaySeconds",
@@ -198,14 +211,17 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             chunkSizeMB: 10,
             chunkingThresholdMB: 90,
             conflictStrategy: "keep_both",
+            debugLogging: false,
             enableRealtimeSync: false,
             ignorePatterns: "",
             massDeleteFileThreshold: 50,
             massDeletePercentThreshold: 10,
+            maxConcurrency: DEFAULT_CONCURRENCY,
             maxFileSizeMB: 0,
             pauseAutoSyncOnLowBattery: false,
             realtimeDebounceSeconds: 5,
             remoteBaseDir: "",
+            requestTimeoutSeconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
             resumeSyncCooldownSeconds: 60,
             serverTarget: "nextcloud",
             startupSyncDelaySeconds: 5,
@@ -234,7 +250,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
 
         const { cleanups, groups } = renderDeclarativeTab(tab);
-        expect(groups.length).toBe(6);
+        expect(groups.length).toBe(9);
         expect(
             groups.map((group: SettingDefinitionGroup) => ({
                 heading: group.heading ?? "",
@@ -243,19 +259,25 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             }))
         ).toEqual([
             {
-                heading: "",
+                heading: "Connection",
                 names: [
                     "Server URL",
                     "Sign in with Nextcloud",
                     "Username",
                     "App password",
                     "Remote base directory",
-                    "Resolved WebDAV URL"
+                    "Resolved WebDAV URL",
+                    "Test connection"
                 ],
                 type: "group"
             },
             {
-                heading: "",
+                heading: "Sync behavior",
+                names: ["Sync direction", "Conflict strategy"],
+                type: "group"
+            },
+            {
+                heading: "Automatic sync",
                 names: [
                     "Sync interval",
                     "Real-time sync",
@@ -264,36 +286,21 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                     "Startup sync delay",
                     "Sync on app resume",
                     "Resume sync cooldown",
-                    "Sync when back online",
-                    "Conflict strategy"
+                    "Sync when back online"
                 ],
                 type: "group"
             },
             {
-                heading: "",
-                names: ["Test connection"],
-                type: "group"
-            },
-            {
-                heading: "Advanced sync",
-                names: [
-                    "Sync direction",
-                    "Chunking threshold",
-                    "Chunk size",
-                    "Sync log retention",
-                    "Ignore patterns",
-                    "Maximum file size",
-                    "Mass deletion file threshold",
-                    "Mass deletion percentage threshold"
-                ],
-                type: "group"
-            },
-            {
-                heading: "Mobile and network",
+                heading: "Network and battery",
                 names: [
                     "Pause auto-sync on cellular or metered networks",
                     "Pause auto-sync on low battery"
                 ],
+                type: "group"
+            },
+            {
+                heading: "Selective sync",
+                names: ["Ignore patterns", "Maximum file size"],
                 type: "group"
             },
             {
@@ -302,6 +309,36 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                     "Sync appearance and snippets",
                     "Sync core settings and hotkeys",
                     "Sync community plugin list"
+                ],
+                type: "group"
+            },
+            {
+                heading: "Deletion protection",
+                names: [
+                    "Mass deletion file threshold",
+                    "Mass deletion percentage threshold"
+                ],
+                type: "group"
+            },
+            {
+                heading: "Transfers and history",
+                names: [
+                    "Parallel requests",
+                    "Request timeout",
+                    "Chunking threshold",
+                    "Chunk size",
+                    "Sync log retention"
+                ],
+                type: "group"
+            },
+            {
+                heading: "Troubleshooting",
+                names: [
+                    "Debug logging",
+                    "Open sync log",
+                    "Preview sync changes",
+                    "Force full remote scan",
+                    "Reset local sync index"
                 ],
                 type: "group"
             }
@@ -318,6 +355,8 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             connectionItems[4] as SettingDefinitionRender | undefined;
         const previewItem: SettingDefinitionRender | undefined =
             connectionItems[5] as SettingDefinitionRender | undefined;
+        const testItem: SettingDefinitionRender | undefined =
+            connectionItems[6] as SettingDefinitionRender | undefined;
 
         expect(urlItem?.name).toBe("Server URL");
         expect(urlItem?.desc).toBe(
@@ -399,8 +438,47 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             "Enter server URL and username to preview the WebDAV URL."
         );
 
-        const syncItems = groups[1]?.items ?? [];
-        expect(syncItems[0]).toEqual({
+        expect(testItem?.name).toBe("Test connection");
+        expect(testItem?.desc).toBe(
+            "Verify Nextcloud WebDAV credentials and remote directory access."
+        );
+        expect(
+            getSettingByName("Test connection").buttonComponent?.buttonEl
+                .textContent
+        ).toBe("Test connection");
+
+        const behaviorItems = groups[1]?.items ?? [];
+        expect(behaviorItems[0]).toEqual({
+            control: {
+                defaultValue: "bidirectional",
+                key: "syncDirection",
+                options: {
+                    bidirectional: "Bidirectional (default)",
+                    download_only: "Download only (mirror remote)",
+                    upload_only: "Upload only (push local)"
+                },
+                type: "dropdown"
+            },
+            desc: "Choose whether this device syncs both ways, downloads remote changes only, or uploads local changes only.",
+            name: "Sync direction"
+        });
+        expect(behaviorItems[1]).toEqual({
+            control: {
+                defaultValue: "keep_both",
+                key: "conflictStrategy",
+                options: {
+                    interactive: "Ask me (visual diff)",
+                    keep_both: "Keep both (create conflict copy)",
+                    newest_wins: "Newest wins"
+                },
+                type: "dropdown"
+            },
+            desc: "Resolution mode for concurrent edits (keep both, newest wins, or visual diff).",
+            name: "Conflict strategy"
+        });
+
+        const autoSyncItems = groups[2]?.items ?? [];
+        expect(autoSyncItems[0]).toMatchObject({
             control: {
                 defaultValue: 0,
                 key: "syncInterval",
@@ -413,16 +491,17 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             desc: "Automatic synchronization interval in minutes (0 to disable).",
             name: "Sync interval"
         });
-        expect(syncItems[1]).toEqual({
+        expect(autoSyncItems[1]).toEqual({
+            aliases: ["debounce", "real-time debounce delay"],
             control: {
                 defaultValue: false,
                 key: "enableRealtimeSync",
                 type: "toggle"
             },
-            desc: "Automatically sync local file changes shortly after editing (disabled by default).",
+            desc: "Automatically sync local file changes shortly after editing (disabled by default; paused in download-only mode).",
             name: "Real-time sync"
         });
-        const debounceItem = syncItems[2] as
+        const debounceItem = autoSyncItems[2] as
             | {
                   control?: {
                       defaultValue?: number;
@@ -433,9 +512,11 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                       placeholder?: string;
                       step?: number;
                       type?: string;
+                      validate?: (value: number) => string | undefined;
                   };
                   desc?: string;
                   name?: string;
+                  visible?: () => boolean;
               }
             | undefined;
         expect(debounceItem?.name).toBe("Real-time debounce delay");
@@ -450,12 +531,21 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(debounceItem?.control?.placeholder).toBe("5");
         expect(debounceItem?.control?.step).toBe(1);
         expect(typeof debounceItem?.control?.disabled).toBe("function");
+        expect(typeof debounceItem?.control?.validate).toBe("function");
+        expect(typeof debounceItem?.visible).toBe("function");
         expect(debounceItem?.control?.disabled?.()).toBe(true);
+        expect(debounceItem?.visible?.()).toBe(false);
         plugin.settings.enableRealtimeSync = true;
         expect(debounceItem?.control?.disabled?.()).toBe(false);
+        expect(debounceItem?.visible?.()).toBe(true);
+        plugin.settings.syncDirection = "download_only";
+        expect(debounceItem?.control?.disabled?.()).toBe(true);
+        expect(debounceItem?.visible?.()).toBe(true);
+        plugin.settings.syncDirection = "bidirectional";
         plugin.settings.enableRealtimeSync = false;
 
-        expect(syncItems[3]).toEqual({
+        expect(autoSyncItems[3]).toEqual({
+            aliases: ["delay", "startup sync delay"],
             control: {
                 defaultValue: false,
                 key: "syncOnStartup",
@@ -464,7 +554,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             desc: "Run an automatic sync shortly after opening the vault (disabled by default).",
             name: "Sync on startup"
         });
-        const startupDelayItem = syncItems[4] as
+        const startupDelayItem = autoSyncItems[4] as
             | {
                   control?: {
                       defaultValue?: number;
@@ -475,9 +565,11 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                       placeholder?: string;
                       step?: number;
                       type?: string;
+                      validate?: (value: number) => string | undefined;
                   };
                   desc?: string;
                   name?: string;
+                  visible?: () => boolean;
               }
             | undefined;
         expect(startupDelayItem?.name).toBe("Startup sync delay");
@@ -496,12 +588,17 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(startupDelayItem?.control?.placeholder).toBe("5");
         expect(startupDelayItem?.control?.step).toBe(1);
         expect(typeof startupDelayItem?.control?.disabled).toBe("function");
+        expect(typeof startupDelayItem?.control?.validate).toBe("function");
+        expect(typeof startupDelayItem?.visible).toBe("function");
         expect(startupDelayItem?.control?.disabled?.()).toBe(true);
+        expect(startupDelayItem?.visible?.()).toBe(false);
         plugin.settings.syncOnStartup = true;
         expect(startupDelayItem?.control?.disabled?.()).toBe(false);
+        expect(startupDelayItem?.visible?.()).toBe(true);
         plugin.settings.syncOnStartup = false;
 
-        expect(syncItems[5]).toEqual({
+        expect(autoSyncItems[5]).toEqual({
+            aliases: ["cooldown", "resume sync cooldown"],
             control: {
                 defaultValue: false,
                 key: "syncOnResume",
@@ -510,7 +607,7 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             desc: "Run an automatic sync when returning to the app after the cooldown elapses (disabled by default).",
             name: "Sync on app resume"
         });
-        const resumeCooldownItem = syncItems[6] as
+        const resumeCooldownItem = autoSyncItems[6] as
             | {
                   control?: {
                       defaultValue?: number;
@@ -521,9 +618,11 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
                       placeholder?: string;
                       step?: number;
                       type?: string;
+                      validate?: (value: number) => string | undefined;
                   };
                   desc?: string;
                   name?: string;
+                  visible?: () => boolean;
               }
             | undefined;
         expect(resumeCooldownItem?.name).toBe("Resume sync cooldown");
@@ -544,12 +643,16 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         expect(resumeCooldownItem?.control?.placeholder).toBe("60");
         expect(resumeCooldownItem?.control?.step).toBe(1);
         expect(typeof resumeCooldownItem?.control?.disabled).toBe("function");
+        expect(typeof resumeCooldownItem?.control?.validate).toBe("function");
+        expect(typeof resumeCooldownItem?.visible).toBe("function");
         expect(resumeCooldownItem?.control?.disabled?.()).toBe(true);
+        expect(resumeCooldownItem?.visible?.()).toBe(false);
         plugin.settings.syncOnResume = true;
         expect(resumeCooldownItem?.control?.disabled?.()).toBe(false);
+        expect(resumeCooldownItem?.visible?.()).toBe(true);
         plugin.settings.syncOnResume = false;
 
-        expect(syncItems[7]).toEqual({
+        expect(autoSyncItems[7]).toEqual({
             control: {
                 defaultValue: false,
                 key: "syncOnReconnect",
@@ -559,139 +662,8 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             name: "Sync when back online"
         });
 
-        expect(syncItems[8]).toEqual({
-            control: {
-                defaultValue: "keep_both",
-                key: "conflictStrategy",
-                options: {
-                    interactive: "Ask me (visual diff)",
-                    keep_both: "Keep both (create conflict copy)",
-                    newest_wins: "Newest wins"
-                },
-                type: "dropdown"
-            },
-            desc: "Resolution mode for concurrent edits (keep both, newest wins, or visual diff).",
-            name: "Conflict strategy"
-        });
-
-        const testItem: SettingDefinitionRender | undefined = groups[2]
-            ?.items?.[0] as SettingDefinitionRender | undefined;
-        expect(testItem?.name).toBe("Test connection");
-        expect(testItem?.desc).toBe(
-            "Verify Nextcloud WebDAV credentials and remote directory access."
-        );
-        expect(
-            getSettingByName("Test connection").buttonComponent?.buttonEl
-                .textContent
-        ).toBe("Test connection");
-
-        const advancedItems = groups[3]?.items ?? [];
-        expect(advancedItems[0]).toEqual({
-            control: {
-                defaultValue: "bidirectional",
-                key: "syncDirection",
-                options: {
-                    bidirectional: "Bidirectional (default)",
-                    download_only: "Download only (mirror remote)",
-                    upload_only: "Upload only (push local)"
-                },
-                type: "dropdown"
-            },
-            desc: "Choose whether this device syncs both ways, downloads remote changes only, or uploads local changes only.",
-            name: "Sync direction"
-        });
-        expect(advancedItems[1]).toEqual({
-            control: {
-                defaultValue: 90,
-                key: "chunkingThresholdMB",
-                max: MAX_CHUNKING_THRESHOLD_MB,
-                min: 1,
-                placeholder: "90",
-                step: 1,
-                type: "number"
-            },
-            desc: "Minimum file size in MB before switching to Nextcloud chunked uploads.",
-            name: "Chunking threshold"
-        });
-        expect(advancedItems[2]).toEqual({
-            control: {
-                defaultValue: 10,
-                key: "chunkSizeMB",
-                max: MAX_CHUNK_SIZE_MB,
-                min: 1,
-                placeholder: "10",
-                step: 1,
-                type: "number"
-            },
-            desc: "Target chunk size in MB for chunked uploads and parallel range downloads.",
-            name: "Chunk size"
-        });
-        expect(advancedItems[3]).toEqual({
-            control: {
-                defaultValue: 30,
-                key: "syncLogRetentionDays",
-                max: MAX_SYNC_LOG_RETENTION_DAYS,
-                min: MIN_SYNC_LOG_RETENTION_DAYS,
-                placeholder: "30",
-                step: 1,
-                type: "number"
-            },
-            desc: "Days to retain local sync history (1 to 365).",
-            name: "Sync log retention"
-        });
-        expect(advancedItems[4]).toEqual({
-            control: {
-                defaultValue: "",
-                key: "ignorePatterns",
-                placeholder: "Assets/**\n*.pdf",
-                rows: 4,
-                type: "textarea"
-            },
-            desc: "Newline-separated glob patterns or folder paths to exclude from synchronization (for example, assets/** or *.pdf).",
-            name: "Ignore patterns"
-        });
-        expect(advancedItems[5]).toEqual({
-            control: {
-                defaultValue: 0,
-                key: "maxFileSizeMB",
-                max: MAX_USER_FILE_SIZE_MB,
-                min: 0,
-                placeholder: "0",
-                step: 1,
-                type: "number"
-            },
-            desc: "Skip syncing files larger than this size in MB on this device (0 for no limit).",
-            name: "Maximum file size"
-        });
-        expect(advancedItems[6]).toEqual({
-            control: {
-                defaultValue: 50,
-                key: "massDeleteFileThreshold",
-                max: MAX_MASS_DELETE_FILE_THRESHOLD,
-                min: 0,
-                placeholder: "50",
-                step: 1,
-                type: "number"
-            },
-            desc: "Warn before deleting at least this many files in a single sync (0 to disable).",
-            name: "Mass deletion file threshold"
-        });
-        expect(advancedItems[7]).toEqual({
-            control: {
-                defaultValue: 10,
-                key: "massDeletePercentThreshold",
-                max: MAX_MASS_DELETE_PERCENT_THRESHOLD,
-                min: 0,
-                placeholder: "10",
-                step: 1,
-                type: "number"
-            },
-            desc: "Warn before deleting at least this percentage of tracked files in a single sync (0 to disable).",
-            name: "Mass deletion percentage threshold"
-        });
-
-        const mobileNetworkItems = groups[4]?.items ?? [];
-        expect(mobileNetworkItems).toEqual([
+        const networkBatteryItems = groups[3]?.items ?? [];
+        expect(networkBatteryItems).toEqual([
             {
                 control: {
                     defaultValue: false,
@@ -712,7 +684,159 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             }
         ]);
 
-        expect(cleanups.length).toBe(6);
+        const selectiveSyncItems = groups[4]?.items ?? [];
+        expect(selectiveSyncItems[0]).toEqual({
+            control: {
+                defaultValue: "",
+                key: "ignorePatterns",
+                placeholder: "Assets/**\n*.pdf",
+                rows: 4,
+                type: "textarea"
+            },
+            desc: "Newline-separated glob patterns or folder paths to exclude from synchronization on this device (for example, assets/** or *.pdf; also reads an optional vault-root .vaultdavignore file).",
+            name: "Ignore patterns"
+        });
+        expect(selectiveSyncItems[1]).toMatchObject({
+            control: {
+                defaultValue: 0,
+                key: "maxFileSizeMB",
+                max: MAX_USER_FILE_SIZE_MB,
+                min: 0,
+                placeholder: "0",
+                step: 1,
+                type: "number"
+            },
+            desc: "Skip syncing files larger than this size in MB on this device (0 for no limit).",
+            name: "Maximum file size"
+        });
+
+        const deletionProtectionItems = groups[6]?.items ?? [];
+        expect(deletionProtectionItems[0]).toMatchObject({
+            control: {
+                defaultValue: 50,
+                key: "massDeleteFileThreshold",
+                max: MAX_MASS_DELETE_FILE_THRESHOLD,
+                min: 0,
+                placeholder: "50",
+                step: 1,
+                type: "number"
+            },
+            desc: "Warn before deleting at least this many files in a single sync (0 to disable).",
+            name: "Mass deletion file threshold"
+        });
+        expect(deletionProtectionItems[1]).toMatchObject({
+            control: {
+                defaultValue: 10,
+                key: "massDeletePercentThreshold",
+                max: MAX_MASS_DELETE_PERCENT_THRESHOLD,
+                min: 0,
+                placeholder: "10",
+                step: 1,
+                type: "number"
+            },
+            desc: "Warn before deleting at least this percentage of tracked files in a single sync (0 to disable).",
+            name: "Mass deletion percentage threshold"
+        });
+
+        const transfersHistoryItems = groups[7]?.items ?? [];
+        expect(transfersHistoryItems[0]).toMatchObject({
+            control: {
+                defaultValue: DEFAULT_CONCURRENCY,
+                key: "maxConcurrency",
+                max: MAX_CONCURRENCY,
+                min: MIN_CONCURRENCY,
+                placeholder: "4",
+                step: 1,
+                type: "number"
+            },
+            desc: "Maximum parallel WebDAV requests for remote scans and file transfers (1 to 5).",
+            name: "Parallel requests"
+        });
+        expect(transfersHistoryItems[1]).toMatchObject({
+            control: {
+                defaultValue: DEFAULT_REQUEST_TIMEOUT_SECONDS,
+                key: "requestTimeoutSeconds",
+                max: MAX_REQUEST_TIMEOUT_SECONDS,
+                min: MIN_REQUEST_TIMEOUT_SECONDS,
+                placeholder: "30",
+                step: 1,
+                type: "number"
+            },
+            desc: "Timeout in seconds for standard WebDAV requests (5 to 300; file transfers allow twice this limit).",
+            name: "Request timeout"
+        });
+        expect(transfersHistoryItems[2]).toMatchObject({
+            control: {
+                defaultValue: 90,
+                key: "chunkingThresholdMB",
+                max: MAX_CHUNKING_THRESHOLD_MB,
+                min: 1,
+                placeholder: "90",
+                step: 1,
+                type: "number"
+            },
+            desc: "Minimum file size in MB before switching to Nextcloud chunked uploads.",
+            name: "Chunking threshold"
+        });
+        expect(transfersHistoryItems[3]).toMatchObject({
+            control: {
+                defaultValue: 10,
+                key: "chunkSizeMB",
+                max: MAX_CHUNK_SIZE_MB,
+                min: 1,
+                placeholder: "10",
+                step: 1,
+                type: "number"
+            },
+            desc: "Target chunk size in MB for chunked uploads and parallel range downloads.",
+            name: "Chunk size"
+        });
+        expect(transfersHistoryItems[4]).toMatchObject({
+            control: {
+                defaultValue: 30,
+                key: "syncLogRetentionDays",
+                max: MAX_SYNC_LOG_RETENTION_DAYS,
+                min: MIN_SYNC_LOG_RETENTION_DAYS,
+                placeholder: "30",
+                step: 1,
+                type: "number"
+            },
+            desc: "Days to retain local sync history (1 to 365).",
+            name: "Sync log retention"
+        });
+
+        const troubleshootingItems = groups[8]?.items ?? [];
+        expect(troubleshootingItems[0]).toEqual({
+            control: {
+                defaultValue: false,
+                key: "debugLogging",
+                type: "toggle"
+            },
+            desc: "Write redacted debug messages to the developer console to help diagnose sync issues (disabled by default).",
+            name: "Debug logging"
+        });
+        expect(
+            getSettingByName("Open sync log").buttonComponent?.buttonEl
+                .textContent
+        ).toBe("Open sync log");
+        expect(
+            getSettingByName("Preview sync changes").buttonComponent?.buttonEl
+                .textContent
+        ).toBe("Preview changes");
+        expect(
+            getSettingByName("Force full remote scan").buttonComponent?.buttonEl
+                .textContent
+        ).toBe("Run full scan");
+        const resetIndexSetting: MockSetting = getSettingByName(
+            "Reset local sync index"
+        );
+        expect(resetIndexSetting.buttonComponent?.buttonEl.textContent).toBe(
+            "Reset index"
+        );
+        expect(resetIndexSetting.buttonComponent?.destructive).toBe(true);
+        expect(resetIndexSetting.buttonComponent?.warning).toBe(false);
+
+        expect(cleanups.length).toBe(10);
         for (const cleanup of cleanups) {
             cleanup();
         }
@@ -1793,14 +1917,17 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             chunkSizeMB: 9999,
             chunkingThresholdMB: -10,
             conflictStrategy: "interactive",
+            debugLogging: true,
             enableRealtimeSync: true,
             ignorePatterns: "Assets/**\r\n*.tmp\x00",
             massDeleteFileThreshold: 20000,
             massDeletePercentThreshold: -1,
+            maxConcurrency: 99,
             maxFileSizeMB: 5000,
             pauseAutoSyncOnLowBattery: true,
             realtimeDebounceSeconds: 12.8,
             remoteBaseDir: "custom-cfg/subdir",
+            requestTimeoutSeconds: 2,
             resumeSyncCooldownSeconds: 5,
             startupSyncDelaySeconds: 400,
             syncConfigAppearance: true,
@@ -1821,15 +1948,18 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             chunkSizeMB: MAX_CHUNK_SIZE_MB,
             chunkingThresholdMB: DEFAULT_SETTINGS.chunkingThresholdMB,
             conflictStrategy: "interactive",
+            debugLogging: true,
             enableRealtimeSync: true,
             ignorePatterns: "Assets/**\n*.tmp",
             massDeleteFileThreshold: MAX_MASS_DELETE_FILE_THRESHOLD,
             massDeletePercentThreshold:
                 DEFAULT_SETTINGS.massDeletePercentThreshold,
+            maxConcurrency: MAX_CONCURRENCY,
             maxFileSizeMB: MAX_USER_FILE_SIZE_MB,
             pauseAutoSyncOnLowBattery: true,
             realtimeDebounceSeconds: 12,
             remoteBaseDir: "",
+            requestTimeoutSeconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
             resumeSyncCooldownSeconds:
                 DEFAULT_SETTINGS.resumeSyncCooldownSeconds,
             serverTarget: "nextcloud",
@@ -2195,13 +2325,14 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
         // 1. Omitted when serverTarget is "webdav"
         plugin.settings.serverTarget = "webdav";
         const webdavDefs = tab.getSettingDefinitions() as SettingDefinitionGroup[];
-        expect(webdavDefs).toHaveLength(6);
+        expect(webdavDefs).toHaveLength(9);
         expect((webdavDefs[0]?.items ?? []).map((item) => item.name)).toEqual([
             "Server URL",
             "Username",
             "App password",
             "Remote base directory",
-            "Resolved WebDAV URL"
+            "Resolved WebDAV URL",
+            "Test connection"
         ]);
 
         // 2. Render for "nextcloud" and verify toggle <-> Cancel sign-in (stays enabled) and second-click abort
@@ -3181,5 +3312,350 @@ describe("VaultDavSettingTab and DEFAULT_SETTINGS", () => {
             ignorePatterns: "/a.md",
             syncInterval: 20
         });
+    });
+
+    it("sanitizes debugLogging, maxConcurrency, and requestTimeoutSeconds, validates all numeric controls inline, and refreshes DOM on syncDirection changes", async () => {
+        // 1. Direct sanitizer boundary and hostile-input checks
+        expect(sanitizeDebugLogging(true)).toBe(true);
+        expect(sanitizeDebugLogging(false)).toBe(false);
+        expect(sanitizeDebugLogging("true")).toBe(false);
+        expect(sanitizeDebugLogging(1)).toBe(false);
+        expect(sanitizeDebugLogging(null)).toBe(false);
+
+        expect(sanitizeMaxConcurrency(1)).toBe(1);
+        expect(sanitizeMaxConcurrency(3.9)).toBe(3);
+        expect(sanitizeMaxConcurrency(5)).toBe(5);
+        expect(sanitizeMaxConcurrency(99)).toBe(MAX_CONCURRENCY);
+        expect(sanitizeMaxConcurrency(0)).toBe(DEFAULT_CONCURRENCY);
+        expect(sanitizeMaxConcurrency(-2)).toBe(DEFAULT_CONCURRENCY);
+        expect(sanitizeMaxConcurrency(Number.NaN)).toBe(DEFAULT_CONCURRENCY);
+        expect(sanitizeMaxConcurrency(Number.POSITIVE_INFINITY)).toBe(
+            DEFAULT_CONCURRENCY
+        );
+        expect(sanitizeMaxConcurrency("3")).toBe(DEFAULT_CONCURRENCY);
+
+        expect(sanitizeRequestTimeoutSeconds(5)).toBe(5);
+        expect(sanitizeRequestTimeoutSeconds(45.8)).toBe(45);
+        expect(sanitizeRequestTimeoutSeconds(300)).toBe(300);
+        expect(sanitizeRequestTimeoutSeconds(9999)).toBe(
+            MAX_REQUEST_TIMEOUT_SECONDS
+        );
+        expect(sanitizeRequestTimeoutSeconds(4)).toBe(
+            DEFAULT_REQUEST_TIMEOUT_SECONDS
+        );
+        expect(sanitizeRequestTimeoutSeconds(0)).toBe(
+            DEFAULT_REQUEST_TIMEOUT_SECONDS
+        );
+        expect(sanitizeRequestTimeoutSeconds(-10)).toBe(
+            DEFAULT_REQUEST_TIMEOUT_SECONDS
+        );
+        expect(sanitizeRequestTimeoutSeconds(Number.NaN)).toBe(
+            DEFAULT_REQUEST_TIMEOUT_SECONDS
+        );
+        expect(sanitizeRequestTimeoutSeconds(Number.POSITIVE_INFINITY)).toBe(
+            DEFAULT_REQUEST_TIMEOUT_SECONDS
+        );
+
+        // Prototype-inherited values must be ignored by sanitizeSettings()
+        const inherited: Record<string, unknown> = Object.create({
+            debugLogging: true,
+            maxConcurrency: 1,
+            requestTimeoutSeconds: 120
+        }) as Record<string, unknown>;
+        expect(sanitizeSettings(inherited, ".obsidian")).toMatchObject({
+            debugLogging: false,
+            maxConcurrency: DEFAULT_CONCURRENCY,
+            requestTimeoutSeconds: DEFAULT_REQUEST_TIMEOUT_SECONDS
+        });
+
+        // 2. validateIntegerRange rejects floats, empty/non-numeric strings, NaN, Infinity, and out-of-range numbers
+        expect(validateIntegerRange(5, 1, 5)).toBeUndefined();
+        expect(validateIntegerRange("5", 1, 5)).toBeUndefined();
+        expect(validateIntegerRange(0, 1, 5)).toBe(
+            "Enter a whole number between 1 and 5."
+        );
+        expect(validateIntegerRange(6, 1, 5)).toBe(
+            "Enter a whole number between 1 and 5."
+        );
+        expect(validateIntegerRange(2.5, 1, 5)).toBe(
+            "Enter a whole number between 1 and 5."
+        );
+        expect(validateIntegerRange(Number.NaN, 1, 5)).toBe(
+            "Enter a whole number between 1 and 5."
+        );
+        expect(validateIntegerRange(Number.POSITIVE_INFINITY, 1, 5)).toBe(
+            "Enter a whole number between 1 and 5."
+        );
+        expect(validateIntegerRange("", 1, 5)).toBe(
+            "Enter a whole number between 1 and 5."
+        );
+        expect(validateIntegerRange(null, 1, 5)).toBe(
+            "Enter a whole number between 1 and 5."
+        );
+
+        // 3. Every numeric setting control exposes a working inline validate() matching its [min, max] bounds
+        const { app, plugin } = createTestPlugin();
+        const saveSpy = vi
+            .spyOn(plugin, "saveSettings")
+            .mockResolvedValue(undefined);
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+        const refreshSpy = vi.spyOn(tab, "refreshDomState");
+        const { groups } = renderDeclarativeTab(tab);
+
+        let validatedNumericCount: number = 0;
+        for (const group of groups) {
+            for (const item of group.items ?? []) {
+                if ("control" in item && item.control?.type === "number") {
+                    const numControl = item.control;
+                    validatedNumericCount += 1;
+                    expect(typeof numControl.validate).toBe("function");
+                    const min: number = numControl.min ?? 0;
+                    const max: number = numControl.max ?? 0;
+                    expect(numControl.validate?.(min)).toBeUndefined();
+                    expect(numControl.validate?.(max)).toBeUndefined();
+                    expect(numControl.validate?.(min - 1)).toBe(
+                        `Enter a whole number between ${min} and ${max}.`
+                    );
+                    expect(numControl.validate?.(max + 1)).toBe(
+                        `Enter a whole number between ${min} and ${max}.`
+                    );
+                    expect(numControl.validate?.(min + 0.5)).toBe(
+                        `Enter a whole number between ${min} and ${max}.`
+                    );
+                    expect(numControl.validate?.(Number.NaN)).toBe(
+                        `Enter a whole number between ${min} and ${max}.`
+                    );
+                }
+            }
+        }
+        expect(validatedNumericCount).toBe(12);
+
+        // 4. getControlValue / setControlValue round-trips and syncDirection refreshes DOM state
+        await tab.setControlValue("debugLogging", true);
+        expect(tab.getControlValue("debugLogging")).toBe(true);
+        await tab.setControlValue("debugLogging", "true");
+        expect(tab.getControlValue("debugLogging")).toBe(false);
+
+        await tab.setControlValue("maxConcurrency", "2");
+        expect(tab.getControlValue("maxConcurrency")).toBe(2);
+        await tab.setControlValue("maxConcurrency", 99);
+        expect(tab.getControlValue("maxConcurrency")).toBe(MAX_CONCURRENCY);
+        await tab.setControlValue("maxConcurrency", 0);
+        expect(tab.getControlValue("maxConcurrency")).toBe(DEFAULT_CONCURRENCY);
+
+        await tab.setControlValue("requestTimeoutSeconds", "90");
+        expect(tab.getControlValue("requestTimeoutSeconds")).toBe(90);
+        await tab.setControlValue("requestTimeoutSeconds", 1000);
+        expect(tab.getControlValue("requestTimeoutSeconds")).toBe(
+            MAX_REQUEST_TIMEOUT_SECONDS
+        );
+        await tab.setControlValue("requestTimeoutSeconds", 2);
+        expect(tab.getControlValue("requestTimeoutSeconds")).toBe(
+            DEFAULT_REQUEST_TIMEOUT_SECONDS
+        );
+
+        refreshSpy.mockClear();
+        await tab.setControlValue("syncDirection", "download_only");
+        expect(tab.getControlValue("syncDirection")).toBe("download_only");
+        expect(refreshSpy).toHaveBeenCalledTimes(1);
+        expect(saveSpy).toHaveBeenCalledTimes(9);
+
+        // 5. SettingsStore.getResolvedClientConfig forwards maxConcurrency and requestTimeoutSeconds
+        const store: SettingsStore = new SettingsStore({
+            getConfigDir: (): string => ".obsidian",
+            getLifecycleVersion: (): number => 1,
+            getSecretStorage: (): null => null,
+            getVaultName: (): string => "MyVault",
+            isUnloaded: (): boolean => false,
+            loadData: async (): Promise<unknown> => ({}),
+            saveData: async (): Promise<void> => undefined
+        });
+        const resolvedSettings = store.getResolvedSettings({
+            ...DEFAULT_SETTINGS,
+            maxConcurrency: 2,
+            requestTimeoutSeconds: 120,
+            url: "https://cloud.example.com",
+            username: "alice"
+        });
+        expect(store.getResolvedClientConfig(resolvedSettings, "pw")).toEqual({
+            appPassword: "pw",
+            chunkSizeMB: 10,
+            chunkingThresholdMB: 90,
+            maxConcurrency: 2,
+            remoteBaseDir: "MyVault",
+            requestTimeoutSeconds: 120,
+            target: "nextcloud",
+            url: "https://cloud.example.com",
+            username: "alice"
+        });
+    });
+
+    it("wires Troubleshooting buttons with busy guards, error logging, and safe disposal on hide()", async () => {
+        const { app, plugin } = createTestPlugin();
+        const errorSpy = vi
+            .spyOn(log, "error")
+            .mockImplementation((): void => undefined);
+
+        let resolveOpenLog: () => void = (): void => undefined;
+        let resolvePreview: () => void = (): void => undefined;
+        let resolveFullScan: () => void = (): void => undefined;
+        let resolveReset: (value: boolean) => void = (): void => undefined;
+
+        const openLogSpy = vi.spyOn(plugin, "openSyncLogView").mockImplementation(
+            (): Promise<void> =>
+                new Promise<void>((resolve) => {
+                    resolveOpenLog = resolve;
+                })
+        );
+        const previewSpy = vi.spyOn(plugin, "previewSync").mockImplementation(
+            () =>
+                new Promise<null>((resolve) => {
+                    resolvePreview = (): void => resolve(null);
+                })
+        );
+        const triggerSyncSpy = vi
+            .spyOn(plugin, "triggerSync")
+            .mockImplementation(
+                () =>
+                    new Promise<null>((resolve) => {
+                        resolveFullScan = (): void => resolve(null);
+                    })
+            );
+        const resetIndexSpy = vi
+            .spyOn(plugin, "resetSyncIndex")
+            .mockImplementation(
+                (): Promise<boolean> =>
+                    new Promise<boolean>((resolve) => {
+                        resolveReset = resolve;
+                    })
+            );
+
+        const tab: VaultDavSettingTab = new VaultDavSettingTab(app, plugin);
+        renderDeclarativeTab(tab);
+
+        const openLogSetting: MockSetting = getSettingByName("Open sync log");
+        const previewSetting: MockSetting = getSettingByName(
+            "Preview sync changes"
+        );
+        const fullScanSetting: MockSetting = getSettingByName(
+            "Force full remote scan"
+        );
+        const resetSetting: MockSetting = getSettingByName(
+            "Reset local sync index"
+        );
+
+        // 1. Open sync log disables while running, blocks double click, restores on finish
+        const openClick: Promise<unknown> = Promise.resolve(
+            openLogSetting.buttonOnClick?.()
+        );
+        await openLogSetting.buttonOnClick?.();
+        expect(openLogSpy).toHaveBeenCalledTimes(1);
+        expect(openLogSetting.buttonComponent?.disabled).toBe(true);
+        expect(openLogSetting.buttonComponent?.buttonEl.textContent).toBe(
+            "Opening..."
+        );
+        resolveOpenLog();
+        await openClick;
+        expect(openLogSetting.buttonComponent?.disabled).toBe(false);
+        expect(openLogSetting.buttonComponent?.buttonEl.textContent).toBe(
+            "Open sync log"
+        );
+
+        // 2. Preview sync changes toggles Previewing... -> Preview changes
+        const previewClick: Promise<unknown> = Promise.resolve(
+            previewSetting.buttonOnClick?.()
+        );
+        await previewSetting.buttonOnClick?.();
+        expect(previewSpy).toHaveBeenCalledTimes(1);
+        expect(previewSetting.buttonComponent?.disabled).toBe(true);
+        expect(previewSetting.buttonComponent?.buttonEl.textContent).toBe(
+            "Previewing..."
+        );
+        resolvePreview();
+        await previewClick;
+        expect(previewSetting.buttonComponent?.disabled).toBe(false);
+        expect(previewSetting.buttonComponent?.buttonEl.textContent).toBe(
+            "Preview changes"
+        );
+
+        // 3. Force full remote scan invokes triggerSync("manual", { forceFullWalk: true })
+        const scanClick: Promise<unknown> = Promise.resolve(
+            fullScanSetting.buttonOnClick?.()
+        );
+        await fullScanSetting.buttonOnClick?.();
+        expect(triggerSyncSpy).toHaveBeenCalledTimes(1);
+        expect(triggerSyncSpy).toHaveBeenCalledWith("manual", {
+            forceFullWalk: true
+        });
+        expect(fullScanSetting.buttonComponent?.disabled).toBe(true);
+        expect(fullScanSetting.buttonComponent?.buttonEl.textContent).toBe(
+            "Scanning..."
+        );
+        resolveFullScan();
+        await scanClick;
+        expect(fullScanSetting.buttonComponent?.disabled).toBe(false);
+        expect(fullScanSetting.buttonComponent?.buttonEl.textContent).toBe(
+            "Run full scan"
+        );
+
+        // 4. Reset local sync index uses destructive style and catches unexpected rejection
+        expect(resetSetting.buttonComponent?.destructive).toBe(true);
+        const resetClick: Promise<unknown> = Promise.resolve(
+            resetSetting.buttonOnClick?.()
+        );
+        expect(resetIndexSpy).toHaveBeenCalledTimes(1);
+        expect(resetSetting.buttonComponent?.disabled).toBe(true);
+        expect(resetSetting.buttonComponent?.buttonEl.textContent).toBe(
+            "Resetting..."
+        );
+        resolveReset(true);
+        await resetClick;
+        expect(resetSetting.buttonComponent?.disabled).toBe(false);
+        expect(resetSetting.buttonComponent?.buttonEl.textContent).toBe(
+            "Reset index"
+        );
+
+        previewSpy.mockRejectedValueOnce(new Error("Preview boom"));
+        await previewSetting.buttonOnClick?.();
+        expect(errorSpy).toHaveBeenCalledWith(
+            "Failed to preview sync changes:",
+            expect.any(Error)
+        );
+        expect(previewSetting.buttonComponent?.disabled).toBe(false);
+        expect(previewSetting.buttonComponent?.buttonEl.textContent).toBe(
+            "Preview changes"
+        );
+
+        // 5. hide() disposes buttons so settling promises do not mutate detached DOM and later clicks are no-ops
+        let resolveDetachedScan: () => void = (): void => undefined;
+        triggerSyncSpy.mockImplementationOnce(
+            () =>
+                new Promise<null>((resolve) => {
+                    resolveDetachedScan = (): void => resolve(null);
+                })
+        );
+        const detachedClick: Promise<unknown> = Promise.resolve(
+            fullScanSetting.buttonOnClick?.()
+        );
+        expect(fullScanSetting.buttonComponent?.buttonEl.textContent).toBe(
+            "Scanning..."
+        );
+        tab.hide();
+        resolveDetachedScan();
+        await detachedClick;
+        expect(fullScanSetting.buttonComponent?.buttonEl.textContent).toBe(
+            "Scanning..."
+        );
+        const callsBeforePostHide: number = triggerSyncSpy.mock.calls.length;
+        await fullScanSetting.buttonOnClick?.();
+        expect(triggerSyncSpy.mock.calls.length).toBe(callsBeforePostHide);
+
+        // 6. Toggling debugLogging through setControlValue updates log.debugEnabled end-to-end
+        vi.spyOn(plugin, "saveData").mockResolvedValue(undefined);
+        log.debugEnabled = false;
+        await tab.setControlValue("debugLogging", true);
+        expect(log.debugEnabled).toBe(true);
+        await tab.setControlValue("debugLogging", false);
+        expect(log.debugEnabled).toBe(false);
     });
 });

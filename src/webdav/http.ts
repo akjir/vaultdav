@@ -21,15 +21,24 @@ export interface ExtractedHeaderEtag {
 export interface HttpRetryContext {
     readonly authHeader: string;
     readonly buildResourceUrl: (path: string, isDirectory: boolean) => string;
+    readonly defaultTimeoutMs?: number;
     readonly expectedOrigin: string;
     readonly retryBaseMs: number;
 }
 
+export const DEFAULT_CONCURRENCY: number = 4;
 export const DEFAULT_MAX_RETRIES: number = 3;
+export const DEFAULT_REQUEST_TIMEOUT_SECONDS: number = 30;
 export const DEFAULT_RETRY_BASE_MS: number = 500;
+export const MAX_CONCURRENCY: number = 5;
+export const MAX_REQUEST_TIMEOUT_SECONDS: number = 300;
 export const MAX_RETRY_AFTER_MS: number = 60000;
+export const MAX_TRANSFER_TIMEOUT_MS: number = 600000;
+export const MIN_CONCURRENCY: number = 1;
+export const MIN_REQUEST_TIMEOUT_SECONDS: number = 5;
 
-const DEFAULT_REQUEST_TIMEOUT_MS: number = 30000;
+const DEFAULT_REQUEST_TIMEOUT_MS: number =
+    DEFAULT_REQUEST_TIMEOUT_SECONDS * 1000;
 const EMPTY_FALLBACK_HEADERS: ReadonlyArray<string> = Object.freeze<string[]>(
     []
 );
@@ -453,6 +462,18 @@ export async function requestWithRetry(
         url
     };
 
+    const fallbackTimeoutMs: number =
+        ctx.defaultTimeoutMs !== undefined &&
+        Number.isFinite(ctx.defaultTimeoutMs) &&
+        ctx.defaultTimeoutMs > 0
+            ? Math.max(
+                  1,
+                  Math.min(
+                      MAX_TIMER_TIMEOUT_MS,
+                      Math.floor(ctx.defaultTimeoutMs)
+                  )
+              )
+            : DEFAULT_REQUEST_TIMEOUT_MS;
     const effectiveTimeoutMs: number =
         options.timeoutMs !== undefined &&
         Number.isFinite(options.timeoutMs) &&
@@ -461,7 +482,7 @@ export async function requestWithRetry(
                   1,
                   Math.min(MAX_TIMER_TIMEOUT_MS, Math.floor(options.timeoutMs))
               )
-            : DEFAULT_REQUEST_TIMEOUT_MS;
+            : fallbackTimeoutMs;
     const maxRetries: number =
         options.maxRetries !== undefined &&
         Number.isFinite(options.maxRetries) &&
@@ -536,6 +557,34 @@ export async function requestWithRetry(
     throw new Error(
         `WebDAV ${options.method} ${options.path} exhausted retry attempts`
     );
+}
+
+export function resolveRequestTimeoutMs(seconds: unknown): number {
+    const safeSeconds: number =
+        typeof seconds === "number" &&
+        Number.isFinite(seconds) &&
+        seconds >= MIN_REQUEST_TIMEOUT_SECONDS
+            ? Math.min(MAX_REQUEST_TIMEOUT_SECONDS, Math.floor(seconds))
+            : DEFAULT_REQUEST_TIMEOUT_SECONDS;
+    return safeSeconds * 1000;
+}
+
+export function resolveTransferTimeoutMs(seconds: unknown): number {
+    return Math.min(
+        MAX_TRANSFER_TIMEOUT_MS,
+        resolveRequestTimeoutMs(seconds) * 2
+    );
+}
+
+export function resolveWebDavConcurrency(value: unknown): number {
+    if (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        value >= MIN_CONCURRENCY
+    ) {
+        return Math.min(MAX_CONCURRENCY, Math.floor(value));
+    }
+    return DEFAULT_CONCURRENCY;
 }
 
 export function sanitizeIfMatchEtag(rawEtag?: string): string {

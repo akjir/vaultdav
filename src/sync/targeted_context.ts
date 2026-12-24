@@ -82,6 +82,7 @@ export interface TargetedSyncRuntime extends SyncTransferExecutors {
     ) => Promise<void>;
     readonly settings: VaultDavSettings;
     readonly stateStore: SyncStateStore;
+    readonly transferConcurrency?: number;
     readonly vault: Vault;
 }
 

@@ -339,6 +339,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         await this.settingsStore.loadSettings(
             (loadedSettings: VaultDavSettings): void => {
                 this.settings = loadedSettings;
+                this.syncDebugLogging();
             }
         );
     }
@@ -353,6 +354,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.isUnloaded = false;
         this.isAutoSyncPaused = false;
         this.isSyncing = false;
+        log.debugEnabled = false;
         this.statusBar.resetMode();
         this.syncLogWorkspace.reset();
         this.coordinator.abortActiveOperations();
@@ -400,6 +402,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         this.isUnloaded = true;
         this.isAutoSyncPaused = false;
         this.isSyncing = false;
+        log.debugEnabled = false;
         this.coordinator.abortActiveOperations();
         this.cancelSignIn();
         this.activeConflicts.abortActiveResolution();
@@ -591,6 +594,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             return false;
         }
         const saveVersion: number = this.lifecycleVersion;
+        this.syncDebugLogging();
         this.coordinator.resetConfigFailureState();
         try {
             return await this.settingsStore.persistSettingsData(
@@ -598,6 +602,7 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
             );
         } finally {
             if (!this.isUnloaded && this.lifecycleVersion === saveVersion) {
+                this.syncDebugLogging();
                 this.reconcileSettingsTriggers();
             }
         }
@@ -622,6 +627,10 @@ export default class VaultDavPlugin extends Plugin implements ProgressReporter {
         externalSignal?: AbortSignal
     ): Promise<boolean> {
         return await this.loginFlow.signInWithNextcloud(externalSignal);
+    }
+
+    private syncDebugLogging(): void {
+        log.debugEnabled = !this.isUnloaded && this.settings.debugLogging === true;
     }
 
     public async syncSinglePath(

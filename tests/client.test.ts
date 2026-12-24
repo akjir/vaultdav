@@ -8424,4 +8424,211 @@ ${childrenXml}
         ).rejects.toThrow(/412 Precondition Failed/);
         expect(attempts412).toBe(1);
     });
+
+    it("honors configured requestTimeoutSeconds across metadata, transfer, and quota requests and respects maxConcurrency in walks and chunked downloads", async () => {
+        // 1. Custom requestTimeoutSeconds scales standard PROPFIND (5s), transfer PUT/GET (10s), and quota probe (5s)
+        vi.useFakeTimers();
+        try {
+            vi.spyOn(obsidian, "requestUrl").mockImplementation(
+                (): RequestUrlResponsePromise =>
+                    new Promise(() => undefined) as RequestUrlResponsePromise
+            );
+            const shortTimeoutClient: WebDavClient = new WebDavClient(
+                {
+                    ...DEFAULT_TEST_SETTINGS,
+                    requestTimeoutSeconds: 5
+                },
+                0
+            );
+
+            const propfindPromise: Promise<unknown> =
+                shortTimeoutClient.statRemote("Notes/Slow.md", false);
+            const propfindAssertion = expect(propfindPromise).rejects.toThrow(
+                /timed out after 5000ms/
+            );
+            await vi.advanceTimersByTimeAsync(25000);
+            await propfindAssertion;
+
+            const uploadPromise: Promise<unknown> =
+                shortTimeoutClient.uploadFile(
+                    "Notes/Slow.md",
+                    new Uint8Array([1, 2, 3]).buffer,
+                    1728928291000
+                );
+            const uploadAssertion = expect(uploadPromise).rejects.toThrow(
+                /timed out after 10000ms/
+            );
+            await vi.advanceTimersByTimeAsync(45000);
+            await uploadAssertion;
+
+            const quotaPromise: Promise<unknown> = shortTimeoutClient.getQuota();
+            const quotaAssertion = expect(quotaPromise).rejects.toThrow(
+                /timed out after 5000ms/
+            );
+            await vi.advanceTimersByTimeAsync(6000);
+            await quotaAssertion;
+
+            // Long requestTimeoutSeconds=300 keeps quota probe capped at 10s while scaling transfer timeout to 600s
+            const longTimeoutClient: WebDavClient = new WebDavClient(
+                {
+                    ...DEFAULT_TEST_SETTINGS,
+                    requestTimeoutSeconds: 300
+                },
+                0
+            );
+            const longQuotaPromise: Promise<unknown> =
+                longTimeoutClient.getQuota();
+            const longQuotaAssertion = expect(longQuotaPromise).rejects.toThrow(
+                /timed out after 10000ms/
+            );
+            await vi.advanceTimersByTimeAsync(11000);
+            await longQuotaAssertion;
+
+            // Out-of-bounds requestTimeoutSeconds falls back cleanly (0 -> 30s, 9999 -> 300s)
+            const fallbackClient: WebDavClient = new WebDavClient(
+                {
+                    ...DEFAULT_TEST_SETTINGS,
+                    requestTimeoutSeconds: 0
+                },
+                0
+            );
+            const fallbackPromise: Promise<unknown> = fallbackClient.statRemote(
+                "Notes/Default.md",
+                false
+            );
+            const fallbackAssertion = expect(fallbackPromise).rejects.toThrow(
+                /timed out after 30000ms/
+            );
+            await vi.advanceTimersByTimeAsync(130000);
+            await fallbackAssertion;
+        } finally {
+            vi.useRealTimers();
+        }
+
+        // 2. maxConcurrency=1 serializes remote walk PROPFINDs across sibling directories
+        let activeWalkRequests: number = 0;
+        let peakWalkRequests: number = 0;
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (param: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const req: RequestUrlParam =
+                    typeof param === "string" ? { url: param } : param;
+                const url: string = req.url;
+                const promise: Promise<RequestUrlResponse> = (async () => {
+                    activeWalkRequests += 1;
+                    peakWalkRequests = Math.max(
+                        peakWalkRequests,
+                        activeWalkRequests
+                    );
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                    activeWalkRequests -= 1;
+                    if (url.endsWith("/Vault/SubVault/")) {
+                        return {
+                            arrayBuffer: new ArrayBuffer(0),
+                            headers: {},
+                            json: {},
+                            status: 207,
+                            text: `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"root"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+    <d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/DirA/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"a"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+    <d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/DirB/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"b"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+    <d:response><d:href>/remote.php/dav/files/alice/Vault/SubVault/DirC/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"c"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>`
+                        };
+                    }
+                    const dirPath: string = url.replace(
+                        "https://cloud.example.com",
+                        ""
+                    );
+                    return {
+                        arrayBuffer: new ArrayBuffer(0),
+                        headers: {},
+                        json: {},
+                        status: 207,
+                        text: `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response><d:href>${dirPath}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getetag>"sub"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>`
+                    };
+                })();
+                return Object.assign(promise, {
+                    arrayBuffer: promise.then((r) => r.arrayBuffer),
+                    json: promise.then((r) => r.json),
+                    text: promise.then((r) => r.text)
+                }) as RequestUrlResponsePromise;
+            }
+        );
+
+        const serialWalkClient: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                maxConcurrency: 1
+            },
+            1
+        );
+        const walked = await serialWalkClient.walkRemote();
+        expect(walked.map((item) => item.path).sort()).toEqual([
+            "DirA",
+            "DirB",
+            "DirC"
+        ]);
+        expect(peakWalkRequests).toBe(1);
+
+        // 3. maxConcurrency=1 serializes parallel range download chunks
+        const totalSize: number = 3 * 1024 * 1024;
+        let activeRangeRequests: number = 0;
+        let peakRangeRequests: number = 0;
+        vi.spyOn(obsidian, "requestUrl").mockImplementation(
+            (param: RequestUrlParam | string): RequestUrlResponsePromise => {
+                const req: RequestUrlParam =
+                    typeof param === "string" ? { url: param } : param;
+                const rangeHeader: string = req.headers?.Range ?? "";
+                const rangeMatch: RegExpExecArray | null =
+                    /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+                const start: number = Number(rangeMatch?.[1] ?? 0);
+                const end: number = Number(rangeMatch?.[2] ?? 0);
+                const length: number = end - start + 1;
+                const promise: Promise<RequestUrlResponse> = (async () => {
+                    activeRangeRequests += 1;
+                    peakRangeRequests = Math.max(
+                        peakRangeRequests,
+                        activeRangeRequests
+                    );
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                    activeRangeRequests -= 1;
+                    return {
+                        arrayBuffer: new Uint8Array(length).fill(7).buffer,
+                        headers: {
+                            "content-range": `bytes ${start}-${end}/${totalSize}`,
+                            etag: '"chunk-etag-1"'
+                        },
+                        json: {},
+                        status: 206,
+                        text: ""
+                    };
+                })();
+                return Object.assign(promise, {
+                    arrayBuffer: promise.then((r) => r.arrayBuffer),
+                    json: promise.then((r) => r.json),
+                    text: promise.then((r) => r.text)
+                }) as RequestUrlResponsePromise;
+            }
+        );
+
+        const serialRangeClient: WebDavClient = new WebDavClient(
+            {
+                ...DEFAULT_TEST_SETTINGS,
+                chunkSizeMB: 1,
+                maxConcurrency: 1
+            },
+            1
+        );
+        const downloadedBuffer: ArrayBuffer =
+            await serialRangeClient.downloadFileChunked(
+                "Assets/Large.bin",
+                totalSize
+            );
+        expect(downloadedBuffer.byteLength).toBe(totalSize);
+        expect(peakRangeRequests).toBe(1);
+    });
 });

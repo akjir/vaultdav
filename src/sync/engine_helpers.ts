@@ -48,6 +48,7 @@ export {
     resolveMaxFileSizeBytes,
     resolveMaxFileSizeMB,
     resolveMaxWalkItems,
+    resolveTransferConcurrency,
     STATE_CHECKPOINT_INTERVAL,
     TRANSFER_CONCURRENCY,
     WALK_STAT_CONCURRENCY

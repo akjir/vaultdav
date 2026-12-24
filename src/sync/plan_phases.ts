@@ -165,7 +165,11 @@ export async function executeDirCreationPhase(
                     customMatchers
                 )
         );
-        cancelled = await runConcurrentPhase(tasks, signal);
+        cancelled = await runConcurrentPhase(
+            tasks,
+            signal,
+            runtime.transferConcurrency ?? runtime.settings.maxConcurrency
+        );
         if (cancelled || isSignalAborted(signal)) {
             return true;
         }
@@ -211,7 +215,11 @@ export async function executeDirDeletionPhase(
                     customMatchers
                 )
         );
-        cancelled = await runConcurrentPhase(tasks, signal);
+        cancelled = await runConcurrentPhase(
+            tasks,
+            signal,
+            runtime.transferConcurrency ?? runtime.settings.maxConcurrency
+        );
         if (cancelled || isSignalAborted(signal)) {
             return true;
         }
@@ -253,7 +261,11 @@ export async function executeFileDeletionPhase(
                 customMatchers
             )
     );
-    const cancelled: boolean = await runConcurrentPhase(tasks, signal);
+    const cancelled: boolean = await runConcurrentPhase(
+        tasks,
+        signal,
+        runtime.transferConcurrency ?? runtime.settings.maxConcurrency
+    );
     if (cancelled || isSignalAborted(signal)) {
         return true;
     }

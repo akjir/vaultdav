@@ -37,8 +37,8 @@ import {
     isRemoteModified,
     MIN_TRACKED_FILES_FOR_PERCENT_GUARD,
     resolveMaxFileSizeBytes,
-    type SyncTransferExecutors,
-    TRANSFER_CONCURRENCY
+    resolveTransferConcurrency,
+    type SyncTransferExecutors
 } from "./engine_helpers";
 import { createDirectoryPruner } from "./etag_pruner";
 import {
@@ -110,8 +110,7 @@ export class SyncEngine {
     private readonly stateStore: SyncStateStore;
     private readonly targetedRuntime: RunTargetedSyncRuntime;
     private readonly transferContext: TransferContext;
-    private readonly transferGate: TransferConcurrencyGate =
-        new TransferConcurrencyGate(TRANSFER_CONCURRENCY);
+    private readonly transferGate: TransferConcurrencyGate;
     private readonly vault: Vault;
 
     public constructor(
@@ -143,6 +142,10 @@ export class SyncEngine {
         this.client = client;
         this.stateStore = stateStore;
         this.settings = settings;
+        const transferConcurrency: number = resolveTransferConcurrency(
+            settings.maxConcurrency
+        );
+        this.transferGate = new TransferConcurrencyGate(transferConcurrency);
         this.configSyncOptions = util.sanitizeConfigSyncOptions(settings);
         if (typeof this.stateStore.setConfigSyncOptions === "function") {
             this.stateStore.setConfigSyncOptions(this.configSyncOptions);
@@ -191,6 +194,7 @@ export class SyncEngine {
             progressReporter: this.progressReporter,
             settings: this.settings,
             stateStore: this.stateStore,
+            transferConcurrency,
             transferGate: this.transferGate
         };
         this.conflictContext = {
@@ -212,7 +216,8 @@ export class SyncEngine {
             deleteLocalItem: deleteLocalItemDelegate,
             renameLocalFile: renameLocalFileDelegate,
             settings: this.settings,
-            stateStore: this.stateStore
+            stateStore: this.stateStore,
+            transferConcurrency
         };
         const loadCustomIgnoreMatchersDelegate = (
             ...args: Parameters<SyncEngine["loadCustomIgnoreMatchers"]>
@@ -241,6 +246,7 @@ export class SyncEngine {
             loadCustomIgnoreMatchers: loadCustomIgnoreMatchersDelegate,
             settings: this.settings,
             stateStore: this.stateStore,
+            transferConcurrency,
             vault: this.vault
         };
     }

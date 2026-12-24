@@ -34,6 +34,8 @@ Use manual setup for reverse proxies or custom authentication setups:
 
 ## Settings
 
+### Connection
+
 | Setting | Description |
 | :--- | :--- |
 | Server URL | Nextcloud host or WebDAV URL. Uses `https://` if omitted; only `http://` and `https://` are allowed. |
@@ -41,28 +43,77 @@ Use manual setup for reverse proxies or custom authentication setups:
 | Username | Nextcloud account username. |
 | App password | Obsidian SecretStorage entry for your Nextcloud app password. |
 | Remote base directory | Target folder inside your Nextcloud files root. Defaults to the vault name; use **Browse...** to navigate and choose an existing folder. |
-| Sync interval | Auto-sync interval in minutes (`0` to `10080`; `0` disables auto-sync). |
-| Real-time sync | Automatically sync local file changes shortly after editing (disabled by default). |
-| Real-time debounce delay | Seconds to wait after the last local edit before syncing changes (`1` to `300`, default `5`). |
-| Sync on startup | Run an automatic sync shortly after opening the vault (disabled by default). |
-| Startup sync delay | Seconds to wait after vault layout loads before running startup sync (`0` to `300`, default `5`). |
-| Sync on app resume | Run an automatic sync when returning to the app after the cooldown elapses (disabled by default). |
-| Resume sync cooldown | Minimum seconds between the previous sync and a resume-triggered sync (`15` to `3600`, default `60`). |
-| Sync when back online | Run an automatic sync shortly after the device regains network connectivity (disabled by default). |
-| Conflict strategy | Concurrent edit handling: `Keep both (create conflict copy)` (default), `Newest wins`, or `Ask me (visual diff)`. |
+| Resolved WebDAV URL | Live preview of the full WebDAV endpoint constructed from server URL, username, and remote base directory. |
+| Test connection | Verify Nextcloud WebDAV credentials, remote directory access, and available storage space. |
+
+### Sync behavior
+
+| Setting | Description |
+| :--- | :--- |
 | Sync direction | Per-device sync mode: `Bidirectional (default)`, `Download only (mirror remote)`, or `Upload only (push local)`. |
-| Chunking threshold | File size in MB (`1` to `512`, default `90`) above which uploads use Nextcloud chunked transfer. |
-| Chunk size | Chunk size in MB (`1` to `512`, default `10`) for chunked uploads and parallel range downloads. |
-| Sync log retention | Days to keep local sync history (`1` to `365`, default `30`). |
-| Ignore patterns | Newline-separated glob patterns or folder paths to exclude from synchronization on this device (for example, `assets/**` or `*.pdf`). |
-| Maximum file size | Skip syncing files larger than this size in MB on this device (`0` to `1024`, default `0` for no limit). |
-| Mass deletion file threshold | Warn before deleting at least this many files in a single sync (`0` to `10000`, default `50`; `0` disables). |
-| Mass deletion percentage threshold | Warn before deleting at least this percentage of tracked files in a single sync (`0` to `100`, default `10`; `0` disables). |
+| Conflict strategy | Concurrent edit handling: `Keep both (create conflict copy)` (default), `Newest wins`, or `Ask me (visual diff)`. |
+
+### Automatic sync
+
+| Setting | Description |
+| :--- | :--- |
+| Sync interval | Auto-sync interval in minutes (`0` to `10080`; `0` disables auto-sync). |
+| Real-time sync | Automatically sync local file changes shortly after editing (disabled by default; paused in download-only mode). |
+| Real-time debounce delay | Seconds to wait after the last local edit before syncing changes (`1` to `300`, default `5`; shown when **Real-time sync** is enabled). |
+| Sync on startup | Run an automatic sync shortly after opening the vault (disabled by default). |
+| Startup sync delay | Seconds to wait after vault layout loads before running startup sync (`0` to `300`, default `5`; shown when **Sync on startup** is enabled). |
+| Sync on app resume | Run an automatic sync when returning to the app after the cooldown elapses (disabled by default). |
+| Resume sync cooldown | Minimum seconds between the previous sync and a resume-triggered sync (`15` to `3600`, default `60`; shown when **Sync on app resume** is enabled). |
+| Sync when back online | Run an automatic sync shortly after the device regains network connectivity (disabled by default). |
+
+### Network and battery
+
+| Setting | Description |
+| :--- | :--- |
 | Pause auto-sync on cellular or metered networks | Skip automatic background and real-time sync when connected to a cellular, metered, or data-saver network (disabled by default). |
 | Pause auto-sync on low battery | Skip automatic background and real-time sync when the device is discharging at or below 15% battery or data saver is active (disabled by default). |
+
+### Selective sync
+
+| Setting | Description |
+| :--- | :--- |
+| Ignore patterns | Newline-separated glob patterns or folder paths to exclude from synchronization on this device (for example, `assets/**` or `*.pdf`; also reads an optional vault-root `.vaultdavignore` file). |
+| Maximum file size | Skip syncing files larger than this size in MB on this device (`0` to `1024`, default `0` for no limit). |
+
+### Configuration sync
+
+| Setting | Description |
+| :--- | :--- |
 | Sync appearance and snippets | Sync `appearance.json`, `themes/`, and `snippets/` across devices (disabled by default; credentials, workspaces, and plugin data remain permanently excluded). |
 | Sync core settings and hotkeys | Sync `app.json`, `core-plugins.json`, and `hotkeys.json` across devices (disabled by default; credentials, workspaces, and plugin data remain permanently excluded). |
 | Sync community plugin list | Sync `community-plugins.json` (enabled plugin list only; disabled by default; plugin files, plugin data, credentials, and workspaces remain permanently excluded). |
+
+### Deletion protection
+
+| Setting | Description |
+| :--- | :--- |
+| Mass deletion file threshold | Warn before deleting at least this many files in a single sync (`0` to `10000`, default `50`; `0` disables). |
+| Mass deletion percentage threshold | Warn before deleting at least this percentage of tracked files in a single sync (`0` to `100`, default `10`; `0` disables). |
+
+### Transfers and history
+
+| Setting | Description |
+| :--- | :--- |
+| Parallel requests | Maximum parallel WebDAV requests for remote scans and file transfers (`1` to `5`, default `4`). |
+| Request timeout | Timeout in seconds for standard WebDAV requests (`5` to `300`, default `30`; file transfers allow twice this limit). |
+| Chunking threshold | File size in MB (`1` to `512`, default `90`) above which uploads use Nextcloud chunked transfer. |
+| Chunk size | Chunk size in MB (`1` to `512`, default `10`) for chunked uploads and parallel range downloads. |
+| Sync log retention | Days to keep local sync history (`1` to `365`, default `30`). |
+
+### Troubleshooting
+
+| Setting | Description |
+| :--- | :--- |
+| Debug logging | Write redacted debug messages to the developer console to help diagnose sync issues (disabled by default). |
+| Open sync log | Open the sync log pane to inspect run history, warnings, and active conflicts. |
+| Preview sync changes | Run a read-only dry-run scan to review planned uploads, downloads, renames, conflicts, and deletions. |
+| Force full remote scan | Run a manual sync that inspects every remote folder instead of reusing cached folder tags. |
+| Reset local sync index | Clear the device-local sync index after confirmation without deleting vault or Nextcloud files. |
 
 ## Commands
 

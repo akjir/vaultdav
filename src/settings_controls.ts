@@ -7,9 +7,13 @@ export type DraftSettingKey = "remoteBaseDir" | "url" | "username";
 
 export interface SettingsControlHost {
     browseRemoteFolders: (initialPath: string, signal: AbortSignal) => Promise<string | null>;
+    forceFullScan: () => Promise<unknown>;
     getConfigDir: () => string;
     getSettings: () => Readonly<VaultDavSettings>;
     getVaultName: () => string;
+    openSyncLog: () => Promise<void>;
+    previewSync: () => Promise<unknown>;
+    resetSyncIndex: () => Promise<boolean>;
     setControlValue: (key: DraftSettingKey, value: string) => Promise<void>;
     signInWithNextcloud: (signal: AbortSignal) => Promise<boolean>;
     testConnection: (signal: AbortSignal) => Promise<boolean>;
@@ -30,7 +34,17 @@ interface AbortableActionResult<T> {
     value: T | undefined;
 }
 
-type ControlSlot = "remoteBaseDir" | "resolvedUrlPreview" | "serverUrl" | "signIn" | "testConnection" | "username";
+type ControlSlot =
+    | "forceFullScan"
+    | "openSyncLog"
+    | "previewSync"
+    | "remoteBaseDir"
+    | "resetSyncIndex"
+    | "resolvedUrlPreview"
+    | "serverUrl"
+    | "signIn"
+    | "testConnection"
+    | "username";
 
 interface TextSettingControlOptions {
     configureText: (text: TextComponent) => void;
@@ -141,6 +155,42 @@ export class SettingsControlManager {
         }
     }
 
+    public attachForceFullScanButton(setting: Setting): () => void {
+        this.disposeSlot("forceFullScan");
+        return this.bindBusyActionButton(
+            "forceFullScan",
+            setting,
+            "Run full scan",
+            "Scanning...",
+            "run full remote scan",
+            (): Promise<unknown> => this.host.forceFullScan()
+        );
+    }
+
+    public attachOpenSyncLogButton(setting: Setting): () => void {
+        this.disposeSlot("openSyncLog");
+        return this.bindBusyActionButton(
+            "openSyncLog",
+            setting,
+            "Open sync log",
+            "Opening...",
+            "open sync log",
+            (): Promise<void> => this.host.openSyncLog()
+        );
+    }
+
+    public attachPreviewSyncButton(setting: Setting): () => void {
+        this.disposeSlot("previewSync");
+        return this.bindBusyActionButton(
+            "previewSync",
+            setting,
+            "Preview changes",
+            "Previewing...",
+            "preview sync changes",
+            (): Promise<unknown> => this.host.previewSync()
+        );
+    }
+
     public attachRemoteBaseDirControl(setting: Setting): () => void {
         this.disposeSlot("remoteBaseDir");
         const cleanupText: () => void = this.bindTextControl(setting, "remoteBaseDir", {
@@ -176,6 +226,19 @@ export class SettingsControlManager {
                 });
             },
             cleanupText
+        );
+    }
+
+    public attachResetSyncIndexButton(setting: Setting): () => void {
+        this.disposeSlot("resetSyncIndex");
+        return this.bindBusyActionButton(
+            "resetSyncIndex",
+            setting,
+            "Reset index",
+            "Resetting...",
+            "reset local sync index",
+            (): Promise<boolean> => this.host.resetSyncIndex(),
+            true
         );
     }
 
@@ -301,6 +364,47 @@ export class SettingsControlManager {
             action.dispose();
             onDispose?.();
         });
+    }
+
+    private bindBusyActionButton(
+        slot: ControlSlot,
+        setting: Setting,
+        idleText: string,
+        busyText: string,
+        actionLabel: string,
+        work: () => Promise<unknown>,
+        destructive: boolean = false
+    ): () => void {
+        return this.bindAbortableButton(
+            slot,
+            setting,
+            (button: ButtonComponent): void => {
+                button.setDisabled(false).setButtonText(idleText);
+            },
+            (button: ButtonComponent, action: AbortableActionHandle): void => {
+                button.setButtonText(idleText);
+                if (destructive) {
+                    button.setDestructive();
+                }
+                button.onClick(async (): Promise<void> => {
+                    if (action.isDisposed() || action.isActive()) {
+                        return;
+                    }
+                    try {
+                        await action.run(
+                            (): void => {
+                                button.setDisabled(true).setButtonText(busyText);
+                            },
+                            async (): Promise<void> => {
+                                await work();
+                            }
+                        );
+                    } catch (err: unknown) {
+                        log.error(`Failed to ${actionLabel}:`, err);
+                    }
+                });
+            }
+        );
     }
 
     private bindTextControl(

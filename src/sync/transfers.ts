@@ -28,8 +28,8 @@ import {
     resolveLocalWritePath,
     resolveMaxFileSizeBytes,
     resolveRemotePathCasing,
-    statLocalPathSafe,
-    TRANSFER_CONCURRENCY
+    resolveTransferConcurrency,
+    statLocalPathSafe
 } from "./engine_helpers";
 import { type LocalFsContext, writeLocalFileAndResolveMtime } from "./local_fs";
 import type { SyncStateStore } from "./state";
@@ -45,6 +45,7 @@ export interface TransferContext extends LocalFsContext {
     readonly progressReporter: ProgressReporter | null;
     readonly settings: VaultDavSettings;
     readonly stateStore: SyncStateStore;
+    readonly transferConcurrency?: number;
     readonly transferGate?: TransferConcurrencyGate;
 }
 
@@ -405,7 +406,11 @@ export async function executeUpload(
         }
     }
 
-    const uploadPermits: number = resolveUploadGatePermits(expectedSize, ctx.settings);
+    const uploadPermits: number = resolveUploadGatePermits(
+        expectedSize,
+        ctx.settings,
+        ctx.transferConcurrency
+    );
     const readAndUpload = async (waited: boolean): Promise<UploadExecutionOutput> => {
         let preReadStat: Stat | null = preGateStat;
         if (ctx.transferGate === undefined || waited) {
@@ -456,7 +461,11 @@ export async function uploadContent(
     );
     return await runWithTransferGate(
         ctx.transferGate,
-        resolveUploadGatePermits(content.byteLength, ctx.settings),
+        resolveUploadGatePermits(
+            content.byteLength,
+            ctx.settings,
+            ctx.transferConcurrency
+        ),
         (): Promise<RemoteItem> =>
             uploadContentUnlocked(
                 ctx, normalizedPath, content, localMtime, fileIndex, totalFiles, signal, expectedEtag
@@ -633,8 +642,11 @@ function prepareDownloadExecutionPlan(
         Number.isFinite(remoteSize) && remoteSize > PARALLEL_DOWNLOAD_THRESHOLD_BYTES;
     const isChunked: boolean =
         !isWeakEtag && resolveClientCapabilities(ctx.client).supportsRangeDownload && isLargeDownload;
+    const transferConcurrency: number = resolveTransferConcurrency(
+        ctx.transferConcurrency ?? ctx.settings.maxConcurrency
+    );
     return {
-        gatePermits: isLargeDownload ? TRANSFER_CONCURRENCY : 1,
+        gatePermits: isLargeDownload ? transferConcurrency : 1,
         isChunked,
         maxFileSizeBytes
     };
@@ -659,14 +671,17 @@ function reportTransferProgress(
 
 function resolveUploadGatePermits(
     byteLength: number,
-    settings: Pick<VaultDavSettings, "chunkingThresholdMB">
+    settings: Pick<VaultDavSettings, "chunkingThresholdMB" | "maxConcurrency">,
+    transferConcurrency?: number
 ): number {
     const serializationThreshold: number = Math.min(
         getChunkingThresholdBytes(settings),
         PARALLEL_DOWNLOAD_THRESHOLD_BYTES
     );
     return Number.isFinite(byteLength) && byteLength > serializationThreshold
-        ? TRANSFER_CONCURRENCY
+        ? resolveTransferConcurrency(
+              transferConcurrency ?? settings.maxConcurrency
+          )
         : 1;
 }
 

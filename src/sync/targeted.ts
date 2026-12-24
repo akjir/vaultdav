@@ -31,7 +31,7 @@ import {
     isResultAborted,
     isSignalAborted,
     resolveMaxFileSizeBytes,
-    TRANSFER_CONCURRENCY
+    resolveTransferConcurrency
 } from "./engine_helpers";
 import { createEmptyRunSummary } from "./history";
 import { evaluateMassDeletionRisk } from "./planner";
@@ -582,8 +582,11 @@ async function runTargetedPhase2Files(
             (fileEvent: TargetedSyncEvent, index: number) => (): Promise<void> =>
                 executeTargetedFileEvent(fileEvent, waveStartIndex + index, ctx)
         );
+        const transferConcurrency: number = resolveTransferConcurrency(
+            ctx.runtime.transferConcurrency ?? ctx.runtime.settings.maxConcurrency
+        );
         try {
-            await util.runConcurrent(fileTasks, TRANSFER_CONCURRENCY, ctx.signal);
+            await util.runConcurrent(fileTasks, transferConcurrency, ctx.signal);
         } catch (err: unknown) {
             if (isSyncCancelledError(err) || isSignalAborted(ctx.signal)) {
                 cancelled = true;
@@ -627,8 +630,11 @@ async function runTargetedPhase3FileDeletes(
             }
         }
     );
+    const transferConcurrency: number = resolveTransferConcurrency(
+        ctx.runtime.transferConcurrency ?? ctx.runtime.settings.maxConcurrency
+    );
     try {
-        await util.runConcurrent(deleteTasks, TRANSFER_CONCURRENCY, ctx.signal);
+        await util.runConcurrent(deleteTasks, transferConcurrency, ctx.signal);
     } catch (err: unknown) {
         if (isSyncCancelledError(err) || isSignalAborted(ctx.signal)) {
             cancelled = true;

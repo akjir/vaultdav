@@ -13,6 +13,7 @@ import {
     extractHeaderEtagInfo,
     extractHeaderValue,
     formatStatusError,
+    resolveWebDavConcurrency,
     sanitizeIfMatchEtag
 } from "./http";
 
@@ -25,6 +26,7 @@ export interface WebDavTransferContext {
     readonly chunkSizeMB: number;
     readonly enforceChunkingThresholdOnSinglePut: boolean;
     readonly etagFallbackHeaders: ReadonlyArray<string>;
+    readonly maxConcurrency?: number;
     readonly requestWithRetry: (
         options: WebDavRequestOptions,
         isDirectory: boolean,
@@ -41,6 +43,7 @@ export interface WebDavTransferContext {
         signal?: AbortSignal
     ) => Promise<RemoteItem | null>;
     readonly supportsMtimeHeader: boolean;
+    readonly transferTimeoutMs?: number;
     readonly uploadsRootUrl?: string;
 }
 
@@ -61,7 +64,6 @@ export const MAX_DOWNLOAD_CHUNKS: number = 4096;
 export const OCTET_STREAM_CONTENT_TYPE: string = "application/octet-stream";
 
 const BYTES_PER_MB: number = 1024 * 1024;
-const CHUNK_DOWNLOAD_CONCURRENCY: number = 4;
 const CONTENT_RANGE_REGEX: RegExp = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
 const DEFAULT_CHUNKING_THRESHOLD_MB: number = 90;
 const DEFAULT_CHUNK_SIZE_MB: number = 10;
@@ -154,6 +156,7 @@ export async function downloadFileChunked(
     }
 
     const chunkSizeBytes: number = getChunkSizeBytes(ctx.chunkSizeMB);
+    const transferTimeoutMs: number = resolveContextTransferTimeoutMs(ctx);
     const totalChunks: number = Math.ceil(safeTotalSize / chunkSizeBytes);
     if (totalChunks > MAX_DOWNLOAD_CHUNKS) {
         throw new Error(
@@ -203,7 +206,7 @@ export async function downloadFileChunked(
                     method: "GET",
                     path: normalizedPath,
                     signal: runController.signal,
-                    timeoutMs: TRANSFER_TIMEOUT_MS
+                    timeoutMs: transferTimeoutMs
                 },
                 false
             );
@@ -270,6 +273,7 @@ export async function downloadFileChunked(
                 totalChunks,
                 downloadChunk,
                 state,
+                resolveWebDavConcurrency(ctx.maxConcurrency),
                 signal
             );
         }
@@ -301,7 +305,7 @@ export async function downloadFileWithMetadata(
             method: "GET",
             path: normalizedPath,
             signal,
-            timeoutMs: TRANSFER_TIMEOUT_MS
+            timeoutMs: resolveContextTransferTimeoutMs(ctx)
         },
         false
     );
@@ -450,6 +454,16 @@ function recordChunkResponseEtag(
     }
 }
 
+export function resolveContextTransferTimeoutMs(
+    ctx: WebDavTransferContext
+): number {
+    return ctx.transferTimeoutMs !== undefined &&
+        Number.isFinite(ctx.transferTimeoutMs) &&
+        ctx.transferTimeoutMs > 0
+        ? Math.floor(ctx.transferTimeoutMs)
+        : TRANSFER_TIMEOUT_MS;
+}
+
 export function resolveUploadMtime(localMtime: number): number {
     const normalized: number = util.toSecondPrecision(localMtime);
     return normalized > 0 ? normalized : util.toSecondPrecision(Date.now());
@@ -459,12 +473,10 @@ async function runChunkDownloadWorkers(
     totalChunks: number,
     downloadChunk: (chunkIndex: number) => Promise<void>,
     state: ChunkDownloadState,
+    maxConcurrency: number,
     signal?: AbortSignal
 ): Promise<void> {
-    const workerCount: number = Math.min(
-        CHUNK_DOWNLOAD_CONCURRENCY,
-        totalChunks - 1
-    );
+    const workerCount: number = Math.min(maxConcurrency, totalChunks - 1);
     let nextChunkIndex: number = 1;
     const errorState: {
         cancelledError: SyncCancelledError | null;
@@ -558,7 +570,7 @@ export async function uploadFile(
             method: "PUT",
             path: normalizedPath,
             signal,
-            timeoutMs: TRANSFER_TIMEOUT_MS
+            timeoutMs: resolveContextTransferTimeoutMs(ctx)
         },
         false
     );

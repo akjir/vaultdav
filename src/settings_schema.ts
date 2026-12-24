@@ -6,6 +6,14 @@ import type {
 } from "./types";
 import { util } from "./utilities";
 import {
+    DEFAULT_CONCURRENCY,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    MAX_CONCURRENCY,
+    MAX_REQUEST_TIMEOUT_SECONDS,
+    MIN_CONCURRENCY,
+    MIN_REQUEST_TIMEOUT_SECONDS
+} from "./webdav/http";
+import {
     DEFAULT_WEBDAV_TARGET_ID,
     getWebDavTarget,
     sanitizeWebDavTargetId
@@ -13,7 +21,16 @@ import {
 import type { WebDavTarget } from "./webdav/targets/types";
 import { MAX_CHUNKING_THRESHOLD_MB, MAX_CHUNK_SIZE_MB } from "./webdav/transfers";
 
-export { MAX_CHUNKING_THRESHOLD_MB, MAX_CHUNK_SIZE_MB };
+export {
+    DEFAULT_CONCURRENCY,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    MAX_CHUNKING_THRESHOLD_MB,
+    MAX_CHUNK_SIZE_MB,
+    MAX_CONCURRENCY,
+    MAX_REQUEST_TIMEOUT_SECONDS,
+    MIN_CONCURRENCY,
+    MIN_REQUEST_TIMEOUT_SECONDS
+};
 
 export interface WebDavUrlPreview {
     isError: boolean;
@@ -28,14 +45,17 @@ export const DEFAULT_SETTINGS: Readonly<VaultDavSettings> =
         chunkSizeMB: 10,
         chunkingThresholdMB: 90,
         conflictStrategy: "keep_both",
+        debugLogging: false,
         enableRealtimeSync: false,
         ignorePatterns: "",
         massDeleteFileThreshold: 50,
         massDeletePercentThreshold: 10,
+        maxConcurrency: DEFAULT_CONCURRENCY,
         maxFileSizeMB: 0,
         pauseAutoSyncOnLowBattery: false,
         realtimeDebounceSeconds: 5,
         remoteBaseDir: "",
+        requestTimeoutSeconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
         resumeSyncCooldownSeconds: 60,
         serverTarget: DEFAULT_WEBDAV_TARGET_ID,
         startupSyncDelaySeconds: 5,
@@ -325,6 +345,10 @@ export function sanitizeConflictStrategy(value: unknown): ConflictStrategy {
     return DEFAULT_SETTINGS.conflictStrategy;
 }
 
+export function sanitizeDebugLogging(value: unknown): boolean {
+    return sanitizeBoolean(value);
+}
+
 export function sanitizeEnableRealtimeSync(value: unknown): boolean {
     return sanitizeBoolean(value);
 }
@@ -403,6 +427,15 @@ export function sanitizeMassDeletePercentThreshold(value: unknown): number {
     );
 }
 
+export function sanitizeMaxConcurrency(value: unknown): number {
+    return clampIntSetting(
+        value,
+        MIN_CONCURRENCY,
+        MAX_CONCURRENCY,
+        DEFAULT_SETTINGS.maxConcurrency
+    );
+}
+
 export function sanitizeMaxFileSizeMB(value: unknown): number {
     return clampIntSetting(
         value,
@@ -430,6 +463,15 @@ export function sanitizeRemoteBaseDir(value: string, configDir: string): string 
     return normalized !== "" && util.isExcludedPath(normalized, configDir)
         ? ""
         : normalized;
+}
+
+export function sanitizeRequestTimeoutSeconds(value: unknown): number {
+    return clampIntSetting(
+        value,
+        MIN_REQUEST_TIMEOUT_SECONDS,
+        MAX_REQUEST_TIMEOUT_SECONDS,
+        DEFAULT_SETTINGS.requestTimeoutSeconds
+    );
 }
 
 export function sanitizeResumeSyncCooldownSeconds(value: unknown): number {
@@ -503,6 +545,9 @@ export function sanitizeSettings(
         conflictStrategy: sanitizeConflictStrategy(
             readOwnProperty(record, "conflictStrategy")
         ),
+        debugLogging: sanitizeDebugLogging(
+            readOwnProperty(record, "debugLogging")
+        ),
         enableRealtimeSync: sanitizeEnableRealtimeSync(
             readOwnProperty(record, "enableRealtimeSync")
         ),
@@ -514,6 +559,9 @@ export function sanitizeSettings(
         ),
         massDeletePercentThreshold: sanitizeMassDeletePercentThreshold(
             readOwnProperty(record, "massDeletePercentThreshold")
+        ),
+        maxConcurrency: sanitizeMaxConcurrency(
+            readOwnProperty(record, "maxConcurrency")
         ),
         maxFileSizeMB: sanitizeMaxFileSizeMB(
             readOwnProperty(record, "maxFileSizeMB")
@@ -528,6 +576,9 @@ export function sanitizeSettings(
             typeof rawRemoteBaseDir === "string"
                 ? sanitizeRemoteBaseDir(rawRemoteBaseDir, configDir)
                 : DEFAULT_SETTINGS.remoteBaseDir,
+        requestTimeoutSeconds: sanitizeRequestTimeoutSeconds(
+            readOwnProperty(record, "requestTimeoutSeconds")
+        ),
         resumeSyncCooldownSeconds: sanitizeResumeSyncCooldownSeconds(
             readOwnProperty(record, "resumeSyncCooldownSeconds")
         ),
@@ -650,4 +701,27 @@ export function sanitizeUsername(value: string): string {
         return "";
     }
     return normalized;
+}
+
+export function validateIntegerRange(
+    value: unknown,
+    min: number,
+    max: number
+): string | undefined {
+    let parsed: number = Number.NaN;
+    if (typeof value === "number") {
+        parsed = value;
+    } else if (typeof value === "string") {
+        const trimmed: string = value.trim();
+        parsed = trimmed === "" ? Number.NaN : Number(trimmed);
+    }
+    if (
+        !Number.isFinite(parsed) ||
+        !Number.isSafeInteger(parsed) ||
+        parsed < min ||
+        parsed > max
+    ) {
+        return `Enter a whole number between ${min} and ${max}.`;
+    }
+    return undefined;
 }

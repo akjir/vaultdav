@@ -386,14 +386,17 @@ export interface VaultDavSettings {
     chunkingThresholdMB: number;
     chunkSizeMB: number;
     conflictStrategy: ConflictStrategy;
+    debugLogging: boolean;
     enableRealtimeSync: boolean;
     ignorePatterns: string;
     massDeleteFileThreshold: number;
     massDeletePercentThreshold: number;
+    maxConcurrency: number;
     maxFileSizeMB: number;
     pauseAutoSyncOnLowBattery: boolean;
     realtimeDebounceSeconds: number;
     remoteBaseDir: string;
+    requestTimeoutSeconds: number;
     resumeSyncCooldownSeconds: number;
     serverTarget: WebDavTargetId;
     startupSyncDelaySeconds: number;
@@ -417,7 +420,9 @@ export interface WebDavClientConfig {
     appPassword: string;
     chunkingThresholdMB: number;
     chunkSizeMB: number;
+    maxConcurrency?: number;
     remoteBaseDir: string;
+    requestTimeoutSeconds?: number;
     target?: WebDavTargetId;
     url: string;
     username: string;

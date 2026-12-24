@@ -20,6 +20,7 @@ import {
     listDirectories as runListDirectories,
     listDirectoryWithSelf as runListDirectoryWithSelf,
     probeConnection as runProbeConnection,
+    QUOTA_PROBE_TIMEOUT_MS,
     statRemoteDetailed as runStatRemoteDetailed,
     type WebDavDiscoveryContext
 } from "./discovery";
@@ -30,7 +31,10 @@ import {
     formatStatusError,
     type HttpRetryContext,
     parseRetryAfterMs,
-    requestWithRetry as executeRequestWithRetry
+    requestWithRetry as executeRequestWithRetry,
+    resolveRequestTimeoutMs,
+    resolveTransferTimeoutMs,
+    resolveWebDavConcurrency
 } from "./http";
 import {
     createDirectory as runCreateDirectory,
@@ -55,7 +59,10 @@ export { MAX_CHUNKED_FILE_SIZE_BYTES };
 interface SanitizedClientSettings {
     chunkingThresholdMB: number;
     chunkSizeMB: number;
+    maxConcurrency: number;
     remoteBaseDir: string;
+    requestTimeoutMs: number;
+    transferTimeoutMs: number;
     username: string;
 }
 
@@ -95,11 +102,23 @@ export class WebDavClient {
             typeof config.username === "string"
                 ? config.username.normalize("NFC").trim()
                 : "";
+        const requestTimeoutMs: number = resolveRequestTimeoutMs(
+            config.requestTimeoutSeconds
+        );
+        const transferTimeoutMs: number = resolveTransferTimeoutMs(
+            config.requestTimeoutSeconds
+        );
+        const maxConcurrency: number = resolveWebDavConcurrency(
+            config.maxConcurrency
+        );
         const frozenSettings: Readonly<SanitizedClientSettings> = Object.freeze(
             {
                 chunkSizeMB: config.chunkSizeMB,
                 chunkingThresholdMB: config.chunkingThresholdMB,
+                maxConcurrency,
                 remoteBaseDir: config.remoteBaseDir,
+                requestTimeoutMs,
+                transferTimeoutMs,
                 username: safeUsername
             }
         );
@@ -168,6 +187,7 @@ export class WebDavClient {
         this.httpContext = {
             authHeader: this.authHeader,
             buildResourceUrl,
+            defaultTimeoutMs: this.settings.requestTimeoutMs,
             expectedOrigin: this.endpoint.expectedOrigin,
             retryBaseMs: this.retryBaseMs
         };
@@ -182,6 +202,10 @@ export class WebDavClient {
                 : {}),
             fallbackProbeBaseDirOnRootForbidden:
                 capabilities.fallbackProbeBaseDirOnRootForbidden,
+            quotaProbeTimeoutMs: Math.min(
+                QUOTA_PROBE_TIMEOUT_MS,
+                this.settings.requestTimeoutMs
+            ),
             requestWithRetry,
             resolveScopedPath,
             rootVerificationErrorReason:
@@ -212,11 +236,13 @@ export class WebDavClient {
             enforceChunkingThresholdOnSinglePut:
                 capabilities.chunkedUpload !== "none",
             etagFallbackHeaders: capabilities.etagFallbackHeaders,
+            maxConcurrency: this.settings.maxConcurrency,
             requestWithRetry,
             resolveScopedPath,
             statRemote: (path, isDirectory, signal) =>
                 this.statRemote(path, isDirectory, signal),
             supportsMtimeHeader: capabilities.supportsMtimeHeader,
+            transferTimeoutMs: this.settings.transferTimeoutMs,
             ...(this.endpoint.uploadsRootUrl !== undefined
                 ? { uploadsRootUrl: this.endpoint.uploadsRootUrl }
                 : {})
@@ -228,7 +254,8 @@ export class WebDavClient {
             configSyncOptions: this.configSyncOptions,
             expectedOrigin: this.endpoint.expectedOrigin,
             listDirectoryWithSelf: (dirPath, signal, parseOptions) =>
-                this.listDirectoryWithSelf(dirPath, signal, parseOptions)
+                this.listDirectoryWithSelf(dirPath, signal, parseOptions),
+            maxConcurrency: this.settings.maxConcurrency
         };
     }
 

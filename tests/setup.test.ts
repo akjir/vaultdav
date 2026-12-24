@@ -248,7 +248,7 @@ describe("Test environment setup and plugin metadata", () => {
             mockApp as App,
             plugin
         );
-        expect(tab.getSettingDefinitions().length).toBe(6);
+        expect(tab.getSettingDefinitions().length).toBe(9);
 
         plugin.onunload();
     });

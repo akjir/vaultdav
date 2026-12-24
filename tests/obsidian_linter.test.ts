@@ -2239,7 +2239,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain("Resolved WebDAV URL");
         expect(extractedLiterals).toContain("Real-time sync");
         expect(extractedLiterals).toContain(
-            "Automatically sync local file changes shortly after editing (disabled by default)."
+            "Automatically sync local file changes shortly after editing (disabled by default; paused in download-only mode)."
         );
         expect(extractedLiterals).toContain("Real-time debounce delay");
         expect(extractedLiterals).toContain(
@@ -2267,7 +2267,7 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         );
         expect(extractedLiterals).toContain("Ignore patterns");
         expect(extractedLiterals).toContain(
-            "Newline-separated glob patterns or folder paths to exclude from synchronization (for example, assets/** or *.pdf)."
+            "Newline-separated glob patterns or folder paths to exclude from synchronization on this device (for example, assets/** or *.pdf; also reads an optional vault-root .vaultdavignore file)."
         );
         expect(extractedLiterals).toContain("Maximum file size");
         expect(extractedLiterals).toContain(
@@ -2336,7 +2336,46 @@ describe("Obsidian Plugin Linter static guard (eslint-plugin-obsidianmd)", () =>
         expect(extractedLiterals).toContain(
             "Synchronization aborted by mass deletion safety guard."
         );
-        expect(extractedLiterals).toContain("Mobile and network");
+        expect(extractedLiterals).toContain("Connection");
+        expect(extractedLiterals).toContain("Sync behavior");
+        expect(extractedLiterals).toContain("Automatic sync");
+        expect(extractedLiterals).toContain("Network and battery");
+        expect(extractedLiterals).toContain("Selective sync");
+        expect(extractedLiterals).toContain("Deletion protection");
+        expect(extractedLiterals).toContain("Transfers and history");
+        expect(extractedLiterals).toContain("Troubleshooting");
+        expect(extractedLiterals).toContain("Parallel requests");
+        expect(extractedLiterals).toContain(
+            "Maximum parallel WebDAV requests for remote scans and file transfers (1 to 5)."
+        );
+        expect(extractedLiterals).toContain("Request timeout");
+        expect(extractedLiterals).toContain(
+            "Timeout in seconds for standard WebDAV requests (5 to 300; file transfers allow twice this limit)."
+        );
+        expect(extractedLiterals).toContain("Debug logging");
+        expect(extractedLiterals).toContain(
+            "Write redacted debug messages to the developer console to help diagnose sync issues (disabled by default)."
+        );
+        expect(extractedLiterals).toContain(
+            "Open the sync log pane to inspect run history, warnings, and active conflicts."
+        );
+        expect(extractedLiterals).toContain(
+            "Run a read-only dry-run scan to review planned uploads, downloads, renames, conflicts, and deletions."
+        );
+        expect(extractedLiterals).toContain(
+            "Run a manual sync that inspects every remote folder instead of reusing cached folder tags."
+        );
+        expect(extractedLiterals).toContain(
+            "Clear the device-local sync index after confirmation without deleting vault or Nextcloud files."
+        );
+        expect(isSentenceCase("Preview changes")).toBe(true);
+        expect(isSentenceCase("Run full scan")).toBe(true);
+        expect(isSentenceCase("Opening...")).toBe(true);
+        expect(isSentenceCase("Scanning...")).toBe(true);
+        expect(isSentenceCase("Resetting...")).toBe(true);
+        expect(
+            isSentenceCase("Enter a whole number between 1 and 5.")
+        ).toBe(true);
         expect(extractedLiterals).toContain(
             "Pause auto-sync on cellular or metered networks"
         );

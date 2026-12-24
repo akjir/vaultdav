@@ -29,6 +29,7 @@ export interface WebDavDiscoveryContext {
     readonly endpoint: ResolvedWebDavEndpoint;
     readonly extractRemoteProps?: TargetRemotePropsExtractor;
     readonly fallbackProbeBaseDirOnRootForbidden: boolean;
+    readonly quotaProbeTimeoutMs?: number;
     readonly requestWithRetry: (
         options: WebDavRequestOptions,
         isDirectory: boolean,
@@ -53,7 +54,8 @@ export interface WebDavDiscoveryContext {
 
 type RootStatDirectoryStatus = "directory" | "missing" | "not_directory";
 
-const QUOTA_PROBE_TIMEOUT_MS: number = 10_000;
+export const QUOTA_PROBE_TIMEOUT_MS: number = 10_000;
+
 const XML_CONTENT_TYPE: string = "application/xml; charset=utf-8";
 
 function compareDirectoryItems(left: RemoteItem, right: RemoteItem): number {
@@ -171,7 +173,7 @@ export async function getQuota(
             method: "PROPFIND",
             path: "/",
             signal,
-            timeoutMs: QUOTA_PROBE_TIMEOUT_MS
+            timeoutMs: ctx.quotaProbeTimeoutMs ?? QUOTA_PROBE_TIMEOUT_MS
         },
         true,
         `${ctx.endpoint.rootUrl}/`
